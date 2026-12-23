@@ -303,7 +303,7 @@ pub(super) struct ShortestTables {
 struct Slots {
     /// 局面からこの手数以内には詰まない
     len_bounds: Box<[Slot]>,
-    /// 無駄合いを数えない数え方で、局面がこの手数以内に詰む
+    /// 無駄合いを数えない数え方で、局面がこの手数以内に詰む (`ShortestTables::mate_bucket`)
     mates: Box<[Slot]>,
     /// 無駄合いの判定の結果 (`Futility::pack`)
     futility: Box<[Slot]>,
@@ -496,11 +496,42 @@ impl ShortestTables {
 
     /// 局面 `key` が何手以内に詰むと分かっているか
     pub(super) fn mate_len(&self, key: u64) -> Option<u16> {
-        self.get(|s| &s.mates, key).map(|v| v as u16)
+        Self::mate_bucket(&self.slots.get()?.mates, key)
+            .iter()
+            .find_map(|slot| self.read(slot, key))
+            .map(|v| v as u16)
     }
 
     fn store_mate_len(&self, key: u64, len: u16) {
-        self.put(|s| &s.mates, key, len, u16::min);
+        let Some(slots) = self.slots.get() else {
+            return;
+        };
+        // 値の上位半分に `salt` の上位半分を入れ、前の数え方で書いた使えない値を見分ける
+        let generation = self.salt.load(Ordering::Relaxed) >> 32;
+        let data = u64::from(len) | generation << 32;
+        let bucket = Self::mate_bucket(&slots.mates, key);
+        if let Some((slot, old)) =
+            bucket.iter().find_map(|slot| self.read(slot, key).map(|old| (slot, old)))
+        {
+            if len < old as u16 {
+                slot.set(self.salted(key), data);
+            }
+            return;
+        }
+        let victim = bucket.iter().min_by_key(|slot| {
+            let old = slot.data.load(Ordering::Relaxed);
+            (old >> 32 == generation, old as u16)
+        });
+        if let Some(slot) = victim {
+            slot.set(self.salted(key), data);
+        }
+    }
+
+    /// 局面 `key` の詰みを置く枠の組。詰みは置換表には書かないので、追い出すと証明ごと読み直しになる。
+    /// 手数の長い詰みほど読み直しが重いので、短い詰みから追い出す
+    fn mate_bucket(mates: &[Slot], key: u64) -> &[Slot] {
+        let start = key as usize & (mates.len() - 1) & !(MATE_WAYS - 1);
+        &mates[start..start + MATE_WAYS]
     }
 
     fn futility(&self, key: u64) -> Option<Futility> {
@@ -651,6 +682,9 @@ const FUTILITY_SIZE: usize = 1 << 16;
 
 /// `ShortestTables` の手数の表の要素数 (2 の冪)
 const LEN_BOUNDS_SIZE: usize = 1 << 20;
+
+/// `Slots::mates` で 1 つの局面を置ける枠の数 (2 の冪)
+const MATE_WAYS: usize = 4;
 
 /// `ShortestTables` の経路に依存する不詰の表の要素数 (2 の冪)
 const LOOPS_SIZE: usize = 1 << 18;
