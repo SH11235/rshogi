@@ -10,8 +10,8 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use super::state::MateState;
 use super::tests::{
-    ZUKOU_001, brute_mate_by_rules, checks_by_rules, position, pv_usi, random_kingless_position,
-    random_tsume_position,
+    ZUKOU_001, board_sfen, brute_mate_by_rules, checks_by_rules, has_illegal_pieces, position,
+    pv_usi, random_kingless_position, random_tsume_position,
 };
 use super::verify::{check_mate_pv_by_rules, legal_moves_by_rules};
 use super::*;
@@ -27,10 +27,21 @@ fn solve_counting(
     shortest: ShortestMode,
     nodes: u64,
 ) -> MateResult {
+    solve_by_rule(Rule::Standard, pos, mode, shortest, nodes)
+}
+
+fn solve_by_rule(
+    rule: Rule,
+    pos: &mut Position,
+    mode: MateMode,
+    shortest: ShortestMode,
+    nodes: u64,
+) -> MateResult {
     let stop = AtomicBool::new(false);
     let limits = MateLimits { nodes, time_ms: 0 };
     let mut solver = DfpnSolver::with_mode(16, mode);
     solver.set_shortest(Some(shortest));
+    solver.set_recapturable_futile(rule == Rule::RecapturableFutile);
     solver.solve(pos, &limits, &stop, |_| {})
 }
 
@@ -57,11 +68,22 @@ fn shortest_len(sfen: &str, shortest: ShortestMode, nodes: u64) -> usize {
 // 正解役 (総当たり)
 // ---------------------------------------------------------------------------
 
+/// 受け方が取り返せる合駒の扱い
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// 必ず有効な合駒 (既定)
+    Standard,
+    /// ほかの条件を満たせば無駄合い
+    RecapturableFutile,
+}
+
+const RULES: [Rule; 2] = [Rule::Standard, Rule::RecapturableFutile];
+
 /// `plies` 手以内に詰ませたい受け方の局面 `pos` (王手されている) の応手 `mv` が無駄合いか: 駒打ちの合駒を
-/// 王手している駒が取り (成・不成のどちらか)、受け方がその駒を取り返せず、取った駒を受け方の持駒に戻した
-/// 局面 M の詰み手数が、駒打ち以外の応手の詰み手数 + 1 の最大 (無ければ 0) 以下。M が `plies` 手以内に
+/// 王手している駒が取り (成・不成のどちらか)、受け方がその駒を取り返せず (`Rule::Standard` だけの条件)、
+/// 取った駒を受け方の持駒に戻した局面 M の詰み手数が、駒打ち以外の応手の詰み手数 + 1 の最大 (無ければ 0) 以下。M が `plies` 手以内に
 /// 詰まなければ無駄合いとしない
-fn ref_is_futile(pos: &mut Position, mv: Move, plies: u32) -> bool {
+fn ref_is_futile(rule: Rule, pos: &mut Position, mv: Move, plies: u32) -> bool {
     let checkers = pos.checkers();
     if !mv.is_drop() || checkers.count() != 1 {
         return false;
@@ -79,10 +101,10 @@ fn ref_is_futile(pos: &mut Position, mv: Move, plies: u32) -> bool {
         let recapture = legal_moves_by_rules(pos).iter().any(|r| !r.is_drop() && r.to() == mv.to());
         let mut returned = with_piece_returned(pos, mv.drop_piece_type(), defender);
         pos.undo_move(cap);
-        if recapture {
+        if rule == Rule::Standard && recapture {
             continue;
         }
-        let len = (0..=plies).step_by(2).find(|&n| ref_defense(&mut returned, n));
+        let len = (0..=plies).step_by(2).find(|&n| ref_defense(rule, &mut returned, n));
         returned_len = match (returned_len, len) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -104,7 +126,7 @@ fn ref_is_futile(pos: &mut Position, mv: Move, plies: u32) -> bool {
             return true;
         }
         pos.do_move_with_missing_kings(r);
-        let mated = ref_mate(pos, len - 3);
+        let mated = ref_mate(rule, pos, len - 3);
         pos.undo_move(r);
         !mated
     })
@@ -147,13 +169,13 @@ fn hand_sfen(hands: [Hand; 2]) -> String {
 }
 
 /// 攻め方の手番の `pos` が、無駄合いを数えない手数で `plies` 手以内に詰むか
-fn ref_mate(pos: &mut Position, plies: u32) -> bool {
+fn ref_mate(rule: Rule, pos: &mut Position, plies: u32) -> bool {
     if plies == 0 {
         return false;
     }
     for mv in checks_by_rules(pos) {
         pos.do_move_with_missing_kings(mv);
-        let mated = ref_defense(pos, plies - 1);
+        let mated = ref_defense(rule, pos, plies - 1);
         pos.undo_move(mv);
         if mated {
             return true;
@@ -163,16 +185,16 @@ fn ref_mate(pos: &mut Position, plies: u32) -> bool {
 }
 
 /// 受け方の手番の `pos` が `plies` 手以内に詰むか (無駄合いは詰みとして数えない)
-fn ref_defense(pos: &mut Position, plies: u32) -> bool {
+fn ref_defense(rule: Rule, pos: &mut Position, plies: u32) -> bool {
     for mv in legal_moves_by_rules(pos) {
-        if ref_is_futile(pos, mv, plies) {
+        if ref_is_futile(rule, pos, mv, plies) {
             continue;
         }
         if plies == 0 {
             return false;
         }
         pos.do_move_with_missing_kings(mv);
-        let mated = ref_mate(pos, plies - 1);
+        let mated = ref_mate(rule, pos, plies - 1);
         pos.undo_move(mv);
         if !mated {
             return false;
@@ -182,16 +204,16 @@ fn ref_defense(pos: &mut Position, plies: u32) -> bool {
 }
 
 /// 最短の詰み手数 (`max` 手以内に詰まなければ `None`)
-fn ref_len(pos: &mut Position, max: u32) -> Option<u32> {
-    (1..=max).step_by(2).find(|&n| ref_mate(pos, n))
+fn ref_len(rule: Rule, pos: &mut Position, max: u32) -> Option<u32> {
+    (1..=max).step_by(2).find(|&n| ref_mate(rule, pos, n))
 }
 
 /// 詰み手数 `d` の局面から、両者が正解手順の候補を選んで詰上りで攻め方の持駒が空になる手順があるか
-fn ref_clean(pos: &mut Position, d: u32, or_node: bool, attacker: Color) -> bool {
+fn ref_clean(rule: Rule, pos: &mut Position, d: u32, or_node: bool, attacker: Color) -> bool {
     if or_node {
         for mv in checks_by_rules(pos) {
             pos.do_move_with_missing_kings(mv);
-            let ok = ref_defense(pos, d - 1) && ref_clean(pos, d - 1, false, attacker);
+            let ok = ref_defense(rule, pos, d - 1) && ref_clean(rule, pos, d - 1, false, attacker);
             pos.undo_move(mv);
             if ok {
                 return true;
@@ -203,12 +225,12 @@ fn ref_clean(pos: &mut Position, d: u32, or_node: bool, attacker: Color) -> bool
         return pos.hand(attacker) == Hand::EMPTY;
     }
     for mv in legal_moves_by_rules(pos) {
-        if ref_is_futile(pos, mv, d) {
+        if ref_is_futile(rule, pos, mv, d) {
             continue;
         }
         pos.do_move_with_missing_kings(mv);
-        let longest = d < 4 || !ref_mate(pos, d - 3);
-        let ok = longest && ref_clean(pos, d - 1, true, attacker);
+        let longest = d < 4 || !ref_mate(rule, pos, d - 3);
+        let ok = longest && ref_clean(rule, pos, d - 1, true, attacker);
         pos.undo_move(mv);
         if ok {
             return true;
@@ -230,25 +252,29 @@ fn ends_clean(pos: &Position, pv: &[Move]) -> bool {
 
 /// 手順の各手が定義どおりか: 攻め方の手の後は残りの手数で詰み、受け方の手は無駄合いでなく残りの手数より
 /// 短く詰まない (最長)。最後の局面の応手はすべて無駄合い
-fn assert_pv_follows_definition(sfen: &str, pv: &[Move]) {
+fn assert_pv_follows_definition(rule: Rule, sfen: &str, pv: &[Move]) {
     let mut pos = position(sfen);
     pos.clear_checkers_without_king();
     let len = pv.len() as u32;
     for (i, &mv) in pv.iter().enumerate() {
         let rest = len - i as u32;
         if i % 2 == 1 {
-            assert!(!ref_is_futile(&mut pos, mv, rest), "{sfen}: {} 手目は無駄合い", i + 1);
+            assert!(!ref_is_futile(rule, &mut pos, mv, rest), "{sfen}: {} 手目は無駄合い", i + 1);
         }
         pos.do_move_with_missing_kings(mv);
         if i % 2 == 0 {
-            assert!(ref_defense(&mut pos, rest - 1), "{sfen}: {} 手目の後に詰まない", i + 1);
+            assert!(ref_defense(rule, &mut pos, rest - 1), "{sfen}: {} 手目の後に詰まない", i + 1);
         } else if rest >= 4 {
-            assert!(!ref_mate(&mut pos, rest - 3), "{sfen}: {} 手目より長い応手がある", i + 1);
+            assert!(
+                !ref_mate(rule, &mut pos, rest - 3),
+                "{sfen}: {} 手目より長い応手がある",
+                i + 1
+            );
         }
     }
     for reply in legal_moves_by_rules(&mut pos) {
         assert!(
-            ref_is_futile(&mut pos, reply, 0),
+            ref_is_futile(rule, &mut pos, reply, 0),
             "{sfen}: 詰上りに無駄合いでない応手 {}",
             reply.to_usi()
         );
@@ -257,20 +283,39 @@ fn assert_pv_follows_definition(sfen: &str, pv: &[Move]) {
 
 /// 最短手順モードの手順が正解役と同じ手数で、駒余りの有無も一致することを、両方のモードで確かめる
 fn assert_matches_reference(sfen: &str, expected_len: u32) {
+    assert_matches_reference_by_rule(Rule::Standard, sfen, expected_len);
+}
+
+fn assert_matches_reference_by_rule(rule: Rule, sfen: &str, expected_len: u32) {
     let mut pos = position(sfen);
     pos.clear_checkers_without_king();
-    assert_eq!(ref_len(&mut pos, expected_len), Some(expected_len), "{sfen}: 正解役の手数");
+    assert_eq!(
+        ref_len(rule, &mut pos, expected_len),
+        Some(expected_len),
+        "{sfen}: 正解役の手数"
+    );
     let attacker = pos.side_to_move();
-    let clean = ref_clean(&mut pos, expected_len, true, attacker);
+    let clean = ref_clean(rule, &mut pos, expected_len, true, attacker);
     for mode in MateMode::ALL {
         let mut pos = position(sfen);
-        let MateResult::Mate(pv) = solve_shortest(&mut pos, mode, 5_000_000) else {
-            panic!("{sfen} {mode:?}: 詰みを返さない");
+        let MateResult::Mate(pv) =
+            solve_by_rule(rule, &mut pos, mode, ShortestMode::Tsume, 5_000_000)
+        else {
+            panic!("{sfen} {mode:?} {rule:?}: 詰みを返さない");
         };
-        assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen} {mode:?}: {}", pv_usi(&pv));
-        assert_eq!(pv.len() as u32, expected_len, "{sfen} {mode:?}: {}", pv_usi(&pv));
-        assert_eq!(ends_clean(&pos, &pv), clean, "{sfen} {mode:?}: 駒余り {}", pv_usi(&pv));
-        assert_pv_follows_definition(sfen, &pv);
+        assert!(
+            check_mate_pv_by_rules(&pos, &pv, true),
+            "{sfen} {mode:?} {rule:?}: {}",
+            pv_usi(&pv)
+        );
+        assert_eq!(pv.len() as u32, expected_len, "{sfen} {mode:?} {rule:?}: {}", pv_usi(&pv));
+        assert_eq!(
+            ends_clean(&pos, &pv),
+            clean,
+            "{sfen} {mode:?} {rule:?}: 駒余り {}",
+            pv_usi(&pv)
+        );
+        assert_pv_follows_definition(rule, sfen, &pv);
     }
 }
 
@@ -322,10 +367,10 @@ fn effective_interpositions_are_counted() {
         let mut effective = false;
         for mv in checks_by_rules(&mut pos) {
             pos.do_move_with_missing_kings(mv);
-            if ref_defense(&mut pos, 2) {
+            if ref_defense(Rule::Standard, &mut pos, 2) {
                 effective |= legal_moves_by_rules(&mut pos)
                     .into_iter()
-                    .any(|r| r.is_drop() && !ref_is_futile(&mut pos, r, 2));
+                    .any(|r| r.is_drop() && !ref_is_futile(Rule::Standard, &mut pos, r, 2));
             }
             pos.undo_move(mv);
         }
@@ -383,41 +428,45 @@ fn shortest_mode_matches_reference_on_random_positions() {
         tested += 1;
         pos.clear_checkers_without_king();
         let sfen = pos.to_sfen();
-        let reference = ref_len(&mut pos, 5);
-        for mode in MateMode::ALL {
+        let references = RULES.map(|rule| (rule, ref_len(rule, &mut pos, 5)));
+        for ((rule, reference), mode) in
+            references.into_iter().flat_map(|r| MateMode::ALL.map(|mode| (r, mode)))
+        {
             let mut pos = position(&sfen);
-            match (solve_shortest(&mut pos, mode, 2_000_000), reference) {
+            match (solve_by_rule(rule, &mut pos, mode, ShortestMode::Tsume, 2_000_000), reference) {
                 (MateResult::Mate(pv), Some(len)) => {
                     assert!(
                         check_mate_pv_by_rules(&pos, &pv, true),
-                        "{sfen} {mode:?}: {}",
+                        "{sfen} {mode:?} {rule:?}: {}",
                         pv_usi(&pv)
                     );
-                    assert_eq!(pv.len() as u32, len, "{sfen} {mode:?}: {}", pv_usi(&pv));
+                    assert_eq!(pv.len() as u32, len, "{sfen} {mode:?} {rule:?}: {}", pv_usi(&pv));
                     let mut root = position(&sfen);
                     root.clear_checkers_without_king();
                     let attacker = root.side_to_move();
-                    let clean = ref_clean(&mut root, len, true, attacker);
+                    let clean = ref_clean(rule, &mut root, len, true, attacker);
                     assert_eq!(
                         ends_clean(&pos, &pv),
                         clean,
-                        "{sfen} {mode:?}: 駒余り {}",
+                        "{sfen} {mode:?} {rule:?}: 駒余り {}",
                         pv_usi(&pv)
                     );
-                    assert_pv_follows_definition(&sfen, &pv);
+                    assert_pv_follows_definition(rule, &sfen, &pv);
                 }
                 (MateResult::Mate(pv), None) => {
                     assert!(
                         pv.len() > 5,
-                        "{sfen} {mode:?}: 正解役は 5 手以内に詰まない {}",
+                        "{sfen} {mode:?} {rule:?}: 正解役は 5 手以内に詰まない {}",
                         pv_usi(&pv)
                     );
                 }
-                (other, Some(len)) => panic!("{sfen} {mode:?}: {len} 手で詰むのに {other:?}"),
+                (other, Some(len)) => {
+                    panic!("{sfen} {mode:?} {rule:?}: {len} 手で詰むのに {other:?}")
+                }
                 (_, None) => {}
             }
         }
-        mates += usize::from(reference.is_some());
+        mates += usize::from(references[0].1.is_some());
     }
     assert!(mates >= 30, "詰みの局面が少なすぎる: {mates}");
 }
@@ -437,30 +486,37 @@ fn estimate_mode_matches_reference_on_random_positions() {
         tested += 1;
         pos.clear_checkers_without_king();
         let sfen = pos.to_sfen();
-        let reference = ref_len(&mut pos, 5);
-        for mode in MateMode::ALL {
+        let references = RULES.map(|rule| (rule, ref_len(rule, &mut pos, 5)));
+        for ((rule, reference), mode) in
+            references.into_iter().flat_map(|r| MateMode::ALL.map(|mode| (r, mode)))
+        {
             let mut pos = position(&sfen);
-            match (solve_counting(&mut pos, mode, ShortestMode::Estimate, 2_000_000), reference) {
+            match (
+                solve_by_rule(rule, &mut pos, mode, ShortestMode::Estimate, 2_000_000),
+                reference,
+            ) {
                 (MateResult::Mate(pv), Some(len)) => {
                     assert!(
                         check_mate_pv_by_rules(&pos, &pv, true),
-                        "{sfen} {mode:?}: {}",
+                        "{sfen} {mode:?} {rule:?}: {}",
                         pv_usi(&pv)
                     );
-                    assert_eq!(pv.len() as u32, len, "{sfen} {mode:?}: {}", pv_usi(&pv));
+                    assert_eq!(pv.len() as u32, len, "{sfen} {mode:?} {rule:?}: {}", pv_usi(&pv));
                 }
                 (MateResult::Mate(pv), None) => {
                     assert!(
                         pv.len() > 5,
-                        "{sfen} {mode:?}: 正解役は 5 手以内に詰まない {}",
+                        "{sfen} {mode:?} {rule:?}: 正解役は 5 手以内に詰まない {}",
                         pv_usi(&pv)
                     );
                 }
-                (other, Some(len)) => panic!("{sfen} {mode:?}: {len} 手で詰むのに {other:?}"),
+                (other, Some(len)) => {
+                    panic!("{sfen} {mode:?} {rule:?}: {len} 手で詰むのに {other:?}")
+                }
                 (_, None) => {}
             }
         }
-        mates += usize::from(reference.is_some());
+        mates += usize::from(references[0].1.is_some());
     }
     assert!(mates >= 30, "詰みの局面が少なすぎる: {mates}");
 }
@@ -506,7 +562,7 @@ fn estimate_mode_with_threads_matches_reference() {
             continue;
         };
         let sfen = pos.to_sfen();
-        let Some(len) = ref_len(&mut pos, 5) else {
+        let Some(len) = ref_len(Rule::Standard, &mut pos, 5) else {
             continue;
         };
         mates += 1;
@@ -629,18 +685,11 @@ fn futility_counted_mates_are_not_shared_across_hands() {
 }
 
 /// 合駒を取った駒を受け方が取り返せるなら、詰み手数が同じでも有効な合駒。▲9一竜への△2一歩は、▲同竜を
-/// △同玉と取り返せる (取って歩を戻した局面は 2 手で詰み、合駒以外の△1二玉も 2 手で詰むが、無駄合いにしない)
+/// △同玉と取り返せる (取って歩を戻した局面は 2 手で詰み、合駒以外の△1二玉も 2 手で詰むが、無駄合いにしない)。
+/// 取り返せる合駒も無駄合いになりうる定義では無駄合いになる。同じ表で定義を替えても、前の判定は残らない
 #[test]
-fn recapturable_interpositions_are_effective() {
-    use super::search::{Budget, Scratch, Searcher, ShortestTables};
-    use super::state::MateState;
-    use super::table::MateTable;
-    use crate::time::Instant;
-
+fn recapturable_interpositions_are_effective_unless_counted_as_futile() {
     let sfen = "g7k/RP7/6G2/8P/9/9/9/9/4K4 b p 1";
-    assert_matches_reference(sfen, 3);
-    // 攻め方の玉が無くても同じ
-    assert_matches_reference("g7k/RP7/6G2/8P/9/9/9/9/9 b p 1", 3);
     let mut pos = position(sfen);
     let attacker = pos.side_to_move();
     MateState::do_move(&mut pos, Move::from_usi("9b9a+").unwrap());
@@ -649,26 +698,18 @@ fn recapturable_interpositions_are_effective() {
         .into_iter()
         .find(|m| m.raw() == drop.raw())
         .unwrap();
-    assert!(!ref_is_futile(&mut pos, drop, 2));
-
-    let stop = AtomicBool::new(false);
-    let mut progress = |_| {};
-    let budget = Budget {
-        stop: &stop,
-        halt: None,
-        cancel: None,
-        shared_nodes: None,
-        node_limit: 0,
-        time_limit_ms: 0,
-        start: Instant::now(),
-        progress: &mut progress,
-    };
-    let table = MateTable::new(1, true);
     let tables = ShortestTables::new();
-    let mut scratch = Scratch::new();
-    let mut searcher = Searcher::<_, true>::new(&table, &mut scratch, attacker, budget);
-    searcher.enable_shortest(true, &tables);
-    assert_eq!(searcher.futile_drop(&mut pos, drop, 2).unwrap(), None);
+    for rule in [Rule::Standard, Rule::RecapturableFutile, Rule::Standard] {
+        let futile = rule == Rule::RecapturableFutile;
+        assert_matches_reference_by_rule(rule, sfen, 3);
+        // 攻め方の玉が無くても同じ
+        assert_matches_reference_by_rule(rule, "g7k/RP7/6G2/8P/9/9/9/9/9 b p 1", 3);
+        assert_eq!(ref_is_futile(rule, &mut pos, drop, 2), futile, "{rule:?}");
+        with_tsume_searcher(rule, attacker, &tables, |searcher| {
+            let len = searcher.futile_drop(&mut pos, drop, 2).unwrap().map(|(_, len)| len);
+            assert_eq!(len, futile.then_some(2), "{rule:?}");
+        });
+    }
 }
 
 /// 最短手順を求める段階 (無駄合いの判定で別の局面を解いている間も) も進捗を知らせ、ノード数は増え続ける
@@ -949,8 +990,8 @@ fn leftover_variations_find_shorter_clean_lines() {
     let mut pos = position(sfen);
     pos.clear_checkers_without_king();
     let attacker = pos.side_to_move();
-    assert_eq!(ref_len(&mut pos, 5), Some(5));
-    assert!(!ref_clean(&mut pos, 5, true, attacker));
+    assert_eq!(ref_len(Rule::Standard, &mut pos, 5), Some(5));
+    assert!(!ref_clean(Rule::Standard, &mut pos, 5, true, attacker));
     for mode in MateMode::ALL {
         let stop = AtomicBool::new(false);
         let limits = MateLimits {
@@ -974,11 +1015,11 @@ fn leftover_variations_find_shorter_clean_lines() {
             let mut line = position(sfen);
             line.clear_checkers_without_king();
             line.do_move_with_missing_kings(pv[0]);
-            assert!(!ref_is_futile(&mut line, v.reply, 4), "{mode:?}: {v:?}");
+            assert!(!ref_is_futile(Rule::Standard, &mut line, v.reply, 4), "{mode:?}: {v:?}");
             assert_ne!(v.reply, pv[1], "{mode:?}");
             line.do_move_with_missing_kings(v.reply);
-            assert_eq!(ref_len(&mut line, 1), Some(1), "{mode:?}: {v:?}");
-            assert!(ref_clean(&mut line, 1, true, attacker), "{mode:?}: {v:?}");
+            assert_eq!(ref_len(Rule::Standard, &mut line, 1), Some(1), "{mode:?}: {v:?}");
+            assert!(ref_clean(Rule::Standard, &mut line, 1, true, attacker), "{mode:?}: {v:?}");
         }
         // 駒余りなしで終わる手順には候補を探さない
         let mut clean = position("4k4/9/4P4/9/9/9/9/9/9 b G 1");
@@ -1132,14 +1173,16 @@ fn depth_limited_shortening_is_not_reported_as_shortest() {
 }
 
 fn with_tsume_searcher<S: MateState<Mv = Move>, R>(
+    rule: Rule,
     attacker: Color,
     tables: &ShortestTables,
     f: impl FnOnce(&mut Searcher<'_, S, true>) -> R,
 ) -> R {
-    with_limited_tsume_searcher(attacker, tables, 5_000_000, f)
+    with_limited_tsume_searcher(rule, attacker, tables, 5_000_000, f)
 }
 
 fn with_limited_tsume_searcher<S: MateState<Mv = Move>, R>(
+    rule: Rule,
     attacker: Color,
     tables: &ShortestTables,
     node_limit: u64,
@@ -1161,6 +1204,7 @@ fn with_limited_tsume_searcher<S: MateState<Mv = Move>, R>(
     };
     let mut searcher = Searcher::new(&table, &mut scratch, attacker, budget);
     configure(&mut searcher, MateMode::Power);
+    searcher.count_recapturable_as_futile(rule == Rule::RecapturableFutile);
     searcher.enable_shortest(true, tables);
     f(&mut searcher)
 }
@@ -1174,13 +1218,15 @@ fn verified_hypotheses_agree_with_the_reference() {
     let tables = ShortestTables::new();
     let mut tested = 0;
     while tested < 1_500 {
-        let pos = if tested % 2 == 0 {
-            random_tsume_position(&mut rng)
-        } else {
-            random_kingless_position(&mut rng)
+        let pos = match tested % 3 {
+            0 => random_tsume_position(&mut rng),
+            1 => random_kingless_position(&mut rng),
+            _ => random_interposition_position(&mut rng),
         };
         let Some(mut pos) = pos else { continue };
         pos.clear_checkers_without_king();
+        // 根ごとに定義を替え、同じ表で前の定義の値が残らないことも確かめる
+        let rule = RULES[tested / 3 % 2];
         tested += 1;
         let attacker = pos.side_to_move();
         let root = pos.to_sfen();
@@ -1208,9 +1254,9 @@ fn verified_hypotheses_agree_with_the_reference() {
             };
             let mated = |pos: &mut Position, bound| {
                 if line.len() % 2 == 0 {
-                    ref_mate(pos, bound)
+                    ref_mate(rule, pos, bound)
                 } else {
-                    ref_defense(pos, bound)
+                    ref_defense(rule, pos, bound)
                 }
             };
             // 詰みは少ないので、誤った下界はすべて、正しい下界は半分を残す
@@ -1227,10 +1273,10 @@ fn verified_hypotheses_agree_with_the_reference() {
                 pos.do_move_with_missing_kings(mv);
             }
             let mated = if line.len() % 2 == 0 {
-                ref_mate(&mut pos, u32::from(*bound))
+                ref_mate(rule, &mut pos, u32::from(*bound))
             } else {
                 drops += usize::from(legal_moves_by_rules(&mut pos).iter().any(|m| m.is_drop()));
-                ref_defense(&mut pos, u32::from(*bound))
+                ref_defense(rule, &mut pos, u32::from(*bound))
             };
             for &mv in line.iter().rev() {
                 pos.undo_move(mv);
@@ -1239,11 +1285,11 @@ fn verified_hypotheses_agree_with_the_reference() {
         });
         let mut root = position(&root);
         let verified = if root.pieces(attacker, PieceType::King).is_empty() {
-            verify_all(&mut NoAttackerKing::new(root), &tables, attacker, &hypotheses)
+            verify_all(rule, &mut NoAttackerKing::new(root), &tables, attacker, &hypotheses)
         } else {
-            verify_all(&mut root, &tables, attacker, &hypotheses)
+            verify_all(rule, &mut root, &tables, attacker, &hypotheses)
         };
-        assert_eq!(verified, all_true, "{} {hypotheses:?}", pos.to_sfen());
+        assert_eq!(verified, all_true, "{} {rule:?} {hypotheses:?}", pos.to_sfen());
         if verified {
             held += 1;
         } else {
@@ -1255,12 +1301,13 @@ fn verified_hypotheses_agree_with_the_reference() {
 
 /// すべての仮説を置いてから 1 件ずつ読み、すべて確かめられたか
 fn verify_all<S: MateState<Mv = Move>>(
+    rule: Rule,
     st: &mut S,
     tables: &ShortestTables,
     attacker: Color,
     hypotheses: &[(Vec<Move>, u16)],
 ) -> bool {
-    with_tsume_searcher(attacker, tables, |searcher| {
+    with_tsume_searcher(rule, attacker, tables, |searcher| {
         let mut at_each = |f: &mut dyn FnMut(&mut S, bool, u16)| {
             for (line, bound) in hypotheses {
                 for &mv in line {
@@ -1304,11 +1351,13 @@ fn hypotheses_from_a_longer_line_are_discarded() {
         let MateResult::Mate(pv) = solver.solve(&mut pos, &limits, &stop, |_| {}) else {
             continue;
         };
-        let Some(len) = ref_len(&mut pos, 5).filter(|&len| (len as usize) < pv.len()) else {
+        let Some(len) =
+            ref_len(Rule::Standard, &mut pos, 5).filter(|&len| (len as usize) < pv.len())
+        else {
             continue;
         };
         let attacker = pos.side_to_move();
-        with_tsume_searcher(attacker, &tables, |searcher| {
+        with_tsume_searcher(Rule::Standard, attacker, &tables, |searcher| {
             let key = searcher.position_key(&pos);
             let args = NodeArgs::unbounded(0, true, pv.len() as u16);
             assert!(searcher.search(&mut pos, args, &mut 0).unwrap().is_proven());
@@ -1378,23 +1427,24 @@ fn solver_matches_reference_through_hypotheses() {
     let mut solver = DfpnSolver::with_mode(16, MateMode::Power);
     // 正解役と照合した局面だけを数える
     let (mut held, mut refuted) = (0, 0);
-    for sfen in sfens {
-        let mut pos = position(&sfen);
+    for (sfen, rule) in sfens.iter().flat_map(|sfen| RULES.map(|rule| (sfen, rule))) {
+        solver.set_recapturable_futile(rule == Rule::RecapturableFutile);
+        let mut pos = position(sfen);
         pos.clear_checkers_without_king();
         let (result, outcomes) = solve_counting_hypotheses(&mut solver, &mut pos, 20_000);
         if outcomes == (0, 0, 0) {
             continue;
         }
         let MateResult::Mate(pv) = result else {
-            assert_eq!(result, MateResult::Unknown, "{sfen}");
+            assert_eq!(result, MateResult::Unknown, "{sfen} {rule:?}");
             continue;
         };
-        assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen}: {}", pv_usi(&pv));
-        let Some(len) = ref_len(&mut pos, 5) else {
-            assert!(pv.len() > 5, "{sfen}: {}", pv_usi(&pv));
+        assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen} {rule:?}: {}", pv_usi(&pv));
+        let Some(len) = ref_len(rule, &mut pos, 5) else {
+            assert!(pv.len() > 5, "{sfen} {rule:?}: {}", pv_usi(&pv));
             continue;
         };
-        assert_eq!(pv.len() as u32, len, "{sfen}: {}", pv_usi(&pv));
+        assert_eq!(pv.len() as u32, len, "{sfen} {rule:?}: {}", pv_usi(&pv));
         held += outcomes.0;
         refuted += outcomes.1;
     }
@@ -1425,7 +1475,7 @@ fn hypotheses_with_threads_match_single_thread() {
             panic!("{sfen}: {result:?}");
         };
         let len = pv.len() as u32;
-        assert_eq!(ref_len(&mut pos, 3), (len <= 3).then_some(len), "{sfen}");
+        assert_eq!(ref_len(Rule::Standard, &mut pos, 3), (len <= 3).then_some(len), "{sfen}");
         len
     });
     let (mut held, mut refuted) = (0, 0);
@@ -1476,7 +1526,7 @@ fn hypotheses_are_discarded_when_verification_is_cut_short() {
             let args = NodeArgs::unbounded(0, true, pv.len() as u16);
             assert!(searcher.search(pos, args, &mut 0).unwrap().is_proven());
         };
-        with_tsume_searcher(attacker, &tables, |searcher| {
+        with_tsume_searcher(Rule::Standard, attacker, &tables, |searcher| {
             let key = searcher.position_key(&pos);
             let args = NodeArgs::unbounded(0, true, pv.len() as u16);
             searcher.within(1, |s| s.search(&mut pos, args, &mut 0)).unwrap();
@@ -1489,25 +1539,28 @@ fn hypotheses_are_discarded_when_verification_is_cut_short() {
             assert!(entry > 0 && searcher.nodes() <= 5 * entry + 1, "{sfen}");
         });
         assert_eq!(pos.to_sfen(), sfen);
-        let (proven_nodes, nodes) = with_tsume_searcher(attacker, &tables, |searcher| {
-            let key = searcher.position_key(&pos);
-            // まだ何も読んでいなければ、使えるノード数が無い
-            assert!(!shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap());
-            assert_eq!((tables.pinned(key), searcher.nodes()), (None, 0));
-            prove(searcher, &mut pos);
-            let proven_nodes = searcher.nodes();
-            if shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap() {
-                assert_eq!(tables.pinned(key), Some(pv.len() as u16 - 2));
-                held += 1;
-            }
-            (proven_nodes, searcher.nodes())
-        });
+        let (proven_nodes, nodes) =
+            with_tsume_searcher(Rule::Standard, attacker, &tables, |searcher| {
+                let key = searcher.position_key(&pos);
+                // まだ何も読んでいなければ、使えるノード数が無い
+                assert!(
+                    !shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap()
+                );
+                assert_eq!((tables.pinned(key), searcher.nodes()), (None, 0));
+                prove(searcher, &mut pos);
+                let proven_nodes = searcher.nodes();
+                if shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv).unwrap() {
+                    assert_eq!(tables.pinned(key), Some(pv.len() as u16 - 2));
+                    held += 1;
+                }
+                (proven_nodes, searcher.nodes())
+            });
         assert_eq!(pos.to_sfen(), sfen);
         if nodes <= proven_nodes + 1 {
             continue;
         }
         let limit = proven_nodes + (nodes - proven_nodes) / 2;
-        with_limited_tsume_searcher(attacker, &tables, limit, |searcher| {
+        with_limited_tsume_searcher(Rule::Standard, attacker, &tables, limit, |searcher| {
             prove(searcher, &mut pos);
             let result = shortest::disprove_by_hypotheses(searcher, &mut pos, &tables, &pv);
             assert!(result.is_err(), "{sfen}");
@@ -1517,4 +1570,173 @@ fn hypotheses_are_discarded_when_verification_is_cut_short() {
         aborted += 1;
     }
     panic!("確かめた {held} 止まった {aborted} 上限に達した {exhausted}");
+}
+
+/// 飛び駒の王手に合駒を打て、玉の隣の合駒は取り返せることが多い乱択局面 (攻め方 = 先手、攻め方の玉なし)
+fn random_interposition_position(rng: &mut Xoshiro256PlusPlus) -> Option<Position> {
+    const NEAR: [&str; 12] = [
+        "P", "S", "G", "+P", "+N", "+B", "R", "N", "p", "s", "g", "n",
+    ];
+    const SLIDERS: [&str; 5] = ["R", "+R", "B", "+B", "L"];
+    const HANDS: [&str; 10] = ["G", "S", "2G", "GS", "GN", "R", "RG", "BG", "GP", "2S"];
+    const DEFENDER_HANDS: [&str; 6] = ["p", "l", "n", "s", "g", "2p"];
+    let mut board = vec![vec![String::new(); 9]; 9];
+    let (kf, kr) = (rng.random_range(0..9usize), rng.random_range(0..3usize));
+    board[kr][kf] = "k".to_string();
+    let mut put = |r: i32, f: i32, piece: &str| {
+        if (0..9).contains(&r) && (0..9).contains(&f) && board[r as usize][f as usize].is_empty() {
+            board[r as usize][f as usize] = piece.to_string();
+        }
+    };
+    for _ in 0..rng.random_range(1..=2) {
+        put(
+            rng.random_range(0..9),
+            rng.random_range(0..9),
+            SLIDERS[rng.random_range(0..SLIDERS.len())],
+        );
+    }
+    for _ in 0..rng.random_range(1..=4) {
+        put(
+            kr as i32 + rng.random_range(-1..=3),
+            kf as i32 + rng.random_range(-2..=2),
+            NEAR[rng.random_range(0..NEAR.len())],
+        );
+    }
+    let sfen = format!(
+        "{} b {}{} 1",
+        board_sfen(&board),
+        HANDS[rng.random_range(0..HANDS.len())],
+        DEFENDER_HANDS[rng.random_range(0..DEFENDER_HANDS.len())]
+    );
+    let mut pos = Position::new();
+    pos.set_sfen(&sfen).ok()?;
+    let king = pos.king_square(Color::White);
+    if !pos.attackers_to_c(king, Color::Black).is_empty() || has_illegal_pieces(&pos) {
+        return None;
+    }
+    pos.clear_checkers_without_king();
+    Some(pos)
+}
+
+/// 受け方が取り返せる合駒の扱いで最短の手数が変わる局面 (SFEN, 既定の手数, 無駄合いになりうる定義での手数)
+const LENGTH_DEPENDS_ON_RULE: [(&str, u32, u32); 3] = [
+    ("9/8k/9/6+R2/9/9/9/3R5/9 b GNg 1", 5, 3),
+    ("7R1/5k3/9/9/3+P1+P+B2/9/1+R7/9/9 b GPn 1", 5, 3),
+    ("3s1k3/9/4P4/6+P2/9/9/9/9/3R5 b GNg 1", 5, 3),
+];
+
+#[test]
+fn recapturable_futile_rule_shortens_mates_as_the_reference() {
+    for (sfen, standard, futile) in LENGTH_DEPENDS_ON_RULE {
+        assert_matches_reference_by_rule(Rule::Standard, sfen, standard);
+        assert_matches_reference_by_rule(Rule::RecapturableFutile, sfen, futile);
+    }
+    // 取り返されて詰みが長くなる合駒 (7 手詰) と、唯一の応手になる取り返せる合駒 (9 手詰。無駄合いにすると手順が
+    // 作れない) は、どちらの定義でも有効な合駒
+    for (sfen, len) in [
+        ("ll1S1gBs1/2sR3p1/8l/1p4k1p/P2N2p2/2P4K1/1P1P+n4/6G2/1r6L b BGSPg2n9p 1", 7),
+        ("8k/7pp/9/6P2/5B3/9/9/9/9 b RGNg 1", 9),
+        ("8k/7pp/9/9/5B3/9/9/9/9 b RGNl 1", 9),
+    ] {
+        for mode in MateMode::ALL {
+            let mut pos = position(sfen);
+            let result = solve_by_rule(
+                Rule::RecapturableFutile,
+                &mut pos,
+                mode,
+                ShortestMode::Tsume,
+                5_000_000,
+            );
+            let MateResult::Mate(pv) = result else {
+                panic!("{sfen} {mode:?}: {result:?}");
+            };
+            assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen} {mode:?}: {}", pv_usi(&pv));
+            assert_eq!(pv.len(), len, "{sfen} {mode:?}: {}", pv_usi(&pv));
+        }
+    }
+}
+
+/// 同じソルバーで無駄合いの定義を替えながら解いても、新しいソルバーで解いたときと手順もノード数も同じ
+/// (前の定義で覚えた無駄合い・詰み手数・下界を使わない)
+#[test]
+fn switching_the_futile_rule_matches_a_fresh_solver() {
+    let limits = MateLimits::default();
+    let stop = AtomicBool::new(false);
+    for shortest in [ShortestMode::Tsume, ShortestMode::Estimate] {
+        let mut reused = DfpnSolver::new(16);
+        reused.set_shortest(Some(shortest));
+        for (sfen, ..) in LENGTH_DEPENDS_ON_RULE {
+            for rule in RULES.into_iter().cycle().take(4) {
+                let futile = rule == Rule::RecapturableFutile;
+                let mut fresh = DfpnSolver::new(16);
+                fresh.set_shortest(Some(shortest));
+                fresh.set_recapturable_futile(futile);
+                reused.set_recapturable_futile(futile);
+                let mut pos = position(sfen);
+                let expected = fresh.solve(&mut pos, &limits, &stop, |_| {});
+                let actual = reused.solve(&mut pos, &limits, &stop, |_| {});
+                let label = format!("{sfen} {shortest:?} {rule:?}");
+                assert!(matches!(expected, MateResult::Mate(_)), "{label}");
+                assert_eq!(actual, expected, "{label}");
+                assert_eq!(reused.nodes(), fresh.nodes(), "{label}");
+            }
+        }
+    }
+}
+
+/// 合駒を打てる乱択局面で、両方の定義の手順が正解役と一致するか確かめ、定義で手数の変わった局面の数を返す。
+/// 総当たりは重いので、ノード数の上限までに詰みを返した局面だけを照合する
+fn check_random_interpositions(seed: u64, count: usize) -> usize {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+    let (mut tested, mut mates, mut changed) = (0, 0, 0);
+    while tested < count {
+        let Some(mut pos) = random_interposition_position(&mut rng) else {
+            continue;
+        };
+        tested += 1;
+        let sfen = pos.to_sfen();
+        let attacker = pos.side_to_move();
+        let mut lens = [None; 2];
+        for (rule, solved) in RULES.into_iter().zip(&mut lens) {
+            for (shortest, mode) in
+                [ShortestMode::Tsume, ShortestMode::Estimate].into_iter().zip(MateMode::ALL)
+            {
+                let mut root = position(&sfen);
+                let label = format!("{sfen} {rule:?} {shortest:?} {mode:?}");
+                let MateResult::Mate(pv) = solve_by_rule(rule, &mut root, mode, shortest, 5_000)
+                else {
+                    continue;
+                };
+                assert!(check_mate_pv_by_rules(&root, &pv, true), "{label}: {}", pv_usi(&pv));
+                let Some(len) = *solved.get_or_insert_with(|| ref_len(rule, &mut pos, 5)) else {
+                    assert!(pv.len() > 5, "{label}: {}", pv_usi(&pv));
+                    continue;
+                };
+                assert_eq!(pv.len() as u32, len, "{label}: {}", pv_usi(&pv));
+                if shortest == ShortestMode::Tsume {
+                    let clean = ref_clean(rule, &mut pos, len, true, attacker);
+                    assert_eq!(ends_clean(&root, &pv), clean, "{label}: {}", pv_usi(&pv));
+                    assert_pv_follows_definition(rule, &sfen, &pv);
+                    mates += 1;
+                }
+            }
+        }
+        changed += usize::from(matches!(lens, [Some(a), Some(b)] if a != b));
+    }
+    assert!(mates >= count / 10, "詰みの局面が少なすぎる: {mates}");
+    println!("照合した詰み {mates}、定義で手数の変わった局面 {changed}");
+    changed
+}
+
+#[test]
+fn futile_rules_match_the_reference_on_random_interpositions() {
+    check_random_interpositions(0x5807_0201, 100);
+}
+
+/// 定義で手数の変わる局面は千局面に数局面なので、数を増やして確かめる (release で手動実行)
+#[test]
+#[ignore]
+fn futile_rules_match_the_reference_on_many_random_interpositions() {
+    let changed = check_random_interpositions(0x5807_0202, 5_000);
+    assert!(changed >= 5, "定義で手数の変わった局面が少なすぎる: {changed}");
 }

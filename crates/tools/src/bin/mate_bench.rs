@@ -85,6 +85,11 @@ struct Cli {
     #[arg(long, value_parser = parse_shortest)]
     shortest: Option<ShortestMode>,
 
+    /// `--shortest tsume` / `estimate` で、受け方が取り返せる合駒も、取った駒を戻した局面の詰み手数が合駒以外の
+    /// 応手より延びなければ無駄合いとする (USI の MateRecapturableFutile と同じ)
+    #[arg(long, requires = "shortest")]
+    recapturable_futile: bool,
+
     /// 正解の詰み手数 (入力の行に `<TAB><手数>` があればその行はそちらを使う)。正解の分かっている局面で、
     /// 不詰・非対応の結果を誤りとして数える。この手数より短い詰み手順は、局面集の正解の側の誤りも
     /// ありうるので「要確認」として並べる。`--shortest` では、この手数より長い手順も「要確認」にする
@@ -449,6 +454,7 @@ fn solve_worker(
     let mut solver = DfpnSolver::with_mode(cli.hash_mb, cli.mode);
     solver.set_threads(cli.threads);
     solver.set_shortest(cli.shortest);
+    solver.set_recapturable_futile(cli.recapturable_futile);
     loop {
         let job = jobs_rx.lock().expect("受け口のロック").recv();
         let Ok((index, sfen, expect)) = job else {
@@ -502,6 +508,9 @@ fn main() -> Result<()> {
     }
     if cli.check_leftover.is_some() && cli.shortest != Some(ShortestMode::Tsume) {
         bail!("--check-leftover は --shortest tsume と組で使う");
+    }
+    if cli.recapturable_futile && cli.shortest == Some(ShortestMode::All) {
+        bail!("--recapturable-futile は --shortest tsume か estimate と組で使う");
     }
     let jobs = cli.jobs.max(1);
     // 解いている途中と書き出し待ちの局面数の上限 (遅い局面があっても並べ替え待ちが膨らまない)

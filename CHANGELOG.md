@@ -18,6 +18,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - `mate_bench` に `--stages` を追加した。最短手順を求め終わるまでの段ごとの手数・ノード数・時間を TSV に出す。`rshogi-core` では `DfpnSolver::proven_at` を足し、`MateLine` に公開フィールド `at` を足した (`MateLine` を構築するか全フィールドで分解するコードは変更が要る)。
 - 詰将棋ソルバーの最短手順モード (`MateShortest` の `tsume`) で、「それより短くは詰まない」ことの証明が重い長編を速く解けるようにした。求める手数は変わらない。
 - 詰み探索 (df-pn) の閾値の延長を、延長しないと何も読まずに戻る訪問だけに掛けるようにした。長編の詰将棋を解くノード数が減る。対局用の詰み探索も同じ処理を使うので、そのノード数も変わる。
+- 詰将棋ソルバーの最短手順モードに、受け方が取り返せる合駒も、詰みが延びなければ無駄合いとする設定を足した (USI option `MateRecapturableFutile`、`mate_bench --recapturable-futile`、`rshogi-core` の `DfpnSolver::set_recapturable_futile`)。既定は無効で、これまでどおり取り返せる合駒をすべて数える。
 
 ## v1.16.0 — 2026-12-18
 

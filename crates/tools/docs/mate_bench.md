@@ -28,6 +28,7 @@ cargo run --release -p tools --bin mate_bench -- \
 | `--hash-mb N` | `64` | 並列に解く局面ごとの置換表の大きさ（MiB） |
 | `--mode MODE` | `Power` | 探索の進め方。`Speed`・`Power`（USI の `MateMode`） |
 | `--shortest MODE` | — | 手順の求め方。`tsume`・`all`・`estimate`（USI の `MateShortest`） |
+| `--recapturable-futile` | off | 受け方が取り返せる合駒も、取った駒を戻した局面の詰み手数が合駒以外の応手より延びなければ無駄合いとする（USI の `MateRecapturableFutile`）。`--shortest` の `tsume`・`estimate` が必要 |
 | `--expect-mate-len N` | — | 正解の詰み手数。入力行の手数を優先する |
 | `--jobs N` | `1` | 同時に解く局面数（0 も 1 として扱う） |
 | `--threads N` | `1` | 1 局面を解くスレッド数（0 も 1 として扱う） |

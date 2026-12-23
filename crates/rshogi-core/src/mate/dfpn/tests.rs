@@ -724,7 +724,7 @@ pub(super) fn random_tsume_position(rng: &mut Xoshiro256PlusPlus) -> Option<Posi
 }
 
 /// 盤 (段ごと、9 筋から 1 筋の順。空升は空文字列) を SFEN の盤面の部分にする
-fn board_sfen(board: &[Vec<String>]) -> String {
+pub(super) fn board_sfen(board: &[Vec<String>]) -> String {
     let rows: Vec<String> = board
         .iter()
         .map(|row| {
@@ -751,7 +751,7 @@ fn board_sfen(board: &[Vec<String>]) -> String {
 }
 
 /// 行き所のない駒・二歩がある (乱択で置いた駒の検査)
-fn has_illegal_pieces(pos: &Position) -> bool {
+pub(super) fn has_illegal_pieces(pos: &Position) -> bool {
     for color in [Color::Black, Color::White] {
         let mut pawn_files = [false; 9];
         for (pt, dead_ranks) in [

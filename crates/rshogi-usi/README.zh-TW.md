@@ -116,6 +116,7 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `MateThreads` | `go mate` 求解單一局面時使用的執行緒數，所有執行緒共用置換表。前 1 萬個節點以單一執行緒求解，若未得出結果才切換為平行處理（簡單局面不受影響）。設為 2 以上時能加快困難題目的求解速度（8 執行緒約快 2〜3 倍），但搜尋節點數將不再具決定性 | 1 |
 | `GameMateThreads` | 一般對局中用於將死搜尋的最大執行緒數。設為 0 表示停用。僅限原生版 | 0 |
 | `MateShortest` | `go mate` 求取走法順序的方式。`Off`（一般：快速檢查是否可將死，所得走法不一定為最短）、`Tsume`（最短將死路線（詰將棋規則）：不計入無用合駒，同手數時避免留有剩餘持駒）、`All`（最短將死路線（所有應手）：將所有合駒皆視為守方應手計入）、`Estimate`（作意推估：不證明最短，快速推估詰將棋規則下的解題走法）。詳情請見下方的「將死搜尋」。各模式對將死與無強制將死的判定皆相同，但求取最短將死路線會花費相應的額外時間 | Off |
+| `MateRecapturableFutile` | 當 `MateShortest` 為 `Tsume` 或 `Estimate` 時，守方可以取回的合駒只要不延長將死手數，也視為無用合駒 | false |
 | `MateMode` | `go mate` 的搜尋方式。`Speed`（速度優先，適合多數為無強制將死的叫殺（詰めろ）判定：置換表僅比對完全一致的局面，也不預估子節點的初始值）、`Power`（解題能力優先：透過證明駒與反證駒將結果沿用至持駒不同的局面，依局面預估子節點 pn/dn 的初始值，並以 WPNS 計算攻方局面的 dn。在可將死、長手數與高難度題目中能減少節點數，也能以較小的置換表解出更多題目，但單一節點開銷較高，且在判定無強制將死時節點數會增加） | Power |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate` 用於設定可選的有限過手權規則。所有建置版本的局面處理與棋步產生皆支援此規則，且 `PassMoveBonus` 始終生效。只有在建置引擎時啟用 `search-pass-rules` feature（預設停用，在 `cargo xtask build` 的 preset 中亦為停用），搜尋才會加入過手權評估項（`PassRightValueEarly` / `PassRightValueLate`）並在 null-move 剪枝中使用 PASS。若未啟用該 feature，開啟 `PassRights` 時引擎會輸出一則提示訊息。

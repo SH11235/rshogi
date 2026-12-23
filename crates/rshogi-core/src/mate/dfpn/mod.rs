@@ -191,6 +191,8 @@ pub struct DfpnSolver {
     parallel_start: u64,
     /// 最短手順モード (`None` は通常の詰み判定)
     shortest: Option<ShortestMode>,
+    /// 取り返せる合駒も無駄合いになりうる
+    recapturable_futile: bool,
     /// 最短手順モードの表 (最初に使うときに確保する)
     shortest_tables: ShortestTables,
     /// 置換表に残っている探索の根の局面 (`leftover_variations` が置換表を使い回せるか)
@@ -224,6 +226,7 @@ impl DfpnSolver {
             helper_scratch: Vec::new(),
             parallel_start: PARALLEL_START_NODES,
             shortest: None,
+            recapturable_futile: false,
             shortest_tables: ShortestTables::new(),
             table_root: None,
         }
@@ -246,6 +249,16 @@ impl DfpnSolver {
     /// 探索と、推定で詰みを縮める探索は判定と同じスレッド数で解き、手順を選ぶ探索は 1 スレッドで解く。
     pub fn set_shortest(&mut self, shortest: Option<ShortestMode>) {
         self.shortest = shortest;
+    }
+
+    /// [`ShortestMode::Tsume`] と [`ShortestMode::Estimate`] で、受け方が取り返せる合駒も無駄合いになりうるとするか
+    /// (既定は `false`: 取り返せる合駒は必ず有効な合駒として数える)。
+    ///
+    /// `true` では、取った駒を受け方の持駒に戻した局面 (受け方の取り返しも応手に含む) の詰み手数が、駒打ち以外の
+    /// 応手で逃れたときの詰み手数以下なら、取り返せる合駒も無駄合いとする。取り返されて詰みが長くなる合駒と、
+    /// 駒打ち以外の応手が無いときの取り返せる合駒は有効なまま残る。
+    pub fn set_recapturable_futile(&mut self, futile: bool) {
+        self.recapturable_futile = futile;
     }
 
     /// 探索するスレッド数を設定する (最低 1)。置換表は全スレッドで共有する。
@@ -413,6 +426,7 @@ impl DfpnSolver {
     /// 応手ごとに `nodes_per_reply` ノードで打ち切り (0 は無制限)、全体は `limits` と `stop` で打ち切る
     /// (打ち切ったらそこまでの候補)。直前に同じ局面を解いた置換表の詰みと不詰を使う (無駄合いを数えない
     /// 数え方の詰み手数の表は作り直す。別の局面を解いた後なら置換表も空にする)。
+    /// 無駄合いの定義 ([`DfpnSolver::set_recapturable_futile`]) は `pv` を求めたときと同じにしておく。
     pub fn leftover_variations(
         &mut self,
         pos: &mut Position,
@@ -499,6 +513,7 @@ impl DfpnSolver {
         let mut searcher =
             Searcher::<_, PIECES>::new(&self.table, &mut self.scratch, attacker, budget);
         configure(&mut searcher, self.mode);
+        searcher.count_recapturable_as_futile(self.recapturable_futile);
         searcher.set_helpers(&mut self.helper_scratch, self.parallel_start);
         // 応手ごとの予算 0 は、探索器の制限の 0 (無制限) と同じ意味にする
         let per_reply = if nodes_per_reply == 0 {
@@ -602,6 +617,7 @@ impl DfpnSolver {
         let mut searcher =
             Searcher::<_, PIECES>::new(&self.table, &mut self.scratch, attacker, budget);
         configure(&mut searcher, self.mode);
+        searcher.count_recapturable_as_futile(self.recapturable_futile);
         searcher.set_helpers(&mut self.helper_scratch, self.parallel_start);
         if let Some(ms) = last_report_ms {
             searcher.set_next_progress(ms + search::PROGRESS_INTERVAL_MS);

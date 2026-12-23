@@ -709,12 +709,25 @@ pub(super) struct Searcher<'a, S: MateState, const PIECES: bool> {
     shortest: bool,
     /// 最短手順モードで無駄合いを詰み手数に数えない
     futility: bool,
+    /// 受け方が取り返せる合駒も無駄合いになりうる (`count_recapturable_as_futile`)
+    recapturable_futile: bool,
     /// 最短手順モードの表
     tables: Option<&'a ShortestTables>,
     /// 補助スレッドの作業領域 (`search_shared` で同じ局面を並列に読む。空なら 1 スレッド)
     helpers: &'a mut [Scratch<S::Mv>],
     /// `search_shared` で、補助スレッドを起こす前に 1 スレッドで読むノード数
     serial_nodes: u64,
+}
+
+/// 同じ局面を読むほかの探索器 (補助スレッド・無駄合いの判定の部分探索) に引き継ぐ設定
+#[derive(Clone, Copy)]
+struct Settings<'a> {
+    estimate: bool,
+    weak_disproof_step: u64,
+    shortest: bool,
+    futility: bool,
+    recapturable_futile: bool,
+    tables: Option<&'a ShortestTables>,
 }
 
 /// `Searcher::solve_detached` の結果
@@ -785,6 +798,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             tie_seed: 0,
             shortest: false,
             futility: false,
+            recapturable_futile: false,
             tables: None,
             helpers: &mut [],
             serial_nodes: 0,
@@ -802,6 +816,13 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         self.tables = Some(tables);
     }
 
+    /// 合駒を取った駒を受け方が取り返せても、ほかの条件を満たせば無駄合いとするか (既定は常に有効な合駒)。
+    /// 表の値はこの定義に依存し、`enable_shortest` が前の値を捨てるので、その前に呼ぶ
+    pub fn count_recapturable_as_futile(&mut self, futile: bool) {
+        debug_assert!(self.tables.is_none());
+        self.recapturable_futile = futile;
+    }
+
     /// `search_shared` で使う補助スレッドの作業領域 (スレッド数 − 1 個) と、補助スレッドを起こす前に
     /// 1 スレッドで読むノード数を渡す
     pub fn set_helpers(&mut self, helpers: &'a mut [Scratch<S::Mv>], serial_nodes: u64) {
@@ -809,24 +830,26 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         self.serial_nodes = serial_nodes;
     }
 
-    fn settings(&self) -> (bool, u64, bool, bool, Option<&'a ShortestTables>) {
-        (
-            self.estimate,
-            self.weak_disproof_step,
-            self.shortest,
-            self.futility,
-            self.tables,
-        )
+    fn settings(&self) -> Settings<'a> {
+        Settings {
+            estimate: self.estimate,
+            weak_disproof_step: self.weak_disproof_step,
+            shortest: self.shortest,
+            futility: self.futility,
+            recapturable_futile: self.recapturable_futile,
+            tables: self.tables,
+        }
     }
 
-    fn apply_settings(&mut self, settings: (bool, u64, bool, bool, Option<&'a ShortestTables>)) {
-        (
-            self.estimate,
-            self.weak_disproof_step,
-            self.shortest,
-            self.futility,
-            self.tables,
-        ) = settings;
+    fn apply_settings(&mut self, settings: Settings<'a>) {
+        Settings {
+            estimate: self.estimate,
+            weak_disproof_step: self.weak_disproof_step,
+            shortest: self.shortest,
+            futility: self.futility,
+            recapturable_futile: self.recapturable_futile,
+            tables: self.tables,
+        } = settings;
     }
 
     fn len_bound(&self, key: u64) -> Option<u16> {
@@ -1406,6 +1429,9 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
     /// 最大、無ければ 0) 以下。
     /// 合駒を取る 2 手が挟まるだけで、合駒が無かったときより詰みが長くならない合駒だけが無駄合いになり、
     /// 受け方の局面の詰み手数を決めることはない。取り返せる合駒と、取った後の詰みが長くなる合駒は有効な合駒として数える。
+    /// `count_recapturable_as_futile` なら取り返せないことを条件にしない。取り返せる局面 M は 2 手以上かかるので、
+    /// 駒打ち以外の応手が無ければ有効な合駒のまま残り、無駄合いだけの局面が詰上り (0 手) になるのはどちらの定義でも
+    /// 取り返せない合駒だけになる。
     /// M が `len_limit` の中で詰まなければ、無駄合いでもこの局面は上限内に詰まないので、無駄合いとしない。
     /// M と応手の後の局面は手順から外れるので、親の経路とは切り離して読む。深さの上限までに無駄合いと
     /// 確かめられなければ有効な合駒として数える。盤上の駒の総数は変わらないので、置換表はそのまま共有できる。
@@ -1502,8 +1528,9 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
                 _ => {}
             }
             st.do_move(capture);
-            // 合駒を取った駒を受け方が取り返せるなら、取った後の局面は合駒が無かったときと別物なので有効な合駒
-            let built = !st.can_recapture(drop)
+            // 合駒を取った駒を受け方が取り返せるなら、取った後の局面は合駒が無かったときと別物なので有効な合駒。
+            // 無駄合いになりうる設定では、取り返しも応手に含めた戻した局面の詰み手数で決める
+            let built = (self.recapturable_futile || !st.can_recapture(drop))
                 && st.captured_piece_returned_into(self.attacker, &mut slot);
             st.undo_move(capture);
             let Some(returned_state) = Option::as_mut(&mut *slot).filter(|_| built) else {
@@ -1622,8 +1649,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             0 => 0,
             limit => limit.saturating_sub(self.nodes).max(1),
         };
-        let (table, attacker, tables) = (self.table, self.attacker, self.tables);
-        let (estimate, weak_disproof_step) = (self.estimate, self.weak_disproof_step);
+        let (table, attacker, settings) = (self.table, self.attacker, self.settings());
         let (stop, halt, cancel, start) =
             (self.budget.stop, self.budget.halt, self.budget.cancel, self.budget.start);
         let (shared_nodes, time_limit_ms) = (self.budget.shared_nodes, self.budget.time_limit_ms);
@@ -1655,11 +1681,7 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         let (result, nodes, reported, next_progress_ms) = {
             let mut sub = Searcher::<S, PIECES>::new(table, &mut scratch, attacker, budget);
             sub.depth_limit = depth_limit;
-            sub.estimate = estimate;
-            sub.weak_disproof_step = weak_disproof_step;
-            sub.shortest = true;
-            sub.futility = true;
-            sub.tables = tables;
+            sub.apply_settings(settings);
             sub.next_progress_ms = self.next_progress_ms;
             let result = sub.search(st, NodeArgs::unbounded(0, or_node, len_limit), &mut 0);
             (result, sub.nodes, sub.reported, sub.next_progress_ms)
