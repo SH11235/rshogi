@@ -1320,6 +1320,126 @@ fn hypotheses_from_a_longer_line_are_discarded() {
     assert!(discarded > 20, "{discarded}");
 }
 
+/// 最短手順モードで解き、解く途中で仮説の全件を確かめた回数と、仮説が崩れて捨てた回数を添えて返す
+fn solve_counting_hypotheses(
+    solver: &mut DfpnSolver,
+    pos: &mut Position,
+    nodes: u64,
+) -> (MateResult, (usize, usize)) {
+    shortest::HYPOTHESIS_OUTCOMES.set((0, 0));
+    solver.set_shortest(Some(ShortestMode::Tsume));
+    let stop = AtomicBool::new(false);
+    let result = solver.solve(pos, &MateLimits { nodes, time_ms: 0 }, &stop, |_| {});
+    (result, shortest::HYPOTHESIS_OUTCOMES.get())
+}
+
+/// 解く途中で仮説の全件を確かめても、仮説が崩れて捨てても、正解役と同じ手数を返す
+#[test]
+fn solver_matches_reference_through_hypotheses() {
+    // 推定した手順に最短でない所があり、仮説が崩れる局面
+    let mut sfens: Vec<String> = [
+        "k8/9/+r8/R8/9/9/9/9/5K3 b L 1",
+        "9/6k2/8+r/6N1R/8B/9/9/9/2K6 b 2G 1",
+        "6K1S/4g3+b/9/9/9/9/9/9/9 w SPb 1",
+        "8G/9/1k7/9/1BG+R5/2R+L5/9/9/9 b Lsp 1",
+        "9/3k5/5R3/5R3/9/9/9/9/9 b B 1",
+        "k8/9/l8/+R8/9/9/9/9/7K1 b R 1",
+        "9/9/2k6/3R5/9/+B8/9/9/1K7 b G 1",
+        "k8/9/+b1+R6/9/9/9/9/9/4K4 b R 1",
+        "7KR/8+n/6+psg/9/9/9/9/9/9 w SPb 1",
+        "8+R/9/k8/9/9/2R6/9/9/9 b Gp 1",
+        "8+R/4k4/9/5R3/9/9/9/9/9 b S2p 1",
+        "1k7/9/1s7/1+R7/9/9/9/9/8K b R 1",
+        "9/6k2/9/5+R3/4+N4/9/9/9/3K5 b R 1",
+        "9/1k7/1+b1R5/G8/9/9/9/9/K8 b B 1",
+        "9/9/2k1B4/9/3R5/+P1+p6/9/9/6K2 b R 1",
+        "9/2Bk5/9/3N+S4/3+R5/9/9/9/3K5 b LP 1",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0103);
+    while sfens.len() < 600 {
+        let pos = if sfens.len().is_multiple_of(2) {
+            random_tsume_position(&mut rng)
+        } else {
+            random_kingless_position(&mut rng)
+        };
+        sfens.extend(pos.map(|pos| pos.to_sfen()));
+    }
+    let mut solver = DfpnSolver::with_mode(16, MateMode::Power);
+    // 正解役と照合した局面だけを数える
+    let (mut held, mut refuted) = (0, 0);
+    for sfen in sfens {
+        let mut pos = position(&sfen);
+        pos.clear_checkers_without_king();
+        let (result, outcomes) = solve_counting_hypotheses(&mut solver, &mut pos, 20_000);
+        if outcomes == (0, 0) {
+            continue;
+        }
+        let MateResult::Mate(pv) = result else {
+            assert_eq!(result, MateResult::Unknown, "{sfen}");
+            continue;
+        };
+        assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen}: {}", pv_usi(&pv));
+        let Some(len) = ref_len(&mut pos, 5) else {
+            assert!(pv.len() > 5, "{sfen}: {}", pv_usi(&pv));
+            continue;
+        };
+        assert_eq!(pv.len() as u32, len, "{sfen}: {}", pv_usi(&pv));
+        held += outcomes.0;
+        refuted += outcomes.1;
+    }
+    assert!(held >= 10 && refuted >= 10, "{held} {refuted}");
+}
+
+/// 仮説を複数スレッドで確かめても、崩れて捨てても、1 スレッドと同じ手数を返す
+#[test]
+fn hypotheses_with_threads_match_single_thread() {
+    // ノード数の上限は 1 スレッドにつき 1024 ノードごとにしか見ないので、根の試行が予算で止まるだけの大きさが要る
+    let sfens = [
+        "6+s1K/9/9/9/9/9/9/9/9 w SPb 1",
+        "8+r/9/2+L1K4/9/2r6/5sb2/9/9/9 w 2Psn 1",
+        "8+b/3K5/9/4n4/5r3/9/9/9/9 w r 1",
+        "9/9/6rk1/8R/8B/8+L/9/9/9 b B 1",
+        "5k2S/9/7+R1/9/9/9/9/9/9 b SNl 1",
+        "9/9/6k1+N/4+P4/8+R/8R/9/9/1K7 b L 1",
+        "6k2/9/8+R/9/9/9/9/9/7K1 b SN 1",
+    ];
+    let mut single = DfpnSolver::with_mode(16, MateMode::Power);
+    let mut parallel = DfpnSolver::with_mode(16, MateMode::Power);
+    parallel.set_threads(4);
+    parallel.parallel_from_the_start();
+    let lens = sfens.map(|sfen| {
+        let mut pos = position(sfen);
+        let (result, _) = solve_counting_hypotheses(&mut single, &mut pos, 0);
+        let MateResult::Mate(pv) = result else {
+            panic!("{sfen}: {result:?}");
+        };
+        let len = pv.len() as u32;
+        assert_eq!(ref_len(&mut pos, 3), (len <= 3).then_some(len), "{sfen}");
+        len
+    });
+    let (mut held, mut refuted) = (0, 0);
+    // どの局面でこの段に入るかはスレッドの進み方で変わるので、両方を通るまで繰り返す
+    for _ in 0..10 {
+        for (sfen, len) in sfens.into_iter().zip(lens) {
+            let mut pos = position(sfen);
+            let (result, outcomes) = solve_counting_hypotheses(&mut parallel, &mut pos, 0);
+            let MateResult::Mate(pv) = result else {
+                panic!("{sfen}: {result:?}");
+            };
+            assert!(check_mate_pv_by_rules(&pos, &pv, true), "{sfen}: {}", pv_usi(&pv));
+            assert_eq!(pv.len() as u32, len, "{sfen}: {}", pv_usi(&pv));
+            held += outcomes.0;
+            refuted += outcomes.1;
+        }
+        if held > 0 && refuted > 0 {
+            return;
+        }
+    }
+    panic!("この段を通っていない: 確かめた {held} 崩れた {refuted}");
+}
+
 /// 詰み手順を与え、手順上の局面の「残り − 2 手では詰まない」を末端から読むノード数を局面ごとに出す。
 /// `TSUME_PV_FILE` は 1 行に SFEN と、USI の指し手を空白で区切った詰み手順をタブで並べたファイル
 /// (最初の行を使う)。`TSUME_HYPOTHESIS=1` なら先に手順上の全局面の下界を仮説に置く

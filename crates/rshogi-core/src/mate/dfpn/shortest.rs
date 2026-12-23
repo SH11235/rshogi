@@ -42,7 +42,7 @@ const ALL_STEP_BUDGET: u64 = if cfg!(test) { 30 } else { 2_000_000 };
 
 /// 推定した手数 − 2 では詰まないことを、根で直接読み切る予算。
 /// 根で読み切れる局面の多くは数千ノードで済み、読み切れない局面では根の試行に使ったノードの多くが無駄になる
-const ROOT_DISPROOF_BUDGET: u64 = if cfg!(test) { 30 } else { 1_000_000 };
+const ROOT_DISPROOF_BUDGET: u64 = if cfg!(test) { 1 } else { 1_000_000 };
 
 /// 途中で分かった手順の受け口。手順の種類・手順・`searcher` のそこまでのノード数を渡す
 type OnLine<'f, M> = dyn FnMut(MateLineKind, &[M], u64) + 'f;
@@ -251,6 +251,13 @@ fn prove_heavy_replies<S: MateState + Clone + Send, const PIECES: bool>(
 /// 仮説 1 件を確かめる最初のノード予算。決まらない局面は後に回し、ほかを一巡してから予算を広げる
 const HYPOTHESIS_BUDGET: u64 = if cfg!(test) { 30 } else { 1_000_000 };
 
+#[cfg(test)]
+thread_local! {
+    /// このスレッドで `disprove_by_hypotheses` が全件を確かめた回数と、崩れて捨てた回数
+    pub(super) static HYPOTHESIS_OUTCOMES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 /// 手順上のすべての局面 (受け方の局面も) について、残りの手数 − 2 では詰まないことを、互いに仮定して読み切る。
 /// 長編では手順外の王手が手数を掛けて手順の前の局面に戻ることが多く、末端から順に読むと、まだ読んでいない
 /// その局面の不詰を王手ごとに読み直す。
@@ -270,6 +277,15 @@ pub(super) fn disprove_by_hypotheses<S: MateState + Clone + Send, const PIECES: 
     if !matches!(result, Ok(true)) {
         tables.discard_hypotheses();
     }
+    #[cfg(test)]
+    HYPOTHESIS_OUTCOMES.with(|outcomes| {
+        let (held, refuted) = outcomes.get();
+        match result {
+            Ok(true) => outcomes.set((held + 1, refuted)),
+            Ok(false) => outcomes.set((held, refuted + 1)),
+            Err(_) => {}
+        }
+    });
     result
 }
 
