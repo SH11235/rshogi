@@ -14,11 +14,58 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## Unreleased
 
-- cargo feature `search-tree-sample` を `rshogi-usi` にも足した (既定では無効)。USI option `TreeSamplePpm`・`TreeSampleOut`・`TreeSampleSeed` で、探索木で静的評価した静かな局面を PSV に書き出す。定跡の探索など、gensfen を回さない探索から教師用の局面を取るために使う。
-- `mate_bench` に `--stages` を追加した。最短手順を求め終わるまでの段ごとの手数・ノード数・時間を TSV に出す。`rshogi-core` では `DfpnSolver::proven_at` を足し、`MateLine` に公開フィールド `at` を足した (`MateLine` を構築するか全フィールドで分解するコードは変更が要る)。
-- 詰将棋ソルバーの最短手順モード (`MateShortest` の `tsume`) で、「それより短くは詰まない」ことの証明が重い長編を速く解けるようにした。求める手数は変わらない。
-- 詰み探索 (df-pn) の閾値の延長を、延長しないと何も読まずに戻る訪問だけに掛けるようにした。長編の詰将棋を解くノード数が減る。対局用の詰み探索も同じ処理を使うので、そのノード数も変わる。
-- 詰将棋ソルバーの最短手順モードに、受け方が取り返せる合駒も、詰みが延びなければ無駄合いとする設定を足した (USI option `MateRecapturableFutile`、`mate_bench --recapturable-futile`、`rshogi-core` の `DfpnSolver::set_recapturable_futile`)。既定は無効で、これまでどおり取り返せる合駒をすべて数える。
+## v1.17.0 — 2026-12-23
+
+長編の詰将棋を少ないノード数で解けるようにし、詰将棋の無駄合いの数え方を広げる設定を足したリリース。あわせて、NNUE の計算の高速化 (Wasm・AVX2・AVX-512)、探索木の局面の書き出し、他者の対局から定跡の出口を調べるツール、自作 DL の学習の選択肢を含む。crates.io の `rshogi-core` は今回公開していない (0.10.1 のまま)。
+
+詳細は各 PR を参照。
+
+### 詰み探索・詰将棋
+
+- 最短手順モード (`MateShortest` の `Tsume`) で、長編を解くノード数を減らした。求める手数は、下の表の全題で変わらない (#1910, #1911)。1 スレッドのノード数は v1.16.0 と比べて次のとおり。
+
+  | 対象 | v1.16.0 | v1.17.0 |
+  |---|---|---|
+  | 1525 手の作品 (置換表 1024 MB) | 1 億 3,475 万 | 7,945 万 (−41%) |
+  | 長編 29 題 (301〜767 手、256 MB) の合計 | 3 億 5,178 万 | 3 億 1,006 万 (−12%) |
+  | 9〜261 手の 162 題 (256 MB) の合計 | 3 億 7,694 万 | 3 億 6,527 万 (−3%) |
+
+  ノード数が増える題もある。
+- 閾値の延長の変更は対局用の詰み探索にも効き、そのノード数も変わる。実戦の 557 局面と難問 100 題で、結論 (詰み・不詰・判定できない) は変わらなかった (#1911)。
+- 受け方が取り返せる合駒も、詰みが延びなければ無駄合いとする設定を足した (USI オプション `MateRecapturableFutile`、`mate_bench --recapturable-futile`)。既定は無効で、これまでどおり取り返せる合駒をすべて数える (#1916)。
+- `mate_bench` に `--stages` を足した。最短手順を求め終わるまでの段ごとの手数・ノード数・時間を TSV に出す (#1909)。
+
+### NNUE
+
+- Wasm の 7 ビット入力の内積と、動的 HalfKX の内積に、通常の SIMD128 の内積命令を使うようにした (#1897, #1900)。
+- 動的 HalfKX・動的 LayerStacks の全結合層を、AVX2 では入力の読み込みを 4 出力で共有し、AVX-512 VNNI では幅の広い行を専用の命令で計算するようにした (#1901, #1902)。
+- LayerStacks の Threat の差分更新を、AVX-512 では 1 回の走査で済ませるようにした。Threat の幅が 512 の倍数のときに使う。Zen 5 での計測で、全幅 (1536 列) の NPS が約 2.4% 上がった。評価値と探索木は変わらない (#1914)。
+- 静的な full Threat の edition で、`king-features` を有効にするとピン駒の特徴を使うモデル (`PinnedPieces=1`) を読み込めるようにした。既定のビルドでは無効 (#1896)。
+
+### USI エンジン (`rshogi-usi`)
+
+- cargo feature `search-tree-sample` を `rshogi-usi` にも足した (既定では無効)。USI オプション `TreeSamplePpm`・`TreeSampleOut`・`TreeSampleSeed` で、探索木で静的評価した静かな局面を PSV に書き出す。評価値と勝敗は入らない (#1892, #1893)。
+
+### 定跡ツール (`book_mine`)
+
+- `master game-exits` を追加した。他者の対局 (CSA) を定跡の main の線に当て、main の無い局面 (出口) ごとに、局数・勝敗・定跡の値・対局者の評価値、出口の後に相手が定跡で指し続けたとみられる局などを並べる (#1903, #1905, #1906, #1907, #1908)。
+- `tree estimate` に、重い判定の結果を実行をまたいで使い回す `--memo-dir` を足した。途中の登録状態 `registration_status.json` には、次に読む局面の一覧 `missing_positions` を足した (#1890, #1891)。
+- `tree serve` に、複数の台が同じ局面を同時に読む機会を減らす局面の予約を足した。環境変数 `BOOK_TREE_RESERVATIONS` で接続先を指定したときだけ使い、予約サービスは別に用意する (#1895)。
+- `tree register`・`borrow value`・`master add` が、手番と偶奇の合わない手数の行を受け付けないようにした。これまで登録できていた、手数のずれた入力は止まる (#1904)。
+
+### DL エンジン (`python/rshogi-dl`)
+
+- 学習とモデルの選択肢を足した。どれも既定では無効 (#1894, #1898, #1899)。
+  - 学習: 学習行の左右反転、勝率の 81 区間の分布での価値の学習
+  - 入出力: value を全 token の平均から読む、policy の線形層の前の中間層、入力の畳み込み
+  - モデルの構造: 駒の移動の幾何の bias、層の反復、smolgen、SwiGLU、RMSNorm、bias なしの線形層、attention 出力のゲート、入れ子のブロック
+
+### `rshogi-core` の API
+
+crates.io には未公開で、git の依存で使う場合に関係する。
+
+- `MateLine` に公開フィールド `at` を足した。`MateLine` を構築するか全フィールドで分解するコードは変更が要る (#1909)。
+- `DfpnSolver::proven_at` と `DfpnSolver::set_recapturable_futile` を足した (#1909, #1916)。
 
 ## v1.16.0 — 2026-12-18
 
