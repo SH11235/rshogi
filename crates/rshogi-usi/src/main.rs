@@ -423,6 +423,7 @@ impl UsiEngine {
         lines.push("option name USI_Hash type spin default 256 min 1 max 4096".to_string());
         lines.push("option name Threads type spin default 1 min 1 max 512".to_string());
         lines.push("option name NumaPolicy type combo default none var none var auto".to_string());
+        lines.push("option name SharedContinuationHistory type check default false".to_string());
         lines.push("option name USI_Ponder type check default false".to_string());
         lines.push("option name Stochastic_Ponder type check default false".to_string());
         lines.push("option name MultiPV type spin default 1 min 1 max 500".to_string());
@@ -1147,6 +1148,14 @@ impl UsiEngine {
                 }
                 None => println!("info string unknown NumaPolicy value: {value}"),
             },
+            "SharedContinuationHistory" => {
+                if let Ok(enabled) = value.parse::<bool>()
+                    && let Some(search) = self.search.as_mut()
+                    && let Some(message) = search.set_shared_continuation_history(enabled)
+                {
+                    println!("info string {message}");
+                }
+            }
             "NetworkDelay" => {
                 if let Ok(v) = value.parse::<i64>()
                     && let Some(search) = self.search.as_mut()

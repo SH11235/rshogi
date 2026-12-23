@@ -32,8 +32,8 @@ impl NumaPolicy {
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    AffinityGuard, NumaDetection, NumaNetwork, NumaPlan, NumaReplicas, NumaTopology, detect,
-    pin_current_thread,
+    AffinityGuard, NumaDetection, NumaNetwork, NumaPlan, NumaReplicas, NumaTopology,
+    build_continuation_histories, detect, detect_l3, pin_current_thread,
 };
 #[cfg(all(test, target_os = "linux", feature = "halfkx-arch"))]
 pub(crate) use linux::{current_affinity, parse_cpulist};

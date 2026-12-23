@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::nnue::NNUENetwork;
+use crate::search::ContinuationHistories;
+use crate::search::history::new_continuation_histories;
 
 /// プロセスが使える CPU を node ごとにまとめたもの。CPU が 1 つも無い node は含まない。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +141,47 @@ impl NumaPlan {
         }
     }
 
+    /// `base` (`None` なら node を分けない) が各 node に割り当てたスレッドを、その node の中の L3 に
+    /// CPU 数に比例して配る。戻り値の node は「1 つの L3 のうち 1 つの node に属する CPU」になる。
+    ///
+    /// node の順を保つので、各スレッドの L3 は `base` でのそのスレッドの node に含まれる。
+    pub(crate) fn split_by_l3(base: Option<&Self>, l3: &NumaTopology, num_threads: usize) -> Self {
+        let whole;
+        let base = match base {
+            Some(base) => base,
+            None => {
+                whole = Self {
+                    node_cpus: vec![l3.allowed.clone()],
+                    thread_nodes: vec![0; num_threads],
+                };
+                &whole
+            }
+        };
+        let mut node_cpus = Vec::new();
+        let mut thread_nodes = Vec::new();
+        for (cpus, threads) in base.node_cpus.iter().zip(base.threads_per_node()) {
+            let parts: Vec<Vec<usize>> = l3
+                .nodes
+                .iter()
+                .map(|domain| domain.iter().copied().filter(|cpu| cpus.contains(cpu)).collect())
+                .filter(|part: &Vec<usize>| !part.is_empty())
+                .collect();
+            let cpu_counts: Vec<usize> = parts.iter().map(Vec::len).collect();
+            for (part, count) in parts.into_iter().zip(distribute_threads(&cpu_counts, threads)) {
+                thread_nodes.extend(std::iter::repeat_n(node_cpus.len(), count));
+                node_cpus.push(part);
+            }
+        }
+        Self {
+            node_cpus,
+            thread_nodes,
+        }
+    }
+
+    pub(crate) fn node_count(&self) -> usize {
+        self.node_cpus.len()
+    }
+
     pub(crate) fn node_of_thread(&self, thread_id: usize) -> usize {
         self.thread_nodes[thread_id]
     }
@@ -226,6 +269,17 @@ impl NumaReplicas {
     }
 }
 
+/// スレッドを割り当てた組ごとに、その CPU に固定した一時スレッドの上で継続履歴を 1 つ確保する。
+pub(crate) fn build_continuation_histories(
+    plan: &NumaPlan,
+    init_val: i16,
+) -> Result<Vec<Option<Arc<ContinuationHistories>>>, String> {
+    run_on_each_used_node(plan, &init_val, |cpus, &init_val| {
+        pin_current_thread(cpus)?;
+        Ok(new_continuation_histories(init_val))
+    })
+}
+
 /// スレッドを 1 本以上割り当てた node ごとに一時スレッドを起こし、`work(node の CPU, input)` を
 /// 並べて実行する。戻り値は node ごとの結果 (スレッドの無い node は `None`)。
 ///
@@ -299,6 +353,45 @@ pub(crate) fn detect() -> NumaDetection {
         Ok(_) => NumaDetection::Disabled("usable CPUs are on a single NUMA node".to_string()),
         Err(e) => NumaDetection::Disabled(e),
     }
+}
+
+/// プロセスが使える CPU を、L3 を共有する組に分ける。
+pub(crate) fn detect_l3() -> Result<NumaTopology, String> {
+    let allowed = current_affinity().map_err(|e| format!("sched_getaffinity failed: {e}"))?;
+    read_l3_topology(Path::new("/sys/devices/system/cpu"), &allowed)
+}
+
+/// `cpu_root` の `cpu<N>/cache/index*` から level 3 の `shared_cpu_list` を読む。組は最小の CPU
+/// 番号の順に並ぶ。L3 の情報が無い CPU が 1 つでもあれば、組に分けられないので Err を返す。
+fn read_l3_topology(cpu_root: &Path, allowed: &[usize]) -> Result<NumaTopology, String> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let mut nodes: Vec<Vec<usize>> = Vec::new();
+    for &cpu in allowed {
+        if nodes.iter().any(|node| node.contains(&cpu)) {
+            continue;
+        }
+        let cache = cpu_root.join(format!("cpu{cpu}/cache"));
+        let entries = std::fs::read_dir(&cache)
+            .map_err(|e| format!("cannot read {}: {e}", cache.display()))?;
+        let mut shared = None;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", cache.display()))?;
+            if entry.file_name().to_string_lossy().starts_with("index")
+                && read(&entry.path().join("level"))?.trim() == "3"
+            {
+                shared = Some(parse_cpulist(&read(&entry.path().join("shared_cpu_list"))?)?);
+                break;
+            }
+        }
+        let shared = shared.ok_or_else(|| format!("cpu {cpu} reports no L3 cache"))?;
+        nodes.push(shared.into_iter().filter(|cpu| allowed.binary_search(cpu).is_ok()).collect());
+    }
+    Ok(NumaTopology {
+        nodes,
+        allowed: allowed.to_vec(),
+    })
 }
 
 /// 呼び出したスレッドが使える CPU 番号 (昇順)。container の cpuset もここに反映される。
@@ -459,6 +552,49 @@ mod tests {
         assert_eq!(plan.cpus_of_thread(0), &[0, 1, 2, 3]);
         assert_eq!(plan.cpus_of_thread(4), &[4, 5, 6, 7]);
         assert_eq!(plan, NumaPlan::new(&topology, 5));
+    }
+
+    #[test]
+    fn read_l3_topology_groups_cpus_and_requires_l3() {
+        let dir = TempDir::new("l3");
+        let write_cache = |cpu: usize, index: usize, level: &str, shared: &str| {
+            let path = dir.path().join(format!("cpu{cpu}/cache/index{index}"));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("level"), level).unwrap();
+            std::fs::write(path.join("shared_cpu_list"), shared).unwrap();
+        };
+        for cpu in 0..4 {
+            let shared = if cpu % 2 == 0 { "0,2\n" } else { "1,3\n" };
+            write_cache(cpu, 0, "1\n", &format!("{cpu}\n"));
+            write_cache(cpu, 3, "3\n", shared);
+        }
+        write_cache(4, 0, "1\n", "4\n");
+        let topology = read_l3_topology(dir.path(), &[0, 1, 2]).unwrap();
+        assert_eq!(topology.nodes, [vec![0, 2], vec![1]]);
+        assert_eq!(topology.allowed(), [0, 1, 2]);
+        assert!(read_l3_topology(dir.path(), &[0, 4]).is_err());
+    }
+
+    #[test]
+    fn split_by_l3_keeps_threads_inside_their_node() {
+        let l3 = NumaTopology {
+            nodes: vec![vec![0, 1], vec![2, 3], vec![4, 5, 6, 7]],
+            allowed: (0..8).collect(),
+        };
+        let plan = NumaPlan::split_by_l3(None, &l3, 4);
+        assert_eq!(plan.threads_per_node(), [1, 1, 2]);
+
+        let nodes = NumaTopology {
+            nodes: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+            allowed: (0..8).collect(),
+        };
+        let base = NumaPlan::new(&nodes, 7);
+        let plan = NumaPlan::split_by_l3(Some(&base), &l3, 7);
+        assert_eq!(plan.threads_per_node(), [2, 2, 3]);
+        for thread in 0..7 {
+            let node = base.cpus_of_thread(thread);
+            assert!(plan.cpus_of_thread(thread).iter().all(|cpu| node.contains(cpu)));
+        }
     }
 
     #[test]

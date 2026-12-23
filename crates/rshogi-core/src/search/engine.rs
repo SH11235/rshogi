@@ -11,6 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
+use super::ContinuationHistories;
+#[cfg(target_os = "linux")]
 use super::numa::{NumaPlan, NumaReplicas, NumaTopology};
 use super::time_manager::{
     DEFAULT_MAX_MOVES_TO_DRAW, calculate_falling_eval, calculate_time_reduction,
@@ -345,6 +347,9 @@ pub struct Search {
     /// `NumaPolicy=auto` で有効なときだけ持つ状態。`none` や無効のときは `None` のまま。
     #[cfg(target_os = "linux")]
     numa: Option<NumaState>,
+    /// `SharedContinuationHistory` が有効なときだけ持つ状態。
+    #[cfg(target_os = "linux")]
+    continuation_sharing: Option<ContinuationSharing>,
     /// `go` の中で起きた NUMA の失敗の理由。次の `prepare_numa_networks` で返す。
     #[cfg(target_os = "linux")]
     numa_report: Option<String>,
@@ -362,6 +367,41 @@ struct NumaState {
     topology: NumaTopology,
     plan: Arc<NumaPlan>,
     replicas: Option<NumaReplicas>,
+}
+
+/// 継続履歴を同じ L3 のスレッドで共有するときの、L3 の組・割り当て・組ごとの表。
+#[cfg(target_os = "linux")]
+struct ContinuationSharing {
+    l3: NumaTopology,
+    /// 1 スレッドでは共有する相手がいないので `None`。
+    plan: Option<Arc<NumaPlan>>,
+    tables: Vec<Option<Arc<ContinuationHistories>>>,
+}
+
+#[cfg(target_os = "linux")]
+impl ContinuationSharing {
+    fn tables_for(&self, thread_id: usize) -> Option<&Arc<ContinuationHistories>> {
+        let plan = self.plan.as_ref()?;
+        self.tables[plan.node_of_thread(thread_id)].as_ref()
+    }
+
+    /// 全ての組の表を埋める。探索中のスレッドが無いときに呼ぶ。
+    fn fill(&self, init_val: i16) {
+        for table in self.tables.iter().flatten().flat_map(|tables| tables.iter().flatten()) {
+            table.fill_shared(init_val);
+        }
+    }
+
+    fn describe(&self) -> String {
+        match &self.plan {
+            Some(plan) => {
+                let threads: Vec<String> =
+                    plan.threads_per_node().iter().map(usize::to_string).collect();
+                format!("SharedContinuationHistory: threads per L3 {}", threads.join("+"))
+            }
+            None => "SharedContinuationHistory: no effect with 1 thread".to_string(),
+        }
+    }
 }
 
 /// best_move_changes を集約する（並列探索対応のためのヘルパー）
@@ -862,6 +902,8 @@ impl Search {
             #[cfg(target_os = "linux")]
             numa: None,
             #[cfg(target_os = "linux")]
+            continuation_sharing: None,
+            #[cfg(target_os = "linux")]
             numa_report: None,
             #[cfg(test)]
             corrupt_public_pv: None,
@@ -970,6 +1012,7 @@ impl Search {
         // 最初の go までは共有表が設定値で初期化済みで、探索による更新もない。
         if self.worker.is_some() {
             self.shared_histories.clear(self.search_tune_params.pawn_history_init as i16);
+            self.clear_shared_continuation();
         }
         self.best_previous_score = Some(Value::INFINITE);
         self.best_previous_average_score = Some(Value::INFINITE);
@@ -1209,7 +1252,7 @@ impl Search {
         self.game_mate.ensure_thread_limit(num);
         self.num_threads = num;
         #[cfg(target_os = "linux")]
-        self.update_numa_plan();
+        self.update_thread_plan();
         self.thread_pool.set_num_threads(
             num,
             Arc::clone(&self.tt),
@@ -1218,6 +1261,8 @@ impl Search {
             self.max_moves_to_draw,
             self.search_tune_params,
         );
+        #[cfg(target_os = "linux")]
+        self.attach_shared_continuation();
         if threads_changed {
             if let Some(worker) = &mut self.worker {
                 worker.clear();
@@ -1259,7 +1304,7 @@ impl Search {
                     if self.numa.is_some() {
                         self.release_numa_networks();
                         self.numa = None;
-                        self.rebuild_helpers(None);
+                        self.rebuild_helpers();
                     }
                 }
             }
@@ -1269,6 +1314,38 @@ impl Search {
         {
             (policy == NumaPolicy::Auto)
                 .then(|| "NumaPolicy=auto: supported only on Linux; behaving as none".to_string())
+        }
+    }
+
+    /// USI オプション `SharedContinuationHistory` を設定し、利用者に伝える 1 行 (スレッドの
+    /// 割り当て、または無効にした理由) を返す。`false` を設定したときは `None` を返す。
+    ///
+    /// 有効にすると、同じ L3 を使う探索スレッドが 1 つの継続履歴を読み書きする。使える CPU が
+    /// 複数の L3 にまたがるときは、各スレッドを割り当てた L3 の CPU 集合に固定する。
+    /// 設定が変わると helper を作り直す。
+    pub fn set_shared_continuation_history(&mut self, enabled: bool) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            if enabled == self.continuation_sharing.is_some() {
+                return self.continuation_sharing.as_ref().map(ContinuationSharing::describe);
+            }
+            if enabled {
+                match super::numa::detect_l3() {
+                    Ok(l3) => self.enable_shared_continuation(l3),
+                    Err(reason) => {
+                        return Some(format!("SharedContinuationHistory: {reason}; disabled"));
+                    }
+                }
+            } else {
+                self.continuation_sharing = None;
+                self.rebuild_helpers();
+            }
+            self.continuation_sharing.as_ref().map(ContinuationSharing::describe)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            enabled
+                .then(|| "SharedContinuationHistory: supported only on Linux; disabled".to_string())
         }
     }
 
@@ -1284,6 +1361,10 @@ impl Search {
         {
             if let Some(message) = self.sync_numa_networks() {
                 self.add_numa_report(message);
+            } else if self.numa.is_none()
+                && let Some(reason) = self.thread_pool.numa_pin_error()
+            {
+                self.add_numa_report(format!("{}: {reason}", self.pin_option_name()));
             }
             self.numa_report.take()
         }
@@ -1309,6 +1390,9 @@ impl Search {
         if self.worker.is_none() {
             if previous.pawn_history_init != params.pawn_history_init {
                 self.shared_histories.clear(params.pawn_history_init as i16);
+            }
+            if previous.continuation_history_init != params.continuation_history_init {
+                self.clear_shared_continuation();
             }
             // Threads が SPSA の読み込みより先に設定されると、helper はすでに生成されている。
             if previous.main_history_init != params.main_history_init
@@ -1343,28 +1427,126 @@ impl Search {
         let plan = Arc::new(NumaPlan::new(&topology, self.num_threads));
         self.numa = Some(NumaState {
             topology,
-            plan: Arc::clone(&plan),
+            plan,
             replicas: None,
         });
-        self.rebuild_helpers(Some(plan));
+        self.rebuild_helpers();
     }
 
-    /// 計画を作り直し、変わったら helper を新しい割り当てで作り直させる。古い写しも手放す。
+    /// 計画を作り直し、変わったら helper を新しい割り当てで作り直させる。
     #[cfg(target_os = "linux")]
-    fn update_numa_plan(&mut self) {
+    fn update_thread_plan(&mut self) {
+        let numa_changed = self.update_numa_plan();
+        let sharing_changed = self.update_continuation_sharing();
+        if numa_changed || sharing_changed {
+            self.thread_pool.set_numa_plan(self.pin_plan());
+        }
+    }
+
+    /// node への割り当てを作り直し、変わったら古い写しを手放して `true` を返す。
+    #[cfg(target_os = "linux")]
+    fn update_numa_plan(&mut self) -> bool {
         let Some(numa) = &self.numa else {
-            return;
+            return false;
         };
         let plan = NumaPlan::new(&numa.topology, self.num_threads);
         if *numa.plan == plan {
-            return;
+            return false;
         }
-        let plan = Arc::new(plan);
         self.release_numa_networks();
         if let Some(numa) = &mut self.numa {
-            numa.plan = Arc::clone(&plan);
+            numa.plan = Arc::new(plan);
         }
-        self.thread_pool.set_numa_plan(Some(plan));
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enable_shared_continuation(&mut self, l3: NumaTopology) {
+        self.continuation_sharing = Some(ContinuationSharing {
+            l3,
+            plan: None,
+            tables: Vec::new(),
+        });
+        self.rebuild_helpers();
+    }
+
+    /// L3 への割り当てを作り直し、変わったら組ごとの表も新しくして `true` を返す。
+    ///
+    /// 表を確保できなかったときは共有をやめ、理由を次の `prepare_numa_networks` で返す。
+    #[cfg(target_os = "linux")]
+    fn update_continuation_sharing(&mut self) -> bool {
+        let Some(sharing) = &mut self.continuation_sharing else {
+            return false;
+        };
+        let base = self.numa.as_ref().map(|numa| &*numa.plan);
+        let plan = (self.num_threads > 1)
+            .then(|| NumaPlan::split_by_l3(base, &sharing.l3, self.num_threads));
+        if sharing.plan.as_deref() == plan.as_ref() {
+            return false;
+        }
+        let init_val = self.search_tune_params.continuation_history_init as i16;
+        let tables = plan.as_ref().map_or_else(
+            || Ok(Vec::new()),
+            |plan| super::numa::build_continuation_histories(plan, init_val),
+        );
+        match tables {
+            Ok(tables) => {
+                sharing.plan = plan.map(Arc::new);
+                sharing.tables = tables;
+            }
+            Err(reason) => {
+                self.continuation_sharing = None;
+                self.add_numa_report(format!("SharedContinuationHistory: {reason}; disabled"));
+            }
+        }
+        true
+    }
+
+    /// 各スレッドの継続履歴を、属する組の表に差し替える。
+    ///
+    /// 共有をやめたときの main worker には何もしない。ほかの参照は helper と一緒に消えているので、
+    /// 残った表がそのまま main 専用になる。
+    #[cfg(target_os = "linux")]
+    fn attach_shared_continuation(&mut self) {
+        let Some(sharing) = &self.continuation_sharing else {
+            return;
+        };
+        if let Some(worker) = &mut self.worker
+            && let Some(tables) = sharing.tables_for(0)
+        {
+            worker.set_continuation_histories(tables);
+        }
+        self.thread_pool.set_continuation_histories(|id| sharing.tables_for(id));
+    }
+
+    fn clear_shared_continuation(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(sharing) = &self.continuation_sharing {
+            sharing.fill(self.search_tune_params.continuation_history_init as i16);
+        }
+    }
+
+    /// 各スレッドの固定先。L3 の組は node より細かいので、組が 2 つ以上あればそちらを使う。
+    #[cfg(target_os = "linux")]
+    fn pin_plan(&self) -> Option<Arc<NumaPlan>> {
+        self.l3_pin_plan()
+            .or_else(|| self.numa.as_ref().map(|numa| Arc::clone(&numa.plan)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn l3_pin_plan(&self) -> Option<Arc<NumaPlan>> {
+        let plan = self.continuation_sharing.as_ref()?.plan.as_ref()?;
+        (plan.node_count() > 1).then(|| Arc::clone(plan))
+    }
+
+    /// 固定の失敗を伝えるときに付ける、固定の原因になったオプションの名前。
+    #[cfg(target_os = "linux")]
+    fn pin_option_name(&self) -> &'static str {
+        if self.numa.is_some() {
+            "NumaPolicy=auto"
+        } else {
+            "SharedContinuationHistory"
+        }
     }
 
     /// 全スレッドから写しを外し、写しの組を捨てる。
@@ -1438,15 +1620,18 @@ impl Search {
     #[cfg(target_os = "linux")]
     fn fall_back_to_shared_network(&mut self) {
         self.release_numa_networks();
-        if let Some(numa) = self.numa.take() {
+        if let Some(numa) = self.numa.take()
+            && self.l3_pin_plan().is_none()
+        {
             self.thread_pool.release_numa_plan(numa.topology.allowed());
         }
     }
 
-    /// helper を `plan` の割り当て (`None` なら固定なし) で作り直す。
+    /// helper を今の割り当てで作り直す。
     #[cfg(target_os = "linux")]
-    fn rebuild_helpers(&mut self, plan: Option<Arc<NumaPlan>>) {
-        self.thread_pool.set_numa_plan(plan);
+    fn rebuild_helpers(&mut self) {
+        self.update_continuation_sharing();
+        self.thread_pool.set_numa_plan(self.pin_plan());
         self.thread_pool.set_num_threads(
             self.num_threads,
             Arc::clone(&self.tt),
@@ -1455,6 +1640,7 @@ impl Search {
             self.max_moves_to_draw,
             self.search_tune_params,
         );
+        self.attach_shared_continuation();
     }
 
     /// 探索を実行
@@ -1620,7 +1806,7 @@ impl Search {
             limits.ponder, self.time_options.usi_ponder, self.time_options.stochastic_ponder,
         );
 
-        // NUMA が有効なら main スレッド (go を呼んだスレッド) も thread 0 の node に固定し、
+        // 固定先があれば main スレッド (go を呼んだスレッド) も thread 0 の node か L3 に固定し、
         // go を抜けるときに元の CPU 集合へ戻す。写しの用意は固定より前に済ませ、失敗しても
         // 共有の重みで探索を続ける。失敗の理由は次の prepare_numa_networks (isready) で返す。
         #[cfg(target_os = "linux")]
@@ -1628,11 +1814,11 @@ impl Search {
             if let Some(message) = self.sync_numa_networks() {
                 self.add_numa_report(message);
             }
-            match self.numa.as_ref().map(|numa| numa.plan.cpus_of_thread(0).to_vec()) {
+            match self.pin_plan().map(|plan| plan.cpus_of_thread(0).to_vec()) {
                 Some(cpus) => match super::numa::AffinityGuard::pin(&cpus) {
                     Ok(guard) => Some(guard),
                     Err(reason) => {
-                        self.add_numa_report(format!("NumaPolicy=auto: {reason}"));
+                        self.add_numa_report(format!("{}: {reason}", self.pin_option_name()));
                         None
                     }
                 },
@@ -1662,6 +1848,12 @@ impl Search {
         #[cfg(target_os = "linux")]
         if let Some(replicas) = self.numa.as_ref().and_then(|numa| numa.replicas.as_ref()) {
             worker.set_numa_network(replicas.for_thread(0));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(tables) =
+            self.continuation_sharing.as_ref().and_then(|sharing| sharing.tables_for(0))
+        {
+            worker.set_continuation_histories(tables);
         }
 
         // setoptionで変更された可能性があるため、最新値を反映

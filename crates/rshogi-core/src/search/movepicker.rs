@@ -993,13 +993,13 @@ mod tests {
             ContHistKey::new(true, true, Piece::new(Color::White, PieceType::Rook), Square::SQ_55);
         let mut keys = [ContHistKey::null_sentinel(); 6];
         keys[0] = key;
-        let mut history = HistoryTables::new_boxed();
+        let history = HistoryTables::new_boxed();
         let mut picker = MovePicker::new(&pos, tt, 1, 0, keys, false);
         assert_eq!(picker.next_move(&pos, &history, shared()), tt);
         // TT 手の探索から戻るまで quiet のスコアはまだ確定しない。
         let control = all_moves(MovePicker::new(&pos, tt, 1, 0, keys, false), &pos, &history);
         assert_ne!(control[1], target);
-        history.continuation_history[1][1].get_table_mut(key.piece, key.to).update(
+        history.continuation_history[1][1].get_table(key.piece, key.to).update(
             target.moved_piece_after(),
             target.to(),
             10000,
@@ -1020,10 +1020,10 @@ mod tests {
         let key =
             ContHistKey::new(false, true, Piece::new(Color::Black, PieceType::Gold), Square::SQ_99);
         let keys = [key; 6];
-        let mut history = HistoryTables::new_boxed();
+        let history = HistoryTables::new_boxed();
         let mut picker = MovePicker::new_evasions(&pos, tt, 0, keys, false);
         assert_eq!(picker.next_move(&pos, &history, shared()), tt);
-        history.continuation_history[0][1].get_table_mut(key.piece, key.to).update(
+        history.continuation_history[0][1].get_table(key.piece, key.to).update(
             target.moved_piece_after(),
             target.to(),
             10000,

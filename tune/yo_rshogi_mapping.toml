@@ -646,6 +646,7 @@ yo = [
   "GenerateAllLegalMoves",
   "EnteringKingRule",
   "NumaPolicy",
+  "SharedContinuationHistory",
   # 評価関数 / モデル系
   "EvalDir",
   "FV_SCALE",

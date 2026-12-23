@@ -15,9 +15,11 @@ use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::types::{Color, Move, Piece, PieceType, Square};
 
+use super::shared_history::SharedStatsEntry;
 use super::tt_history::TTMoveHistory;
 use super::tune_params::SearchTuneParams;
 
@@ -366,16 +368,17 @@ impl Default for CapturePieceToHistory {
 /// PieceToHistory: `[piece][to]` -> score
 ///
 /// 駒と移動先でインデックスする履歴。
-#[derive(Clone)]
+///
+/// 複数スレッドで共有できるよう entry は relaxed の atomic で持つ。
 pub struct PieceToHistory {
-    table: [[StatsEntry<30000>; Square::NUM]; PIECE_NUM],
+    table: [[SharedStatsEntry<30000>; Square::NUM]; PIECE_NUM],
 }
 
 impl PieceToHistory {
     /// 新しいPieceToHistoryを作成
     pub fn new() -> Self {
         Self {
-            table: [[StatsEntry::default(); Square::NUM]; PIECE_NUM],
+            table: std::array::from_fn(|_| std::array::from_fn(|_| SharedStatsEntry::default())),
         }
     }
 
@@ -388,13 +391,10 @@ impl PieceToHistory {
 
     /// 値を更新
     #[inline]
-    pub fn update(&mut self, pc: Piece, to: Square, bonus: i32) {
+    pub fn update(&self, pc: Piece, to: Square, bonus: i32) {
         // SAFETY: 同上。
         unsafe {
-            self.table
-                .get_unchecked_mut(pc.index())
-                .get_unchecked_mut(to.index())
-                .update(bonus);
+            self.table.get_unchecked(pc.index()).get_unchecked(to.index()).update(bonus);
         }
     }
 
@@ -407,8 +407,16 @@ impl PieceToHistory {
     pub fn fill(&mut self, value: i16) {
         for pc_table in &mut self.table {
             for entry in pc_table.iter_mut() {
-                entry.set(value);
+                entry.set_exclusive(value);
             }
+        }
+    }
+
+    /// 共有中の表の全エントリを埋める。探索中のスレッドが無いときに呼ぶ。
+    #[cfg(target_os = "linux")]
+    fn fill_shared(&self, value: i16) {
+        for entry in self.table.iter().flatten() {
+            entry.set(value);
         }
     }
 }
@@ -429,9 +437,27 @@ impl Default for PieceToHistory {
 /// 1手前の駒と移動先から、現在の駒と移動先へのスコア。
 ///
 /// HistoryTablesでは`[in_check][capture]`の組ごとに4つ保持する。
-/// HistoryTables内の連続領域に配置するため配列で保持する。
 pub struct ContinuationHistory {
     table: [[PieceToHistory; Square::NUM]; PIECE_NUM],
+}
+
+/// `[in_check][capture]` ごとの継続履歴。
+pub type ContinuationHistories = [[ContinuationHistory; 2]; 2];
+
+/// 継続履歴 (約 50 MB) をヒープに確保し、`init_val` で埋める。
+pub(super) fn new_continuation_histories(init_val: i16) -> Arc<ContinuationHistories> {
+    // SAFETY: SharedStatsEntry (AtomicI16) だけで構成され、ゼロのビット列が有効な値である。
+    let mut tables = unsafe { Arc::<ContinuationHistories>::new_zeroed().assume_init() };
+    if let Some(tables) = Arc::get_mut(&mut tables) {
+        clear_continuation_histories(tables, init_val);
+    }
+    tables
+}
+
+fn clear_continuation_histories(tables: &mut ContinuationHistories, init_val: i16) {
+    for table in tables.iter_mut().flatten() {
+        table.clear_with_init(init_val);
+    }
 }
 
 impl ContinuationHistory {
@@ -447,31 +473,24 @@ impl ContinuationHistory {
         unsafe { self.table.get_unchecked(prev_pc.index()).get_unchecked(prev_to.index()) }
     }
 
-    /// 内部テーブルへの可変参照を取得
-    #[inline]
-    pub fn get_table_mut(&mut self, prev_pc: Piece, prev_to: Square) -> &mut PieceToHistory {
-        // SAFETY: 同上。
-        unsafe { self.table.get_unchecked_mut(prev_pc.index()).get_unchecked_mut(prev_to.index()) }
-    }
-
     /// 新しいContinuationHistoryを作成（ヒープ確保）
     ///
     /// 大きな配列のスタック確保を避けるために `Box::new_zeroed` を使う。
     pub fn new_boxed() -> Box<Self> {
-        // SAFETY: PieceToHistoryはStatsEntry(i16)のみで構成され、ゼロ初期化は有効。
+        // SAFETY: PieceToHistoryはSharedStatsEntry(AtomicI16)のみで構成され、ゼロ初期化は有効。
         unsafe { Box::<Self>::new_zeroed().assume_init() }
     }
 
     /// 1手前・2手前などの継続手を更新
     pub fn update_from_prev(
-        &mut self,
+        &self,
         prev_pc: Piece,
         prev_to: Square,
         pc: Piece,
         to: Square,
         bonus: i32,
     ) {
-        self.get_table_mut(prev_pc, prev_to).update(pc, to, bonus);
+        self.get_table(prev_pc, prev_to).update(pc, to, bonus);
     }
 
     /// 値を取得
@@ -482,8 +501,8 @@ impl ContinuationHistory {
 
     /// 値を更新
     #[inline]
-    pub fn update(&mut self, prev_pc: Piece, prev_to: Square, pc: Piece, to: Square, bonus: i32) {
-        self.get_table_mut(prev_pc, prev_to).update(pc, to, bonus);
+    pub fn update(&self, prev_pc: Piece, prev_to: Square, pc: Piece, to: Square, bonus: i32) {
+        self.get_table(prev_pc, prev_to).update(pc, to, bonus);
     }
 
     /// クリア
@@ -501,6 +520,14 @@ impl ContinuationHistory {
             for entry in row.iter_mut() {
                 entry.fill(init_val);
             }
+        }
+    }
+
+    /// 共有中の表を指定初期値で埋める。探索中のスレッドが無いときに呼ぶ。
+    #[cfg(target_os = "linux")]
+    pub(super) fn fill_shared(&self, init_val: i16) {
+        for entry in self.table.iter().flatten() {
+            entry.fill_shared(init_val);
         }
     }
 }
@@ -691,7 +718,8 @@ pub struct HistoryTables {
     pub main_history: ButterflyHistory,
     pub low_ply_history: LowPlyHistory,
     pub capture_history: CapturePieceToHistory,
-    pub continuation_history: [[ContinuationHistory; 2]; 2],
+    /// 既定ではこのスレッド専用。`SharedContinuationHistory` が有効なら同じ L3 のスレッドと共有する。
+    pub continuation_history: Arc<ContinuationHistories>,
     pub correction_history: CorrectionHistory,
     pub tt_move_history: TTMoveHistory,
 }
@@ -701,10 +729,27 @@ impl HistoryTables {
     ///
     /// `Box::new_zeroed` で一括確保し、既定の初期値を設定する。
     pub fn new_boxed() -> Box<Self> {
-        // SAFETY: 各テーブルは数値型のみで構成され、ゼロ初期化は常に有効。
-        let mut history = unsafe { Box::<Self>::new_zeroed().assume_init() };
-        history.clear();
+        let params = &SearchTuneParams::DEFAULT;
+        let mut history = Box::<Self>::new_zeroed();
+        // SAFETY: history は HistoryTables の大きさの、ゼロで埋めた領域を指す。
+        let mut history = unsafe {
+            Self::init_continuation(history.as_mut_ptr(), params);
+            history.assume_init()
+        };
+        history.clear_local(params);
         history
+    }
+
+    /// ゼロで埋めた領域のうち、ゼロが有効な値でない継続履歴の参照だけを書き込む。
+    ///
+    /// # Safety
+    ///
+    /// `this` はゼロで埋めた書き込み可能な `HistoryTables` の領域を指すこと。呼び出し後は、
+    /// 残りのテーブルが数値型だけで構成されるので、全体が初期化済みになる。
+    unsafe fn init_continuation(this: *mut Self, params: &SearchTuneParams) {
+        let tables = new_continuation_histories(params.continuation_history_init as i16);
+        // SAFETY: 呼び出し側が this の有効性を保証する。未初期化の Arc を drop しないよう write で置く。
+        unsafe { std::ptr::addr_of_mut!((*this).continuation_history).write(tables) };
     }
 
     /// すべての履歴テーブルをクリア
@@ -713,15 +758,19 @@ impl HistoryTables {
     }
 
     /// SPSA パラメータに基づいた初期値ですべての履歴テーブルをクリア
+    ///
+    /// ほかのスレッドと共有している継続履歴は触らない。`Search` が共有の組ごとに 1 回埋める。
     pub fn clear_with_params(&mut self, tp: &SearchTuneParams) {
+        self.clear_local(tp);
+        if let Some(tables) = Arc::get_mut(&mut self.continuation_history) {
+            clear_continuation_histories(tables, tp.continuation_history_init as i16);
+        }
+    }
+
+    fn clear_local(&mut self, tp: &SearchTuneParams) {
         self.main_history.clear_with_init(tp.main_history_init as i16);
         self.low_ply_history.clear_with_init(tp.low_ply_history_init as i16);
         self.capture_history.clear_with_init(tp.capture_history_init as i16);
-        for row in &mut self.continuation_history {
-            for ch in row {
-                ch.clear_with_init(tp.continuation_history_init as i16);
-            }
-        }
         self.correction_history.clear();
         self.tt_move_history.clear();
     }
@@ -761,10 +810,15 @@ impl HistoryCell {
     }
 
     pub(super) fn new_boxed_with_params(params: &SearchTuneParams) -> Box<Self> {
-        // SAFETY: UnsafeCell<HistoryTables> はゼロ初期化が有効な HistoryTables と同じ
+        let mut cell = Box::<Self>::new_zeroed();
+        // SAFETY: cell はゼロで埋めた領域で、UnsafeCell<HistoryTables> は HistoryTables と同じ
         // レイアウトを持ち、PhantomData はサイズ 0 のマーカー型。
-        let mut cell = unsafe { Box::<Self>::new_zeroed().assume_init() };
-        cell.get_mut().clear_with_params(params);
+        let mut cell = unsafe {
+            let tables = UnsafeCell::raw_get(std::ptr::addr_of!((*cell.as_mut_ptr()).inner));
+            HistoryTables::init_continuation(tables, params);
+            cell.assume_init()
+        };
+        cell.get_mut().clear_local(params);
         cell
     }
 

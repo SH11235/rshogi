@@ -111,6 +111,7 @@ SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字�
 |--------|-------------|---------|
 | `Threads` | 搜索线程数（`go nodes N` 限制所有线程的节点总数） | 1 |
 | `NumaPolicy` | `none` / `auto`。仅在 Linux 上可用 CPU 跨越 2 个及以上 NUMA node 时，`auto` 会按 CPU 数量比例将搜索线程分配至各 node 并绑定到对应 node 的 CPU 集合，同时为每个 node 各自保留一份 NNUE 权重副本。副本存放在各进程的私有堆中，因此会额外占用“权重大小 × node 数量”的内存；即使进程间将权重置于共享内存中，也不会减少这部分开销。置换表、EvalHash 以及线程间共享的历史表仍像以往一样共用一份。当仅有 1 个 node 或处于非 Linux 环境时，其行为与 `none` 相同，并通过 `info string` 输出原因。副本会在 isready（修改评估函数或 Threads 之后）时重新创建。若无法创建副本，则输出原因并回退到与 `none` 相同的行为，在再次发送 `setoption name NumaPolicy value auto` 前保持无效。由于各副本的数值完全相同，评估值与 `none` 没有差别 | none |
+| `SharedContinuationHistory` | 设为 `true` 时，使用同一 L3 缓存的搜索线程共享一份延续历史（约 50 MB）。可用 CPU 跨越多个 L3 时，按 CPU 数量比例将线程分配到各 L3，并绑定到对应的 CPU 集合。与 `NumaPolicy=auto` 同时使用时，在各 node 内部再按 L3 划分。在非 Linux 系统或无法读取 L3 信息的环境中保持禁用，并通过 `info string` 输出原因。单线程时没有影响 | false |
 | `USI_Hash` | 哈希表大小（MB） | 256 |
 | `EvalHash` | 评估哈希表大小（MiB，0 表示空表） | 256 |
 | `UseEvalHash` | 使用评估哈希表（设为 false 时也会跳过 `EvalHash` 表的分配） | false |

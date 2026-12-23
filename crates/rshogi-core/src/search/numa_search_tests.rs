@@ -1,9 +1,13 @@
 //! `NumaPolicy=auto` の配線を、実機の CPU を 2 つに分けた仮の topology で検証する。
 
+use std::ptr::NonNull;
+
 use super::*;
 use crate::nnue::network_halfkp::halfkp_loader_fixture;
 use crate::nnue::{NNUENetwork, get_network, init_nnue_from_bytes};
+use crate::search::ContinuationHistories;
 use crate::search::numa::{NumaNetwork, NumaTopology, current_affinity, parse_cpulist};
+use crate::types::{Piece, Square};
 
 const ARCH: &str = "Features=HalfKP(Friend)[125388->256x2],l2=32,l3=32";
 const STACK_SIZE: usize = 64 * 1024 * 1024;
@@ -139,6 +143,82 @@ fn check_numa_wiring() {
     assert!(worker_network(numa.worker.as_ref().unwrap()).is_none());
     assert!(helper_networks(&numa).iter().all(Option::is_none));
     assert!(thread_affinities().iter().all(|cpus| *cpus == all_cpus));
+
+    check_shared_continuation(plain, expected);
+}
+
+/// main、helper 1、helper 2、… の順に、各 worker が読む継続履歴。
+fn continuation_tables(search: &mut Search) -> Vec<Arc<ContinuationHistories>> {
+    let tables = |worker: &mut SearchWorker| {
+        let tables = Arc::clone(&worker.history.get_mut().continuation_history);
+        let sentinel = NonNull::from(tables[0][0].get_table(Piece::NONE, Square::SQ_11));
+        assert_eq!(worker.cont_history_sentinel, sentinel);
+        tables
+    };
+    let main = tables(search.worker.as_mut().unwrap());
+    let helpers = search.thread_pool.helper_threads().iter();
+    std::iter::once(main).chain(helpers.map(|t| t.with_worker(tables))).collect()
+}
+
+fn is_cleared(tables: &ContinuationHistories) -> bool {
+    let init = SearchTuneParams::DEFAULT.continuation_history_init as i16;
+    let pieces = || {
+        [
+            Piece::NONE,
+            Piece::B_PAWN,
+            Piece::W_PAWN,
+            Piece::B_GOLD,
+            Piece::W_ROOK,
+        ]
+        .into_iter()
+    };
+    tables.iter().flatten().all(|table| {
+        pieces().all(|prev| {
+            Square::all().all(|prev_to| {
+                let row = table.get_table(prev, prev_to);
+                pieces().all(|pc| Square::all().all(|to| row.get(pc, to) == init))
+            })
+        })
+    })
+}
+
+fn check_shared_continuation(mut search: Search, single_thread: (u64, Move)) {
+    let all_cpus = current_affinity().unwrap();
+    let (_, second) = halves();
+    search.set_num_threads(4);
+    search_nodes(&mut search);
+    let private = continuation_tables(&mut search);
+    assert!((1..4).all(|i| !Arc::ptr_eq(&private[0], &private[i])));
+    drop(private);
+
+    // 2 つの L3 に 2 本ずつ。L3 の中では共有し、またいでは共有しない。重みの写しは作らない。
+    search.enable_shared_continuation(fake_two_node_topology());
+    assert!(search.prepare_numa_networks().is_none());
+    assert!(thread_affinities().contains(&second));
+    search_nodes(&mut search);
+    assert_eq!(current_affinity().unwrap(), all_cpus);
+    assert!(helper_networks(&search).iter().all(Option::is_none));
+    let shared = continuation_tables(&mut search);
+    assert!(Arc::ptr_eq(&shared[0], &shared[1]));
+    assert!(Arc::ptr_eq(&shared[2], &shared[3]));
+    assert!(!Arc::ptr_eq(&shared[0], &shared[2]));
+    assert!(!is_cleared(&shared[0]));
+    search.clear_for_new_game();
+    assert!(shared.iter().all(|tables| is_cleared(tables)));
+    drop(shared);
+
+    // 1 スレッドに減らすと main だけの表になり、共有しない設定と同じ木になる。
+    search.set_num_threads(1);
+    search.reset_to_fresh_state();
+    search.clear_eval_hash();
+    assert_eq!(search_nodes(&mut search), single_thread);
+
+    // 無効に戻すと固定も共有もなくなる。
+    search.set_num_threads(4);
+    assert!(search.set_shared_continuation_history(false).is_none());
+    assert!(thread_affinities().iter().all(|cpus| *cpus == all_cpus));
+    let private = continuation_tables(&mut search);
+    assert!((1..4).all(|i| !Arc::ptr_eq(&private[0], &private[i])));
 }
 
 #[test]

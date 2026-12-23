@@ -12,6 +12,8 @@ mod imp {
     use crate::tt::TranspositionTable;
     use crate::types::Depth;
 
+    #[cfg(target_os = "linux")]
+    use crate::search::ContinuationHistories;
     use crate::search::engine::{SearchProgress, search_helper};
     #[cfg(target_os = "linux")]
     use crate::search::numa::{NumaNetwork, NumaPlan, pin_current_thread};
@@ -28,7 +30,7 @@ mod imp {
         ponderhit: Arc<AtomicBool>,
         increase_depth_shared: Arc<AtomicBool>,
         search_tune_params: SearchTuneParams,
-        /// `NumaPolicy=auto` で有効なときのスレッドと node の対応。`None` ならスレッドを固定しない。
+        /// スレッドと固定先の CPU 集合 (NUMA node か L3) の対応。`None` ならスレッドを固定しない。
         #[cfg(target_os = "linux")]
         numa_plan: Option<Arc<NumaPlan>>,
     }
@@ -137,6 +139,20 @@ mod imp {
             self.numa_plan = None;
             for thread in &self.threads {
                 thread.pin_to(cpus.to_vec());
+            }
+        }
+
+        /// 各 helper の継続履歴を、`tables_for` が helper の id に対して返す共有の表に差し替える。
+        #[cfg(target_os = "linux")]
+        pub(crate) fn set_continuation_histories<'a>(
+            &self,
+            tables_for: impl Fn(usize) -> Option<&'a Arc<ContinuationHistories>>,
+        ) {
+            self.wait_for_search_finished();
+            for thread in &self.threads {
+                if let Some(tables) = tables_for(thread.id) {
+                    thread.with_worker(|worker| worker.set_continuation_histories(tables));
+                }
             }
         }
 

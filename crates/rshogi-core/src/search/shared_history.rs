@@ -16,6 +16,7 @@ use super::tune_params::SearchTuneParams;
 
 /// 複数スレッドから読み書きする履歴の 1 entry。更新式は `StatsEntry` と同じ。
 #[repr(transparent)]
+#[derive(Default)]
 pub struct SharedStatsEntry<const D: i32>(AtomicI16);
 
 impl<const D: i32> SharedStatsEntry<D> {
@@ -29,6 +30,12 @@ impl<const D: i32> SharedStatsEntry<D> {
     #[inline]
     pub fn set(&self, v: i16) {
         self.0.store(v, Ordering::Relaxed);
+    }
+
+    /// 排他参照から値を設定する。atomic 命令を使わないので、表をまとめて埋めるのに向く。
+    #[inline]
+    pub fn set_exclusive(&mut self, v: i16) {
+        *self.0.get_mut() = v;
     }
 
     /// ボーナス値を加算（範囲制限付き）。`StatsEntry::update` と同じ式。

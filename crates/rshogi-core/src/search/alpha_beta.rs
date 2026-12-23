@@ -14,6 +14,8 @@ use crate::eval::{EvalHash, get_scaled_pass_move_bonus};
 use crate::nnue::get_network;
 use crate::nnue::search_evaluator::SearchEvaluator;
 use crate::position::Position;
+#[cfg(target_os = "linux")]
+use crate::search::ContinuationHistories;
 use crate::search::PieceToHistory;
 use crate::tt::{TTWriter, TranspositionTable};
 use crate::types::{
@@ -825,9 +827,9 @@ impl SearchWorker {
         let main_hist =
             unsafe { self.history.as_ref_unchecked() }.main_history.get(mover, mv) as i32;
         // SAFETY:
-        // - `cont_history_sentinel` は `SearchWorker::new()` で HistoryCell 内部テーブルを指して初期化される。
-        // - HistoryCell の実体は SearchWorker のライフタイム中に再配置されない。
-        // - ここでは読み取り専用で参照し、可変参照とは同時に保持しない。
+        // - `cont_history_sentinel` は `self.history` が Arc で持つ継続履歴の中を指し、その Arc を
+        //   差し替えるときは同時に付け直す。
+        // - entry は atomic なので、共有するほかのスレッドが更新していても読める。
         let cont_hist =
             unsafe { self.cont_history_sentinel.as_ref() }.get(moved_piece, to_sq) as i32;
         2 * main_hist + cont_hist + cont_hist
@@ -1067,6 +1069,19 @@ impl SearchWorker {
             self.numa_network = network;
             self.state.evaluator = SearchEvaluator::Uninitialized;
         }
+    }
+
+    /// 継続履歴を共有の表に差し替え、古い表を指すポインタを付け直す。
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_continuation_histories(&mut self, tables: &Arc<ContinuationHistories>) {
+        let history = self.history.get_mut();
+        if Arc::ptr_eq(&history.continuation_history, tables) {
+            return;
+        }
+        history.continuation_history = Arc::clone(tables);
+        self.cont_history_sentinel =
+            NonNull::from(tables[0][0].get_table(Piece::NONE, Square::SQ_11));
+        self.reset_cont_history_ptrs();
     }
 
     pub(super) fn update_search_tune_params(&mut self, params: SearchTuneParams) {
@@ -4326,9 +4341,10 @@ impl SearchWorker {
 // SAFETY: SearchWorkerは単一スレッドで使用される前提。
 //
 // 1. `cont_history_ptr` / `cont_correction_ptr`（StackArray内の各Stack）:
-//    `self.history`が所有するcontinuation history / correction history内のテーブルへの参照である。
-//    HistoryCell本体はBox allocation内にあり、SearchWorkerがスレッド間でmoveされても再配置されない。
-//    ワーカーは移動先の単一スレッドだけで使用するため、データ競合も発生しない。
+//    `self.history`がArcで持つcontinuation historyと、Box allocation内のcorrection historyへの
+//    参照である。どちらもSearchWorkerがスレッド間でmoveされても再配置されない。
+//    correction historyはワーカーの移動先の単一スレッドだけが使い、ほかのスレッドと共有しうる
+//    continuation historyのentryはatomicなので、データ競合は発生しない。
 //
 unsafe impl Send for SearchWorker {}
 

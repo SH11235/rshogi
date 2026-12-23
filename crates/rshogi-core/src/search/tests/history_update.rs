@@ -249,7 +249,7 @@ fn completed_search_observes_history_entries() {
 #[test]
 fn continuation_history_basic_update() {
     // ContinuationHistoryは大きいのでBoxで作成（スタックオーバーフロー防止）
-    let mut cont_hist = ContinuationHistory::new_boxed();
+    let cont_hist = ContinuationHistory::new_boxed();
     let prev_pc = Piece::B_PAWN;
     // SAFETY: 60は有効なSquareインデックス
     let prev_to = unsafe { Square::from_u8_unchecked(60) }; // 7六相当

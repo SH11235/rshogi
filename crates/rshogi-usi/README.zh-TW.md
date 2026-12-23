@@ -94,6 +94,7 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 |--------|-------------|---------|
 | `Threads` | 搜尋執行緒數（`go nodes N` 會限制所有執行緒合計的搜尋節點數） | 1 |
 | `NumaPolicy` | `none` / `auto`。`auto` 僅在 Linux 環境下可用 CPU 橫跨 2 個以上 NUMA node 時，依 CPU 數量比例將搜尋執行緒分配至各 node 並固定於該 node 的 CPU 集合，同時在每個 node 各保留一份 NNUE 權重複本。由於複本配置於各行程的私有 heap，會額外消耗「權重大小 × node 數」的記憶體；即使行程間將權重放在共享記憶體中，這部分的消耗也不會減少。置換表、EvalHash 以及執行緒間共享的歷史資料仍照常共用同一份。當只有 1 個 node 或在非 Linux 環境下，行為與 `none` 相同，並以 `info string` 輸出原因。複本會在 isready 時（變更評估函數或 Threads 後）重新建立。若建立複本失敗，會輸出原因並退回與 `none` 相同的行為，並保持停用直到再次傳送 `setoption name NumaPolicy value auto`。由於各複本的數值相同，評估值與 `none` 並無差異 | none |
+| `SharedContinuationHistory` | 設為 `true` 時，使用同一 L3 快取的搜尋執行緒共用一份延續歷史（約 50 MB）。可用 CPU 橫跨多個 L3 時，依 CPU 數量比例將執行緒分配到各 L3，並綁定到對應的 CPU 集合。與 `NumaPolicy=auto` 併用時，在各 node 內部再依 L3 劃分。在非 Linux 系統或無法讀取 L3 資訊的環境中維持停用，並透過 `info string` 輸出原因。單執行緒時沒有影響 | false |
 | `USI_Hash` | 雜湊表大小（MB） | 256 |
 | `EvalHash` | 評估雜湊表大小（MiB，0 表示空表） | 256 |
 | `UseEvalHash` | 是否使用評估雜湊表（設為 false 時亦會略過配置 `EvalHash` 表） | false |
