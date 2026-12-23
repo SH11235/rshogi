@@ -1,4 +1,4 @@
-<!-- i18n-source: fe4e34cdfefaf4584da5f32d6c63ec66b5d3c09f -->
+<!-- i18n-source: 88650bf3c77eac89bf3e89f9feea483466e58268 -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi
@@ -239,6 +239,8 @@ crates/
 
 您可以透過 [GitHub Sponsors](https://github.com/sponsors/SH11235) 支持本專案的開發。選擇「レシピ」（配方）方案後，可以存取記錄評估函數訓練條件與對局結果的私有儲存庫，
 以及 NNUE Lab 上的[贊助者實驗記錄](https://nnue-lab.sh11235.com/sponsor)（訓練曲線與對局結果）。這些內容為日文。
+
+公開贊助者（依字母順序）：[ishidakei](https://github.com/ishidakei)、[yaneurao](https://github.com/yaneurao)
 
 ## 授權條款
 

@@ -1,4 +1,4 @@
-<!-- i18n-source: fe4e34cdfefaf4584da5f32d6c63ec66b5d3c09f -->
+<!-- i18n-source: 88650bf3c77eac89bf3e89f9feea483466e58268 -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi
@@ -240,6 +240,8 @@ This project references the shogi engine [YaneuraOu](https://github.com/yaneurao
 You can support development through [GitHub Sponsors](https://github.com/sponsors/SH11235). The "レシピ" (Recipe) tier gives you access to a private
 repository with NNUE training recipes and match results, and to the [sponsor experiment records](https://nnue-lab.sh11235.com/sponsor)
 on NNUE Lab (training curves and match results). These materials are in Japanese.
+
+Public sponsors, in alphabetical order: [ishidakei](https://github.com/ishidakei), [yaneurao](https://github.com/yaneurao)
 
 ## License
 
