@@ -11,8 +11,10 @@
 //!   詰み手数の上限 (PV 復元で使う) や探索深さの上限で打ち切った不詰は、上限付きの探索の中でだけ
 //!   成り立つ (`limited`)。詰みは反復や上限を根拠にしないので、条件が付くのは不詰だけ。
 //!   条件付きの不詰は置換表に書かない。ルートの不詰が上限に依存していたら判定できなかったとする。
-//! - 子が自分より浅い深さで書かれた未確定値を使っていたら、TCA (Kishimoto 2010) で閾値を延長する。
-//!   循環を通って膨らむ未確定値で、同じ子を選んでは閾値で戻ることを繰り返すのを防ぐ。
+//! - 子が自分より浅い深さで書かれた未確定値を使っていて、集計した pn か dn が初めから閾値に届いて
+//!   いたら、TCA (Kishimoto 2010) で閾値を延長する。循環を通って膨らんだ未確定値で何も読まずに戻り、
+//!   親が同じ子を選び直し続けるのを防ぐ。閾値内なら子を読み進められるので、新たには延長しない
+//!   (祖先から引き継いだ延長は効く)。
 //! - 受け方の合駒 (同じ升への駒違い、守りの無い中合い) と成・不成の組は、組の中で前の手が確定するまで
 //!   後ろの手を現局面の pn/dn に数えない (KomoringHeights の遅延展開)。安い合駒が詰めば高い合駒も
 //!   たいてい詰むので、均等に数えて pn を過大に見積もるのを防ぐ。手を省くのではないので、
@@ -1089,14 +1091,15 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
             return Ok(NodeResult::disproven(NO_LOOP, true, key.hand));
         }
 
-        let orig_inc_flag = *inc_flag;
-        if has_old_child {
-            *inc_flag += 1;
-        }
-
         let mut thpn = orig_thpn;
         let mut thdn = orig_thdn;
         let mut current = self.aggregate(start, or_node);
+        let orig_inc_flag = *inc_flag;
+        // 延長が要るのは、古い値のために何も読まずに戻り、親に同じ手を選び直され続ける訪問。親が決めた閾値に
+        // まだ届いていない訪問は延長しなくても子を読み進められるので、延長を足して読む範囲を広げない
+        if has_old_child && (current.pn >= thpn || current.dn >= thdn) {
+            *inc_flag += 1;
+        }
         if *inc_flag > 0 {
             extend_thresholds(&current, &mut thpn, &mut thdn);
         }
