@@ -110,8 +110,9 @@ pub struct WorkCheck {
     /// 非限定か余詰かが決まらない王手を含む。手順の応手そのものは、その後で攻め方が持駒を余らせられるかが
     /// 決まらないときに入る (ほかの応手が作意かもしれない)
     pub unchecked: Vec<(usize, Move)>,
-    /// 作意とみなす手順が決まったか。`false` なら、`alternatives` に余詰・迂回・手順前後があっても、変同の応手を
-    /// 選べば無い手順があるかもしれない (試す手順の数の上限か制限に達したか、変同か分からない応手がある)
+    /// `alternatives` に余詰・迂回・手順前後が無いか、変同の応手を選んでも避けられないと分かったか。`false` なら、
+    /// 変同の応手を選べば無い手順があるかもしれない (試す手順の数の上限か制限に達したか、変同か分からない応手が
+    /// ある)。`true` でも、`unchecked` に手が残るか `complete` が `false` なら、作意とみなす手順は決まっていない
     pub settled: bool,
     /// 全体の制限 (ノード数・時間・停止) に達せずに最後まで調べたか。`false` ならほかの欄は途中までの結果
     pub complete: bool,
@@ -132,10 +133,11 @@ impl DfpnSolver {
     ///   駒余りなしの応手があれば、正解手順はそちらになっている)。
     /// - `pv` を作意と決めつけない。`pv` の応手に、攻め方が同じ手数で持駒を余らせても詰ませられるものがあり、
     ///   余らせられない変同があれば、変同を選んだ手順を作意とみなす。その手順に余詰・迂回・手順前後か、調べきれな
-    ///   かった王手があれば、変同を選んだ手順も 32 本まで調べ、どれも無い手順 (それが無ければ、調べきれなかった
-    ///   王手だけがある手順) が見つかればそれを作意とみなす。返すのは作意とみなした手順 ([`WorkCheck::pv`]) の
-    ///   結果。攻め方の手は選び直さない (同じ手数の詰まし方が 2 通りあれば、`pv` でないほうが別の詰まし方になり、
-    ///   それより前の王手が非限定か余詰かも、どちらが `pv` かで変わりうる)。
+    ///   かった王手があれば、それより前の変同 (打つ場所などだけが違う余詰には、後の変同も) を選んだ手順も 32 本まで
+    ///   調べ、どれも無い手順 (それが無ければ、調べきれなかった王手だけがある手順) が見つかればそれを作意とみなす。
+    ///   返すのは作意とみなした手順 ([`WorkCheck::pv`]) の結果。攻め方の手は選び直さない (同じ手数の詰まし方が
+    ///   2 通りあれば、`pv` でないほうが別の詰まし方になり、それより前の王手が非限定か余詰かも、どちらが `pv` かで
+    ///   変わりうる)。
     ///
     /// 王手・応手 1 つにつき、読む段階 (詰むかの判定・手順の復元など) ごとに `nodes_per_move` ノードで打ち切り
     /// (0 は無制限)、`unchecked` に入れる。全体は `limits` と `stop` で打ち切る。
@@ -298,7 +300,10 @@ impl Pass<'_> {
             if draft.is_clean() {
                 break;
             }
-            let Some(mut other) = lines.pop() else {
+            // 余詰の無い手順が決まった後は、調べきれなかった王手を引き継いだ候補を調べても差し替えない
+            let next = std::iter::from_fn(|| lines.pop())
+                .find(|other| !draft.settled || other.first_unchecked_check().is_none());
+            let Some(mut other) = next else {
                 break;
             };
             self.settle_replies::<S, PIECES>(st, &mut other)?;
@@ -774,7 +779,7 @@ fn classify(
 ///
 /// `st` は受け方の局面で、詰み手数は `d`。手順と同じ手数なら、手順のとおりに指して詰めばよい。手数が延びるなら、
 /// 最長の応手がどれも合駒で、王手した駒 (升 `checker`) で取るのが最短で、取った後が同じ詰まし方になること。
-/// 合駒に使った駒が無いと手順の応手を指せないことがあるので、手順との比較には、取った合駒を受け方に返した
+/// 合駒に打った駒が無いと手順の応手を指せないことがあるので、手順との比較には、取った駒を受け方に返した
 /// 局面 `returned` を使う
 fn mates_like_main_line<S: RootState>(
     searcher: &mut Searcher<'_, OffMainLine<S>, false>,
@@ -808,11 +813,15 @@ fn mates_like_main_line<S: RootState>(
                 st.do_move(capture);
                 let mate =
                     searcher.search(&mut st, NodeArgs::unbounded(0, false, d - 2), &mut 0)?;
-                let mut after = None;
                 returned.do_move(capture);
-                let built = returned.captured_piece_returned_into(st.line.attacker, &mut after);
+                // 動かした合駒は手順の受け方の持駒に無いので、返さない
+                let after = if reply.is_drop() {
+                    piece_returned(&returned, st.line.attacker)
+                } else {
+                    Some(returned.clone())
+                };
                 returned.undo_move(capture);
-                let found = match after.filter(|_| built && mate.is_proven()) {
+                let found = match after.filter(|_| mate.is_proven()) {
                     Some(after) => mates_like_main_line(searcher, &st, after, reply.to(), d - 2)?,
                     None => (!mate.depth_limited).then_some(false),
                 };
@@ -870,9 +879,49 @@ fn follows_main_line<S: RootState>(mut after: S, line: &MainLine, i: usize, to: 
     after.do_move(reply);
     line.finals.iter().any(|&last| {
         moves.push(if placed { moved(last) } else { last });
-        let mates = is_mate_line(&mut after.position().clone(), &moves[1..], true);
+        let mates = is_mate_line(&mut after.position().clone(), &moves[1..], true) && {
+            let mut end = after.clone();
+            for &m in &moves[1..] {
+                let m = end.position().to_move(m).unwrap_or(m);
+                end.do_move(m);
+            }
+            is_mated(end, line.attacker)
+        };
         moves.pop();
         mates
+    })
+}
+
+/// 攻め方 `attacker` が駒を取った直後の局面 `st` で、取った駒を受け方の持駒に返した局面
+fn piece_returned<S: RootState>(st: &S, attacker: Color) -> Option<S> {
+    let mut returned = None;
+    let built = st.captured_piece_returned_into(attacker, &mut returned);
+    returned.filter(|_| built)
+}
+
+/// 王手されている受け方の局面 `st` が詰上り (無駄合いしかできない) か: 応手がどれも、王手している駒で取って
+/// 取った駒を受け方に返すとまた詰上りになる合駒か
+fn is_mated<S: RootState>(mut st: S, attacker: Color) -> bool {
+    let mut replies = Vec::new();
+    st.generate(false, &mut replies);
+    if replies.iter().any(|r| !r.is_drop()) {
+        return false;
+    }
+    // 合駒を取って返した局面は、打った駒の種類によらない
+    replies.sort_unstable_by_key(|r| r.to().index());
+    replies.dedup_by_key(|r| r.to());
+    replies.into_iter().all(|reply| {
+        st.do_move(reply);
+        let mut captures = Vec::new();
+        st.interposition_captures(reply, &mut captures);
+        let futile = captures.into_iter().any(|capture| {
+            st.do_move(capture);
+            let returned = piece_returned(&st, attacker);
+            st.undo_move(capture);
+            returned.is_some_and(|st| is_mated(st, attacker))
+        });
+        st.undo_move(reply);
+        futile
     })
 }
 
@@ -1055,7 +1104,12 @@ impl MainLine {
         for &mv in pv {
             if moves.len() + 1 == pv.len() {
                 st.generate(true, &mut finals);
-                finals.retain(|&m| is_mate_line(&mut st.position().clone(), &[m], true));
+                finals.retain(|&m| {
+                    st.do_move(m);
+                    let mated = is_mated(st.clone(), attacker);
+                    st.undo_move(m);
+                    mated
+                });
             }
             // 生成した手と比べられるよう、駒情報を付けた形にそろえる
             let mv = st.position().to_move(mv).unwrap_or(mv);

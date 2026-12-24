@@ -198,7 +198,7 @@ fn findings(check: &WorkCheck, map: impl Fn(Move) -> Move) -> Vec<(usize, String
 
 /// 手順と行き先か成・不成だけが違う王手の後、受け方がどう応じても手順と同じ詰まし方になるか。`pos` は、局面 `root`
 /// (手順の残りは `rest`) からその王手を指した局面で、詰み手数は `plies`。`checker` は王手した駒の升、`returned` は
-/// 取った合駒を受け方に返した局面
+/// 取った駒のうち合駒に打った駒を受け方に返した局面
 fn ref_like_main_line(
     judge: OffLine,
     root: &Position,
@@ -229,7 +229,11 @@ fn ref_like_main_line(
                     let mut returned = returned.clone();
                     returned.do_move_with_missing_kings(reply);
                     returned.do_move_with_missing_kings(capture);
-                    let returned = with_piece_returned(&returned, taken, defender);
+                    let returned = if reply.is_drop() {
+                        with_piece_returned(&returned, taken, defender)
+                    } else {
+                        returned
+                    };
                     pos.do_move_with_missing_kings(capture);
                     let to = reply.to();
                     let ok = ref_defense(judge, pos, plies - 2)
@@ -282,10 +286,16 @@ fn ref_follows_main_line(root: &Position, rest: &[Move], after: &Position, other
             return false;
         }
     }
-    checks_by_rules(&mut main).into_iter().any(|last| {
-        check_mate_pv_by_rules(&main, &[last], true)
-            && check_mate_pv_by_rules(&alt, &[in_alt(last, at_home, &alt)], true)
-    })
+    let mates = |pos: &Position, last: Move| {
+        legal(pos, last).is_some_and(|last| {
+            let mut pos = pos.clone();
+            pos.do_move_with_missing_kings(last);
+            pos.in_check() && ref_defense(Rule::Standard, &mut pos, 0)
+        })
+    };
+    checks_by_rules(&mut main)
+        .into_iter()
+        .any(|last| mates(&main, last) && mates(&alt, in_alt(last, at_home, &alt)))
 }
 
 /// 検証の結果を正解役と比べる。戻り値は (別の詰まし方, 変同) の数
@@ -559,14 +569,42 @@ fn alternatives_are_classified() {
             "9/8K/7r1/9/9/9/9/9/9 w L2g 1",
             "G*1c 1b1a G*1b / 0:G*2b:Placement 2:1c1b:FinalMove 2:G*2a:FinalMove / ",
         ),
+        // 遠くから打つと合駒が何通りも利き、どれを取っても手順の応手と最後の手に戻る
+        (
+            "8+B/9/6L1k/9/7L1/9/9/9/9 b L2s 1",
+            "L*1e S*1d 1a2b / 0:L*1f:Placement 0:L*1g:Placement 0:L*1h:Placement 0:L*1i:Placement \
+             2:1a1b:FinalMove / ",
+        ),
+        // 動かした合駒を取る。取った駒は手順の受け方の持駒に無い
+        (
+            "7k1/9/4n1+P2/9/9/9/9/9/7S1 b BL 1",
+            "B*4c 2a1a L*1c / 0:B*5d:Placement 0:B*7f:Placement 0:B*8g:Placement 0:B*9h:Placement \
+             2:L*1d:FinalMove 2:L*1e:FinalMove 2:L*1f:FinalMove 2:L*1g:FinalMove 2:L*1h:FinalMove \
+             2:L*1i:FinalMove / 1:2a1b",
+        ),
+        // 手順でも別の手順でも、最後の L*1f に応手は合駒しか無いが、取り返せるので詰みではない
+        (
+            "9/7R1/8k/9/9/7P1/9/9/9 b GLs 1",
+            "G*1b 1c1d 2b2e+ / 0:G*2c:Cook 2:L*1e:FinalMove 2:L*1f:FinalMove 2:L*1g:FinalMove \
+             2:L*1h:FinalMove 2:L*1i:FinalMove / ",
+        ),
     ];
-    for (sfen, expected) in cases {
+    let mut compared = 0;
+    for &(sfen, expected) in &cases {
         for mode in MateMode::ALL {
             let (_, check) = solve_and_check(sfen, mode, 1).expect("詰む局面");
             assert!(check.unchecked.is_empty(), "{sfen} {mode:?}: {:?}", check.unchecked);
             assert_eq!(summary(&check), expected, "{sfen} {mode:?}");
+            if check.pv.len() as u32 <= ref_plies(&position(sfen)) {
+                assert_matches_reference(sfen, &check);
+                compared += 1;
+            }
         }
     }
+    assert!(
+        compared * 3 >= cases.len() * MateMode::ALL.len() * 2,
+        "照合した局面が少ない: {compared}"
+    );
 }
 
 #[test]
