@@ -71,6 +71,10 @@ pub struct LimitsType {
     /// 評価値を教師ラベルなど確定値として保存する呼出側が真にする。
     pub return_completed_iteration: bool,
 
+    /// 止めた先読みの続きとして始める探索。置換表の世代を進めず、
+    /// 先読みで書いたエントリが古い探索のものとして上書きされやすくなるのを避ける。
+    pub continues_ponder: bool,
+
     /// 探索開始時刻
     pub(crate) start_time: Option<Instant>,
 
@@ -104,6 +108,7 @@ impl Default for LimitsType {
             multi_pv: 1, // デフォルトは1（通常探索）
             search_moves: Vec::new(),
             return_completed_iteration: false,
+            continues_ponder: false,
             start_time: None,
             opening_time_scale: None,
             searched_nodes: None,
