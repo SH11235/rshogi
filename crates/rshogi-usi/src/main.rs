@@ -3229,7 +3229,7 @@ mod tests {
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 212);
+                assert_eq!(SearchTuneParams::option_specs().len(), 215);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3264,6 +3264,9 @@ mod tests {
         "SPSA_ASP_STABILITY_SUB",
         "SPSA_ASP_STABILITY_CAP",
         "SPSA_ASP_STABILITY_EVAL_MARGIN",
+        "SPSA_LMP_BASE",
+        "SPSA_LMP_DEPTH_SQ_NUM",
+        "SPSA_MAIN_HIST_SEARCH_DECAY",
         "SPSA_CORR_KGS_WEIGHT",
         "SPSA_CORR_NBR_WEIGHT",
         "SPSA_CORR_KING_HAND_WEIGHT",

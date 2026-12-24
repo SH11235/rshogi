@@ -17,6 +17,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - `rescore_psv` に `--expand-links` を足した。`--expand-output-dir` で展開した子局面と同じ順に、親の行番号・手のラベル・確率を書き出す。子局面の評価値と合わせて、指し手ごとの値の教師を作れる。既定は無効で、出力は変わらない。
 - `rshogi-usi` が知らせる `USI_Hash` の上限を 4096 MB から 33554432 MB に上げた。上限で値を切り詰める GUI や、`engine_options.txt` でも 4 GB を超える置換表を指定できる。
 - `Stochastic_Ponder` が有効のとき、`ponderhit` の後の探索で置換表の世代を進めないようにした。先読みで書いた内容が、古い探索のものとして上書きされにくくなる。`rshogi-core` の `LimitsType` に `continues_ponder` (既定 `false`) を足した。
+- 探索定数の option を 3 つ足した。`SPSA_MAIN_HIST_SEARCH_DECAY` は、探索を始めるたびに静かな手の履歴 (main history) へ掛ける減衰 (/1024)。`SPSA_LMP_BASE` と `SPSA_LMP_DEPTH_SQ_NUM` は、静かな手を打ち切る手数の式の定数。既定値では探索は変わらない。
 
 ## v1.17.0 — 2026-12-24
 

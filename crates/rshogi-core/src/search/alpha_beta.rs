@@ -40,7 +40,8 @@ use super::eval_helpers::{
     update_correction_history,
 };
 use super::pruning::{
-    step14_pruning, try_futility_pruning, try_null_move_pruning, try_probcut, try_razoring,
+    lmp_limit, step14_pruning, try_futility_pruning, try_null_move_pruning, try_probcut,
+    try_razoring,
 };
 use super::qsearch::qsearch;
 use super::search_helpers::{
@@ -1113,11 +1114,17 @@ impl SearchWorker {
         // 探索統計をリセット（1回のgo毎にリセット）
         self.reset_stats();
         if !resume {
-            // low_ply_historyのみクリア
             // SAFETY: 探索開始前の初期化、他の参照と同時保持しない
-            unsafe { self.history.as_mut_unchecked() }
+            let history = unsafe { self.history.as_mut_unchecked() };
+            history
                 .low_ply_history
                 .clear_with_init(self.search_tune_params.low_ply_history_init as i16);
+            // 先読みとその続きは 1 回の思考なので、減衰も先読みの開始時の 1 回だけにする
+            if !limits.continues_ponder {
+                history
+                    .main_history
+                    .decay(self.search_tune_params.main_history_search_decay_num);
+            }
         }
         #[cfg(target_os = "linux")]
         let network = NumaNetwork::select(self.numa_network.as_ref(), get_network());
@@ -3118,8 +3125,8 @@ impl SearchWorker {
 
             // LMP: moveCount >= limitのとき、quiet手の生成をスキップ
             if !root_node && !best_value.is_loss() {
-                let lmp_limit = (3 + original_depth * original_depth) / (2 - improving as i32);
-                if move_count >= lmp_limit && !lmp_triggered {
+                let limit = lmp_limit(original_depth, improving, ctx.tune_params);
+                if i64::from(move_count) >= limit && !lmp_triggered {
                     mp.skip_quiets();
                     lmp_triggered = true;
                 }

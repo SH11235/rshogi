@@ -6,7 +6,7 @@ use crate::search::{
     TimeManagement, history::ContinuationHistory,
 };
 use crate::tt::TranspositionTable;
-use crate::types::{Bound, DEPTH_QS, Move, Piece, Square, Value};
+use crate::types::{Bound, Color, DEPTH_QS, Move, Piece, Square, Value};
 use std::sync::{Arc, atomic::AtomicBool};
 
 fn observe_completed_node(
@@ -286,4 +286,46 @@ fn pawn_history_basic_update() {
 
     let value = shared.pawn_history(pawn_idx, pc, to);
     assert!(value > initial, "PawnHistory should increase after update");
+}
+
+#[test]
+fn main_history_decays_only_when_a_new_search_starts() {
+    let tune = SearchTuneParams {
+        main_history_search_decay_num: 512,
+        ..SearchTuneParams::default()
+    };
+    let mut worker = SearchWorker::new(
+        Arc::new(TranspositionTable::new(1)),
+        Arc::new(EvalHash::new(1)),
+        0,
+        0,
+        tune,
+    );
+    let mv = Move::from_usi("7g7f").unwrap();
+    let entry = |worker: &SearchWorker| {
+        // SAFETY: 単一スレッドで、可変参照と同時に保持しない
+        unsafe { worker.history.as_ref_unchecked() }.main_history.get(Color::Black, mv) as i32
+    };
+    // SAFETY: 同上
+    unsafe { worker.history.as_mut_unchecked() }
+        .main_history
+        .update(Color::Black, mv, 4000);
+    let before = entry(&worker);
+    assert!(before > 1);
+
+    worker.prepare_search(&LimitsType::default());
+    let pondered = entry(&worker);
+    assert_eq!(pondered, before / 2);
+
+    worker.prepare_search(&LimitsType {
+        continues_ponder: true,
+        ..LimitsType::default()
+    });
+    assert_eq!(entry(&worker), pondered);
+
+    worker.prepare_search(&LimitsType {
+        analysis: Some(crate::search::analysis::AnalysisRun::resumed_for_test()),
+        ..LimitsType::default()
+    });
+    assert_eq!(entry(&worker), pondered);
 }
