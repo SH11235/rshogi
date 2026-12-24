@@ -3,7 +3,7 @@
 use std::mem::MaybeUninit;
 
 use crate::bitboard::Bitboard;
-use crate::types::Move;
+use crate::types::{Move, Square};
 
 mod splat;
 
@@ -183,14 +183,14 @@ impl ExtMoveBuffer {
     /// `base` は移動先を `Square::SQ_11` にして作る。
     #[inline]
     pub(in crate::movegen) fn push_moves_to(&mut self, targets: Bitboard, base: Move) {
-        let count = targets.count() as usize;
-        if count > MAX_MOVES - self.len {
-            debug_assert!(false, "ExtMoveBuffer overflow: tried to add {count} moves");
+        // 移動先は 0〜1 升のことが多いので、盤の升の数だけ空きがあれば個数を数えない。
+        if self.len > MAX_MOVES - Square::NUM && targets.count() as usize > MAX_MOVES - self.len {
+            debug_assert!(false, "ExtMoveBuffer overflow: tried to add {targets:?}");
             return;
         }
         let mut len = self.len;
         for to in targets.iter() {
-            // SAFETY: targets の要素数だけ空きがあることを上で確認済み。
+            // SAFETY: targets の升の数だけ空きがあることを上で確認済み。
             unsafe { self.buf.get_unchecked_mut(len) }.write(ExtMove {
                 mv: base.with_target(to),
                 value: 0,
@@ -369,7 +369,7 @@ mod tests {
 
     #[test]
     fn push_moves_to_appends_targets_in_square_order() {
-        use crate::types::{Piece, PieceType, Square};
+        use crate::types::{Piece, PieceType};
         let targets = Bitboard::from_square(Square::SQ_11)
             | Bitboard::from_u64_pair(1 << 62, 1)
             | Bitboard::from_square(Square::SQ_99);
