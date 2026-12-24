@@ -1643,7 +1643,7 @@ impl Position {
             }
         }
 
-        // 6. 王手情報の更新
+        // 4. 王手している駒を求める
         let mut checkers = Bitboard::EMPTY;
         if ALLOW_MISSING_KINGS {
             // 入力局面では相手玉が既に王手されている場合があり、着手による差分だけでは足りない。
@@ -1696,32 +1696,32 @@ impl Position {
             "gives_check mismatch detected"
         );
         let is_check = !checkers.is_empty();
-        // 4. 連続王手カウンタの更新
+        // 5. 連続王手カウンタの更新
         // 受け手側はpush_partial_state_in_place()で引き継いでいるため、リセットしない。
         let hand_snapshot = self.hand[them.index()];
         let st = self.cur_state_mut();
         let continuous = &mut st.continuous_check[us.index()];
         *continuous = if is_check { *continuous + 2 } else { 0 };
 
-        // 5. 王手情報の更新
+        // 6. 王手情報の更新
         st.checkers = checkers;
 
-        // 6. 千日手判定に使う手駒スナップショットを保存
+        // 7. 千日手判定に使う手駒スナップショットを保存
         st.hand_snapshot = hand_snapshot;
         st.material_value = Value::new(material_value);
 
-        // 7. StateInfoの残りを更新（previous/state_idxは手の実行前に設定済み）
+        // 8. StateInfoの残りを更新（previous/state_idxは手の実行前に設定済み）
         st.last_move = m;
 
-        // 8. 手番交代
+        // 9. 手番交代
         self.side_to_move = them;
 
-        // 9. 繰り返し情報の更新
+        // 10. 繰り返し情報の更新
         if UPDATE_EVAL || track_hand_repetition {
             self.update_repetition_info();
         }
 
-        // 10. 両色のpinと王手升をまとめて更新する。
+        // 11. 両色のpinと王手升をまとめて更新する。
         if CHECK_INFO {
             self.set_check_info::<false>();
         }

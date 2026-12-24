@@ -1401,13 +1401,14 @@ pub fn generate_legal_all_with_pass(pos: &Position, list: &mut MoveList) {
 /// パス手を含む合法性チェック
 ///
 /// Move::PASS の場合は `pos.can_pass()` で判定し、
-/// それ以外は `pos.is_legal()` に委譲する。
+/// それ以外は `pos.pseudo_legal()` と `pos.is_legal()` の両方で判定する。
+/// 外部エンジンやファイルから来た任意の手を渡してよい。
 #[inline]
 pub fn is_legal_with_pass(pos: &Position, m: Move) -> bool {
     if m.is_pass() {
         return pos.can_pass();
     }
-    pos.is_legal(m)
+    pos.pseudo_legal(m) && pos.is_legal(m)
 }
 
 // ============================================================================
@@ -1993,6 +1994,16 @@ mod tests {
 
         // is_legal_with_pass は通常手に対して is_legal と同じ結果を返す
         assert_eq!(is_legal_with_pass(&pos, mv), pos.is_legal(mv));
+    }
+
+    #[test]
+    fn test_is_legal_with_pass_rejects_moves_that_are_not_pseudo_legal() {
+        let mut pos = Position::new();
+        pos.set_hirate();
+        for usi in ["2h2g", "5e5d", "3c3d", "8h7g", "P*5e"] {
+            let mv = Move::from_usi(usi).unwrap();
+            assert!(!is_legal_with_pass(&pos, mv), "{usi}");
+        }
     }
 
     #[test]
