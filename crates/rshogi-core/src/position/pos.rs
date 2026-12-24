@@ -1129,7 +1129,7 @@ impl Position {
     }
 
     #[inline(always)]
-    fn move_piece_for_mate(&mut self, pc: Piece, from: Square, to: Square) {
+    fn move_piece_internal(&mut self, pc: Piece, from: Square, to: Square) {
         debug_assert_eq!(self.board[from], pc);
         debug_assert!(self.board[to].is_none());
         self.board[from] = Piece::NONE;
@@ -1597,8 +1597,8 @@ impl Position {
             dirty_piece.dirty_num = if captured.is_some() { 2 } else { 1 };
 
             // 駒を移動
-            if !UPDATE_EVAL && !m.is_promote() {
-                self.move_piece_for_mate(pc, from, to);
+            if !m.is_promote() {
+                self.move_piece_internal(pc, from, to);
             } else {
                 self.remove_piece_internal(pc, from);
                 self.put_piece_internal(moved_after_pc, to);
@@ -1821,8 +1821,8 @@ impl Position {
                 let cap_pt = captured.piece_type().unpromote();
 
                 // 駒を元の位置に戻す
-                if !UPDATE_EVAL && !m.is_promote() {
-                    self.move_piece_for_mate(moved_pc, to, from);
+                if !m.is_promote() {
+                    self.move_piece_internal(moved_pc, to, from);
                 } else {
                     self.remove_piece_internal(moved_pc, to);
                     self.put_piece_internal(original_pc, from);
@@ -1866,8 +1866,8 @@ impl Position {
                 }
             } else {
                 // 駒を元の位置に戻す
-                if !UPDATE_EVAL && !m.is_promote() {
-                    self.move_piece_for_mate(moved_pc, to, from);
+                if !m.is_promote() {
+                    self.move_piece_internal(moved_pc, to, from);
                 } else {
                     self.remove_piece_internal(moved_pc, to);
                     self.put_piece_internal(original_pc, from);
