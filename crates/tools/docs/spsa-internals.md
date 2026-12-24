@@ -4,7 +4,7 @@
 
 ## グループ別に選ぶ
 
-`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 212 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
+`--active-only-regex` に次の正規表現を渡します。件数は [探索定数の定義](../../rshogi-core/src/search/tune_params.rs) にある 215 項目をすべて使える場合です。手元のビルドと違うときは、そのビルドの `SearchTuneParams::option_specs()` と生成したファイルを確認してください。
 
 | regex | 対象グループ | 個数 | 説明 |
 |---|---|---|---|
@@ -33,7 +33,8 @@
 | `'^SPSA_QS_'` | QSearch | 3 | 静止探索の futility と SEE による枝刈り |
 | `'^SPSA_TT_CUTOFF_'` | TT Cutoff | 4 | TT cutoff cont history penalty + quiet bonus |
 | `'^SPSA_SMALL_PROBCUT_'` | Small ProbCut | 1 | small ProbCut beta margin |
-| `'^SPSA_MAIN_HIST'` | Main History Init | 1 | main history 初期値 |
+| `'^SPSA_MAIN_HIST'` | Main History | 2 | main history 初期値 + 探索の始めの減衰 |
+| `'^SPSA_LMP_'` | Late Move Pruning | 2 | 静かな手を打ち切る手数の式 |
 | `'^SPSA_CAPTURE_HIST'` | Capture History Init | 1 | capture history 初期値 |
 | `'^SPSA_DEPTH_LIVENESS_'` | 深さの進み | 2 | ノード数と連続回数 |
 | `'^SPSA_SEEK_MATE_'` | 詰み探索 | 1 | 閾値の基準 |
@@ -48,7 +49,7 @@
 --active-only-regex '^SPSA_(LMR|FUTILITY|NMP|RAZORING)_'
 
 # correction + history 初期値（32 個）
---active-only-regex '^SPSA_(CORR|MAIN_HIST|CAPTURE_HIST|CONT_HIST_INIT|PAWN_HIST_INIT|LOW_PLY_HIST_INIT)'
+--active-only-regex '^SPSA_(CORR|MAIN_HIST_INIT|CAPTURE_HIST|CONT_HIST_INIT|PAWN_HIST_INIT|LOW_PLY_HIST_INIT)'
 
 # Step14 + Step18（15 個）
 --active-only-regex '^SPSA_S1[48]_'
@@ -325,6 +326,9 @@ ProbCut の探索深さは `clamp(depth - BASE - (static_eval - beta) / max(DIV,
 | `SPSA_ASP_STABILITY_SUB` | 0 | 0 | 64 |
 | `SPSA_ASP_STABILITY_CAP` | 0 | 0 | 64 |
 | `SPSA_ASP_STABILITY_EVAL_MARGIN` | 12 | 0 | 1024 |
+| `SPSA_LMP_BASE` | 3 | 0 | 64 |
+| `SPSA_LMP_DEPTH_SQ_NUM` | 1024 | 0 | 8192 |
+| `SPSA_MAIN_HIST_SEARCH_DECAY` | 1024 | 0 | 1024 |
 | `SPSA_CORR_KGS_WEIGHT` | 0 | 0 | 32768 |
 | `SPSA_CORR_NBR_WEIGHT` | 0 | 0 | 32768 |
 | `SPSA_CORR_KING_HAND_WEIGHT` | 0 | 0 | 32768 |

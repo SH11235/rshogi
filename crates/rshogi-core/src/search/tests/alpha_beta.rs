@@ -7,8 +7,30 @@ use crate::search::alpha_beta::{
     DepthLivenessState, SearchWorker, build_reductions, enforce_decreasing_depth, reduction,
     should_activate_depth_liveness,
 };
+use crate::search::pruning::lmp_limit;
 use crate::search::{LimitsType, SearchTuneParams};
 use crate::tt::TranspositionTable;
+
+#[test]
+fn lmp_limit_follows_options_without_overflow() {
+    let default = SearchTuneParams::default();
+    for depth in 1..=1000 {
+        assert_eq!(lmp_limit(depth, false, &default), i64::from((3 + depth * depth) / 2));
+        assert_eq!(lmp_limit(depth, true, &default), i64::from(3 + depth * depth));
+    }
+    let tuned = SearchTuneParams {
+        lmp_base: 5,
+        lmp_depth_sq_num: 512,
+        ..default
+    };
+    assert_eq!(lmp_limit(4, true, &tuned), 13);
+    assert_eq!(lmp_limit(4, false, &tuned), 6);
+    let largest = SearchTuneParams {
+        lmp_depth_sq_num: 8192,
+        ..default
+    };
+    assert_eq!(lmp_limit(100_000, true, &largest), 80_000_000_003);
+}
 
 #[test]
 fn test_abort_countdown_and_sticky_stop() {

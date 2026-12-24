@@ -23,6 +23,20 @@ use super::tt_sanity::{TtWriteTrace, helper_tt_write_enabled_for_depth, maybe_tr
 use super::types::{ContHistKey, NodeType, value_to_tt};
 use super::{LimitsType, MovePicker, TimeManagement};
 
+/// Late move pruning で静かな手を打ち切る手数
+///
+/// 深さの指定に上限がないので、積が溢れないよう i64 で計算する。
+#[inline(always)]
+pub(super) fn lmp_limit(
+    depth: Depth,
+    improving: bool,
+    tune_params: &super::SearchTuneParams,
+) -> i64 {
+    let depth = i64::from(depth);
+    let depth_sq_term = depth * depth * i64::from(tune_params.lmp_depth_sq_num) / 1024;
+    (i64::from(tune_params.lmp_base) + depth_sq_term) / (2 - i64::from(improving))
+}
+
 /// Futility pruning
 ///
 /// bool 群をレジスタ上で扱えるよう、呼び出し元に展開する。

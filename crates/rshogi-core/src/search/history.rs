@@ -180,6 +180,18 @@ impl ButterflyHistory {
             }
         }
     }
+
+    /// 全エントリに `num / 1024` を掛ける。1024 なら何もしない。
+    pub fn decay(&mut self, num: i32) {
+        if num == 1024 {
+            return;
+        }
+        for color_table in &mut self.table {
+            for entry in color_table.iter_mut() {
+                entry.set((entry.get() as i32 * num / 1024) as i16);
+            }
+        }
+    }
 }
 
 impl Default for ButterflyHistory {
