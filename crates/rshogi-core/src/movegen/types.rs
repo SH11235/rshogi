@@ -2,6 +2,7 @@
 
 use std::mem::MaybeUninit;
 
+use crate::bitboard::Bitboard;
 use crate::types::Move;
 
 mod splat;
@@ -177,6 +178,28 @@ impl ExtMoveBuffer {
         }
     }
 
+    /// `base` の移動先を `targets` の各升に替えた手を、升の昇順で追加する（value=0）。
+    ///
+    /// `base` は移動先を `Square::SQ_11` にして作る。
+    #[inline]
+    pub(in crate::movegen) fn push_moves_to(&mut self, targets: Bitboard, base: Move) {
+        let count = targets.count() as usize;
+        if count > MAX_MOVES - self.len {
+            debug_assert!(false, "ExtMoveBuffer overflow: tried to add {count} moves");
+            return;
+        }
+        let mut len = self.len;
+        for to in targets.iter() {
+            // SAFETY: targets の要素数だけ空きがあることを上で確認済み。
+            unsafe { self.buf.get_unchecked_mut(len) }.write(ExtMove {
+                mv: base.with_target(to),
+                value: 0,
+            });
+            len += 1;
+        }
+        self.len = len;
+    }
+
     /// 現在の要素数
     #[inline]
     pub fn len(&self) -> usize {
@@ -342,6 +365,33 @@ mod tests {
         assert!(buffer.as_slice().is_empty());
         buffer.push(ExtMove::new(Move::NONE, 40));
         assert_eq!(buffer.get(0).value, 40);
+    }
+
+    #[test]
+    fn push_moves_to_appends_targets_in_square_order() {
+        use crate::types::{Piece, PieceType, Square};
+        let targets = Bitboard::from_square(Square::SQ_11)
+            | Bitboard::from_u64_pair(1 << 62, 1)
+            | Bitboard::from_square(Square::SQ_99);
+        let from = Square::SQ_55;
+        let pc = Piece::B_GOLD;
+        let mut buffer = ExtMoveBuffer::new();
+        buffer.push(ExtMove::new(Move::NULL, 7));
+        buffer.push_moves_to(targets, Move::new_move_with_piece(from, Square::SQ_11, false, pc));
+        buffer.push_moves_to(Bitboard::EMPTY, Move::new_move(from, Square::SQ_11, true));
+        buffer.push_moves_to(
+            Bitboard::from_square(Square::SQ_99),
+            Move::new_drop_with_piece(PieceType::Gold, Square::SQ_11, pc),
+        );
+        let mut expected = vec![(Move::NULL.raw32(), 7)];
+        expected.extend(
+            targets
+                .iter()
+                .map(|to| (Move::new_move_with_piece(from, to, false, pc).raw32(), 0)),
+        );
+        expected.push((Move::new_drop_with_piece(PieceType::Gold, Square::SQ_99, pc).raw32(), 0));
+        let actual: Vec<_> = buffer.iter().map(|ext| (ext.mv.raw32(), ext.value)).collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
