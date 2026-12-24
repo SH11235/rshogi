@@ -2181,7 +2181,7 @@ impl Position {
         if m.is_drop() {
             // 打ち駒の場合：打った駒が王手マスにあるか
             let pt = m.drop_piece_type();
-            return self.check_squares(pt).contains(to);
+            return (self.check_squares(pt) & SQUARE_BB[to]).is_not_empty();
         }
 
         let from = m.from();
@@ -2194,17 +2194,17 @@ impl Position {
         } else {
             pt
         };
-        if self.check_squares(moved_pt).contains(to) {
+        if (self.check_squares(moved_pt) & SQUARE_BB[to]).is_not_empty() {
             return true;
         }
 
         // 開き王手：fromがblockerで、fromが王との直線上から外れるか
         let them = !us;
         let ksq = self.king_square[them];
-        // blockers_for_king には敵駒も含まれるため、自駒でフィルタ
-        let blockers = self.blockers_for_king(them) & self.pieces_c(us);
+        // blockers_for_king には敵駒も含まれるが、from にいるのは自駒なので絞り込みは要らない
+        debug_assert!(self.pieces_c(us).contains(from));
 
-        if blockers.contains(from) {
+        if (self.blockers_for_king(them) & SQUARE_BB[from]).is_not_empty() {
             // fromが王との直線上にある場合、toも同じ直線上にないと開き王手
             // line_bb()の動的計算を避け、direct_of()による方向一致判定に置き換え
             let dir_from = crate::bitboard::direct_of(ksq, from);
