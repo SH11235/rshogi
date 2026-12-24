@@ -594,7 +594,7 @@ fn alternatives_are_classified() {
             "G*1b 1c1d 2b2e+ / 0:G*2c:Cook 2:L*1e:FinalMove 2:L*1f:FinalMove 2:L*1g:FinalMove \
              2:L*1h:FinalMove 2:L*1i:FinalMove / ",
         ),
-        // どの最後の手にも合駒できるが、取って返すとまた詰上りになる
+        // 最後の 7c7a+ などには合駒できるが、取って返すとまた詰上りになる
         (
             "9/kL7/2R6/s8/R8/9/9/9/9 b SNs 1",
             "S*8c 9b9a 7c7a+ / 0:9e9d:Cook 0:N*8d:Cook 0:S*8a:Cook 0:S*9c:Placement \
