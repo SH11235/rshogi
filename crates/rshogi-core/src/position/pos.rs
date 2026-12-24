@@ -1162,8 +1162,7 @@ impl Position {
         let mut pinners = Bitboard::EMPTY;
         for sniper in snipers.iter() {
             let between = crate::bitboard::between_bb_aligned(king, sniper) & occupied;
-            let bits = between.as_u128();
-            if bits != 0 && bits & bits.wrapping_sub(1) == 0 {
+            if between.count() == 1 {
                 blockers |= between;
                 if (between & enemy).is_empty() {
                     pinners |= SQUARE_BB[sniper.index()];
