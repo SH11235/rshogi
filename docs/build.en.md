@@ -180,7 +180,7 @@ activated outputs of `fc_0` excluding the shortcut. For example, `2304x15x64` ha
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft (common to LS / HalfKX) | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
 | size (LS) | Choose from the [11 supported configurations](nnue-supported-architectures.en.md#layerstacks) | ✗ | ✓ |
-| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` | ✓ | ✓ |
+| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` / `threat_symdedup` / `threat_center_symdedup` / `threat_compact_symdedup` / `threat_compact_direct` | ✓ | ✓ |
 
 - Omitting slots is not allowed except for the aliases `edition-halfkx` / `edition-layerstacks`. Write `any`
   when you want to dispatch across all candidates.
@@ -194,6 +194,23 @@ activated outputs of `fc_0` excluding the shortcut. For example, `2304x15x64` ha
   `edition-layerstacks-any-any-any`. Check available presets with `cargo xtask list-editions`.
 - Slots are separated by `-`, and compound words within a slot use `_` (the same architecture as `halfka-hm-merged` in tatara
   is written as `halfka_hm_merged`).
+
+### 1536x15x32 Threat SIMD
+
+For 1536x15x32, both `halfka_hm_merged` and `halfka_merged` support
+`threat_compact_symdedup` (ID 6, mirrored Threat) and `threat_compact_direct`
+(ID 7, unmirrored Threat). Both have 198,288 inputs but require different weights.
+`threat_symdedup` (ID 4) and `threat_center_symdedup` (ID 5) require `halfka_hm_merged`.
+CPU instructions are selected at build time. Run one Bash command for the target CPU.
+Rename the first binary before building the same edition again to keep both.
+
+```bash
+ed=layerstacks-halfka_hm_merged-1536x15x32-threat_compact_direct
+# AVX2
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
+# AVX-512 VNNI
+RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni" cargo xtask build --edition "$ed" --profile production
+```
 
 ## cargo xtask reference
 

@@ -140,7 +140,7 @@ LayerStacks 的 `{size}` 與 Cargo feature `layerstacks-{size}` 中間的數字�
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft（LS / HalfKX 共通） | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
 | size (LS) | 從[支援的 11 種組態](nnue-supported-architectures.zh-TW.md#layerstacks)中選擇 | ✗ | ✓ |
-| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` | ✓ | ✓ |
+| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` / `threat_symdedup` / `threat_center_symdedup` / `threat_compact_symdedup` / `threat_compact_direct` | ✓ | ✓ |
 
 - 除了 alias `edition-halfkx` / `edition-layerstacks` 之外，不可省略 slot。若想對所有候選項目進行 dispatch，請填寫 `any`。
 - ext slot 僅會將列舉的擴充設為 ON，未列舉的擴充則設為 OFF。多個擴充請依字母順序以 `_` 連接（`psqt_threat`）。
@@ -148,6 +148,22 @@ LayerStacks 的 `{size}` 與 Cargo feature `layerstacks-{size}` 中間的數字�
 - `threat512` 是在 1024x15x64 / 1536x15x32 / 1536x15x64 / 2304x15x64 中使用 512 欄 Threat 的靜態 edition。`threat768` 則是在 1024x15x64 / 1536x15x64 / 2304x15x64 中使用 768 欄 Threat。格式與轉換方式請參閱 [`resize_nnue_threat`](../crates/tools/docs/resize_nnue_threat.md)。
 - `edition-halfkx` 是 `edition-halfkx-any` 的簡稱，`edition-layerstacks` 是 `edition-layerstacks-any-any-any` 的簡稱。可透過 `cargo xtask list-editions` 確認可用的 preset。
 - slot 之間以 `-` 分隔，slot 內的複合詞以 `_` 連接（與 tatara 的 `halfka-hm-merged` 相同的 architecture 在此寫為 `halfka_hm_merged`）。
+
+### 1536x15x32 Threat SIMD
+
+在 1536x15x32 下，`halfka_hm_merged` 和 `halfka_merged` 都支援
+`threat_compact_symdedup`（ID 6，Threat 左右鏡射）和 `threat_compact_direct`
+（ID 7，Threat 不鏡射）。兩者均為 198,288 維，但權重不相容。
+`threat_symdedup`（ID 4）和 `threat_center_symdedup`（ID 5）僅用於 `halfka_hm_merged`。
+CPU 指令在建置時決定。請依目標 CPU 選擇一條 Bash 命令。如需保留兩份，請先重新命名同一 edition 的首個輸出檔案。
+
+```bash
+ed=layerstacks-halfka_hm_merged-1536x15x32-threat_compact_direct
+# AVX2
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
+# AVX-512 VNNI
+RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni" cargo xtask build --edition "$ed" --profile production
+```
 
 ## cargo xtask 參考
 

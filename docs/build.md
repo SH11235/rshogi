@@ -179,7 +179,7 @@ shortcut 1 個を持ち、NNUE ヘッダーの `l2` は出力の合計である 
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft (LS / HalfKX 共通) | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
 | size (LS) | [対応する11構成](./nnue-supported-architectures.md#layerstacks)から選択 | ✗ | ✓ |
-| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` | ✓ | ✓ |
+| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` / `threat_symdedup` / `threat_center_symdedup` / `threat_compact_symdedup` / `threat_compact_direct` | ✓ | ✓ |
 
 - slot の省略は alias `edition-halfkx` / `edition-layerstacks` 以外では不可。全候補を
   dispatch したいときは `any` を書く。
@@ -193,6 +193,23 @@ shortcut 1 個を持ち、NNUE ヘッダーの `l2` は出力の合計である 
   `edition-layerstacks-any-any-any` の短縮形。利用可能な preset は `cargo xtask list-editions` で確認する。
 - slot 区切りは `-`、slot 内の複合語は `_` (tatara の `halfka-hm-merged` と同じ architecture を
   `halfka_hm_merged` と書く)。
+
+### 1536x15x32 Threat SIMD
+
+1536x15x32 では `halfka_hm_merged` と `halfka_merged` の両方で
+`threat_compact_symdedup`（ID 6、Threat の左右反転あり）と
+`threat_compact_direct`（ID 7、左右反転なし）を選べる。両者は同じ 198,288 次元だが
+重みは互換でない。`threat_symdedup`（ID 4）と `threat_center_symdedup`（ID 5）は
+`halfka_hm_merged` 用。CPU 命令はビルド時に決まる。次の Bash 例では実行先に合わせて
+片方だけを実行する。同じ edition の出力先は共通なので、両方残す場合は先にリネームする。
+
+```bash
+ed=layerstacks-halfka_hm_merged-1536x15x32-threat_compact_direct
+# AVX2
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
+# AVX-512 VNNI
+RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni" cargo xtask build --edition "$ed" --profile production
+```
 
 ## cargo xtask reference
 
