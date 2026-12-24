@@ -256,19 +256,25 @@ fn ref_follows_main_line(root: &Position, rest: &[Move], after: &Position, other
     main.do_move_with_missing_kings(rest[0]);
     // 手順の最初に動かした駒が、まだ `home` (置き換えた側では `other`) にあるか
     let mut at_home = true;
-    let in_alt = |mv: Move, at_home: bool, alt: &Position| {
+    let in_alt = |mv: Move, at_home: bool, main: &Position, alt: &Position| {
         if !at_home || mv.is_drop() || mv.from() != home {
             return mv;
         }
-        let promoted = alt.piece_on(other).piece_type().is_promoted();
-        Move::new_move(other, mv.to(), mv.is_promote() && !promoted)
+        let is_promoted = |pos: &Position, sq| pos.piece_on(sq).piece_type().is_promoted();
+        let promoting = Move::new_move(other, mv.to(), true);
+        let catches_up = is_promoted(main, home) && legal(alt, promoting).is_some();
+        if !is_promoted(alt, other) && (mv.is_promote() || catches_up) {
+            promoting
+        } else {
+            Move::new_move(other, mv.to(), false)
+        }
     };
     for &mv in &rest[1..rest.len() - 1] {
         let attacks = main.side_to_move() == root.side_to_move();
         let Some(same) = legal(
             &alt,
             if attacks {
-                in_alt(mv, at_home, &alt)
+                in_alt(mv, at_home, &main, &alt)
             } else {
                 mv
             },
@@ -295,7 +301,7 @@ fn ref_follows_main_line(root: &Position, rest: &[Move], after: &Position, other
     };
     checks_by_rules(&mut main)
         .into_iter()
-        .any(|last| mates(&main, last) && mates(&alt, in_alt(last, at_home, &alt)))
+        .any(|last| mates(&main, last) && mates(&alt, in_alt(last, at_home, &main, &alt)))
 }
 
 /// 検証の結果を正解役と比べる。戻り値は (別の詰まし方, 変同) の数
@@ -587,6 +593,19 @@ fn alternatives_are_classified() {
             "9/7R1/8k/9/9/7P1/9/9/9 b GLs 1",
             "G*1b 1c1d 2b2e+ / 0:G*2c:Cook 2:L*1e:FinalMove 2:L*1f:FinalMove 2:L*1g:FinalMove \
              2:L*1h:FinalMove 2:L*1i:FinalMove / ",
+        ),
+        // どの最後の手にも合駒できるが、取って返すとまた詰上りになる
+        (
+            "9/kL7/2R6/s8/R8/9/9/9/9 b SNs 1",
+            "S*8c 9b9a 7c7a+ / 0:9e9d:Cook 0:N*8d:Cook 0:S*8a:Cook 0:S*9c:Placement \
+             2:7c7a:FinalMove 2:8b8a+:FinalMove 2:8c9b+:FinalMove 2:9e9d:FinalMove / ",
+        ),
+        // 手順より後で成って、手順と同じ局面になる
+        ("9/8k/5b3/8S/7+R1/9/9/9/K8 b s 1", "1d2c+ 1b1a 2c2b / 0:1d2c:Promotion / 1:1b2a"),
+        (
+            "8k/2B2rB2/9/7p1/9/9/9/9/9 b GSn 1",
+            "G*2a 1a1b S*2c 1b1c 2c1d+ 1c1b 1d2c / 2:7b4e+:Cook 2:7b4e:Cook 4:2c1d:Promotion \
+             6:7b4e+:FinalMove 6:7b4e:FinalMove / ",
         ),
     ];
     let mut compared = 0;

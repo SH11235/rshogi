@@ -34,6 +34,7 @@ use super::{
     is_mate_line, is_supported,
 };
 use crate::bitboard::between_bb;
+use crate::mate::can_promote;
 use crate::position::Position;
 use crate::types::{Color, Hand, Move, PieceType, Square};
 
@@ -68,9 +69,9 @@ pub enum AlternativeKind {
     /// 手順でも詰む別の手でもよい)。遠くからの王手で手数が延びても、最長の応手がどれも合駒で、王手した駒で取るのが
     /// 最短で、取ると手順と同じ詰まし方に戻るなら、ここに入れる
     Placement,
-    /// 成・不成の非限定: 成と不成だけが違い、以後は手順と同じ手で、同じ手数で詰む (最後の手は、手順でも詰む別の手
-    /// でもよい)。手順の成の代わりの歩・角・飛の不成 (成より利きが狭いだけの手) は、手順や手数が変わっても
-    /// ここに入れる
+    /// 成・不成の非限定: 成と不成だけが違い、以後は手順と同じ手で (成らなかった駒は、次に動くときに成ってもよい)、
+    /// 同じ手数で詰む (最後の手は、手順でも詰む別の手でもよい)。手順の成の代わりの歩・角・飛の不成 (成より利きが
+    /// 狭いだけの手) は、手順や手数が変わってもここに入れる
     Promotion,
     /// 最終手余詰: 手順の最後の手の代わりの王手で詰む
     FinalMove,
@@ -849,13 +850,14 @@ fn mates_like_main_line<S: RootState>(
 fn follows_main_line<S: RootState>(mut after: S, line: &MainLine, i: usize, to: Square) -> bool {
     let from = line.moves[i].to();
     let promoted = after.position().piece_on(to).piece_type().is_promoted();
-    // 置いた駒を後で動かす手は、その升から動かす
+    let main_promoted = line.moves[i].moved_piece_after().piece_type().is_promoted();
+    // 置いた駒を後で動かす手は、その升から動かす。手順では成っている駒なら、成って手順にそろえる
     let moved = |m: Move| {
         if m.is_drop() || m.from() != from {
-            m
-        } else {
-            Move::new_move(to, m.to(), m.is_promote() && !promoted)
+            return m;
         }
+        let promote = m.is_promote() || main_promoted && can_promote(line.attacker, to, m.to());
+        Move::new_move(to, m.to(), promote && !promoted)
     };
     let mut placed = true;
     let mut moves = Vec::with_capacity(line.moves.len() - i);
