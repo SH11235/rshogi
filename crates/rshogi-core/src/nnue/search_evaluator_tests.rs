@@ -560,6 +560,15 @@ fn check_public_threat_accumulator() {
     nnue::clear_nnue();
 }
 
+#[cfg(feature = "nnue-threat")]
+const THREAT_PROFILE_ID: u32 = nnue::threat_exclusion::THREAT_PROFILE_ID;
+#[cfg(not(feature = "nnue-threat"))]
+const THREAT_PROFILE_ID: u32 = 0;
+
+/// 合成 LayerStacks モデルに Threat を付けるか。動的ローダーが読む Threat は profile 0 だけ。
+const MODEL_HAS_THREAT: bool = cfg!(feature = "nnue-threat")
+    && (THREAT_PROFILE_ID == 0 || !cfg!(feature = "nnue-runtime-dimensions"));
+
 fn check_models() {
     material::disable_material();
     nnue::configure_layer_stack_routing(nnue::LayerStackBucketMode::ProgressKPAbs, 4, Some(4))
@@ -584,7 +593,7 @@ fn check_models() {
                 bytes,
                 search_models::LAYER_STACKS_FT.1,
                 4,
-                cfg!(feature = "nnue-threat"),
+                MODEL_HAS_THREAT,
             );
         }
         nnue::init_nnue_from_bytes(&bytes).unwrap();
@@ -601,7 +610,7 @@ fn check_models() {
             if cfg!(feature = "nnue-psqt") {
                 assert!(original.psqt.iter().any(|&value| value != 0));
             }
-            if cfg!(feature = "nnue-threat") && !cfg!(feature = "threat-profile-cross-side") {
+            if MODEL_HAS_THREAT && !cfg!(feature = "threat-profile-cross-side") {
                 assert!(original.threat.iter().any(|&value| value != 0));
             }
             if cfg!(all(feature = "nnue-progress-diff", not(feature = "nnue-runtime-dimensions"))) {
@@ -644,10 +653,7 @@ fn check_models() {
         if name == "LayerStacks" && cfg!(feature = "nnue-psqt") {
             assert_ne!(snapshot(&eager).psqt, original.psqt);
         }
-        if name == "LayerStacks"
-            && cfg!(feature = "nnue-threat")
-            && !cfg!(feature = "threat-refresh")
-        {
+        if name == "LayerStacks" && MODEL_HAS_THREAT && !cfg!(feature = "threat-refresh") {
             assert_ne!(snapshot(&eager).threat, original.threat);
         }
         // 未評価の子孫からの再準備でも root と cache を無効化する。

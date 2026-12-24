@@ -1802,7 +1802,12 @@ mod tests {
         let threat_dimensions = {
             #[cfg(feature = "nnue-threat")]
             {
-                super::super::threat_features::THREAT_DIMENSIONS
+                // 動的ローダーは profile 0 以外のビルドで Threat 付きモデルを拒否する。
+                if crate::nnue::threat_exclusion::THREAT_PROFILE_ID == 0 {
+                    super::super::threat_features::THREAT_DIMENSIONS
+                } else {
+                    0
+                }
             }
             #[cfg(not(feature = "nnue-threat"))]
             {

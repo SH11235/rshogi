@@ -25,7 +25,7 @@ pub fn for_each_model(include_l2_64: bool, mut check: impl FnMut(&str, Vec<u8>))
         if l3 == 64 && !include_l2_64 {
             continue;
         }
-        // 固定深さ探索の期待値は HalfKaHmMerged で採ったので、HalfKaMerged は l3=64 だけで使う。
+        // 固定深さ探索の期待値は HalfKaHmMerged で採ったので、静的な HalfKaMerged は l3=64 だけで使う。
         if cfg!(feature = "nnue-runtime-dimensions")
             || (enabled
                 && (cfg!(feature = "ft-halfka_hm_merged")
