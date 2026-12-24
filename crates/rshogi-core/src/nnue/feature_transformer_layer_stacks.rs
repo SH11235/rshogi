@@ -1171,6 +1171,54 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 return;
             }
         }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(all(target_feature = "avx512f", target_feature = "avx512bw"))
+        ))]
+        {
+            // 変更がない場合はコピーだけで済む。差分がある場合は再読込を避ける。
+            if removed.is_empty() && added.is_empty() {
+                accumulation.copy_from_slice(source);
+                return;
+            }
+            const TILE_REGS: usize = 8;
+            const TILE: usize = TILE_REGS * 16;
+            if threat_width(L1).is_multiple_of(TILE) {
+                // SAFETY: source・accumulation・各行の長さは threat_width(L1) で、TILE の倍数。
+                // 非整列 load/store を使い、cfg は AVX2 を保証する。
+                unsafe {
+                    use std::arch::x86_64::*;
+                    for offset in (0..threat_width(L1)).step_by(TILE) {
+                        let mut tile = [_mm256_setzero_si256(); TILE_REGS];
+                        for (k, v) in tile.iter_mut().enumerate() {
+                            *v = _mm256_loadu_si256(source.as_ptr().add(offset + k * 16).cast());
+                        }
+                        for index in removed.iter() {
+                            let row = self.threat_weight_row(index).as_ptr().add(offset);
+                            for (k, v) in tile.iter_mut().enumerate() {
+                                let w = _mm_loadu_si128(row.add(k * 16).cast());
+                                *v = _mm256_sub_epi16(*v, _mm256_cvtepi8_epi16(w));
+                            }
+                        }
+                        for index in added.iter() {
+                            let row = self.threat_weight_row(index).as_ptr().add(offset);
+                            for (k, v) in tile.iter_mut().enumerate() {
+                                let w = _mm_loadu_si128(row.add(k * 16).cast());
+                                *v = _mm256_add_epi16(*v, _mm256_cvtepi8_epi16(w));
+                            }
+                        }
+                        for (k, v) in tile.iter().enumerate() {
+                            _mm256_storeu_si256(
+                                accumulation.as_mut_ptr().add(offset + k * 16).cast(),
+                                *v,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+        }
         accumulation.copy_from_slice(source);
         self.apply_threat_rows::<false>(accumulation, removed);
         self.apply_threat_rows::<true>(accumulation, added);
@@ -4039,6 +4087,7 @@ mod tests {
                 (0, 0),
                 (1, 0),
                 (0, 1),
+                (1, 1),
                 (3, 5),
                 (MAX_CHANGED_THREAT_FEATURES, 2),
             ] {

@@ -1246,6 +1246,10 @@ pub(crate) struct ThreatAncestor<'a> {
     pieces: [Piece; 81],
     touched: Bitboard,
     occupied: Bitboard,
+    #[cfg(any(
+        not(feature = "threat-profile-compact-direct"),
+        feature = "king-features"
+    ))]
     kings: [Square; 2],
 }
 
@@ -1257,6 +1261,10 @@ impl<'a> ThreatAncestor<'a> {
             pieces: [Piece::NONE; 81],
             touched: Bitboard::EMPTY,
             occupied: pos.occupied(),
+            #[cfg(any(
+                not(feature = "threat-profile-compact-direct"),
+                feature = "king-features"
+            ))]
             kings: [pos.king_square(Color::Black), pos.king_square(Color::White)],
         }
     }
@@ -1281,7 +1289,13 @@ impl<'a> ThreatAncestor<'a> {
                         } else {
                             Color::Black
                         };
-                        self.kings[color.index()] = sq;
+                        #[cfg(any(
+                            not(feature = "threat-profile-compact-direct"),
+                            feature = "king-features"
+                        ))]
+                        {
+                            self.kings[color.index()] = sq;
+                        }
                         Piece::new(color, PieceType::King)
                     };
                 self.pieces[sq.index()] = pc;
@@ -1291,6 +1305,15 @@ impl<'a> ThreatAncestor<'a> {
         }
     }
 
+    // 玉は遮蔽駒として復元するが、左右反転なしでは祖先の玉位置の比較は不要。
+    #[cfg(feature = "threat-profile-compact-direct")]
+    #[inline]
+    pub(crate) fn same_mirror(&self, _: Color) -> bool {
+        true
+    }
+
+    #[cfg(not(feature = "threat-profile-compact-direct"))]
+    #[inline]
     pub(crate) fn same_mirror(&self, perspective: Color) -> bool {
         threat_mirror(self.kings[perspective.index()], perspective)
             == threat_mirror(self.pos.king_square(perspective), perspective)
@@ -2726,6 +2749,10 @@ mod tests {
                 canonical_piece(pos.piece_on(Square::from_u8(i as u8).unwrap()))
             });
             let before_occ = pos.occupied();
+            #[cfg(any(
+                not(feature = "threat-profile-compact-direct"),
+                feature = "king-features"
+            ))]
             let before_kings = [pos.king_square(Color::Black), pos.king_square(Color::White)];
             let active: [Vec<usize>; 2] = std::array::from_fn(|p| {
                 let perspective = if p == 0 { Color::Black } else { Color::White };
@@ -2753,6 +2780,10 @@ mod tests {
                     }
                 }
                 assert_eq!(restored.occupied, before_occ);
+                #[cfg(any(
+                    not(feature = "threat-profile-compact-direct"),
+                    feature = "king-features"
+                ))]
                 assert_eq!(restored.kings, before_kings);
                 let mut removed = std::array::from_fn(|_| IndexList::new());
                 let mut added = std::array::from_fn(|_| IndexList::new());
