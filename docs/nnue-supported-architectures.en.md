@@ -19,7 +19,7 @@ The shape `L1×L2×L3` is rshogi's notation representing the FT output width, th
 | LayerStacks FT | The 5 types above, plus EffectBucket for HalfKaHmMerged | Include the FT and EffectBucket settings in the build |
 | HalfKX shape | Each width 1-16384. L1 must be even for PairwiseCReLU. Header and payload must be consistent | Combination of the static configurations below and the build |
 | LayerStacks shape | L1 is a positive even integer, L2 is at least 2, L3 is at least 1. Each width is at most 16384 | Select at build time from the 11 configurations below |
-| LayerStacks-DenseConcat | Not supported | Dedicated edition for HalfKaHmMerged. FT width 1536 / 2304 / 4096 / 6144 / 8192 / 12288, subsequent layers 16-64 |
+| LayerStacks-DenseConcat | Not supported | Dedicated edition for HalfKaHmMerged. FT width 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288, subsequent layers 16-64. HalfKaMerged: 1024 / 1536 (Threat 512) |
 | HalfKX activation | CReLU / SCReLU / PairwiseCReLU | Only the activation included in the build |
 | LayerStacks activation | Dedicated structure with Product Pooling, mixed SCReLU and CReLU, and skip | Same dedicated structure. Arbitrary activation graphs are not supported |
 | PSQT | Loaded from the LayerStacks header | Configuration including `nnue-psqt` |
@@ -134,13 +134,13 @@ Headers for this structure do not include `Head=`.
 
 ### LayerStacks-DenseConcat
 
-Fixed configurations 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
+Fixed configurations 768-16-64 / 1024-16-64 / 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
 8192-16-64 / 12288-16-64 are available for models with `Head=DenseConcat,`. The numbers represent the FT width, `fc_0` output count,
 and `fc_1` output count. Both SCReLU and CReLU are applied to all outputs of `fc_0` and `fc_1`,
 and the 160 concatenated activation elements from both layers are passed to `fc_2`. The difference between the last 2 elements of `fc_0` serves as the skip connection.
 
 Choose a [dedicated DenseConcat edition](build.en.md#layerstacks-denseconcat) that matches the model's FT width and Threat width.
-FT widths of 4096 and above are exclusive to DenseConcat. For models with Threat, the input dimension in `Features=` is 73,305 (piece features) plus
+FT widths of 4096 and above are exclusive to DenseConcat. For models with Threat, the input dimension in `Features=` is 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) (piece features) plus
 the dimension count in `Threat=`.
 SPSA targeting DenseConcat weights, prepacked format, EffectBucket, and conversion to YaneuraOu format are not supported.
 

@@ -3451,7 +3451,15 @@ pub(super) fn validate_dense_concat_dimensions(
         return Err(invalid());
     }
 
+    let (base_name, base_dims) = if cfg!(feature = "ft-halfka_merged") {
+        ("HalfKaMerged", super::constants::HALFKA_MERGED_DIMENSIONS)
+    } else {
+        ("HalfKaHmMerged", super::constants::HALFKA_HM_DIMENSIONS)
+    };
     let input_dims = if let Some(effect) = effect {
+        if cfg!(feature = "ft-halfka_merged") {
+            return Err(invalid());
+        }
         if !matches!(
             effect,
             "EffectBucket=2x2fixed"
@@ -3465,7 +3473,7 @@ pub(super) fn validate_dense_concat_dimensions(
             .ok_or_else(invalid)?
             .dimensions()
     } else {
-        super::constants::HALFKA_HM_DIMENSIONS
+        base_dims
     };
     // tatara は Threat 付きの net の Features= に駒の特徴と Threat の次元の和を書く。
     let threat_dims = threat.map_or(0, |token| token["Threat=".len()..].parse().unwrap_or(0));
@@ -3484,7 +3492,7 @@ pub(super) fn validate_dense_concat_dimensions(
     let ft2 = 2 * ft;
     let c0 = 2 * l1;
     let c = c0 + 2 * l2;
-    if features != format!("Features=HalfKaHmMerged(Friend)[{input_dims}->{ft}x2]") {
+    if features != format!("Features={base_name}(Friend)[{input_dims}->{ft}x2]") {
         return Err(invalid());
     }
     let expected_network = format!(

@@ -19,7 +19,7 @@
 | LayerStacks 的 FT | 上述 5 种，以及 HalfKaHmMerged 的 EffectBucket | 需在构建中包含 FT 和 EffectBucket 设置 |
 | HalfKX 的形状 | 各宽度为 1~16384。PairwiseCReLU 的 L1 须为偶数。要求头部与 payload 一致 | 下文所述静态配置与构建的组合 |
 | LayerStacks 的形状 | L1 为正偶数，L2 为 2 及以上，L3 为 1 及以上。各宽度不超过 16384 | 构建时从下文所述 11 种配置中选择 |
-| LayerStacks-DenseConcat | 不支持 | HalfKaHmMerged 的专用 edition。FT 宽度为 1536 / 2304 / 4096 / 6144 / 8192 / 12288，后段为 16-64 |
+| LayerStacks-DenseConcat | 不支持 | HalfKaHmMerged 的专用 edition。FT 宽度为 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288，后段为 16-64. HalfKaMerged: 1024 / 1536 (Threat 512) |
 | HalfKX 的激活函数 | CReLU / SCReLU / PairwiseCReLU | 仅限构建中包含的激活函数 |
 | LayerStacks 的激活 | 包含 Product Pooling、SCReLU 与 CReLU 混合以及 skip 的专用结构 | 相同的专用结构。不支持任意激活图 |
 | PSQT | 从 LayerStacks 的头部读取 | 包含 `nnue-psqt` 的配置 |
@@ -102,9 +102,9 @@ LayerStacks 2304-15-64（SplitSkip）会将 `fc_0` 的 1 个输出专用于 skip
 
 ### LayerStacks-DenseConcat
 
-针对带有 `Head=DenseConcat,` 的模型，提供 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 / 8192-16-64 / 12288-16-64 的固定配置。这些数字依次表示 FT 宽度、`fc_0` 输出数和 `fc_1` 输出数。对 `fc_0` 和 `fc_1` 的全部输出应用 SCReLU 和 CReLU，并将两层的激活结果拼接为 160 个元素传入 `fc_2`。`fc_0` 末尾 2 个元素之差作为 skip。
+针对带有 `Head=DenseConcat,` 的模型，提供 768-16-64 / 1024-16-64 / 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 / 8192-16-64 / 12288-16-64 的固定配置。这些数字依次表示 FT 宽度、`fc_0` 输出数和 `fc_1` 输出数。对 `fc_0` 和 `fc_1` 的全部输出应用 SCReLU 和 CReLU，并将两层的激活结果拼接为 160 个元素传入 `fc_2`。`fc_0` 末尾 2 个元素之差作为 skip。
 
-请选择与模型 FT 宽度和 Threat 宽度相匹配的 [DenseConcat 专用 edition](build.zh-CN.md#layerstacks-denseconcat)。4096 及以上的 FT 宽度仅适用于 DenseConcat。带 Threat 模型的 `Features=` 输入维度为棋子特征的 73,305 加上 `Threat=` 的维度数。不支持针对 DenseConcat 权重的 SPSA、prepacked 格式、EffectBucket 以及向 YaneuraOu 格式的转换。
+请选择与模型 FT 宽度和 Threat 宽度相匹配的 [DenseConcat 专用 edition](build.zh-CN.md#layerstacks-denseconcat)。4096 及以上的 FT 宽度仅适用于 DenseConcat。带 Threat 模型的 `Features=` 输入维度为棋子特征的 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) 加上 `Threat=` 的维度数。不支持针对 DenseConcat 权重的 SPSA、prepacked 格式、EffectBucket 以及向 YaneuraOu 格式的转换。
 
 ### 分桶方式的设置
 

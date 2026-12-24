@@ -30,6 +30,7 @@ const FT_FEATURES: &[&str] = &[
 
 const DENSE_CONCAT_SLOTS: &[(usize, &str, &str)] = &[
     (768, "layerstacks-dense-concat-768x16x64", "layerstacks-dense-concat-768x16x64"),
+    (1024, "layerstacks-dense-concat-1024x16x64", "layerstacks-1024x15x64"),
     (1536, "layerstacks-dense-concat-1536x16x64", "layerstacks-1536x15x64"),
     (2304, "layerstacks-dense-concat-2304x16x64", "layerstacks-2304x15x64"),
     (4096, "layerstacks-dense-concat-4096x16x64", "layerstacks-4096x15x64"),
@@ -41,6 +42,10 @@ const DENSE_CONCAT_SLOTS: &[(usize, &str, &str)] = &[
 /// DenseConcat と同じ寸法の枠を使う SplitSkip の edition。枠を共有するので枠の数では
 /// 併用を検出できず、名前で拒否する。
 const SPLIT_SKIP_EDITIONS_SHARING_DENSE_CONCAT_SLOTS: &[&str] = &[
+    "edition-layerstacks-halfka_hm_merged-1024x15x64-none",
+    "edition-layerstacks-halfka_hm_merged-1024x15x64-threat",
+    "edition-layerstacks-halfka_hm_merged-1024x15x64-threat512",
+    "edition-layerstacks-halfka_hm_merged-1024x15x64-threat768",
     "edition-layerstacks-halfka_hm_merged-1536x15x64-none",
     "edition-layerstacks-halfka_hm_merged-1536x15x64-threat",
     "edition-layerstacks-halfka_hm_merged-1536x15x64-threat256",
@@ -95,7 +100,7 @@ fn validate_feature_combination(
     let mut dense_concat_slots =
         DENSE_CONCAT_SLOTS.iter().filter(|(_, feature, _)| has_feature(feature));
     let dense_concat = dense_concat_slots.next();
-    if let Some(&(_, _, slot)) = dense_concat {
+    if let Some(&(width, _, slot)) = dense_concat {
         if dense_concat_slots.next().is_some() {
             return Err("DenseConcat features are mutually exclusive".to_owned());
         }
@@ -107,7 +112,8 @@ fn validate_feature_combination(
         if !(layerstack_arch
             && has_feature(slot)
             && layerstacks_count == 1
-            && has_feature("ft-halfka_hm_merged")
+            && (has_feature("ft-halfka_hm_merged")
+                || (matches!(width, 1024 | 1536) && has_feature("ft-halfka_merged")))
             && ft_count == 1
             && !runtime_dimensions
             && !mode_family
@@ -116,7 +122,7 @@ fn validate_feature_combination(
             && !has_feature("prepacked-nnue"))
         {
             return Err(format!(
-                "DenseConcat requires a single static HalfKaHmMerged LayerStacks slot ({slot}) without EffectBucket or prepacked-nnue"
+                "DenseConcat requires a single supported static merged HalfKA LayerStacks slot ({slot}) without EffectBucket or prepacked-nnue"
             ));
         }
     } else if let Some(&(_, feature, slot)) = DENSE_CONCAT_SLOTS

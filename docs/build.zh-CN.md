@@ -140,7 +140,7 @@ LayerStacks 的 `{size}` 与 Cargo feature `layerstacks-{size}` 中间的数字�
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft (LS / HalfKX 通用) | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
 | size (LS) | 从[受支持的 11 种配置](nnue-supported-architectures.zh-CN.md#layerstacks)中选择 | ✗ | ✓ |
-| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` / `threat_symdedup` / `threat_center_symdedup` / `threat_compact_symdedup` / `threat_compact_direct` | ✓ | ✓ |
+| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` / `threat_symdedup` / `threat512_symdedup` / `threat512_center_symdedup` / `threat512_compact_symdedup` / `threat512_compact_direct` | ✓ | ✓ |
 
 - 除 alias `edition-halfkx` / `edition-layerstacks` 外，不可省略 slot。需要 dispatch 所有候选项时，请填写 `any`。
 - ext slot 仅启用所列出的扩展，未列出的扩展均关闭。多个扩展按字母顺序用 `_` 连接（`psqt_threat`）。
@@ -149,16 +149,16 @@ LayerStacks 的 `{size}` 与 Cargo feature `layerstacks-{size}` 中间的数字�
 - `edition-halfkx` 是 `edition-halfkx-any` 的简写，`edition-layerstacks` 是 `edition-layerstacks-any-any-any` 的简写。可通过 `cargo xtask list-editions` 查看可用的 preset。
 - slot 之间使用 `-` 分隔，slot 内的复合词使用 `_` 连接（与 tatara 的 `halfka-hm-merged` 相同的架构写作 `halfka_hm_merged`）。
 
-### 1536x15x32 Threat SIMD
+### DenseConcat 1024x16x64 / 1536x16x64 Threat 512 SIMD
 
-在 1536x15x32 下，`halfka_hm_merged` 和 `halfka_merged` 都支持
-`threat_compact_symdedup`（ID 6，Threat 左右镜像）和 `threat_compact_direct`
+在 1024x16x64 / 1536x16x64 下，`halfka_hm_merged` 和 `halfka_merged` 都支持
+`threat512_compact_symdedup`（ID 6，Threat 左右镜像）和 `threat512_compact_direct`
 （ID 7，Threat 不镜像）。两者均为 198,288 维，但权重不兼容。
-`threat_symdedup`（ID 4）和 `threat_center_symdedup`（ID 5）仅用于 `halfka_hm_merged`。
+`threat512_symdedup`（ID 4）和 `threat512_center_symdedup`（ID 5）仅用于 `halfka_hm_merged`。
 CPU 指令在构建时确定。请根据目标 CPU 选择一条 Bash 命令。如需保留两份，请先重命名同一 edition 的首个输出文件。
 
 ```bash
-ed=layerstacks-halfka_hm_merged-1536x15x32-threat_compact_direct
+ed=layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct
 # AVX2
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
 # AVX-512 VNNI

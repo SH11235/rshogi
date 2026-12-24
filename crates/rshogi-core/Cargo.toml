@@ -134,6 +134,7 @@ layerstacks-dense-concat-8192x16x64 = ["layerstacks-8192x15x64"]
 layerstacks-12288x15x64 = []
 layerstacks-dense-concat-12288x16x64 = ["layerstacks-12288x15x64"]
 layerstacks-dense-concat-768x16x64 = []
+layerstacks-dense-concat-1024x16x64 = ["layerstacks-1024x15x64"]
 layerstacks-dense-concat-1536x16x64 = ["layerstacks-1536x15x64"]
 layerstacks-2304-sparse-l1 = []
 layerstacks-3072x15x64 = []
@@ -269,21 +270,6 @@ edition-layerstacks-halfka_hm_merged-1536x15x32-threat_symdedup = [
   "threat-profile-full-symdedup",
   "nnue-progress-diff",
 ]
-edition-layerstacks-halfka_hm_merged-1536x15x32-threat_center_symdedup = [
-  "edition-layerstacks-halfka_hm_merged-1536x15x32-threat", "threat-profile-center-symdedup",
-]
-edition-layerstacks-halfka_hm_merged-1536x15x32-threat_compact_symdedup = [
-  "edition-layerstacks-halfka_hm_merged-1536x15x32-threat", "threat-profile-compact-symdedup",
-]
-edition-layerstacks-halfka_hm_merged-1536x15x32-threat_compact_direct = [
-  "edition-layerstacks-halfka_hm_merged-1536x15x32-threat", "threat-profile-compact-direct",
-]
-edition-layerstacks-halfka_merged-1536x15x32-threat_compact_symdedup = [
-  "edition-layerstacks-halfka_merged-1536x15x32-none", "nnue-threat", "threat-profile-compact-symdedup",
-]
-edition-layerstacks-halfka_merged-1536x15x32-threat_compact_direct = [
-  "edition-layerstacks-halfka_merged-1536x15x32-none", "nnue-threat", "threat-profile-compact-direct",
-]
 
 # LayerStack specific (1536x31x32、拡張なし)。
 edition-layerstacks-halfka_hm_merged-1536x31x32-none = [
@@ -375,6 +361,30 @@ edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256 = [
   "nnue-progress-diff", "threat-width-256",
 ]
 
+edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512 = [
+  "mode-specific", "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-1024x16x64",
+  "nnue-progress-diff", "nnue-threat", "threat-width-512",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512_symdedup = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512", "threat-profile-full-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512_center_symdedup = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512", "threat-profile-center-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512_compact_symdedup = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512", "threat-profile-compact-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512_compact_direct = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512", "threat-profile-compact-direct",
+]
+edition-layerstacks-dense-concat-halfka_merged-1024x16x64-threat512_compact_symdedup = [
+  "mode-specific", "layerstack-arch", "ft-halfka_merged", "layerstacks-dense-concat-1024x16x64",
+  "nnue-progress-diff", "nnue-threat", "threat-width-512", "threat-profile-compact-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_merged-1024x16x64-threat512_compact_direct = [
+  "mode-specific", "layerstack-arch", "ft-halfka_merged", "layerstacks-dense-concat-1024x16x64",
+  "nnue-progress-diff", "nnue-threat", "threat-width-512", "threat-profile-compact-direct",
+]
 edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none = [
   "mode-specific", "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-1536x16x64",
   "nnue-progress-diff",
@@ -384,6 +394,26 @@ edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat = [
 ]
 edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256 = ["edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat", "threat-width-256"]
 edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512 = ["edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat", "threat-width-512"]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_symdedup = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512", "threat-profile-full-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_center_symdedup = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512", "threat-profile-center-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_symdedup = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512", "threat-profile-compact-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512", "threat-profile-compact-direct",
+]
+edition-layerstacks-dense-concat-halfka_merged-1536x16x64-threat512_compact_symdedup = [
+  "mode-specific", "layerstack-arch", "ft-halfka_merged", "layerstacks-dense-concat-1536x16x64",
+  "nnue-progress-diff", "nnue-threat", "threat-width-512", "threat-profile-compact-symdedup",
+]
+edition-layerstacks-dense-concat-halfka_merged-1536x16x64-threat512_compact_direct = [
+  "mode-specific", "layerstack-arch", "ft-halfka_merged", "layerstacks-dense-concat-1536x16x64",
+  "nnue-progress-diff", "nnue-threat", "threat-width-512", "threat-profile-compact-direct",
+]
 edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768 = ["edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat", "threat-width-768"]
 edition-layerstacks-dense-concat-halfka_hm_merged-4096x16x64-none = [
     "mode-specific", "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-4096x16x64",
