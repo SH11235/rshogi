@@ -425,6 +425,7 @@ fn pair_base(
         feature = "threat-profile-same-class",
         feature = "threat-profile-same-class-major-pawn",
         feature = "threat-profile-step-attacker",
+        feature = "threat-profile-compact-symdedup",
         feature = "threat-profile-cross-side",
     )) && base == EXCLUDED_PAIR_BASE
     {
@@ -629,7 +630,7 @@ static ATTACK_OFFSET_TABLE: LazyLock<AttackOffsetTable> = LazyLock::new(AttackOf
 /// `ATTACK_OFFSET_TABLE` の逆引き（O(1)、active edge は from→to 区間が空なので実盤面
 /// 到達と一致）。
 ///
-/// 異種なら小さい class を落とす。center-symdedup では同種の場合も、筋、段の順に
+/// 異種なら小さい class を落とす。center-symdedup と compact-symdedup では同種の場合も、筋、段の順に
 /// 中央からの距離が小さい側を落とす。左右反転・180度回転でも順位は変わらない。
 /// 同順位では対称性を保つため両方向を残す。
 #[cfg(feature = "nnue-threat")]
@@ -643,14 +644,17 @@ fn is_canonical_dead(
 ) -> bool {
     if !cfg!(any(
         feature = "threat-profile-full-symdedup",
-        feature = "threat-profile-center-symdedup"
+        feature = "threat-profile-center-symdedup",
+        feature = "threat-profile-compact-symdedup"
     )) {
         return false;
     }
     let center_key = |sq: Square| (sq.file().index().abs_diff(4), sq.rank().index().abs_diff(4));
     let drop_direction = (attacker_class as u8) < (attacked_class as u8)
-        || (cfg!(feature = "threat-profile-center-symdedup")
-            && attacker_class == attacked_class
+        || (cfg!(any(
+            feature = "threat-profile-center-symdedup",
+            feature = "threat-profile-compact-symdedup"
+        )) && attacker_class == attacked_class
             && center_key(from_sq) < center_key(to_sq));
     let rev_pattern = attack_pattern_id(attacked_class, target_color);
     let mutual = ATTACK_OFFSET_TABLE.get(rev_pattern, to_sq, from_sq) != AttackOffsetTable::INVALID;
@@ -2026,10 +2030,14 @@ impl PinRows {
 mod tests {
     use super::*;
 
-    /// tatara の CenterSymDedup が出力する両視点の index と照合する。
-    #[cfg(feature = "threat-profile-center-symdedup")]
+    /// tatara の 対称重複除去 が出力する両視点の index と照合する。
+    #[cfg(any(
+        feature = "threat-profile-center-symdedup",
+        feature = "threat-profile-compact-symdedup"
+    ))]
     #[test]
-    fn center_symdedup_matches_tatara() {
+    fn symdedup_matches_tatara() {
+        #[cfg(feature = "threat-profile-center-symdedup")]
         let cases: &[(&str, &[usize], &[usize])] = &[
             // 同種の金とその左右反転。外側からの利きだけが残る。
             ("4k4/5GG2/9/9/9/9/9/9/4K4 b - 1", &[16803], &[129140]),
@@ -2038,6 +2046,13 @@ mod tests {
             ("4k4/9/9/9/3r1R3/9/9/9/4K4 b - 1", &[57172, 154147], &[57172, 154147]),
             // 同じ筋で向き合う歩は段の距離で決まる。
             ("4k4/7p1/7P1/9/9/9/9/9/4K4 b - 1", &[108369], &[710]),
+        ];
+        #[cfg(feature = "threat-profile-compact-symdedup")]
+        let cases: &[(&str, &[usize], &[usize])] = &[
+            ("4k4/5GG2/9/9/9/9/9/9/4K4 b - 1", &[13475], &[115764]),
+            ("4k4/2GG5/9/9/9/9/9/9/4K4 b - 1", &[13671], &[115568]),
+            ("4k4/9/9/9/3r1R3/9/9/9/4K4 b - 1", &[49252, 138307], &[49252, 138307]),
+            ("4k4/7p1/7P1/9/9/9/9/9/4K4 b - 1", &[99153], &[422]),
         ];
         for &(sfen, black, white) in cases {
             let mut pos = Position::new();
@@ -2051,6 +2066,36 @@ mod tests {
                 both[side.index()].sort_unstable();
                 assert_eq!(single, expected, "{sfen} {side:?}");
                 assert_eq!(both[side.index()], expected, "{sfen} {side:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "threat-profile-compact-symdedup")]
+    #[test]
+    fn compact_excludes_exactly_the_empty_blocks() {
+        for a in [Color::Black, Color::White] {
+            for d in [Color::Black, Color::White] {
+                for ac in ALL_THREAT_CLASSES {
+                    for dc in ALL_THREAT_CLASSES {
+                        let mut empty = true;
+                        for raw in 0..81 {
+                            let from = Square::from_u8(raw).unwrap();
+                            for to in attacks_bb_colored(ac, a, from).iter() {
+                                empty &= is_canonical_dead(ac, from, dc, d, to);
+                            }
+                        }
+                        assert_eq!(
+                            threat_exclusion::is_excluded(
+                                a.index(),
+                                ac as usize,
+                                d.index(),
+                                dc as usize
+                            ),
+                            empty,
+                            "{a:?}:{ac:?} -> {d:?}:{dc:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -2150,9 +2195,13 @@ mod tests {
             feature = "threat-profile-same-class",
             feature = "threat-profile-same-class-major-pawn",
             feature = "threat-profile-step-attacker",
+            feature = "threat-profile-compact-symdedup",
             feature = "threat-profile-cross-side",
         )))]
-        assert_eq!(THREAT_DIMENSIONS, 216_720, "profile 0 (full)");
+        assert_eq!(THREAT_DIMENSIONS, 216_720, "full index space");
+
+        #[cfg(feature = "threat-profile-compact-symdedup")]
+        assert_eq!(THREAT_DIMENSIONS, 198_288, "compact-symdedup");
 
         #[cfg(feature = "threat-profile-same-class")]
         assert_eq!(THREAT_DIMENSIONS, 192_640, "profile 1 (same-class)");
@@ -2370,7 +2419,7 @@ mod tests {
             }
         }
         assert!(non_excluded_count > 0, "should have some non-excluded pairs");
-        // 対称重複除去は列挙時のみで、index 空間は full と同一。
+        // id 4 と 5 は列挙時にだけ間引く。id 6 は空の組も表から除く。
         if matches!(threat_exclusion::THREAT_PROFILE_ID, 0 | 4 | 5) {
             assert_eq!(excluded_count, 0);
         } else {
@@ -2430,6 +2479,7 @@ mod tests {
         feature = "threat-profile-step-attacker",
         feature = "threat-profile-full-symdedup",
         feature = "threat-profile-center-symdedup",
+        feature = "threat-profile-compact-symdedup",
         feature = "threat-profile-cross-side",
     )))]
     fn test_canonical_startpos_threat_indices() {

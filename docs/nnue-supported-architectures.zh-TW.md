@@ -71,6 +71,7 @@ family edition 有時也需要額外加入擴充功能。
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
 | 5 | `nnue-threat,threat-profile-center-symdedup` |
+| 6 | `nnue-threat,threat-profile-compact-symdedup` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 固定組態也必須確保 FT 與尺寸一致。profile feature 請僅選擇與模型相符的 1 個。

@@ -70,6 +70,7 @@ profile を削除して読み込ませず、対応する固定構成を使って
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
 | 5 | `nnue-threat,threat-profile-center-symdedup` |
+| 6 | `nnue-threat,threat-profile-compact-symdedup` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 固定構成は FT・寸法も一致させます。profile feature はモデルと一致するものを1つだけ

@@ -48,6 +48,7 @@
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
 | 5 | `nnue-threat,threat-profile-center-symdedup` |
+| 6 | `nnue-threat,threat-profile-compact-symdedup` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 固定配置同样须保持 FT 与尺寸一致。profile feature 仅选择与模型匹配的那 1 个。profile 0、4 和 5 即使维度数相同，其特征含义也不同，因此互不兼容。未合并的 `Factorizer`、未知 FT、尺寸不匹配以及超出范围的桶数均会作为加载错误处理，请重新导出为推理格式或重新选择适配的 edition。

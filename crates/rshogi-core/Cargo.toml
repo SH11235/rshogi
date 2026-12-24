@@ -97,6 +97,7 @@ threat-profile-same-class-major-pawn = []   # profile 2: 同種 + 大駒→歩�
 threat-profile-step-attacker = []           # profile 3: occupancy 依存 slider (香角飛馬竜) を attacker 除外
 threat-profile-full-symdedup = []           # profile 4: pair 除外なし、emit で canonical-dead 対称 edge を drop (dims は profile 0 と同一)
 threat-profile-center-symdedup = []         # profile 5: 同種の相互利きも中央距離で間引く
+threat-profile-compact-symdedup = []         # profile 6: profile 5 の空の pair 領域を詰める
 threat-profile-cross-side = []               # profile 10: 同 side / 同種を除外、敵味方跨ぎ異種のみ
 threat-refresh = ["nnue-threat", "threat-profile-cross-side"]
 
@@ -269,6 +270,9 @@ edition-layerstacks-halfka_hm_merged-1536x15x32-threat_symdedup = [
 ]
 edition-layerstacks-halfka_hm_merged-1536x15x32-threat_center_symdedup = [
   "edition-layerstacks-halfka_hm_merged-1536x15x32-threat", "threat-profile-center-symdedup",
+]
+edition-layerstacks-halfka_hm_merged-1536x15x32-threat_compact_symdedup = [
+  "edition-layerstacks-halfka_hm_merged-1536x15x32-threat", "threat-profile-compact-symdedup",
 ]
 
 # LayerStack specific (1536x31x32、拡張なし)。

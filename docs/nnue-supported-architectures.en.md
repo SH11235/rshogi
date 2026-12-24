@@ -58,6 +58,7 @@ Do not strip the profile to force loading; use the corresponding fixed configura
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
 | 5 | `nnue-threat,threat-profile-center-symdedup` |
+| 6 | `nnue-threat,threat-profile-compact-symdedup` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 Match the FT and dimensions in the fixed configuration as well. Select only the single profile feature
