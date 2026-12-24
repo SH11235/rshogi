@@ -4484,19 +4484,12 @@ mod tests {
     fn test_load_layer_stacks_file() {
         const TEST_L1: usize = crate::nnue::constants::NNUE_PYTORCH_L1;
         let routing_guard = crate::nnue::network::layer_stack_routing_test_guard();
-        use crate::nnue::layer_stacks::{compute_bucket_index, sqr_clipped_relu_transform};
+        use crate::nnue::layer_stacks::sqr_clipped_relu_transform;
 
-        // テスト用NNUEファイルのパスを設定してください
         let path = std::env::var("NNUE_TEST_FILE")
-            .unwrap_or_else(|_| "/path/to/your/layer_stacks.nnue".to_string());
-
-        let network = match NetworkLayerStacks1536x16x32::load(path) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("Skipping test: {e}");
-                return;
-            }
-        };
+            .expect("NNUE_TEST_FILE に検証用モデルを指定してください");
+        let network =
+            NetworkLayerStacks1536x16x32::load(path).expect("NNUE モデルの読み込みに失敗");
 
         // 評価前に routing の明示設定が必要。smoke 用に stored=routing の progresskpabs
         // (係数ゼロ = 常に中央 bucket) を使う。
@@ -4610,21 +4603,13 @@ mod tests {
         eprintln!("Transformed sum: {transformed_sum}, nonzero count: {transformed_nonzero}");
         eprintln!("Transformed sample (first 20): {:?}", &transformed.0[0..20]);
 
-        // バケットインデックスを計算（玉の段に基づく）
-        let side_to_move = pos.side_to_move();
-        let f_king = pos.king_square(side_to_move);
-        let e_king = pos.king_square(!side_to_move);
-        let (f_rank, e_rank) =
-            crate::nnue::layer_stacks::compute_king_ranks(side_to_move, f_king, e_king);
-        let bucket_index = compute_bucket_index(f_rank, e_rank);
-        eprintln!("King ranks: f={f_rank}, e={e_rank}, bucket index: {bucket_index}");
-
-        // LayerStacks の生スコアを計算
-        let raw_score = network.layer_stacks.evaluate_raw(bucket_index, &transformed.0);
-        eprintln!("Raw score (before /fv_scale): {raw_score}, fv_scale: {}", network.fv_scale);
-
-        // 評価値を計算
-        let value = network.evaluate(&pos, &acc);
+        // 9 bucket 固定の玉段式は 8 bucket などのモデルで範囲外になる。
+        let bucket_index = network.bucket_index(&pos);
+        let (value, raw_score) = network.evaluate_with_bucket_and_raw(&pos, &acc, bucket_index);
+        eprintln!(
+            "Bucket index: {bucket_index}, raw score: {raw_score}, fv_scale: {}",
+            network.fv_scale
+        );
         eprintln!("Initial position score: {}", value.raw());
 
         // 評価値が妥当な範囲内であることを確認（-1000〜1000）
@@ -4644,18 +4629,8 @@ mod tests {
             pos.set_sfen(sfen).unwrap();
             network.refresh_accumulator(&pos, &mut acc);
 
-            // raw score（/600前）を計算
-            let (us_acc, them_acc) = (acc.get(0), acc.get(1));
-            let mut transformed: Aligned<[u8; TEST_L1]> = Aligned([0u8; TEST_L1]);
-            sqr_clipped_relu_transform(us_acc, them_acc, &mut transformed.0);
-            let stm = pos.side_to_move();
-            let f_k = pos.king_square(stm);
-            let e_k = pos.king_square(!stm);
-            let (f_r, e_r) = crate::nnue::layer_stacks::compute_king_ranks(stm, f_k, e_k);
-            let bucket_idx = compute_bucket_index(f_r, e_r);
-            let raw = network.layer_stacks.evaluate_raw(bucket_idx, &transformed.0);
-
-            let val = network.evaluate(&pos, &acc);
+            let (val, raw) =
+                network.evaluate_with_bucket_and_raw(&pos, &acc, network.bucket_index(&pos));
             eprintln!("{:15}: {:6} (raw: {:6})", name, val.raw(), raw);
         }
 
