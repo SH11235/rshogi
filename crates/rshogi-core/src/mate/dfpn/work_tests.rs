@@ -115,6 +115,14 @@ fn solve_and_check(sfen: &str, mode: MateMode, threads: usize) -> Option<(Vec<Mo
     assert_eq!(pos.to_sfen(), position(sfen).to_sfen(), "局面を元に戻さない");
     assert!(check.complete, "{sfen}");
     assert_eq!(check.pv.len(), pv.len(), "{sfen}: {}", pv_usi(&check.pv));
+    // 作意とみなした手順から始めても、同じ結果になる
+    let again = solver
+        .check_work(&mut pos, &check.pv, &MateLimits::default(), 20_000, &stop)
+        .expect("作意とみなした手順は詰み手順");
+    if check.unchecked.is_empty() && again.unchecked.is_empty() {
+        assert_eq!(summary(&again), summary(&check), "{sfen} {}", pv_usi(&pv));
+        assert!(check.settled && again.settled, "{sfen}");
+    }
     Some((pv, check))
 }
 
@@ -296,6 +304,17 @@ fn alternatives_are_classified() {
             "L*1e S*1d 1a2b / 0:L*1f:Placement 0:L*1g:Placement 0:L*1h:Placement 0:L*1i:Placement \
              2:1a1b:FinalMove / 1:P*1d",
         ),
+        // 手順でも合駒を取って進み、遠くから打つと取る合駒が増える
+        (
+            "7lk/4L2l1/9/9/7N1/9/9/9/9 b SL2g 1",
+            "L*1c G*1b 1c1b+ 1a1b G*1c 1b1a S*1b / 0:L*1d:Placement 0:L*1e:Placement \
+             0:L*1f:Placement 0:L*1g:Placement 0:L*1h:Placement 0:L*1i:Placement 2:1c1b:Promotion / ",
+        ),
+        (
+            "7pk/7l1/9/9/9/5B3/9/9/9 b GL2s 1",
+            "L*1c S*1b 1c1b+ 1a1b G*1c 1b1a S*1b / 0:L*1d:Placement 0:L*1e:Placement \
+             0:L*1f:Placement 0:L*1g:Placement 0:L*1h:Placement 0:L*1i:Placement 2:1c1b:Promotion / ",
+        ),
         (
             "8k/8s/9/7B+N/9/9/9/9/9 b G 1",
             "2d3c+ 1a2a G*2b / 0:2d3c:Promotion 2:3c4c:FinalMove 2:G*3b:FinalMove / ",
@@ -355,6 +374,24 @@ fn replies_that_let_the_attacker_keep_a_piece_are_avoided() {
     }
 }
 
+/// 余詰に見えても、後の変同の応手しだいで非限定になる
+#[test]
+fn replies_after_a_cook_can_turn_it_into_a_dual() {
+    let mut pos = position("7k1/7B1/9/9/8g/9/9/9/9 b 3G 1");
+    let pv = ["G*1b", "2a1b", "G*1c", "1b2a", "G*3a"].map(|mv| Move::from_usi(mv).unwrap());
+    let stop = AtomicBool::new(false);
+    for mode in MateMode::ALL {
+        let check = solver_for(mode, 1)
+            .check_work(&mut pos, &pv, &MateLimits::default(), 0, &stop)
+            .unwrap();
+        assert_eq!(
+            summary(&check),
+            "G*1b 2a3b G*3c 3b4a G*4b / 0:G*3b:Placement / 1:2a1b",
+            "{mode:?}"
+        );
+    }
+}
+
 #[test]
 fn check_work_reports_what_it_could_not_check() {
     let sfen = "9/9/k8/2+B6/9/+L1+n6/9/9/4K4 b G 1";
@@ -371,7 +408,7 @@ fn check_work_reports_what_it_could_not_check() {
         assert_eq!(check(&pv, 0, 0).map(|c| summary(&c)), Some(summary(&full)));
 
         let limited = check(&pv, 100, 0).unwrap();
-        assert!(!limited.complete && limited.nodes == 101, "{limited:?}");
+        assert!(!limited.complete && !limited.settled && limited.nodes == 101, "{limited:?}");
 
         let shallow = check(&pv, 0, 1).unwrap();
         assert!(shallow.complete);

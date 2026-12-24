@@ -15,8 +15,7 @@
 //! 持駒が余らない応手 (そのような応手が無ければ、余らせずに詰ませることもできる応手) を変同とする。
 //!
 //! 変同があると、作意と違う応手の手順が正解手順として渡されうる。攻め方が駒を余らせられる応手を避けた手順を
-//! 作意とみなし、それに余詰があれば、その前の変同の応手を選んだ手順も調べて、余詰の無い手順があればそちらを
-//! 作意とみなす。
+//! 作意とみなし、それに余詰があれば、変同の応手を選んだ手順も調べて、余詰の無い手順があればそちらを作意とみなす。
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,7 +46,8 @@ pub struct Alternative {
     pub kind: AlternativeKind,
     /// `mv` から始まる詰み手順 (手順に合流する詰みは、合流した後の手順を含む)
     pub line: Vec<Move>,
-    /// `line` が、この王手からの最短の詰み手順と確かめたものか
+    /// `line` が、この王手からの最短の詰み手順と確かめたものか。`false` なら、余詰・迂回・手順前後のどれなのかは
+    /// 最短の手順では変わりうる
     pub shortest: bool,
 }
 
@@ -61,7 +61,7 @@ pub enum AlternativeKind {
     /// 手順前後: 手順と同じ手数で、手順の先の局面に合流する
     Transposition,
     /// 打ち場所・移動先の非限定: 同じ駒の行き先だけが違い、以後は手順と同じ手で、同じ手数で詰む。遠くから
-    /// 王手し、合駒を取ってから手順と同じ手数で手順に合流するものは、手数が延びてもここに入れる
+    /// 王手し、合駒を取る分だけ手数が延びて手順に合流するものもここに入れる
     Placement,
     /// 成・不成の非限定: 成と不成だけが違い、以後は手順と同じ手で詰むか、手順に合流する。手順の成の代わりの
     /// 歩・角・飛の不成 (成より利きが狭いだけの手) は、手数が延びてもここに入れる
@@ -99,10 +99,13 @@ pub struct WorkCheck {
     pub same_len_replies: Vec<SameLenReply>,
     /// 手順の詰上りで攻め方の持駒が余る
     pub leftover: bool,
-    /// 1 手あたりの予算か探索深さの上限で、調べきれなかった手 (手順上の位置, 王手か応手)
+    /// 1 手あたりの予算か探索深さの上限で、調べきれなかった手 (手順上の位置, 王手か応手)。詰むことは分かっても、
+    /// 非限定か余詰かが決まらない王手を含む
     pub unchecked: Vec<(usize, Move)>,
-    /// 全体の制限 (ノード数・時間・停止) に達せずに最後まで調べたか。`false` ならほかの欄は途中までの結果で、
-    /// 変同を選んだ手順をすべては試していないことがある
+    /// 作意とみなす手順が決まったか。`false` なら、変同の応手を選べば `alternatives` の余詰・迂回・手順前後の無い
+    /// 手順があるかもしれない (試す手順の数の上限か制限に達したか、変同か分からない応手がある)
+    pub settled: bool,
+    /// 全体の制限 (ノード数・時間・停止) に達せずに最後まで調べたか。`false` ならほかの欄は途中までの結果
     pub complete: bool,
     /// 探索したノード数
     pub nodes: u64,
@@ -121,8 +124,9 @@ impl DfpnSolver {
     ///   駒余りなしの応手があれば、正解手順はそちらになっている)。
     /// - `pv` を作意と決めつけない。`pv` の応手に、攻め方が同じ手数で持駒を余らせても詰ませられるものがあり、
     ///   余らせられない変同があれば、変同を選んだ手順を作意とみなす。その手順に余詰・迂回・手順前後があれば、
-    ///   その前の変同を選んだ手順も調べ、どれも無い手順が見つかればそれを作意とみなす。返すのは作意とみなした
-    ///   手順 ([`WorkCheck::pv`]) の結果。
+    ///   変同を選んだ手順も 32 本まで調べ、どれも無い手順が見つかればそれを作意とみなす。返すのは作意とみなした
+    ///   手順 ([`WorkCheck::pv`]) の結果。攻め方の手は選び直さない (同じ手数の詰まし方が 2 通りあれば、`pv` でない
+    ///   ほうが余詰か手順前後になる)。
     ///
     /// 王手・応手 1 つにつき、読む段階 (詰むかの判定・手順の復元など) ごとに `nodes_per_move` ノードで打ち切り
     /// (0 は無制限)、`unchecked` に入れる。全体は `limits` と `stop` で打ち切る。
@@ -251,6 +255,7 @@ impl Pass<'_> {
             mut alternatives,
             mut same_len_replies,
             mut unchecked,
+            settled,
             ..
         } = draft;
         alternatives.sort_by_key(|a| a.ply);
@@ -262,6 +267,7 @@ impl Pass<'_> {
             alternatives,
             same_len_replies,
             unchecked,
+            settled,
             complete: result.is_ok(),
             nodes: self.nodes,
         }
@@ -274,23 +280,29 @@ impl Pass<'_> {
         draft: &mut Draft,
     ) -> Result<(), Abort> {
         self.settle_replies::<S, PIECES>(st, draft)?;
-        if !self.find_alternatives::<S, PIECES>(st, draft, true)? {
+        self.find_alternatives::<S, PIECES>(st, draft, true)?;
+        if !draft.is_cooked() {
+            draft.settled = true;
             return Ok(());
         }
         let mut lines = draft.same_len_lines(st);
+        let mut all_known = !draft.may_miss_same_len_lines();
         for _ in 0..MAX_SAME_LEN_LINES {
             let Some(mut other) = lines.pop() else {
                 break;
             };
             self.settle_replies::<S, PIECES>(st, &mut other)?;
-            if !self.find_alternatives::<S, PIECES>(st, &mut other, true)? {
+            self.find_alternatives::<S, PIECES>(st, &mut other, true)?;
+            if !other.is_cooked() {
                 *draft = other;
+                draft.settled = true;
                 return Ok(());
             }
             lines.extend(other.same_len_lines(st));
+            all_known &= !other.may_miss_same_len_lines();
         }
-        self.find_alternatives::<S, PIECES>(st, draft, false)?;
-        Ok(())
+        draft.settled = all_known && lines.is_empty();
+        self.find_alternatives::<S, PIECES>(st, draft, false)
     }
 
     /// `draft` の手順の変同を探す。攻め方が駒を余らせられる応手を手順が選んでいて、余らせられない応手もあれば、
@@ -314,26 +326,33 @@ impl Pass<'_> {
     }
 
     /// `draft` の手順の、まだ調べていない攻め方の局面から別の詰まし方を探す。`until_cooked` なら、作意でないと
-    /// 分かる別の詰まし方のある局面までで止め、あったかを返す
+    /// 分かる別の詰まし方のある局面までで止める
     fn find_alternatives<S: RootState, const PIECES: bool>(
         &mut self,
         st: &mut S,
         draft: &mut Draft,
         until_cooked: bool,
-    ) -> Result<bool, Abort> {
+    ) -> Result<(), Abort> {
         let line = Arc::clone(&draft.line);
         let mut at = 0;
-        let mut cooked = false;
         let mut result = Ok(());
-        while draft.next < line.moves.len() && result.is_ok() && !(until_cooked && cooked) {
+        for (i, mv) in std::mem::take(&mut draft.recheck) {
+            if result.is_err() {
+                break;
+            }
+            walk_line(st, &line.moves, &mut at, i);
+            result = self.check_alternative(st, &line, i, mv).map(|c| draft.record(i, mv, c));
+        }
+        while draft.next < line.moves.len()
+            && result.is_ok()
+            && !(until_cooked && draft.is_cooked())
+        {
             walk_line(st, &line.moves, &mut at, draft.next);
-            let known = draft.alternatives.len();
             result = self.find_alternatives_at::<S, PIECES>(st, draft);
-            cooked |= draft.alternatives[known..].iter().any(|a| a.kind.is_cook());
             draft.next += 2;
         }
         walk_line(st, &line.moves, &mut at, 0);
-        result.map(|()| cooked)
+        result
     }
 
     /// `draft.next` 手進めた局面 `st` の別の詰まし方を探す
@@ -342,7 +361,7 @@ impl Pass<'_> {
         st: &mut S,
         draft: &mut Draft,
     ) -> Result<(), Abort> {
-        let (i, line, per_move) = (draft.next, &draft.line, self.per_move);
+        let (i, line, per_move) = (draft.next, Arc::clone(&draft.line), self.per_move);
         let mut checks = Vec::with_capacity(crate::movegen::MAX_MOVES);
         st.generate(true, &mut checks);
         self.run::<S, PIECES, _>(line.attacker, |searcher, _| {
@@ -367,11 +386,8 @@ impl Pass<'_> {
             aborted
         })?;
         for &mv in &checks {
-            match self.check_alternative(st, line, i, mv)? {
-                Checked::No => {}
-                Checked::Unknown => draft.unchecked.push((i, mv)),
-                Checked::Mate(alternative) => draft.alternatives.push(alternative),
-            }
+            let checked = self.check_alternative(st, &line, i, mv)?;
+            draft.record(i, mv, checked);
         }
         Ok(())
     }
@@ -426,12 +442,15 @@ impl Pass<'_> {
             return Ok(Checked::Unknown);
         };
         let joins = off.joins(&found);
-        Ok(Checked::Mate(Alternative {
-            ply: i,
-            mv,
-            kind: classify(st.position(), &line.moves, i, &found, joins),
-            line: found,
-            shortest,
+        let kind = classify(st.position(), &line.moves, i, &found, shortest, joins);
+        Ok(kind.map_or(Checked::Unknown, |kind| {
+            Checked::Mate(Alternative {
+                ply: i,
+                mv,
+                kind,
+                line: found,
+                shortest,
+            })
         }))
     }
 
@@ -536,7 +555,8 @@ impl SameLenFinder {
         st.do_move(reply);
         let rest = self.walker.line(searcher, st, d - 1);
         st.undo_move(reply);
-        let Some((mut line, _)) = rest? else {
+        // 最短と確かめた手順でなければ、手順と同じ手数か分からない
+        let Some((mut line, true)) = rest? else {
             return Ok(None);
         };
         line.insert(0, reply);
@@ -560,11 +580,15 @@ struct Draft {
     forked: usize,
     /// 次に別の詰まし方を探す攻め方の局面の手数
     next: usize,
+    /// `next` より前の別の詰まし方のうち、別の候補で見つけたもの。種類はその先の手順で変わるので調べ直す
+    recheck: Vec<(usize, Move)>,
     alternatives: Vec<Alternative>,
     same_len_replies: Vec<SameLenReply>,
     /// 手順の応手では攻め方が駒を余らせられるが、`same_len_replies` の応手なら余らせられない最初の手数
     cleaner_at: Option<usize>,
     unchecked: Vec<(usize, Move)>,
+    /// [`WorkCheck::settled`]
+    settled: bool,
 }
 
 impl Draft {
@@ -574,34 +598,70 @@ impl Draft {
             branch: 0,
             forked: 0,
             next: 0,
+            recheck: Vec::new(),
             alternatives: Vec::new(),
             same_len_replies: Vec::new(),
             cleaner_at: None,
             unchecked: Vec::new(),
+            settled: false,
         }
     }
 
-    /// 最後に別の詰まし方を探した局面 (余詰のある局面) より前の変同の応手を選んだ手順。手順の先で分かれるものを
-    /// 後ろに置く。`st` は根の局面
+    fn record(&mut self, ply: usize, mv: Move, checked: Checked) {
+        match checked {
+            Checked::No => {}
+            Checked::Unknown => self.unchecked.push((ply, mv)),
+            Checked::Mate(alternative) => self.alternatives.push(alternative),
+        }
+    }
+
+    /// 手順が作意でないと分かる別の詰まし方
+    fn cooks(&self) -> impl Iterator<Item = &Alternative> {
+        self.alternatives.iter().filter(|a| a.kind.is_cook())
+    }
+
+    fn is_cooked(&self) -> bool {
+        self.cooks().next().is_some()
+    }
+
+    /// `ply` 手目の応手を変えた手順に、今の余詰の無いものがありうるか。応手より前の余詰は、その先の手順しだいで
+    /// 非限定になるものだけが消えうる
+    fn may_avoid_cooks(&self, ply: usize) -> bool {
+        ply > self.forked
+            && self
+                .cooks()
+                .all(|a| ply < a.ply || varies_one_choice(self.line.moves[a.ply], a.mv))
+    }
+
+    /// 余詰の無いことがありうる、変同の応手を選んだ手順。手順の先で分かれるものを後ろに置く。`st` は根の局面
     fn same_len_lines<S: RootState>(&self, st: &mut S) -> Vec<Draft> {
-        let mut replies: Vec<&SameLenReply> = self
-            .same_len_replies
-            .iter()
-            .filter(|r| r.ply > self.forked && r.ply + 2 < self.next)
-            .collect();
+        let mut replies: Vec<&SameLenReply> =
+            self.same_len_replies.iter().filter(|r| self.may_avoid_cooks(r.ply)).collect();
         replies.sort_by_key(|r| r.ply);
         replies.into_iter().map(|r| self.taking(st, r)).collect()
+    }
+
+    /// 変同か分からない応手があって、`same_len_lines` が足りないかもしれないか
+    fn may_miss_same_len_lines(&self) -> bool {
+        self.unchecked.iter().any(|&(ply, _)| ply % 2 == 1 && self.may_avoid_cooks(ply))
     }
 
     /// 変同の応手 `r` を選んだ手順。`r` より前の結果を引き継ぐ。`st` は根の局面
     fn taking<S: RootState>(&self, st: &mut S, r: &SameLenReply) -> Draft {
         let before = |ply: usize| ply < r.ply;
         let pv = [&self.line.moves[..r.ply], &r.line].concat();
+        let found = self.alternatives.iter().map(|a| (a.ply, a.mv));
         Draft {
             branch: r.ply,
             forked: r.ply,
             next: self.next.min(r.ply + 1),
-            alternatives: self.alternatives.iter().filter(|a| before(a.ply)).cloned().collect(),
+            recheck: self
+                .recheck
+                .iter()
+                .copied()
+                .chain(found)
+                .filter(|&(ply, _)| before(ply))
+                .collect(),
             same_len_replies: self
                 .same_len_replies
                 .iter()
@@ -614,54 +674,64 @@ impl Draft {
     }
 }
 
+/// 同じ駒を動かすか打つ手で、行き先と成・不成の片方だけが違うか
+fn varies_one_choice(a: Move, b: Move) -> bool {
+    let same_piece = if a.is_drop() {
+        b.is_drop() && a.drop_piece_type() == b.drop_piece_type()
+    } else {
+        !b.is_drop() && a.from() == b.from()
+    };
+    same_piece && (a.to() == b.to() || a.is_promote() == b.is_promote())
+}
+
 /// 別の詰まし方の種類を決める。`pos` は正解手順 `pv` を `i` 手進めた局面、`line` はそこからの別の詰み手順、
-/// `joins` は合流 ([`OffMainLine::joins`])
+/// `shortest` は `line` が最短と確かめたものか、`joins` は合流 ([`OffMainLine::joins`])。
+/// 非限定かどうかが最短の手順でないと決まらず、`line` が最短か分からなければ `None`
 fn classify(
     pos: &Position,
     pv: &[Move],
     i: usize,
     line: &[Move],
+    shortest: bool,
     joins: Option<(usize, usize)>,
-) -> AlternativeKind {
+) -> Option<AlternativeKind> {
     let (main, mv) = (pv[i], line[0]);
     let d = pv.len() - i;
     if d == 1 {
-        return AlternativeKind::FinalMove;
+        return Some(AlternativeKind::FinalMove);
     }
-    let same_len = line.len() == d;
-    let moved = |m: Move| {
-        if m.is_drop() {
-            m.drop_piece_type()
-        } else {
-            pos.piece_on(m.from()).piece_type()
-        }
-    };
-    let same_origin =
-        main.is_drop() == mv.is_drop() && (main.is_drop() || main.from() == mv.from());
-    if same_origin && moved(main) == moved(mv) {
-        if main.to() == mv.to() {
-            // 成と不成の違いだけ。歩・角・飛の不成は成の利きに含まれる
-            let narrower = main.is_promote()
-                && matches!(moved(mv), PieceType::Pawn | PieceType::Bishop | PieceType::Rook);
-            if narrower || same_len && (joins.is_some() || follows_main_line(pos, &pv[i..], mv)) {
-                return AlternativeKind::Promotion;
-            }
-        } else if main.is_promote() == mv.is_promote() {
-            let king = pos.king_square(!pos.side_to_move());
-            let taken = captured_interpositions(line, king);
-            // 遠くからの王手に合駒し、それを取った後は手順と同じ手数で手順の局面に着く
-            let closes_in =
-                taken > 0 && joins.is_some_and(|(played, k)| played == 2 * taken + (k - i));
-            if closes_in || same_len && follows_main_line(pos, &pv[i..], mv) {
-                return AlternativeKind::Placement;
-            }
-        }
-    }
-    match joins {
+    let otherwise = match joins {
         Some((played, k)) if i + played > k => AlternativeKind::Detour,
         Some(_) => AlternativeKind::Transposition,
         None => AlternativeKind::Cook,
+    };
+    if !varies_one_choice(main, mv) {
+        return Some(otherwise);
     }
+    if main.to() == mv.to() {
+        // 歩・角・飛の不成は成の利きに含まれる
+        let narrower = main.is_promote()
+            && matches!(
+                pos.piece_on(mv.from()).piece_type(),
+                PieceType::Pawn | PieceType::Bishop | PieceType::Rook
+            );
+        let same_len_join = shortest && line.len() == d && joins.is_some();
+        if narrower || same_len_join || follows_main_line(pos, &pv[i..], mv) {
+            return Some(AlternativeKind::Promotion);
+        }
+    } else {
+        let king = pos.king_square(!pos.side_to_move());
+        // 遠くからの王手への合駒を取った分だけ延びて、手順の局面に着く
+        let closes_in = shortest
+            && joins.is_some_and(|(played, k)| {
+                let longer = (i + played).saturating_sub(k);
+                longer > 0 && longer <= 2 * captured_interpositions(line, king)
+            });
+        if closes_in || follows_main_line(pos, &pv[i..], mv) {
+            return Some(AlternativeKind::Placement);
+        }
+    }
+    shortest.then_some(otherwise)
 }
 
 /// 詰み手順 `line` の最初の王手の後に、玉 `king` との間の合駒を王手した駒で取ることを続けた回数

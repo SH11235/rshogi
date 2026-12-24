@@ -112,8 +112,8 @@ struct Cli {
     check_leftover: Option<u64>,
 
     /// `--shortest tsume` の手順に、別の詰まし方 (余詰・迂回・手順前後・非限定・最終手余詰) と変同があるかを調べ、
-    /// 作品として完全かを判定する。値は王手・応手 1 つあたりのノード数の予算 (0 は無制限)。TSV に `work` で始まる
-    /// 列を足す
+    /// 作品として完全かを判定する。値は王手・応手 1 つにつき、読む段階 (詰むかの判定・手順の復元など) ごとの
+    /// ノード数の予算 (0 は無制限)。TSV に `work` で始まる列を足す
     #[arg(long)]
     check_work: Option<u64>,
 
@@ -172,7 +172,7 @@ enum Verdict {
     Blemished,
     /// 余詰 (迂回・手順前後を含む) か駒余りがある
     Cooked,
-    /// 余詰も駒余りも見つからないが、調べきれなかった手がある
+    /// 調べきれなかった手があって、完全作か分からない
     Undecided,
 }
 
@@ -185,9 +185,10 @@ impl Verdict {
     ];
 
     fn of(work: &WorkCheck) -> Self {
-        if work.leftover || work.alternatives.iter().any(|a| a.kind.is_cook()) {
+        let cooked = work.alternatives.iter().any(|a| a.kind.is_cook());
+        if work.leftover || cooked && work.settled {
             Verdict::Cooked
-        } else if !work.complete || !work.unchecked.is_empty() {
+        } else if cooked || !work.complete || !work.unchecked.is_empty() {
             Verdict::Undecided
         } else if !work.alternatives.is_empty() || !work.same_len_replies.is_empty() {
             Verdict::Blemished
@@ -226,13 +227,14 @@ struct Columns {
 }
 
 impl Columns {
-    const WORK: [&'static str; 9] = [
+    const WORK: [&'static str; 10] = [
         "work",
         "work_pv",
         "work_alternatives",
         "work_lines",
         "work_same_len",
         "work_unchecked",
+        "work_settled",
         "work_complete",
         "work_nodes",
         "work_micros",
@@ -497,12 +499,13 @@ fn write_row(w: &mut impl Write, o: &Outcome, columns: Columns) -> std::io::Resu
                 });
                 write!(
                     w,
-                    "\t{}\t{}\t{alternatives}\t{}\t{}\t{}\t{}\t{}\t{micros}",
+                    "\t{}\t{}\t{alternatives}\t{}\t{}\t{}\t{}\t{}\t{}\t{micros}",
                     Verdict::of(c).name(),
                     line_usi(&c.pv),
                     comma_list(&c.alternatives, |a| line_usi(&a.line)),
                     comma_list(&c.same_len_replies, |r| format!("{}:{}", r.ply, r.reply.to_usi())),
                     comma_list(&c.unchecked, |(ply, mv)| format!("{ply}:{}", mv.to_usi())),
+                    c.settled,
                     c.complete,
                     c.nodes
                 )?;
@@ -933,9 +936,13 @@ mod tests {
         assert_eq!(cell("work_lines"), "G*2b 1a2b 1d2c+ 2b1a G*1b,3d2c 1b1a G*1b,G*2b");
         assert_eq!(cell("work_same_len"), "3:1b2a");
         assert_eq!(cell("work_unchecked"), "");
+        assert_eq!(cell("work_settled"), "true");
         assert_eq!(cell("work_complete"), "true");
         assert_eq!(cell("work_micros"), "7");
 
+        let (work, _) = o.work.as_mut().unwrap();
+        work.settled = false;
+        assert_eq!(Verdict::of(work), Verdict::Undecided);
         o.work = None;
         assert!(row(&o).iter().all(|(n, v)| !n.starts_with("work") || v.is_empty()));
     }

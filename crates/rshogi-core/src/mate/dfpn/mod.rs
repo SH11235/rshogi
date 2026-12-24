@@ -199,7 +199,7 @@ pub struct DfpnSolver {
     recapturable_futile: bool,
     /// 最短手順モードの表 (最初に使うときに確保する)
     shortest_tables: ShortestTables,
-    /// 置換表に残っている探索の根の局面 (`leftover_variations` が置換表を使い回せるか)
+    /// 置換表に残っている探索の根の局面 (同じ局面を続けて調べる処理が置換表を使い回せるか)
     table_root: Option<u64>,
 }
 

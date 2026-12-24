@@ -19,6 +19,7 @@
 | 探索速度を測り、2 つのエンジンの探索区間を比較する | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | DL エンジンの推論統計を比較する | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |
 | 探索結果の一致を検証する | [compare_nodes](docs/compare_nodes.md) |
+| 詰将棋を解く時間を測る、作品の余詰・非限定・変同を調べる | [mate_bench](docs/mate_bench.md) |
 | DL の方策・価値の一致率や学習データとの重複を調べる | [dl_accuracy](docs/dl_accuracy.md) |
 | NNUE を診断・変換する | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | 定跡の木を探索して登録する | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
