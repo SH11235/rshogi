@@ -126,6 +126,16 @@ fn solve_and_check(sfen: &str, mode: MateMode, threads: usize) -> Option<(Vec<Mo
     Some((pv, check))
 }
 
+/// 手順 `line` の最初の駒が、次の応手の駒を続けて取った回数
+fn ref_leading_captures(line: &[Move]) -> usize {
+    (1..line.len() / 2 + 1)
+        .take_while(|&n| {
+            let (before, reply, capture) = (line[2 * n - 2], line[2 * n - 1], line[2 * n]);
+            !capture.is_drop() && capture.from() == before.to() && capture.to() == reply.to()
+        })
+        .count()
+}
+
 /// 検証の結果を正解役と比べる。戻り値は (別の詰まし方, 変同) の数
 fn assert_matches_reference(sfen: &str, check: &WorkCheck) -> (usize, usize) {
     let pv = &check.pv[..];
@@ -185,6 +195,16 @@ fn assert_matches_reference(sfen: &str, check: &WorkCheck) -> (usize, usize) {
                         assert!(is_unchecked(mv), "{}: {len} 手で詰む別の手順", label(i, mv))
                     }
                     (None, None) => {}
+                }
+                if let Some(a) = found.filter(|a| a.shortest) {
+                    assert_eq!(a.kind == AlternativeKind::FinalMove, d == 1);
+                    assert!(
+                        a.kind != AlternativeKind::Placement
+                            || a.line.len() <= d as usize + 2 * ref_leading_captures(&a.line),
+                        "{} {}",
+                        label(i, mv),
+                        pv_usi(&a.line)
+                    );
                 }
                 others += usize::from(found.is_some());
             }
@@ -304,6 +324,17 @@ fn alternatives_are_classified() {
             "L*1e S*1d 1a2b / 0:L*1f:Placement 0:L*1g:Placement 0:L*1h:Placement 0:L*1i:Placement \
              2:1a1b:FinalMove / 1:P*1d",
         ),
+        // 取った合駒の升が手順の升と違い、手順の局面には着かない
+        (
+            "8k/7p1/3N2N2/9/9/9/9/9/9 b GLsn 1",
+            "L*1c N*1b G*2a / 0:L*1d:Placement 0:L*1e:Placement 0:L*1f:Placement 0:L*1g:Placement \
+             0:L*1h:Placement 0:L*1i:Placement / 1:S*1b",
+        ),
+        // 手順の応手には手順のとおりに詰むが、ほかの応手で延びる
+        (
+            "9/7kB/9/9/5N3/9/9/9/9 b 2G 1",
+            "G*2c 2b1a G*2a / 0:G*3c:Cook 2:1b2a+:FinalMove 2:G*2b:FinalMove / 1:2b3a",
+        ),
         // 手順でも合駒を取って進み、遠くから打つと取る合駒が増える
         (
             "7lk/4L2l1/9/9/7N1/9/9/9/9 b SL2g 1",
@@ -374,19 +405,18 @@ fn replies_that_let_the_attacker_keep_a_piece_are_avoided() {
     }
 }
 
-/// 余詰に見えても、後の変同の応手しだいで非限定になる
+/// 初手の打ち場所違いは、2 手目の応手しだいで余詰にも非限定にもなる
 #[test]
 fn replies_after_a_cook_can_turn_it_into_a_dual() {
-    let mut pos = position("7k1/7B1/9/9/8g/9/9/9/9 b 3G 1");
-    let pv = ["G*1b", "2a1b", "G*1c", "1b2a", "G*3a"].map(|mv| Move::from_usi(mv).unwrap());
-    let stop = AtomicBool::new(false);
+    let sfen = "7pk/9/9/7B1/9/9/9/9/9 b RGsn 1";
     for mode in MateMode::ALL {
-        let check = solver_for(mode, 1)
-            .check_work(&mut pos, &pv, &MateLimits::default(), 0, &stop)
-            .unwrap();
+        let (pv, check) = solve_and_check(sfen, mode, 1).expect("詰む局面");
+        assert_ne!(pv, check.pv, "{mode:?}");
         assert_eq!(
             summary(&check),
-            "G*1b 2a3b G*3c 3b4a G*4b / 0:G*3b:Placement / 1:2a1b",
+            "R*1c N*1b 1c1b+ 1a1b G*1c 1b1a N*2c / 0:R*1d:Placement 0:R*1e:Placement \
+             0:R*1f:Placement 0:R*1g:Placement 0:R*1h:Placement 0:R*1i:Placement 2:1c1b:Promotion \
+             6:2d3c+:FinalMove 6:2d3c:FinalMove / 1:1a2b 1:S*1b",
             "{mode:?}"
         );
     }
