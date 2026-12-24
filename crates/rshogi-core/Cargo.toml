@@ -98,6 +98,7 @@ threat-profile-step-attacker = []           # profile 3: occupancy 依存 slider
 threat-profile-full-symdedup = []           # profile 4: pair 除外なし、emit で canonical-dead 対称 edge を drop (dims は profile 0 と同一)
 threat-profile-center-symdedup = []         # profile 5: 同種の相互利きも中央距離で間引く
 threat-profile-compact-symdedup = []         # profile 6: profile 5 の空の pair 領域を詰める
+threat-profile-compact-direct = []  # profile 7: profile 6 の Threat のみ左右反転なし
 threat-profile-cross-side = []               # profile 10: 同 side / 同種を除外、敵味方跨ぎ異種のみ
 threat-refresh = ["nnue-threat", "threat-profile-cross-side"]
 
@@ -273,6 +274,15 @@ edition-layerstacks-halfka_hm_merged-1536x15x32-threat_center_symdedup = [
 ]
 edition-layerstacks-halfka_hm_merged-1536x15x32-threat_compact_symdedup = [
   "edition-layerstacks-halfka_hm_merged-1536x15x32-threat", "threat-profile-compact-symdedup",
+]
+edition-layerstacks-halfka_hm_merged-1536x15x32-threat_compact_direct = [
+  "edition-layerstacks-halfka_hm_merged-1536x15x32-threat", "threat-profile-compact-direct",
+]
+edition-layerstacks-halfka_merged-1536x15x32-threat_compact_symdedup = [
+  "edition-layerstacks-halfka_merged-1536x15x32-none", "nnue-threat", "threat-profile-compact-symdedup",
+]
+edition-layerstacks-halfka_merged-1536x15x32-threat_compact_direct = [
+  "edition-layerstacks-halfka_merged-1536x15x32-none", "nnue-threat", "threat-profile-compact-direct",
 ]
 
 # LayerStack specific (1536x31x32、拡張なし)。

@@ -84,7 +84,7 @@
 //!     friend/enemy。差分更新は perspective ごとに行うため、手番反転で side
 //!     ラベルが全反転しない
 //! - `attacked_side`: 同上
-//! - `from_sq_n` / `to_sq_n`: 正規化後 (perspective + Half-Mirror) の Square
+//! - `from_sq_n` / `to_sq_n`: 視点変換後の Square。compact-direct 以外はさらに Half-Mirror を適用
 //! - `attack_pattern`: 方向性駒では色別、非方向性駒では色不問
 //!
 //! ## attack_pattern (14 エントリ)
@@ -106,14 +106,14 @@
 //!    sq_n = if perspective == White { sq.inverse() } else { sq }
 //!
 //! 2. Half-Mirror (perspective の王の筋で判定):
-//!    hm = is_hm_mirror(king_sq, perspective)
+//!    hm = threat_mirror(king_sq, perspective)
 //!    sq_final = if hm { sq_n.mirror() } else { sq_n }
 //! ```
 //!
 //! - from_sq と to_sq の両方に同じ perspective 変換を適用 (相対位置が保存される)
 //! - 駒色は perspective で swap: `oriented_color = attacker_color ^ perspective`
 //! - orient 後のマスと oriented_color を使って色別 attack LUT を引く
-//! - HalfKaHmMerged と Threat で正規化基準を統一
+//! - compact-direct は上記の第 2 段階を省く。ベース FT の種類には依存しない。
 //!
 //! ## pair_base テーブル
 //!
@@ -161,8 +161,6 @@ use super::accumulator::DirtyPiece;
 use super::accumulator::IndexList;
 #[cfg(feature = "nnue-threat")]
 use super::bona_piece::BonaPiece;
-#[cfg(feature = "nnue-threat")]
-use super::bona_piece_halfka_hm_merged::is_hm_mirror;
 use super::bona_piece_halfka_hm_merged::{E_KING, F_KING};
 #[cfg(feature = "nnue-threat")]
 use super::stats::{count_threat_diff, count_threat_full};
@@ -170,6 +168,16 @@ use super::stats::{count_threat_diff, count_threat_full};
 use super::threat_exclusion;
 
 use std::sync::LazyLock;
+
+#[cfg(feature = "nnue-threat")]
+const THREAT_HALF_MIRROR: bool = !cfg!(feature = "threat-profile-compact-direct");
+
+/// ベース FT の左右反転とは独立に、Threat の座標系を決める。
+#[cfg(feature = "nnue-threat")]
+#[inline]
+fn threat_mirror(king: Square, perspective: Color) -> bool {
+    THREAT_HALF_MIRROR && super::bona_piece_halfka_hm_merged::is_hm_mirror(king, perspective)
+}
 
 // =============================================================================
 // 定数
@@ -192,7 +200,7 @@ pub const NUM_THREAT_CLASSES: usize = 9;
 pub const MAX_CHANGED_THREAT_FEATURES: usize = 192;
 
 // =============================================================================
-// Refresh 判定 (is_hm_mirror ベース)
+// Refresh 判定 (threat_mirror ベース)
 // =============================================================================
 
 /// Threat 差分更新を諦めて full rebuild すべきかを判定する
@@ -200,14 +208,14 @@ pub const MAX_CHANGED_THREAT_FEATURES: usize = 192;
 /// 判定式:
 /// ```text
 /// needs_threat_refresh(perspective) =
-///     is_hm_mirror(prev_king_sq[perspective], perspective)
-///  != is_hm_mirror(curr_king_sq[perspective], perspective)
+///     threat_mirror(prev_king_sq[perspective], perspective)
+///  != threat_mirror(curr_king_sq[perspective], perspective)
 /// ```
 ///
-/// `append_changed_threat_indices` は king_sq を `is_hm_mirror` 判定にしか使わない
+/// `append_changed_threat_indices` は king_sq を `threat_mirror` 判定にしか使わない
 /// ため、HM mirror 境界を跨がない限り king 移動があっても差分更新で正しく計算できる。
 ///
-/// 玉が HM mirror 境界（5筋側 ↔ 6-9筋側）を跨いだ場合のみ true を返す。
+/// compact-direct では玉の位置にかかわらず左右反転がなく、この理由での再構築は不要。
 ///
 /// # 引数
 /// - `dirty_piece`: 直前の do_move で発生した DirtyPiece
@@ -224,7 +232,7 @@ pub fn needs_threat_refresh(
     perspective: Color,
 ) -> bool {
     // 玉が動いていなければ HM mirror は不変 → refresh 不要
-    if !dirty_piece.king_moved[perspective as usize] {
+    if !THREAT_HALF_MIRROR || !dirty_piece.king_moved[perspective as usize] {
         return false;
     }
     // 玉が動いた場合、dirty_piece から prev king sq を取り出す
@@ -235,7 +243,7 @@ pub fn needs_threat_refresh(
         None => return true,
     };
     // HM mirror 境界を跨いだかどうかを判定
-    is_hm_mirror(prev_king_sq, perspective) != is_hm_mirror(curr_king_sq, perspective)
+    threat_mirror(prev_king_sq, perspective) != threat_mirror(curr_king_sq, perspective)
 }
 
 /// `DirtyPiece` から perspective 側の玉の移動前 sq を抽出する
@@ -426,6 +434,7 @@ fn pair_base(
         feature = "threat-profile-same-class-major-pawn",
         feature = "threat-profile-step-attacker",
         feature = "threat-profile-compact-symdedup",
+        feature = "threat-profile-compact-direct",
         feature = "threat-profile-cross-side",
     )) && base == EXCLUDED_PAIR_BASE
     {
@@ -645,7 +654,8 @@ fn is_canonical_dead(
     if !cfg!(any(
         feature = "threat-profile-full-symdedup",
         feature = "threat-profile-center-symdedup",
-        feature = "threat-profile-compact-symdedup"
+        feature = "threat-profile-compact-symdedup",
+        feature = "threat-profile-compact-direct"
     )) {
         return false;
     }
@@ -653,7 +663,8 @@ fn is_canonical_dead(
     let drop_direction = (attacker_class as u8) < (attacked_class as u8)
         || (cfg!(any(
             feature = "threat-profile-center-symdedup",
-            feature = "threat-profile-compact-symdedup"
+            feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct"
         )) && attacker_class == attacked_class
             && center_key(from_sq) < center_key(to_sq));
     let rev_pattern = attack_pattern_id(attacked_class, target_color);
@@ -805,7 +816,7 @@ pub fn append_active_threat_indices(
     king_sq: Square,
     indices: &mut Vec<usize>,
 ) {
-    let hm = is_hm_mirror(king_sq, perspective);
+    let hm = threat_mirror(king_sq, perspective);
     let occupied = pos.occupied();
     let from_offset_table = &*FROM_OFFSET_TABLE;
 
@@ -941,7 +952,7 @@ pub fn for_each_active_threat_index<F: FnMut(usize)>(
     mut f: F,
 ) {
     count_threat_full!();
-    let hm = is_hm_mirror(king_sq, perspective);
+    let hm = threat_mirror(king_sq, perspective);
     let occupied = pos.occupied();
     let context = ThreatIndexContext::new(perspective, hm);
     let friend_color = perspective;
@@ -1009,7 +1020,7 @@ pub fn for_each_active_threat_index_both<F: FnMut(Color, usize)>(pos: &Position,
     count_threat_full!();
     count_threat_full!();
     let contexts = [Color::Black, Color::White]
-        .map(|p| ThreatIndexContext::new(p, is_hm_mirror(pos.king_square(p), p)));
+        .map(|p| ThreatIndexContext::new(p, threat_mirror(pos.king_square(p), p)));
     let occupied = pos.occupied();
 
     for attacker_color in [Color::Black, Color::White] {
@@ -1073,7 +1084,7 @@ pub(super) fn for_each_cross_threat(
     count_threat_full!();
     count_threat_full!();
     let contexts = [Color::Black, Color::White]
-        .map(|p| ThreatIndexContext::new(p, is_hm_mirror(pos.king_square(p), p)));
+        .map(|p| ThreatIndexContext::new(p, threat_mirror(pos.king_square(p), p)));
     let occupied = pos.occupied();
     for color in [Color::Black, Color::White] {
         let enemy = !color;
@@ -1281,8 +1292,8 @@ impl<'a> ThreatAncestor<'a> {
     }
 
     pub(crate) fn same_mirror(&self, perspective: Color) -> bool {
-        is_hm_mirror(self.kings[perspective.index()], perspective)
-            == is_hm_mirror(self.pos.king_square(perspective), perspective)
+        threat_mirror(self.kings[perspective.index()], perspective)
+            == threat_mirror(self.pos.king_square(perspective), perspective)
     }
 
     fn changed_squares(&self) -> Bitboard {
@@ -1376,7 +1387,7 @@ pub(crate) fn append_threat_endpoint_diff(
     let occupancy_changed = old_occ ^ new_occ;
     let unchanged = new_occ & !changed;
     let contexts = [Color::Black, Color::White]
-        .map(|p| ThreatIndexContext::new(p, is_hm_mirror(pos.king_square(p), p)));
+        .map(|p| ThreatIndexContext::new(p, threat_mirror(pos.king_square(p), p)));
     let sources_for =
         |from, color, class| contexts.each_ref().map(|ctx| ctx.source(color, class, from));
     let mut visited = Bitboard::EMPTY;
@@ -1552,7 +1563,7 @@ pub fn append_changed_threat_indices(
     }
     count_threat_diff!();
 
-    let hm = is_hm_mirror(king_sq, perspective);
+    let hm = threat_mirror(king_sq, perspective);
     let context = ThreatIndexContext::new(perspective, hm);
     let after_occ = pos.occupied();
 
@@ -2006,7 +2017,7 @@ impl PinRows {
         add: &mut IndexList<MAX_CHANGED_THREAT_FEATURES>,
         sub: &mut IndexList<MAX_CHANGED_THREAT_FEATURES>,
     ) {
-        let hm = is_hm_mirror(pos.king_square(perspective), perspective);
+        let hm = threat_mirror(pos.king_square(perspective), perspective);
         let normalized = &NORMALIZED_SQUARES[perspective.index()][usize::from(hm)];
         for side in [Color::Black, Color::White] {
             let next = self.squares[side.index()];
@@ -2033,7 +2044,8 @@ mod tests {
     /// tatara の 対称重複除去 が出力する両視点の index と照合する。
     #[cfg(any(
         feature = "threat-profile-center-symdedup",
-        feature = "threat-profile-compact-symdedup"
+        feature = "threat-profile-compact-symdedup",
+        feature = "threat-profile-compact-direct"
     ))]
     #[test]
     fn symdedup_matches_tatara() {
@@ -2047,8 +2059,16 @@ mod tests {
             // 同じ筋で向き合う歩は段の距離で決まる。
             ("4k4/7p1/7P1/9/9/9/9/9/4K4 b - 1", &[108369], &[710]),
         ];
-        #[cfg(feature = "threat-profile-compact-symdedup")]
+        #[cfg(any(
+            feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct"
+        ))]
         let cases: &[(&str, &[usize], &[usize])] = &[
+            // 先後とも HM なら反転する玉位置で両視点を照合する。
+            #[cfg(feature = "threat-profile-compact-direct")]
+            ("8k/5GG2/9/9/9/9/9/9/3K5 b - 1", &[13475], &[115764]),
+            #[cfg(feature = "threat-profile-compact-symdedup")]
+            ("8k/5GG2/9/9/9/9/9/9/3K5 b - 1", &[13671], &[115568]),
             ("4k4/5GG2/9/9/9/9/9/9/4K4 b - 1", &[13475], &[115764]),
             ("4k4/2GG5/9/9/9/9/9/9/4K4 b - 1", &[13671], &[115568]),
             ("4k4/9/9/9/3r1R3/9/9/9/4K4 b - 1", &[49252, 138307], &[49252, 138307]),
@@ -2070,7 +2090,10 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "threat-profile-compact-symdedup")]
+    #[cfg(any(
+        feature = "threat-profile-compact-symdedup",
+        feature = "threat-profile-compact-direct"
+    ))]
     #[test]
     fn compact_excludes_exactly_the_empty_blocks() {
         for a in [Color::Black, Color::White] {
@@ -2098,6 +2121,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "threat-profile-compact-direct")]
+    #[test]
+    fn direct_king_crossing_updates_discovered_rook_attack() {
+        // 玉が5筋を離れると、5九飛から5六歩への利きが通る。
+        let mut pos = Position::new();
+        pos.set_sfen("8k/9/9/9/9/4P4/9/4K4/4R4 b - 1").unwrap();
+        verify_incremental(&mut pos, Move::from_usi("5h6h").unwrap());
     }
 
     #[test]
@@ -2196,11 +2228,15 @@ mod tests {
             feature = "threat-profile-same-class-major-pawn",
             feature = "threat-profile-step-attacker",
             feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct",
             feature = "threat-profile-cross-side",
         )))]
         assert_eq!(THREAT_DIMENSIONS, 216_720, "full index space");
 
-        #[cfg(feature = "threat-profile-compact-symdedup")]
+        #[cfg(any(
+            feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct"
+        ))]
         assert_eq!(THREAT_DIMENSIONS, 198_288, "compact-symdedup");
 
         #[cfg(feature = "threat-profile-same-class")]
@@ -2480,6 +2516,7 @@ mod tests {
         feature = "threat-profile-full-symdedup",
         feature = "threat-profile-center-symdedup",
         feature = "threat-profile-compact-symdedup",
+        feature = "threat-profile-compact-direct",
         feature = "threat-profile-cross-side",
     )))]
     fn test_canonical_startpos_threat_indices() {
@@ -2605,7 +2642,7 @@ mod tests {
             let king_sq_before = pos.king_square(perspective);
 
             // HM mirror 境界を跨ぐ場合は full refresh が必要なのでスキップ
-            let hm_before = is_hm_mirror(king_sq_before, perspective);
+            let hm_before = threat_mirror(king_sq_before, perspective);
 
             let mut before_indices = Vec::new();
             append_active_threat_indices(pos, perspective, king_sq_before, &mut before_indices);
@@ -2615,7 +2652,7 @@ mod tests {
             let dirty = pos.do_move(m, gc);
 
             let king_sq_after = pos.king_square(perspective);
-            let hm_after = is_hm_mirror(king_sq_after, perspective);
+            let hm_after = threat_mirror(king_sq_after, perspective);
 
             if hm_before != hm_after {
                 // HM boundary crossed → full refresh needed, skip incremental test
@@ -3221,18 +3258,18 @@ mod tests {
     ///
     /// HM zone は file >= 5 (perspective 基準) で判定。
     /// 先手玉が 5九 (file=4, rank=8, raw=44) → 4九 (file=3, rank=8, raw=35)
-    /// file 4 → file 3 は両方とも同じ zone (file < 5 → !is_hm_mirror)
+    /// file 4 → file 3 は両方とも同じ zone (file < 5 → !threat_mirror)
     #[test]
     fn test_needs_threat_refresh_black_same_zone() {
         let from = Square::from_u8(44).unwrap(); // 5九 (file=4)
         let to = Square::from_u8(35).unwrap(); // 4九 (file=3)
         let dp = make_king_move_dirty(Color::Black, from, to);
-        assert!(!is_hm_mirror(from, Color::Black));
-        assert!(!is_hm_mirror(to, Color::Black));
+        assert!(!threat_mirror(from, Color::Black));
+        assert!(!threat_mirror(to, Color::Black));
         assert!(!needs_threat_refresh(&dp, to, Color::Black));
     }
 
-    /// 先手玉が HM mirror 境界を跨いだ → refresh 必要
+    /// 先手玉が HM mirror 境界を跨いだ場合は HM 有効時のみ refresh
     ///
     /// 5九 (file=4, !mirror) → 6九 (file=5, mirror)
     #[test]
@@ -3240,14 +3277,14 @@ mod tests {
         let from = Square::from_u8(44).unwrap(); // 5九 (file=4)
         let to = Square::from_u8(53).unwrap(); // 6九 (file=5)
         let dp = make_king_move_dirty(Color::Black, from, to);
-        assert!(!is_hm_mirror(from, Color::Black));
-        assert!(is_hm_mirror(to, Color::Black));
-        assert!(needs_threat_refresh(&dp, to, Color::Black));
+        assert!(!threat_mirror(from, Color::Black));
+        assert_eq!(threat_mirror(to, Color::Black), THREAT_HALF_MIRROR);
+        assert_eq!(needs_threat_refresh(&dp, to, Color::Black), THREAT_HALF_MIRROR);
     }
 
     /// 後手玉が同じ HM zone 内で動いた → refresh 不要
     ///
-    /// White perspective では `is_hm_mirror` 内部で sq.inverse() が適用される。
+    /// White perspective では `threat_mirror` 内部で sq.inverse() が適用される。
     /// absolute file 4 → inverted file 4 (!mirror)
     /// absolute file 5 → inverted file 3 (!mirror)
     /// よって absolute file 4→5 (5一→6一) は両方 !mirror で同じ zone
@@ -3256,12 +3293,12 @@ mod tests {
         let from = Square::from_u8(36).unwrap(); // 5一 (file=4)
         let to = Square::from_u8(45).unwrap(); // 6一 (file=5)
         let dp = make_king_move_dirty(Color::White, from, to);
-        assert!(!is_hm_mirror(from, Color::White));
-        assert!(!is_hm_mirror(to, Color::White));
+        assert!(!threat_mirror(from, Color::White));
+        assert!(!threat_mirror(to, Color::White));
         assert!(!needs_threat_refresh(&dp, to, Color::White));
     }
 
-    /// 後手玉が HM mirror 境界を跨いだ → refresh 必要
+    /// 後手玉が HM mirror 境界を跨いだ場合は HM 有効時のみ refresh
     ///
     /// absolute file 4 → inverted file 4 (!mirror)
     /// absolute file 3 → inverted file 5 (mirror)
@@ -3271,9 +3308,9 @@ mod tests {
         let from = Square::from_u8(36).unwrap(); // 5一 (file=4)
         let to = Square::from_u8(27).unwrap(); // 4一 (file=3)
         let dp = make_king_move_dirty(Color::White, from, to);
-        assert!(!is_hm_mirror(from, Color::White));
-        assert!(is_hm_mirror(to, Color::White));
-        assert!(needs_threat_refresh(&dp, to, Color::White));
+        assert!(!threat_mirror(from, Color::White));
+        assert_eq!(threat_mirror(to, Color::White), THREAT_HALF_MIRROR);
+        assert_eq!(needs_threat_refresh(&dp, to, Color::White), THREAT_HALF_MIRROR);
     }
 
     /// 先手玉が動いたが、perspective=White の needs_threat_refresh は false

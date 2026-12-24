@@ -24,6 +24,7 @@
 //! | 4  | `threat-profile-full-symdedup` | pair 除外なし。emit 時に canonical-dead な対称 edge を drop (dims は profile 0 と同一) | 216,720 |
 //! | 5  | `threat-profile-center-symdedup` | profile 4 に加えて同種の相互利きも中央距離で間引く | 216,720 |
 //! | 6  | `threat-profile-compact-symdedup` | profile 5 で全行が発火しない組を除外 | 198,288 |
+//! | 7  | `threat-profile-compact-direct` | profile 6 と同じ除外規則で Threat の左右反転を無効化 | 198,288 |
 //! | 10 | `threat-profile-cross-side` | 同 side (`as==ds`) と同種 (`ac==dc`) を除外、敵味方跨ぎの異種 pair のみ残す | 96,320 |
 //!
 //! profile 4 と 5 は `is_excluded` を使わない特殊 profile。index 空間は
@@ -90,6 +91,7 @@ const _PROFILE_EXCLUSIVITY: () = {
         + cfg!(feature = "threat-profile-full-symdedup") as usize
         + cfg!(feature = "threat-profile-center-symdedup") as usize
         + cfg!(feature = "threat-profile-compact-symdedup") as usize
+        + cfg!(feature = "threat-profile-compact-direct") as usize
         + cfg!(feature = "threat-profile-cross-side") as usize;
     assert!(count <= 1, "Multiple threat profiles selected. Choose at most one.");
 };
@@ -101,6 +103,8 @@ const _PROFILE_EXCLUSIVITY: () = {
 pub const THREAT_PROFILE_ID: u32 = {
     if cfg!(feature = "threat-profile-cross-side") {
         10
+    } else if cfg!(feature = "threat-profile-compact-direct") {
+        7
     } else if cfg!(feature = "threat-profile-compact-symdedup") {
         6
     } else if cfg!(feature = "threat-profile-center-symdedup") {
@@ -134,7 +138,7 @@ pub const THREAT_PROFILE_ID: u32 = {
 pub const fn is_excluded(as_: usize, ac: usize, ds: usize, dc: usize) -> bool {
     // 空盤面のどの利きでも逆向きが成立し、かつ ac < dc の組だけを詰める。
     // 歩に対する香・銀の逆向きは敵味方の向きに依存する。
-    if cfg!(feature = "threat-profile-compact-symdedup") {
+    if matches!(THREAT_PROFILE_ID, 6 | 7) {
         return matches!((ac, dc), (0, 4 | 6..=8) | (1, 6 | 8) | (3 | 4, 7 | 8) | (5, 7) | (6, 8))
             || (as_ != ds && matches!((ac, dc), (0, 1 | 3)));
     }
@@ -179,6 +183,7 @@ mod tests {
             feature = "threat-profile-full-symdedup",
             feature = "threat-profile-center-symdedup",
             feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct",
             feature = "threat-profile-cross-side",
         )))]
         assert_eq!(THREAT_PROFILE_ID, 0);
@@ -191,6 +196,7 @@ mod tests {
             feature = "threat-profile-same-class-major-pawn",
             feature = "threat-profile-step-attacker",
             feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct",
             feature = "threat-profile-cross-side",
         )))]
         {
@@ -218,6 +224,8 @@ mod tests {
 
     #[test]
     fn test_block_symdedup() {
+        #[cfg(feature = "threat-profile-compact-direct")]
+        assert_eq!(THREAT_PROFILE_ID, 7);
         #[cfg(feature = "threat-profile-compact-symdedup")]
         assert_eq!(THREAT_PROFILE_ID, 6);
         #[cfg(feature = "threat-profile-center-symdedup")]
