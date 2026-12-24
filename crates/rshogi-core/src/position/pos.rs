@@ -1662,14 +1662,13 @@ impl Position {
             // discovered(from, to, ksq, blockers) と同等の判定
             // - fromがblockersに含まれている
             // - from, to, ksq が同一直線上にない（aligned でない）場合のみ開き王手
-            if let Some(from_sq) = moved_from {
-                if prev_state.blockers_for_king[them.index()].contains(from_sq)
-                    && !crate::mate::aligned(from_sq, moved_to, ksq)
-                    && let Some(dir) = crate::bitboard::direct_of(ksq, from_sq)
-                {
-                    let ray = crate::bitboard::direct_effect(from_sq, dir, self.occupied());
-                    checkers |= ray & self.pieces_c(us);
-                }
+            if let Some(from_sq) = moved_from
+                && prev_state.blockers_for_king[them.index()].contains(from_sq)
+                && !crate::mate::aligned(from_sq, moved_to, ksq)
+                && let Some(dir) = crate::bitboard::direct_of(ksq, from_sq)
+            {
+                let ray = crate::bitboard::direct_effect(from_sq, dir, self.occupied());
+                checkers |= ray & self.pieces_c(us);
             }
         }
         // 通常探索では呼び出し側のgives_checkを前提に差分更新し、
