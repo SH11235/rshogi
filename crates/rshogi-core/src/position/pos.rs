@@ -1129,7 +1129,7 @@ impl Position {
     }
 
     #[inline(always)]
-    fn move_piece_for_mate(&mut self, pc: Piece, from: Square, to: Square) {
+    fn move_piece_internal(&mut self, pc: Piece, from: Square, to: Square) {
         debug_assert_eq!(self.board[from], pc);
         debug_assert!(self.board[to].is_none());
         self.board[from] = Piece::NONE;
@@ -1162,8 +1162,7 @@ impl Position {
         let mut pinners = Bitboard::EMPTY;
         for sniper in snipers.iter() {
             let between = crate::bitboard::between_bb_aligned(king, sniper) & occupied;
-            let bits = between.as_u128();
-            if bits != 0 && bits & bits.wrapping_sub(1) == 0 {
+            if between.count() == 1 {
                 blockers |= between;
                 if (between & enemy).is_empty() {
                     pinners |= SQUARE_BB[sniper.index()];
@@ -1318,14 +1317,9 @@ impl Position {
         gives_check: bool,
         prefetcher: &P,
     ) -> DirtyPiece {
-        if m.is_pass() {
-            return self.do_pass_move();
-        }
-        let next_key = self.key_after(m);
-        prefetcher.prefetch(next_key, !self.side_to_move);
-        let dirty_piece = self.do_move(m, gives_check);
-        debug_assert_eq!(self.key(), next_key);
-        dirty_piece
+        #[cfg(debug_assertions)]
+        self.debug_assert_no_short_mate_moves();
+        self.do_move_impl::<false, true, true, _>(m, gives_check, true, prefetcher)
     }
 
     /// 指し手を実行
@@ -1335,9 +1329,7 @@ impl Position {
     ///
     /// PASSの場合は do_pass_move に委譲する。
     pub fn do_move(&mut self, m: Move, gives_check: bool) -> DirtyPiece {
-        #[cfg(debug_assertions)]
-        self.debug_assert_no_short_mate_moves();
-        self.do_move_impl::<false, true, true>(m, gives_check, true)
+        self.do_move_with_prefetch(m, gives_check, &NoPrefetch)
     }
 
     /// 手番側の玉が無ければ、`checkers` を消す。
@@ -1361,7 +1353,7 @@ impl Position {
         #[cfg(debug_assertions)]
         self.debug_assert_no_short_mate_moves();
         self.clear_checkers_without_king();
-        self.do_move_impl::<true, true, true>(m, false, true)
+        self.do_move_impl::<true, true, true, _>(m, false, true, &NoPrefetch)
     }
 
     /// 合法と確かめた指し手を実行する。玉の無い側があれば [`Self::do_move_with_missing_kings`]、
@@ -1391,7 +1383,12 @@ impl Position {
         track_hand_repetition: bool,
     ) {
         assert!(!m.is_pass());
-        self.do_move_impl::<false, false, false>(m, gives_check, track_hand_repetition);
+        self.do_move_impl::<false, false, false, _>(
+            m,
+            gives_check,
+            track_hand_repetition,
+            &NoPrefetch,
+        );
         #[cfg(debug_assertions)]
         {
             self.short_mate_depth += 1;
@@ -1408,11 +1405,13 @@ impl Position {
         const ALLOW_MISSING_KINGS: bool,
         const UPDATE_EVAL: bool,
         const CHECK_INFO: bool,
+        P: TtPrefetch,
     >(
         &mut self,
         m: Move,
         gives_check: bool,
         track_hand_repetition: bool,
+        prefetcher: &P,
     ) -> DirtyPiece {
         // PASSの場合は do_pass_move に委譲
         if m.is_pass() {
@@ -1421,27 +1420,10 @@ impl Position {
 
         let us = self.side_to_move;
         let them = !us;
-        let prev_continuous = self.cur_state().continuous_check;
+        let (next_board_key, next_hand_key) = self.keys_after(m);
+        prefetcher.prefetch(next_board_key ^ next_hand_key, them);
         let update_board_effects =
             UPDATE_EVAL && !self.board_effects_paused && Self::should_update_board_effects();
-
-        let prev_check_square = if gives_check {
-            let moved_pt = if m.is_drop() {
-                m.drop_piece_type()
-            } else {
-                let pt = self.piece_on(m.from()).piece_type();
-                if m.is_promote() {
-                    pt.promote().expect("promote move on unpromotable piece")
-                } else {
-                    pt
-                }
-            };
-            check_sq_index(moved_pt)
-                .map(|idx| unsafe { *self.cur_state().check_squares.get_unchecked(idx) })
-                .unwrap_or(Bitboard::EMPTY)
-        } else {
-            Bitboard::EMPTY
-        };
 
         // 1. 次のStateInfo slotへ、引き継ぐフィールドだけを直接コピーする。
         self.push_partial_state_in_place();
@@ -1451,14 +1433,15 @@ impl Position {
 
         // 2. 局面情報の更新
         self.game_ply += 1;
-        self.cur_state_mut().plies_from_null += 1;
+        let st = self.cur_state_mut();
+        st.plies_from_null += 1;
+        st.board_key = next_board_key;
+        st.hand_key = next_hand_key;
 
-        // 3. 手番の変更とハッシュ更新
-        self.cur_state_mut().board_key ^= zobrist_side();
-
-        // 4. 駒の移動
+        // 3. 駒の移動
         let mut moved_from: Option<Square> = None;
         let moved_to: Square;
+        let moved_after_pc: Piece;
 
         if update_board_effects {
             self.ensure_board_effects();
@@ -1471,6 +1454,7 @@ impl Position {
             let to = m.to();
             let pc = Piece::new(us, pt);
             moved_to = to;
+            moved_after_pc = pc;
 
             if update_board_effects {
                 let occupied_before = self.occupied();
@@ -1485,13 +1469,12 @@ impl Position {
 
             // 手駒から減らす
             self.hand[us.index()] = self.hand[us.index()].sub(pt);
-            let st = self.cur_state_mut();
-            st.hand_key = st.hand_key.wrapping_sub(zobrist_hand(us, pt));
 
             // 盤上に配置
             self.put_piece_internal(pc, to);
             let st = self.cur_state_mut();
-            st.board_key ^= zobrist_psq(pc, to);
+            st.captured_piece = Piece::NONE;
+            st.quiet_ply = 0;
             if UPDATE_EVAL {
                 Self::xor_partial_keys(st, pc, to);
             }
@@ -1510,9 +1493,6 @@ impl Position {
                     new_piece: new_bp,
                 };
             }
-
-            self.cur_state_mut().captured_piece = Piece::NONE;
-            self.cur_state_mut().quiet_ply = 0;
         } else {
             let from = m.from();
             let to = m.to();
@@ -1520,12 +1500,6 @@ impl Position {
             moved_to = to;
             let pc = self.piece_on(from);
             let captured = self.piece_on(to);
-            let state = self.cur_state_mut();
-            state.quiet_ply = if captured != Piece::NONE || pc.piece_type() == PieceType::Pawn {
-                0
-            } else {
-                state.quiet_ply.saturating_add(1)
-            };
 
             debug_assert!(
                 !m.is_promote() || pc.piece_type().can_promote(),
@@ -1539,7 +1513,7 @@ impl Position {
                 m.is_promote()
             );
 
-            let moved_after_pc = if m.is_promote() {
+            moved_after_pc = if m.is_promote() {
                 pc.promote().unwrap()
             } else {
                 pc
@@ -1582,11 +1556,6 @@ impl Position {
                 );
 
                 self.remove_piece_internal(captured, to);
-                let st = self.cur_state_mut();
-                st.board_key ^= zobrist_psq(captured, to);
-                if UPDATE_EVAL {
-                    Self::xor_partial_keys(st, captured, to);
-                }
 
                 // material_value: 盤上から駒が消える
                 if UPDATE_EVAL {
@@ -1605,8 +1574,6 @@ impl Position {
                         | PieceType::Rook
                 ) {
                     self.hand[us.index()] = self.hand[us.index()].add(captured_pt);
-                    let st = self.cur_state_mut();
-                    st.hand_key = st.hand_key.wrapping_add(zobrist_hand(us, captured_pt));
                     if UPDATE_EVAL {
                         material_value += hand_piece_value(us, captured_pt);
                     }
@@ -1627,18 +1594,25 @@ impl Position {
                 }
             }
             dirty_piece.dirty_num = if captured.is_some() { 2 } else { 1 };
-            self.cur_state_mut().captured_piece = captured;
 
             // 駒を移動
-            if !UPDATE_EVAL && !m.is_promote() {
-                self.move_piece_for_mate(pc, from, to);
+            if !m.is_promote() {
+                self.move_piece_internal(pc, from, to);
             } else {
                 self.remove_piece_internal(pc, from);
                 self.put_piece_internal(moved_after_pc, to);
             }
             let st = self.cur_state_mut();
-            st.board_key ^= zobrist_psq(pc, from) ^ zobrist_psq(moved_after_pc, to);
+            st.captured_piece = captured;
+            st.quiet_ply = if captured.is_some() || pc.piece_type() == PieceType::Pawn {
+                0
+            } else {
+                st.quiet_ply.saturating_add(1)
+            };
             if UPDATE_EVAL {
+                if captured.is_some() {
+                    Self::xor_partial_keys(st, captured, to);
+                }
                 Self::xor_partial_keys(st, pc, from);
                 Self::xor_partial_keys(st, moved_after_pc, to);
             }
@@ -1669,7 +1643,7 @@ impl Position {
             }
         }
 
-        // 6. 王手情報の更新
+        // 4. 王手している駒を求める
         let mut checkers = Bitboard::EMPTY;
         if ALLOW_MISSING_KINGS {
             // 入力局面では相手玉が既に王手されている場合があり、着手による差分だけでは足りない。
@@ -1678,24 +1652,23 @@ impl Position {
             }
         } else if gives_check {
             let ksq = self.king_square[them.index()];
-            // 直接王手: 手を進める前に退避したcheck_squaresを使う。
-            // Kingの場合はprev_check_squareがEMPTYなので直接王手はなく、開き王手だけを調べる。
-            checkers |= prev_check_square & Bitboard::from_square(moved_to);
+            let prev_state = &self.state_stack[self.cur_state().previous];
+            // 直接王手: 手を進める前の局面の王手升を使う。玉は直接王手しない。
+            if let Some(idx) = check_sq_index(moved_after_pc.piece_type()) {
+                checkers = prev_state.check_squares[idx] & SQUARE_BB[moved_to];
+            }
 
             // 開き王手（動かした駒が遮断駒だった場合）
             // discovered(from, to, ksq, blockers) と同等の判定
             // - fromがblockersに含まれている
             // - from, to, ksq が同一直線上にない（aligned でない）場合のみ開き王手
-            if let Some(from_sq) = moved_from {
-                let their_prev_blockers =
-                    self.state_stack[self.cur_state().previous].blockers_for_king[them.index()];
-                if their_prev_blockers.contains(from_sq)
-                    && !crate::mate::aligned(from_sq, moved_to, ksq)
-                    && let Some(dir) = crate::bitboard::direct_of(ksq, from_sq)
-                {
-                    let ray = crate::bitboard::direct_effect(from_sq, dir, self.occupied());
-                    checkers |= ray & self.pieces_c(us);
-                }
+            if let Some(from_sq) = moved_from
+                && prev_state.blockers_for_king[them.index()].contains(from_sq)
+                && !crate::mate::aligned(from_sq, moved_to, ksq)
+                && let Some(dir) = crate::bitboard::direct_of(ksq, from_sq)
+            {
+                let ray = crate::bitboard::direct_effect(from_sq, dir, self.occupied());
+                checkers |= ray & self.pieces_c(us);
             }
         }
         // 通常探索では呼び出し側のgives_checkを前提に差分更新し、
@@ -1723,35 +1696,32 @@ impl Position {
             "gives_check mismatch detected"
         );
         let is_check = !checkers.is_empty();
-        // 4. 連続王手カウンタの更新
-        if is_check {
-            self.cur_state_mut().continuous_check[us.index()] = prev_continuous[us.index()] + 2;
-        } else {
-            self.cur_state_mut().continuous_check[us.index()] = 0;
-        }
+        // 5. 連続王手カウンタの更新
         // 受け手側はpush_partial_state_in_place()で引き継いでいるため、リセットしない。
-
-        // 5. 手番交代
-        self.side_to_move = them;
-
-        // 6. 王手情報の更新
-        self.cur_state_mut().checkers = checkers;
-
-        // 7. 千日手判定に使う手駒スナップショットを保存
         let hand_snapshot = self.hand[them.index()];
         let st = self.cur_state_mut();
+        let continuous = &mut st.continuous_check[us.index()];
+        *continuous = if is_check { *continuous + 2 } else { 0 };
+
+        // 6. 王手情報の更新
+        st.checkers = checkers;
+
+        // 7. 千日手判定に使う手駒スナップショットを保存
         st.hand_snapshot = hand_snapshot;
         st.material_value = Value::new(material_value);
 
         // 8. StateInfoの残りを更新（previous/state_idxは手の実行前に設定済み）
-        self.cur_state_mut().last_move = m;
+        st.last_move = m;
 
-        // 9. 繰り返し情報の更新
+        // 9. 手番交代
+        self.side_to_move = them;
+
+        // 10. 繰り返し情報の更新
         if UPDATE_EVAL || track_hand_repetition {
             self.update_repetition_info();
         }
 
-        // 10. 両色のpinと王手升をまとめて更新する。
+        // 11. 両色のpinと王手升をまとめて更新する。
         if CHECK_INFO {
             self.set_check_info::<false>();
         }
@@ -1849,8 +1819,8 @@ impl Position {
                 let cap_pt = captured.piece_type().unpromote();
 
                 // 駒を元の位置に戻す
-                if !UPDATE_EVAL && !m.is_promote() {
-                    self.move_piece_for_mate(moved_pc, to, from);
+                if !m.is_promote() {
+                    self.move_piece_internal(moved_pc, to, from);
                 } else {
                     self.remove_piece_internal(moved_pc, to);
                     self.put_piece_internal(original_pc, from);
@@ -1894,8 +1864,8 @@ impl Position {
                 }
             } else {
                 // 駒を元の位置に戻す
-                if !UPDATE_EVAL && !m.is_promote() {
-                    self.move_piece_for_mate(moved_pc, to, from);
+                if !m.is_promote() {
+                    self.move_piece_internal(moved_pc, to, from);
                 } else {
                     self.remove_piece_internal(moved_pc, to);
                     self.put_piece_internal(original_pc, from);
@@ -2168,20 +2138,22 @@ impl Position {
     /// PASSの場合：自分が相手玉に王手をかけている状態なら true
     /// （パス後、相手が王手状態になるため）
     pub fn gives_check(&self, m: Move) -> bool {
-        // PASS の場合：自分が相手玉に攻撃しているか
         if m.is_pass() {
-            let them = !self.side_to_move;
-            let their_king = self.king_square(them);
-            return !self.attackers_to_c(their_king, self.side_to_move).is_empty();
+            return self.pass_gives_check();
         }
 
         let us = self.side_to_move;
         let to = m.to();
+        let st = self.cur_state();
+        let checks_directly = |pt: PieceType| {
+            check_sq_index(pt)
+                .is_some_and(|idx| (st.check_squares[idx] & SQUARE_BB[to]).is_not_empty())
+        };
 
         if m.is_drop() {
             // 打ち駒の場合：打った駒が王手マスにあるか
             let pt = m.drop_piece_type();
-            return self.check_squares(pt).contains(to);
+            return checks_directly(pt);
         }
 
         let from = m.from();
@@ -2194,17 +2166,17 @@ impl Position {
         } else {
             pt
         };
-        if self.check_squares(moved_pt).contains(to) {
+        if checks_directly(moved_pt) {
             return true;
         }
 
         // 開き王手：fromがblockerで、fromが王との直線上から外れるか
         let them = !us;
         let ksq = self.king_square[them];
-        // blockers_for_king には敵駒も含まれるため、自駒でフィルタ
-        let blockers = self.blockers_for_king(them) & self.pieces_c(us);
+        // blockers_for_king には敵駒も含まれるが、from にいるのは自駒なので絞り込みは要らない
+        debug_assert!(self.pieces_c(us).contains(from));
 
-        if blockers.contains(from) {
+        if (st.blockers_for_king[them.index()] & SQUARE_BB[from]).is_not_empty() {
             // fromが王との直線上にある場合、toも同じ直線上にないと開き王手
             // line_bb()の動的計算を避け、direct_of()による方向一致判定に置き換え
             let dir_from = crate::bitboard::direct_of(ksq, from);
@@ -2220,6 +2192,15 @@ impl Position {
         }
 
         false
+    }
+
+    /// PASS で王手になるか (自分が相手玉に利きを付けているか)。
+    /// 通常手の判定にレジスタの退避を持ち込まないよう、`gives_check` に展開しない。
+    #[cold]
+    #[inline(never)]
+    fn pass_gives_check(&self) -> bool {
+        let us = self.side_to_move;
+        self.attackers_to_c(self.king_square(!us), us).is_not_empty()
     }
 
     /// 1手詰めを検出（該当手があれば返す。なければ Move::NONE）
