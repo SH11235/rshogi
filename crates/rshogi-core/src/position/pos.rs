@@ -2139,20 +2139,22 @@ impl Position {
     /// PASSの場合：自分が相手玉に王手をかけている状態なら true
     /// （パス後、相手が王手状態になるため）
     pub fn gives_check(&self, m: Move) -> bool {
-        // PASS の場合：自分が相手玉に攻撃しているか
         if m.is_pass() {
-            let them = !self.side_to_move;
-            let their_king = self.king_square(them);
-            return !self.attackers_to_c(their_king, self.side_to_move).is_empty();
+            return self.pass_gives_check();
         }
 
         let us = self.side_to_move;
         let to = m.to();
+        let st = self.cur_state();
+        let checks_directly = |pt: PieceType| {
+            check_sq_index(pt)
+                .is_some_and(|idx| (st.check_squares[idx] & SQUARE_BB[to]).is_not_empty())
+        };
 
         if m.is_drop() {
             // 打ち駒の場合：打った駒が王手マスにあるか
             let pt = m.drop_piece_type();
-            return (self.check_squares(pt) & SQUARE_BB[to]).is_not_empty();
+            return checks_directly(pt);
         }
 
         let from = m.from();
@@ -2165,7 +2167,7 @@ impl Position {
         } else {
             pt
         };
-        if (self.check_squares(moved_pt) & SQUARE_BB[to]).is_not_empty() {
+        if checks_directly(moved_pt) {
             return true;
         }
 
@@ -2175,7 +2177,7 @@ impl Position {
         // blockers_for_king には敵駒も含まれるが、from にいるのは自駒なので絞り込みは要らない
         debug_assert!(self.pieces_c(us).contains(from));
 
-        if (self.blockers_for_king(them) & SQUARE_BB[from]).is_not_empty() {
+        if (st.blockers_for_king[them.index()] & SQUARE_BB[from]).is_not_empty() {
             // fromが王との直線上にある場合、toも同じ直線上にないと開き王手
             // line_bb()の動的計算を避け、direct_of()による方向一致判定に置き換え
             let dir_from = crate::bitboard::direct_of(ksq, from);
@@ -2191,6 +2193,15 @@ impl Position {
         }
 
         false
+    }
+
+    /// PASS で王手になるか (自分が相手玉に利きを付けているか)。
+    /// 通常手の判定にレジスタの退避を持ち込まないよう、`gives_check` に展開しない。
+    #[cold]
+    #[inline(never)]
+    fn pass_gives_check(&self) -> bool {
+        let us = self.side_to_move;
+        self.attackers_to_c(self.king_square(!us), us).is_not_empty()
     }
 
     /// 1手詰めを検出（該当手があれば返す。なければ Move::NONE）
