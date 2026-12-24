@@ -26,11 +26,15 @@ mod shortest;
 mod state;
 mod table;
 mod verify;
+mod work;
+pub use work::{Alternative, AlternativeKind, SameLenReply, WorkCheck};
 
 #[cfg(test)]
 mod shortest_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod work_tests;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -195,7 +199,7 @@ pub struct DfpnSolver {
     recapturable_futile: bool,
     /// 最短手順モードの表 (最初に使うときに確保する)
     shortest_tables: ShortestTables,
-    /// 置換表に残っている探索の根の局面 (`leftover_variations` が置換表を使い回せるか)
+    /// 置換表に残っている探索の根の局面 (同じ局面を続けて調べる処理が置換表を使い回せるか)
     table_root: Option<u64>,
 }
 
@@ -333,12 +337,10 @@ impl DfpnSolver {
         self.proven_at = None;
         // 受け方の玉が無ければ詰みの意味が無い。手番でない側が王手されている局面は将棋として成立せず、
         // 受け方の手番の前提が崩れる。
-        let us = pos.side_to_move();
-        if pos.pieces(!us, PieceType::King).is_empty()
-            || !pos.attackers_to_c(pos.king_square(!us), us).is_empty()
-        {
+        if !is_supported(pos) {
             return MateResult::Unsupported;
         }
+        let us = pos.side_to_move();
         self.table.clear();
         self.table_root = Some(pos.key());
         let start = Instant::now();
@@ -354,15 +356,10 @@ impl DfpnSolver {
         };
         let futile_end =
             matches!(self.shortest, Some(ShortestMode::Tsume | ShortestMode::Estimate));
-        let is_valid = |pos: &mut Position, pv: &[Move]| {
-            if kingless {
-                verify::check_mate_pv_by_rules(pos, pv, futile_end)
-            } else {
-                check_mate_pv(pos, pv, futile_end, &mut Vec::new(), || false)
-            }
-        };
         match result {
-            Some(SolveOutcome::Mate(pv)) if is_valid(pos, &pv) => MateResult::Mate(pv),
+            Some(SolveOutcome::Mate(pv)) if is_mate_line(pos, &pv, futile_end) => {
+                MateResult::Mate(pv)
+            }
             Some(SolveOutcome::Mate(_)) => {
                 debug_assert!(false, "復元した詰み手順が検証を通らない: {}", pos.to_sfen());
                 MateResult::Unknown
@@ -1002,6 +999,22 @@ fn root_proof<S: state::MateState, const PIECES: bool>(
         return (!root.limited).then_some(RootProof::NoMate);
     }
     root.is_proven().then_some(RootProof::Mate(root.mate_len))
+}
+
+/// 受け方の玉があり、手番でない側が王手されていない (詰みを調べられる局面) か
+fn is_supported(pos: &Position) -> bool {
+    let us = pos.side_to_move();
+    !pos.pieces(!us, PieceType::King).is_empty()
+        && pos.attackers_to_c(pos.king_square(!us), us).is_empty()
+}
+
+/// `pv` が局面 `pos` (攻め方の玉は無くてもよい) からの詰み手順か ([`check_mate_pv`])
+fn is_mate_line(pos: &mut Position, pv: &[Move], futile_end: bool) -> bool {
+    if pos.pieces(pos.side_to_move(), PieceType::King).is_empty() {
+        verify::check_mate_pv_by_rules(pos, pv, futile_end)
+    } else {
+        check_mate_pv(pos, pv, futile_end, &mut Vec::new(), || false)
+    }
 }
 
 /// 詰み手順を探索とは独立に検証する: 全手が合法 (不成を含む合法手生成に含まれる)、

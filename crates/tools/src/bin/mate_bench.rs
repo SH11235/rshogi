@@ -34,10 +34,11 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 
 use rshogi_core::mate::dfpn::{
-    DfpnSolver, LeftoverCheck, MateLimits, MateLineKind, MateMode, MateProgress, MateResult,
-    ShortestMode,
+    AlternativeKind, DfpnSolver, LeftoverCheck, MateLimits, MateLineKind, MateMode, MateProgress,
+    MateResult, ShortestMode, WorkCheck,
 };
 use rshogi_core::position::Position;
+use rshogi_core::types::Move;
 use tools::output_path::ensure_safe_output_path;
 
 #[derive(Parser)]
@@ -110,6 +111,12 @@ struct Cli {
     #[arg(long)]
     check_leftover: Option<u64>,
 
+    /// `--shortest tsume` の手順に、別の詰まし方 (余詰・迂回・手順前後・非限定・最終手余詰) と変同があるかを調べ、
+    /// 作品として完全かを判定する。値は王手・応手 1 つにつき、読む段階 (詰むかの判定・手順の復元など) ごとの
+    /// ノード数の予算 (0 は無制限)。TSV に `work` で始まる列を足す
+    #[arg(long)]
+    check_work: Option<u64>,
+
     /// `--shortest` で、最初の詰みの証明・手順の推定・その手数以内で詰む証明の各時点までのノード数と時間を
     /// TSV の列に足す。制限で打ち切った局面でも、そこまでに終えた段は残る
     #[arg(long, requires = "shortest", requires = "out")]
@@ -151,7 +158,118 @@ struct Outcome {
     expect: Option<usize>,
     /// 変長駒余りの候補 (`--check-leftover`)
     leftover: Option<LeftoverCheck>,
+    /// 作品の検証の結果とかかった時間 (`--check-work`)
+    work: Option<(WorkCheck, u64)>,
     stages: Stages,
+}
+
+/// 作品の検証の判定
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Verdict {
+    /// 完全作: 指摘が無く、すべて調べた
+    Perfect,
+    /// 非限定・最終手余詰・変同だけがあり、すべて調べた
+    Blemished,
+    /// 余詰 (迂回・手順前後を含む) か駒余りがある
+    Cooked,
+    /// 調べきれなかった手があって、完全作か分からない
+    Undecided,
+}
+
+impl Verdict {
+    const ALL: [Verdict; 4] = [
+        Verdict::Perfect,
+        Verdict::Blemished,
+        Verdict::Cooked,
+        Verdict::Undecided,
+    ];
+
+    fn of(work: &WorkCheck) -> Self {
+        let cooked = work.alternatives.iter().any(|a| a.kind.is_cook());
+        if work.leftover || cooked && work.settled {
+            Verdict::Cooked
+        } else if cooked || !work.complete || !work.unchecked.is_empty() {
+            Verdict::Undecided
+        } else if !work.alternatives.is_empty() || !work.same_len_replies.is_empty() {
+            Verdict::Blemished
+        } else {
+            Verdict::Perfect
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Verdict::Perfect => "perfect",
+            Verdict::Blemished => "blemished",
+            Verdict::Cooked => "cooked",
+            Verdict::Undecided => "undecided",
+        }
+    }
+}
+
+fn kind_name(kind: AlternativeKind) -> &'static str {
+    match kind {
+        AlternativeKind::Cook => "cook",
+        AlternativeKind::Detour => "detour",
+        AlternativeKind::Transposition => "transposition",
+        AlternativeKind::Placement => "placement",
+        AlternativeKind::Promotion => "promotion",
+        AlternativeKind::FinalMove => "final",
+    }
+}
+
+/// TSV に足す列
+#[derive(Clone, Copy)]
+struct Columns {
+    leftover: bool,
+    work: bool,
+    stages: bool,
+}
+
+impl Columns {
+    const WORK: [&'static str; 10] = [
+        "work",
+        "work_pv",
+        "work_alternatives",
+        "work_lines",
+        "work_same_len",
+        "work_unchecked",
+        "work_settled",
+        "work_complete",
+        "work_nodes",
+        "work_micros",
+    ];
+
+    fn header(self) -> String {
+        let mut names = vec![
+            "sfen",
+            "result",
+            "pv_len",
+            "nodes",
+            "micros",
+            "pv",
+            "expect_len",
+        ];
+        if self.leftover {
+            names.extend(["leftover", "leftover_unchecked", "leftover_complete"]);
+        }
+        if self.work {
+            names.extend(Self::WORK);
+        }
+        if self.stages {
+            names.extend([
+                "proven_nodes",
+                "proven_ms",
+                "estimated_len",
+                "estimated_nodes",
+                "estimated_ms",
+                "bounded_len",
+                "bounded_nodes",
+                "bounded_ms",
+            ]);
+        }
+        names.join("\t")
+    }
 }
 
 impl Outcome {
@@ -173,10 +291,19 @@ impl Outcome {
 
     fn pv_usi(&self) -> String {
         match &self.result {
-            MateResult::Mate(pv) => pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" "),
+            MateResult::Mate(pv) => line_usi(pv),
             _ => String::new(),
         }
     }
+}
+
+fn line_usi(line: &[Move]) -> String {
+    line.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ")
+}
+
+/// `items` を `f` で文字列にし、カンマで区切る
+fn comma_list<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
+    items.iter().map(f).collect::<Vec<_>>().join(",")
 }
 
 /// 値の分布を対数の区間で数える (1 オクターブを 8 区間)。分位点は区間の上端で近似する。
@@ -253,6 +380,8 @@ struct Summary {
     /// `--shortest` で正解より長い手順
     expect_too_long: usize,
     expect_shortest: usize,
+    /// 作品の検証の判定ごとの局面数 (`Verdict::ALL` の順)
+    verdicts: [usize; Verdict::ALL.len()],
 }
 
 const BUDGETS: [u64; 5] = [1_000, 10_000, 100_000, 1_000_000, 10_000_000];
@@ -277,6 +406,7 @@ impl Summary {
             expect_too_short: 0,
             expect_too_long: 0,
             expect_shortest: 0,
+            verdicts: [0; Verdict::ALL.len()],
         }
     }
 
@@ -297,6 +427,9 @@ impl Summary {
             for (count, &budget) in self.within_budget.iter_mut().zip(&BUDGETS) {
                 *count += usize::from(o.nodes <= budget);
             }
+        }
+        if let Some((work, _)) = &o.work {
+            self.verdicts[Verdict::of(work) as usize] += 1;
         }
         let Some(expect) = o.expect else {
             return false;
@@ -332,9 +465,8 @@ fn parse_mode(name: &str) -> Result<MateMode, String> {
     MateMode::from_name(name).ok_or_else(|| format!("{name}: Speed / Power のどちらか"))
 }
 
-/// TSV の 1 行。`leftover` なら変長駒余りの候補 (`手順の添字:応手:手数` をカンマ区切り)、調べきれなかった
-/// 応手の数、手順の終わりまで調べたかの列を、`stages` なら途中の段の列を足す
-fn write_row(w: &mut impl Write, o: &Outcome, leftover: bool, stages: bool) -> std::io::Result<()> {
+/// TSV の 1 行 (`Columns::header` の列の順)
+fn write_row(w: &mut impl Write, o: &Outcome, columns: Columns) -> std::io::Result<()> {
     write!(
         w,
         "{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -346,14 +478,10 @@ fn write_row(w: &mut impl Write, o: &Outcome, leftover: bool, stages: bool) -> s
         o.pv_usi(),
         o.expect.map_or(String::new(), |n| n.to_string())
     )?;
-    if leftover {
+    if columns.leftover {
         let (list, unchecked, complete) = match &o.leftover {
             Some(c) => (
-                c.variations
-                    .iter()
-                    .map(|v| format!("{}:{}:{}", v.ply, v.reply.to_usi(), v.len))
-                    .collect::<Vec<_>>()
-                    .join(","),
+                comma_list(&c.variations, |v| format!("{}:{}:{}", v.ply, v.reply.to_usi(), v.len)),
                 c.unchecked.to_string(),
                 c.complete.to_string(),
             ),
@@ -361,7 +489,31 @@ fn write_row(w: &mut impl Write, o: &Outcome, leftover: bool, stages: bool) -> s
         };
         write!(w, "\t{list}\t{unchecked}\t{complete}")?;
     }
-    if stages {
+    if columns.work {
+        match &o.work {
+            Some((c, micros)) => {
+                let alternatives = comma_list(&c.alternatives, |a| {
+                    let len = a.ply + a.line.len();
+                    let unproven = if a.shortest { "" } else { "?" };
+                    format!("{}:{}:{}:{len}{unproven}", a.ply, a.mv.to_usi(), kind_name(a.kind))
+                });
+                write!(
+                    w,
+                    "\t{}\t{}\t{alternatives}\t{}\t{}\t{}\t{}\t{}\t{}\t{micros}",
+                    Verdict::of(c).name(),
+                    line_usi(&c.pv),
+                    comma_list(&c.alternatives, |a| line_usi(&a.line)),
+                    comma_list(&c.same_len_replies, |r| format!("{}:{}", r.ply, r.reply.to_usi())),
+                    comma_list(&c.unchecked, |(ply, mv)| format!("{ply}:{}", mv.to_usi())),
+                    c.settled,
+                    c.complete,
+                    c.nodes
+                )?;
+            }
+            None => write!(w, "{}", "\t".repeat(Columns::WORK.len()))?,
+        }
+    }
+    if columns.stages {
         match o.stages.proven {
             Some(at) => write!(w, "\t{}\t{}", at.nodes, at.elapsed_ms)?,
             None => write!(w, "\t\t")?,
@@ -480,6 +632,14 @@ fn solve_worker(
             }
             _ => None,
         };
+        let work = match (&result, cli.check_work) {
+            (MateResult::Mate(pv), Some(per_move)) => {
+                let start = Instant::now();
+                let check = solver.check_work(&mut pos, pv, &limits, per_move, &stop);
+                check.map(|c| (c, start.elapsed().as_micros() as u64))
+            }
+            _ => None,
+        };
         let outcome = Outcome {
             sfen,
             result,
@@ -487,6 +647,7 @@ fn solve_worker(
             micros,
             expect,
             leftover,
+            work,
             stages,
         };
         if results_tx.send((index, outcome)).is_err() {
@@ -509,6 +670,9 @@ fn main() -> Result<()> {
     if cli.check_leftover.is_some() && cli.shortest != Some(ShortestMode::Tsume) {
         bail!("--check-leftover は --shortest tsume と組で使う");
     }
+    if cli.check_work.is_some() && cli.shortest != Some(ShortestMode::Tsume) {
+        bail!("--check-work は --shortest tsume と組で使う");
+    }
     if cli.recapturable_futile && cli.shortest == Some(ShortestMode::All) {
         bail!("--recapturable-futile は --shortest tsume か estimate と組で使う");
     }
@@ -524,6 +688,11 @@ fn main() -> Result<()> {
     }
     let jobs_rx = Mutex::new(jobs_rx);
 
+    let columns = Columns {
+        leftover: cli.check_leftover.is_some(),
+        work: cli.check_work.is_some(),
+        stages: cli.stages,
+    };
     let mut writer = match &cli.out {
         Some(path) => {
             ensure_safe_output_path(path, &cli.input)?;
@@ -531,17 +700,7 @@ fn main() -> Result<()> {
                 std::fs::File::create(path)
                     .with_context(|| format!("{} を作れない", path.display()))?,
             );
-            write!(w, "sfen\tresult\tpv_len\tnodes\tmicros\tpv\texpect_len")?;
-            if cli.check_leftover.is_some() {
-                write!(w, "\tleftover\tleftover_unchecked\tleftover_complete")?;
-            }
-            if cli.stages {
-                write!(
-                    w,
-                    "\tproven_nodes\tproven_ms\testimated_len\testimated_nodes\testimated_ms\tbounded_len\tbounded_nodes\tbounded_ms"
-                )?;
-            }
-            writeln!(w)?;
+            writeln!(w, "{}", columns.header())?;
             Some(w)
         }
         None => None,
@@ -574,7 +733,7 @@ fn main() -> Result<()> {
             while let Some(o) = pending.remove(&next) {
                 if let Some(w) = writer.as_mut()
                     && write_error.is_none()
-                    && let Err(e) = write_row(w, &o, cli.check_leftover.is_some(), cli.stages)
+                    && let Err(e) = write_row(w, &o, columns)
                 {
                     write_error = Some(e);
                 }
@@ -635,6 +794,16 @@ fn main() -> Result<()> {
     let curve: Vec<String> =
         BUDGETS.iter().zip(&s.within_budget).map(|(b, c)| format!("{b}:{c}")).collect();
     println!("ノード予算ごとの判定数: {}", curve.join(" "));
+    if cli.check_work.is_some() {
+        println!(
+            "作品の検証 ({} 局面): 完全作 {} / 非限定・変同だけ {} / 余詰か駒余り {} / 未確定 {}",
+            s.verdicts.iter().sum::<usize>(),
+            s.verdicts[Verdict::Perfect as usize],
+            s.verdicts[Verdict::Blemished as usize],
+            s.verdicts[Verdict::Cooked as usize],
+            s.verdicts[Verdict::Undecided as usize]
+        );
+    }
     if s.expect_known > 0 {
         let too_long = if cli.shortest.is_some() {
             format!(" / 正解より長い (要確認) {}", s.expect_too_long)
@@ -690,6 +859,7 @@ mod tests {
             micros: 1,
             expect: None,
             leftover: None,
+            work: None,
             stages: Stages {
                 proven: Some(at(100)),
                 estimated: Some((5, at(200))),
@@ -698,13 +868,83 @@ mod tests {
         };
         let row = |o: &Outcome| {
             let mut w = Vec::new();
-            write_row(&mut w, o, false, true).unwrap();
+            let columns = Columns {
+                leftover: false,
+                work: false,
+                stages: true,
+            };
+            write_row(&mut w, o, columns).unwrap();
             String::from_utf8(w).unwrap()
         };
         assert_eq!(row(&o), "s\tunknown\t0\t300\t1\t\t\t100\t10\t5\t200\t20\t\t\t\n");
         let columns = row(&o).matches('\t').count();
         o.stages = Stages::default();
         assert_eq!(row(&o).matches('\t').count(), columns);
+    }
+
+    #[test]
+    fn work_columns_describe_each_finding() {
+        let sfen = "8k/9/9/6G1B/9/9/9/9/9 b 2Gsp 1";
+        let mut pos = Position::new();
+        pos.set_sfen(sfen).unwrap();
+        let mut solver = DfpnSolver::new(16);
+        solver.set_shortest(Some(ShortestMode::Tsume));
+        let stop = AtomicBool::new(false);
+        let limits = MateLimits::default();
+        let result = solver.solve(&mut pos, &limits, &stop, |_| {});
+        let MateResult::Mate(pv) = &result else {
+            panic!("{result:?}");
+        };
+        let work = solver.check_work(&mut pos, pv, &limits, 0, &stop).unwrap();
+        assert_eq!(Verdict::of(&work), Verdict::Cooked);
+        let mut o = Outcome {
+            sfen: sfen.to_string(),
+            result,
+            nodes: 1,
+            micros: 1,
+            expect: None,
+            leftover: None,
+            work: Some((work, 7)),
+            stages: Stages::default(),
+        };
+        let columns = Columns {
+            leftover: false,
+            work: true,
+            stages: false,
+        };
+        let header = columns.header();
+        let row = |o: &Outcome| {
+            let mut w = Vec::new();
+            write_row(&mut w, o, columns).unwrap();
+            let row = String::from_utf8(w).unwrap();
+            let row = row.strip_suffix('\n').unwrap();
+            assert_eq!(row.split('\t').count(), header.split('\t').count());
+            header
+                .split('\t')
+                .map(str::to_string)
+                .zip(row.split('\t').map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let cells = row(&o);
+        let cell = |name: &str| cells.iter().find(|(n, _)| n == name).unwrap().1.as_str();
+        assert_eq!(cell("work"), "cooked");
+        assert_eq!(cell("work_pv"), "G*1b 1a1b 1d2c+ 1b1a G*1b");
+        assert_eq!(
+            cell("work_alternatives"),
+            "0:G*2b:transposition:5,2:3d2c:cook:5,4:G*2b:final:5"
+        );
+        assert_eq!(cell("work_lines"), "G*2b 1a2b 1d2c+ 2b1a G*1b,3d2c 1b1a G*1b,G*2b");
+        assert_eq!(cell("work_same_len"), "3:1b2a");
+        assert_eq!(cell("work_unchecked"), "");
+        assert_eq!(cell("work_settled"), "true");
+        assert_eq!(cell("work_complete"), "true");
+        assert_eq!(cell("work_micros"), "7");
+
+        let (work, _) = o.work.as_mut().unwrap();
+        work.settled = false;
+        assert_eq!(Verdict::of(work), Verdict::Undecided);
+        o.work = None;
+        assert!(row(&o).iter().all(|(n, v)| !n.starts_with("work") || v.is_empty()));
     }
 
     #[test]
