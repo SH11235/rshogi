@@ -1,4 +1,4 @@
-<!-- i18n-source: c96d34d2092e752c421fc00a48740b5cd6977465 -->
+<!-- i18n-source: d9c8b64a89ec8e25ebc588133a3957aad0a3296d -->
 [日本語](nnue-supported-architectures.md) | [English](nnue-supported-architectures.en.md) | [简体中文](nnue-supported-architectures.zh-CN.md) | **繁體中文**
 
 # 支援的 NNUE 架構
@@ -152,7 +152,7 @@ LayerStacks 2304-15-64（SplitSkip）會將 `fc_0` 的 1 個輸出專門保留�
 `fc_1` 輸出數。系統會對 `fc_0` 與 `fc_1` 的所有輸出套用 SCReLU 與 CReLU，
 並將兩層活化結果串接後的 160 個元素傳遞給 `fc_2`。`fc_0` 最後 2 個元素的差值則作為 skip。
 
-請選擇符合模型 FT 寬度與 Threat 寬度的 [DenseConcat 專用 edition](build.zh-TW.md#layerstacks-denseconcat)。
+請選擇符合模型 FT 類型、FT 寬度、Threat 寬度與 ThreatProfile ID 的 [DenseConcat 專用 edition](build.zh-TW.md#layerstacks-denseconcat)。
 4096 以上的 FT 寬度為 DenseConcat 專用。含 Threat 模型的 `Features=` 輸入維度，為棋子特徵的 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) 加上
 `Threat=` 的維度數。
 目前尚未支援針對 DenseConcat 權重的 SPSA、prepacked 格式、EffectBucket，以及轉換為 YaneuraOu 格式。

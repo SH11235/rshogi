@@ -151,7 +151,7 @@ LayerStacks 2304-15-64（SplitSkip）は `fc_0` の 1 出力を skip 専用に�
 `fc_1` 出力数を表します。`fc_0` と `fc_1` の全出力に SCReLU と CReLU を適用し、
 両層の活性化を連結した 160 要素を `fc_2` に渡します。`fc_0` の末尾 2 要素の差が skip になります。
 
-モデルの FT 幅と Threat 幅に合う [DenseConcat 専用 edition](./build.md#layerstacks-denseconcat) を選びます。
+モデルの FT の種類・FT 幅・Threat 幅・ThreatProfile の IDに合う [DenseConcat 専用 edition](./build.md#layerstacks-denseconcat) を選びます。
 4096 以上の FT 幅は DenseConcat 専用です。Threat 付きモデルの `Features=` の入力次元は、駒特徴の 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) に
 `Threat=` の次元数を加えた値です。
 DenseConcat の重みを対象とする SPSA、prepacked 形式、EffectBucket、YaneuraOu 形式への変換は未対応です。

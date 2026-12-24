@@ -32,7 +32,7 @@ cargo run -p tools --release --bin nnue_saturation -- \
 FT の幅と種類をモデルに合わせます。Threat 付きなら `--features nnue-threat` と同じ Threat profile の feature を使い、PSQT も使うなら `nnue-psqt` を加えます。
 
 - L2=64 の SplitSkip モデルでは寸法に合わせて `--features layerstacks-1024x15x64`、`--features layerstacks-1536x15x64`、`--features layerstacks-2304x15x64`、`--features layerstacks-3072x15x64` のいずれかをビルド時に指定します。
-- DenseConcat では `--no-default-features` を付け、FT 幅と Threat 幅に合う [DenseConcat 専用 edition](eval_sfens.md#layerstacks-denseconcat) を `--features` で指定します。
+- DenseConcat では `--no-default-features` を付け、FT の種類・FT 幅・Threat 幅・ThreatProfile の IDに合う [DenseConcat 専用 edition](eval_sfens.md#layerstacks-denseconcat) を `--features` で指定します。
 
 静的な LayerStacks 専用の読み込み処理を使うので、ほかのクレートから universal edition の `nnue-runtime-dimensions` が同じビルドに加わっていても静的な構造を保てます。 `--progress-buckets 1` では常に bucket 0 を選びます。進行度係数の再読み込みと、bucket 数や係数の指定が合わない場合の扱いは [LayerStacks の振り分け](nnue-routing.md#起動時の設定条件) を参照してください。
 

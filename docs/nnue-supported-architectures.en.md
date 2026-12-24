@@ -1,4 +1,4 @@
-<!-- i18n-source: c96d34d2092e752c421fc00a48740b5cd6977465 -->
+<!-- i18n-source: d9c8b64a89ec8e25ebc588133a3957aad0a3296d -->
 [日本語](nnue-supported-architectures.md) | **English** | [简体中文](nnue-supported-architectures.zh-CN.md) | [繁體中文](nnue-supported-architectures.zh-TW.md)
 
 # Supported NNUE Architectures
@@ -139,7 +139,7 @@ Fixed configurations 768-16-64 / 1024-16-64 / 1536-16-64 / 2304-16-64 / 4096-16-
 and `fc_1` output count. Both SCReLU and CReLU are applied to all outputs of `fc_0` and `fc_1`,
 and the 160 concatenated activation elements from both layers are passed to `fc_2`. The difference between the last 2 elements of `fc_0` serves as the skip connection.
 
-Choose a [dedicated DenseConcat edition](build.en.md#layerstacks-denseconcat) that matches the model's FT width and Threat width.
+Choose a [dedicated DenseConcat edition](build.en.md#layerstacks-denseconcat) that matches the model's FT type, FT width, Threat width and ThreatProfile ID.
 FT widths of 4096 and above are exclusive to DenseConcat. For models with Threat, the input dimension in `Features=` is 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) (piece features) plus
 the dimension count in `Threat=`.
 SPSA targeting DenseConcat weights, prepacked format, EffectBucket, and conversion to YaneuraOu format are not supported.

@@ -1,4 +1,4 @@
-<!-- i18n-source: c96d34d2092e752c421fc00a48740b5cd6977465 -->
+<!-- i18n-source: d9c8b64a89ec8e25ebc588133a3957aad0a3296d -->
 [日本語](nnue-supported-architectures.md) | [English](nnue-supported-architectures.en.md) | **简体中文** | [繁體中文](nnue-supported-architectures.zh-TW.md)
 
 # 支持的 NNUE 架构
@@ -104,7 +104,7 @@ LayerStacks 2304-15-64（SplitSkip）会将 `fc_0` 的 1 个输出专用于 skip
 
 针对带有 `Head=DenseConcat,` 的模型，提供 768-16-64 / 1024-16-64 / 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 / 8192-16-64 / 12288-16-64 的固定配置。这些数字依次表示 FT 宽度、`fc_0` 输出数和 `fc_1` 输出数。对 `fc_0` 和 `fc_1` 的全部输出应用 SCReLU 和 CReLU，并将两层的激活结果拼接为 160 个元素传入 `fc_2`。`fc_0` 末尾 2 个元素之差作为 skip。
 
-请选择与模型 FT 宽度和 Threat 宽度相匹配的 [DenseConcat 专用 edition](build.zh-CN.md#layerstacks-denseconcat)。4096 及以上的 FT 宽度仅适用于 DenseConcat。带 Threat 模型的 `Features=` 输入维度为棋子特征的 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) 加上 `Threat=` 的维度数。不支持针对 DenseConcat 权重的 SPSA、prepacked 格式、EffectBucket 以及向 YaneuraOu 格式的转换。
+请选择与模型的 FT 类型、FT 宽度、Threat 宽度和 ThreatProfile ID 相匹配的 [DenseConcat 专用 edition](build.zh-CN.md#layerstacks-denseconcat)。4096 及以上的 FT 宽度仅适用于 DenseConcat。带 Threat 模型的 `Features=` 输入维度为棋子特征的 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) 加上 `Threat=` 的维度数。不支持针对 DenseConcat 权重的 SPSA、prepacked 格式、EffectBucket 以及向 YaneuraOu 格式的转换。
 
 ### 分桶方式的设置
 

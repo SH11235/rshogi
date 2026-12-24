@@ -38,7 +38,7 @@ cargo run --release -p tools --bin verify_nnue_accumulator -- \
 
 PSQT と Threat はそれぞれ単独でも併用でも、両方が無くても検証できます。L2=64 の SplitSkip モデルでは寸法に合わせて `--features layerstacks-1024x15x64`、`--features layerstacks-1536x15x64`、`--features layerstacks-2304x15x64`、`--features layerstacks-3072x15x64` のいずれかをビルド時に指定します。
 
-LayerStacks-DenseConcat では `--no-default-features` と FT 幅・Threat 幅に合う [DenseConcat 専用 edition](eval_sfens.md#layerstacks-denseconcat) を指定します。静的な LayerStacks 専用の読み込み処理を使うので、ほかのクレートから universal edition の `nnue-runtime-dimensions` が同じビルドに加わっていても静的な構造を保てます。
+LayerStacks-DenseConcat では `--no-default-features` と、FT の種類・FT 幅・Threat 幅・ThreatProfile の IDに合う [DenseConcat 専用 edition](eval_sfens.md#layerstacks-denseconcat) を指定します。静的な LayerStacks 専用の読み込み処理を使うので、ほかのクレートから universal edition の `nnue-runtime-dimensions` が同じビルドに加わっていても静的な構造を保てます。
 
 ## 出力の読み方
 
