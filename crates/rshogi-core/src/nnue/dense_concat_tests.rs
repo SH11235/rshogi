@@ -1,6 +1,12 @@
 use std::io::Cursor;
 
-use super::constants::{HALFKA_HM_DIMENSIONS, NNUE_VERSION_LAYERSTACK_NUM_BUCKETS};
+use super::constants::NNUE_VERSION_LAYERSTACK_NUM_BUCKETS;
+#[cfg(all(ls_dense_concat, feature = "ft-halfka_merged"))]
+const BASE: (&str, usize) = ("HalfKaMerged", super::constants::HALFKA_MERGED_DIMENSIONS);
+#[cfg(not(all(ls_dense_concat, feature = "ft-halfka_merged")))]
+const BASE: (&str, usize) = ("HalfKaHmMerged", super::constants::HALFKA_HM_DIMENSIONS);
+const BASE_NAME: &str = BASE.0;
+const BASE_DIMS: usize = BASE.1;
 #[cfg(ls_dense_concat)]
 use super::dense_concat::DENSE_CONCAT_FT;
 #[cfg(feature = "layerstack-arch")]
@@ -11,7 +17,7 @@ pub(super) fn dense_concat_arch(ft: usize, l1: usize, l2: usize) -> String {
     let l2_in = 2 * l1;
     let c = l2_in + 2 * l2;
     format!(
-        "Features=HalfKaHmMerged(Friend)[{HALFKA_HM_DIMENSIONS}->{ft}x2],Head=DenseConcat,Network=AffineTransform[1<-{c}](DenseConcat[{c}](AffineTransform[{l2}<-{l2_in}](SqrClippedReLU[{l2_in}](AffineTransform[{l1}<-{ft2}](InputSlice[{ft2}(0:{ft2})]))))),fv_scale=28"
+        "Features={BASE_NAME}(Friend)[{BASE_DIMS}->{ft}x2],Head=DenseConcat,Network=AffineTransform[1<-{c}](DenseConcat[{c}](AffineTransform[{l2}<-{l2_in}](SqrClippedReLU[{l2_in}](AffineTransform[{l1}<-{ft2}](InputSlice[{ft2}(0:{ft2})]))))),fv_scale=28"
     )
 }
 
@@ -19,10 +25,7 @@ pub(super) fn dense_concat_arch(ft: usize, l1: usize, l2: usize) -> String {
 /// tatara と同じく、Threat 付きの net は Features= の入力次元に Threat の次元を足す。
 pub(super) fn dense_concat_threat_arch(ft: usize, l1: usize, l2: usize, threat: usize) -> String {
     dense_concat_arch(ft, l1, l2)
-        .replace(
-            &format!("[{HALFKA_HM_DIMENSIONS}->"),
-            &format!("[{}->", HALFKA_HM_DIMENSIONS + threat),
-        )
+        .replace(&format!("[{BASE_DIMS}->"), &format!("[{}->", BASE_DIMS + threat))
         .replace(",Head=", &format!(",Threat={threat},Head="))
 }
 
@@ -119,9 +122,8 @@ fn dense_concat_is_rejected_by_split_skip_build() {
 #[test]
 fn dense_concat_build_rejects_split_skip_and_mismatched_dimensions() {
     let ft = DENSE_CONCAT_FT;
-    let split_skip_arch = format!(
-        "Features=HalfKaHmMerged(Friend)[{HALFKA_HM_DIMENSIONS}->{ft}x2],LayerStacks,l2=16,l3=64"
-    );
+    let split_skip_arch =
+        format!("Features={BASE_NAME}(Friend)[{BASE_DIMS}->{ft}x2],LayerStacks,l2=16,l3=64");
     assert!(static_read_error(&split_skip_arch, ft).contains("model head is SplitSkip"));
     let error = NNUENetwork::read(&mut Cursor::new(header(&split_skip_arch))).err().unwrap();
     assert!(error.to_string().contains("model head is SplitSkip"));
@@ -150,8 +152,8 @@ fn dense_concat_rejects_noncanonical_arch_tokens() {
         arch.replace(",Head=", ",PSQT=9,PSQT=9,Head="),
         arch.replace(",Head=", ",Unknown=1,Head="),
         arch.replace(",Head=", ",ThreatProfile=1,Head="),
-        arch.replace("HalfKaHmMerged(Friend)", "HalfKaHmMerged(Enemy)"),
-        arch.replace("73305", "1"),
+        arch.replace("(Friend)", "(Enemy)"),
+        arch.replace(&BASE_DIMS.to_string(), "1"),
         arch.replace(",fv_scale=28", ",fv_scale=28,fv_scale=28"),
         format!("{arch},ThreatWidth=768"),
         format!("{arch},"),
@@ -168,6 +170,7 @@ fn dense_concat_threat_arch_counts_threat_dimensions_in_features() {
 
     let threat = 216_720;
     for (ft, partial) in [
+        (1024, Some(512)),
         (1536, Some(512)),
         (2304, Some(768)),
         (4096, None),
@@ -189,10 +192,8 @@ fn dense_concat_threat_arch_counts_threat_dimensions_in_features() {
         with_threat.push_str(",ls_bucket=ownking:2/3/7+oppking:2/3/7");
         validate_dense_concat_dimensions(&with_threat, shape).unwrap();
 
-        let piece_dims_only = with_threat.replace(
-            &format!("[{}->", HALFKA_HM_DIMENSIONS + threat),
-            &format!("[{HALFKA_HM_DIMENSIONS}->"),
-        );
+        let piece_dims_only =
+            with_threat.replace(&format!("[{}->", BASE_DIMS + threat), &format!("[{BASE_DIMS}->"));
         let err = validate_dense_concat_dimensions(&piece_dims_only, shape).unwrap_err();
         assert!(err.to_string().contains("Invalid DenseConcat network architecture"), "{err}");
     }
@@ -395,7 +396,7 @@ fn check_dense_concat_file_forward_and_update(qa: i32, divisor: i32) {
         }
         layers
     });
-    let weights_len = FT * HALFKA_HM_DIMENSIONS;
+    let weights_len = FT * BASE_DIMS;
     let ft_len = ft_biases.len() + weights_len;
     bytes.reserve_exact(LEB128_MAGIC.len() + 4 + ft_len + bucket_bytes.len());
     bytes.extend_from_slice(LEB128_MAGIC);
@@ -414,11 +415,16 @@ fn check_dense_concat_file_forward_and_update(qa: i32, divisor: i32) {
     let NNUENetwork::LayerStacks(network) = network else {
         panic!("expected static LayerStacks");
     };
+    #[cfg(feature = "ft-halfka_merged")]
+    let LayerStacksNetwork::HalfKaMerged(network) = network.as_ref();
+    #[cfg(feature = "ft-halfka_hm_merged")]
     let LayerStacksNetwork::HalfKaHmMerged(network) = network.as_ref();
     #[cfg(feature = "layerstacks-dense-concat-768x16x64")]
     let LsNetByFt::LargeDenseConcat(net) = network;
     #[cfg(feature = "layerstacks-1536x15x64")]
     let LsNetByFt::L1536x16x64(net) = network;
+    #[cfg(feature = "layerstacks-1024x15x64")]
+    let LsNetByFt::L1024x16x64(net) = network;
     #[cfg(feature = "layerstacks-2304x15x64")]
     let LsNetByFt::L2304x16x64(net) = network;
     let mut pos = Position::new();

@@ -31,6 +31,9 @@ user-invocable: true
   - `threat-profile-same-class-major-pawn` (profile 2): 同種 + 大駒→歩除外 (173,568 dims)
   - `threat-profile-step-attacker` (profile 3): occupancy 依存 slider を attacker から除外 (33,408 dims)
   - `threat-profile-full-symdedup` (profile 4): pair 除外なし、canonical-dead な対称 edge を emit で drop (216,720 dims — full と同一。dims 不変のため net 一致は profile id で照合)
+  - `threat-profile-center-symdedup` (profile 5): profile 4 に加え、同種の相互利きも盤の中央に近い側からの利きを drop (216,720 dims)
+  - `threat-profile-compact-symdedup` (profile 6): active な edge は profile 5 と同じで、発火しない組を表から除く (198,288 dims)
+  - `threat-profile-compact-direct` (profile 7): profile 6 と同じ表で、Threat のマスを左右反転しない (198,288 dims)
   - `threat-profile-cross-side` (profile 10): 同 side / 同種除外、敵味方跨ぎ異種のみ (96,320 dims)
 
 ## 検証手順

@@ -7,7 +7,7 @@
 //!
 //! # クロスリポジトリ契約
 //!
-//! 除外集合と profile id は学習側 (bullet-shogi) と推論側 (rshogi) で**完全に
+//! 除外集合と profile id は学習側 (tatara など) と推論側 (rshogi) で**完全に
 //! 一致**させる必要がある。手動同期に加え、Golden Forward cross-validation
 //! テスト ([`verify-nnue` skill]) で実装一致を検証している。
 //!
@@ -22,12 +22,15 @@
 //! | 2  | `threat-profile-same-class-major-pawn` | profile 1 + 大駒 attacker → Pawn attacked (4 大駒 × 4 side = 16 pair 追加) | 173,568 |
 //! | 3  | `threat-profile-step-attacker` | occupancy 依存 slider (香角飛馬竜) を attacker から除外 (`ac==1 \|\| ac>=5`)、単発利き駒 (歩桂銀金) のみ attacker | 33,408 |
 //! | 4  | `threat-profile-full-symdedup` | pair 除外なし。emit 時に canonical-dead な対称 edge を drop (dims は profile 0 と同一) | 216,720 |
+//! | 5  | `threat-profile-center-symdedup` | profile 4 に加えて同種の相互利きも中央距離で間引く | 216,720 |
+//! | 6  | `threat-profile-compact-symdedup` | profile 5 で全行が発火しない組を除外 | 198,288 |
+//! | 7  | `threat-profile-compact-direct` | profile 6 と同じ除外規則で Threat の左右反転を無効化 | 198,288 |
 //! | 10 | `threat-profile-cross-side` | 同 side (`as==ds`) と同種 (`ac==dc`) を除外、敵味方跨ぎの異種 pair のみ残す | 96,320 |
 //!
-//! profile 4 (`full-symdedup`) は `is_excluded` を使わない特殊 profile。index 空間は
+//! profile 4 と 5 は `is_excluded` を使わない特殊 profile。index 空間は
 //! profile 0 と同一で、逆向き edge が全局面で共 active な canonical-dead edge のみを
 //! 列挙時に間引く ([`super::threat_features`] の `is_canonical_dead`)。dims が profile 0
-//! と一致するため、net との一致は `THREAT_PROFILE_ID` (=4) の照合が担保する。
+//! と一致するため、net との一致は `THREAT_PROFILE_ID` の照合が担保する。
 //!
 //! # 設計: pair_base の sentinel
 //!
@@ -86,6 +89,9 @@ const _PROFILE_EXCLUSIVITY: () = {
         + cfg!(feature = "threat-profile-same-class-major-pawn") as usize
         + cfg!(feature = "threat-profile-step-attacker") as usize
         + cfg!(feature = "threat-profile-full-symdedup") as usize
+        + cfg!(feature = "threat-profile-center-symdedup") as usize
+        + cfg!(feature = "threat-profile-compact-symdedup") as usize
+        + cfg!(feature = "threat-profile-compact-direct") as usize
         + cfg!(feature = "threat-profile-cross-side") as usize;
     assert!(count <= 1, "Multiple threat profiles selected. Choose at most one.");
 };
@@ -97,6 +103,12 @@ const _PROFILE_EXCLUSIVITY: () = {
 pub const THREAT_PROFILE_ID: u32 = {
     if cfg!(feature = "threat-profile-cross-side") {
         10
+    } else if cfg!(feature = "threat-profile-compact-direct") {
+        7
+    } else if cfg!(feature = "threat-profile-compact-symdedup") {
+        6
+    } else if cfg!(feature = "threat-profile-center-symdedup") {
+        5
     } else if cfg!(feature = "threat-profile-full-symdedup") {
         4
     } else if cfg!(feature = "threat-profile-step-attacker") {
@@ -115,16 +127,21 @@ pub const THREAT_PROFILE_ID: u32 = {
 /// `build_pair_base` (const fn) から呼ばれるため、引数は usize。
 ///
 /// # 引数
-/// - `as_`: attacker side (0=friend, 1=enemy) — `threat-profile-cross-side` のみ使用
+/// - `as_`: attacker side (0=friend, 1=enemy)
 /// - `ac`: attacker class index (0..8, ThreatClass の discriminant)
-/// - `ds`: attacked side (0=friend, 1=enemy) — `threat-profile-cross-side` のみ使用
+/// - `ds`: attacked side (0=friend, 1=enemy)
 /// - `dc`: attacked class index (0..8)
 ///
 /// # ThreatClass index
 /// 0=Pawn, 1=Lance, 2=Knight, 3=Silver, 4=GoldLike,
 /// 5=Bishop, 6=Rook, 7=Horse, 8=Dragon
 pub const fn is_excluded(as_: usize, ac: usize, ds: usize, dc: usize) -> bool {
-    let _ = (as_, ds);
+    // 空盤面のどの利きでも逆向きが成立し、かつ ac < dc の組だけを詰める。
+    // 歩に対する香・銀の逆向きは敵味方の向きに依存する。
+    if matches!(THREAT_PROFILE_ID, 6 | 7) {
+        return matches!((ac, dc), (0, 4 | 6..=8) | (1, 6 | 8) | (3 | 4, 7 | 8) | (5, 7) | (6, 8))
+            || (as_ != ds && matches!((ac, dc), (0, 1 | 3)));
+    }
     // 同種ペア全除外 (profile 1+)
     if cfg!(any(
         feature = "threat-profile-same-class",
@@ -164,6 +181,9 @@ mod tests {
             feature = "threat-profile-same-class-major-pawn",
             feature = "threat-profile-step-attacker",
             feature = "threat-profile-full-symdedup",
+            feature = "threat-profile-center-symdedup",
+            feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct",
             feature = "threat-profile-cross-side",
         )))]
         assert_eq!(THREAT_PROFILE_ID, 0);
@@ -175,6 +195,8 @@ mod tests {
             feature = "threat-profile-same-class",
             feature = "threat-profile-same-class-major-pawn",
             feature = "threat-profile-step-attacker",
+            feature = "threat-profile-compact-symdedup",
+            feature = "threat-profile-compact-direct",
             feature = "threat-profile-cross-side",
         )))]
         {
@@ -201,7 +223,13 @@ mod tests {
     }
 
     #[test]
-    fn test_block_full_symdedup() {
+    fn test_block_symdedup() {
+        #[cfg(feature = "threat-profile-compact-direct")]
+        assert_eq!(THREAT_PROFILE_ID, 7);
+        #[cfg(feature = "threat-profile-compact-symdedup")]
+        assert_eq!(THREAT_PROFILE_ID, 6);
+        #[cfg(feature = "threat-profile-center-symdedup")]
+        assert_eq!(THREAT_PROFILE_ID, 5);
         #[cfg(feature = "threat-profile-full-symdedup")]
         {
             assert_eq!(THREAT_PROFILE_ID, 4);

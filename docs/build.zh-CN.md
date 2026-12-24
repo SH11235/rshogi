@@ -140,7 +140,7 @@ LayerStacks 的 `{size}` 与 Cargo feature `layerstacks-{size}` 中间的数字�
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft (LS / HalfKX 通用) | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
 | size (LS) | 从[受支持的 11 种配置](nnue-supported-architectures.zh-CN.md#layerstacks)中选择 | ✗ | ✓ |
-| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` | ✓ | ✓ |
+| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` / `threat_symdedup` / `threat512_symdedup` / `threat512_center_symdedup` / `threat512_compact_symdedup` / `threat512_compact_direct` | ✓ | ✓ |
 
 - 除 alias `edition-halfkx` / `edition-layerstacks` 外，不可省略 slot。需要 dispatch 所有候选项时，请填写 `any`。
 - ext slot 仅启用所列出的扩展，未列出的扩展均关闭。多个扩展按字母顺序用 `_` 连接（`psqt_threat`）。
@@ -394,7 +394,8 @@ cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-230
 
 LayerStacks-DenseConcat 会对 `fc_0` 的全部 16 个输出进行激活，并将 160 个元素传入 `fc_2`。
 
-对于文件头包含 `Head=DenseConcat,` 的 HalfKaHmMerged 模型，请使用与 FT 宽度和 Threat 宽度相匹配的固定 edition。
+对于文件头包含 `Head=DenseConcat,` 的模型，请使用与 FT 类型、FT 宽度和 Threat 宽度相匹配的固定 edition。
+HalfKaMerged 仅提供 FT 宽度 1024 / 1536 且 Threat 512 的 preset，其余 preset 均用于 HalfKaHmMerged。
 所有配置均包含 `nnue-progress-diff`。
 
 | Threat | 1536-16-64 的 xtask preset | 2304-16-64 的 xtask preset |
@@ -429,7 +430,7 @@ cargo clippy -p rshogi-core --all-targets --no-default-features --features editi
 ```
 
 Cargo 的 edition feature 名称是在 preset 名称前加上 `edition-`。
-若要直接指定组件，请启用与模型 FT 宽度匹配的 `layerstacks-dense-concat-<FT宽度>x16x64`，以及 `mode-specific`、`layerstack-arch`、`ft-halfka_hm_merged`，并禁用默认 feature。
+若要直接指定组件，请启用与模型 FT 宽度匹配的 `layerstacks-dense-concat-<FT宽度>x16x64`，以及 `mode-specific`、`layerstack-arch`、与模型 FT 相符的 `ft-halfka_hm_merged` 或 `ft-halfka_merged`，并禁用默认 feature。
 带 Threat 的模型需额外添加 `nnue-threat`，部分宽度模型还需添加对应的 `threat-width-*`。
 直接指定组件适用于构建 rshogi-core。由于 tools 和 rshogi-usi 在各 crate 间的 feature 传递方式不同，请使用上述 edition feature 进行构建。
 4096 / 6144 / 8192 / 12288 的内部维度 feature `layerstacks-<FT宽度>x15x64` 仅供 DenseConcat 使用。
@@ -438,6 +439,30 @@ Cargo 的 edition feature 名称是在 preset 名称前加上 `edition-`。
 对于文件头包含 `PSQT=` 的模型，请在与 FT 宽度和 Threat 宽度匹配的 edition 基础上添加 `nnue-psqt` 后进行构建（例如：`cargo build --release -p rshogi-usi --no-default-features
 --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none,rshogi-core/nnue-psqt`）。
 EffectBucket 与 `prepacked-nnue` 的组合会在构建时被拒绝。
+
+### FT 宽度 1024 / 1536 与 Threat 512
+
+xtask preset 名称为 `layerstacks-dense-concat-<FT>-<FT宽度>x16x64-<后缀>`。请选择与模型的 FT 和 ThreatProfile ID 相匹配的后缀。
+
+| 后缀 | ThreatProfile ID | Threat 维数 | `halfka_hm_merged` | `halfka_merged` |
+|---|---|---|---|---|
+| `threat512` | 0 | 216,720 | ✓ | — |
+| `threat512_symdedup` | 4 | 216,720 | ✓ | — |
+| `threat512_center_symdedup` | 5 | 216,720 | ✓ | — |
+| `threat512_compact_symdedup` | 6 | 198,288 | ✓ | ✓ |
+| `threat512_compact_direct` | 7 | 198,288 | ✓ | ✓ |
+
+即使维数相同，ID 不同的模型之间也不能共用权重。ID 6 会根据玉的位置对 Threat 的格子做左右镜像，ID 7 则不镜像。
+
+CPU 指令在构建时确定。请只执行与目标 CPU 相符的命令。同一 edition 的输出路径相同，如需保留两份，请先重命名首个输出文件。
+
+```bash
+ed=layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct
+# AVX2
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
+# AVX-512 VNNI
+RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni" cargo xtask build --edition "$ed" --profile production
+```
 
 ## xtask 的 WebAssembly target
 

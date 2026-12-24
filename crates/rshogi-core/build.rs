@@ -34,7 +34,7 @@ fn main() {
         DENSE_CONCAT_SLOTS.iter().find(|(_, feature, _)| has_feature(feature))
     {
         println!("cargo:rustc-cfg=ls_dense_concat");
-        if !matches!(width, 1536 | 2304) {
+        if !matches!(width, 1024 | 1536 | 2304) {
             println!("cargo:rustc-cfg=ls_dense_concat_dedicated");
         }
         if width > 2304 {

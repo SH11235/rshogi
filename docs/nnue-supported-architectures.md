@@ -25,7 +25,7 @@ LayerStacks では、下記の振り分け方式も `isready` の前に設定し
 | LayerStacks の FT | 上記5種、HalfKaHmMerged の EffectBucket | FT と EffectBucket 設定をビルドに含める |
 | HalfKX の形状 | 各幅1〜16384。PairwiseCReLU の L1 は偶数。ヘッダー・payload の整合が必要 | 下記の静的構成とビルドの組合せ |
 | LayerStacks の形状 | L1 は正の偶数、L2 は2以上、L3 は1以上。各幅16384以下 | 下記の11構成からビルド時に選択 |
-| LayerStacks-DenseConcat | 非対応 | HalfKaHmMerged の専用 edition。FT 幅 1536 / 2304 / 4096 / 6144 / 8192 / 12288、後段 16-64 |
+| LayerStacks-DenseConcat | 非対応 | 専用 edition。HalfKaHmMerged は FT 幅 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288、HalfKaMerged は FT 幅 1024 / 1536 (preset は Threat 512 のみ)。後段はどちらも 16-64 |
 | HalfKX の活性化 | CReLU / SCReLU / PairwiseCReLU | ビルドに含めた活性化のみ |
 | LayerStacks の活性化 | Product Pooling、SCReLU と CReLU の混在、skip を持つ専用構造 | 同じ専用構造。任意の活性化グラフは非対応 |
 | PSQT | LayerStacks のヘッダーから読み込む | `nnue-psqt` を含む構成 |
@@ -58,7 +58,7 @@ FT・サイズ・拡張のすべての組合せに名前付き preset がある�
 ### ThreatProfile と利用できないモデル
 
 非ゼロの ThreatProfile を universal で読むと
-`Threat dimensions mismatch: model=…, runtime=…`、または次元数が同じ profile 4 では
+`Threat dimensions mismatch: model=…, runtime=…`、または次元数が同じ profile 4・5 では
 `runtime threat profiles other than profile 0 are not yet supported` という読込エラーになります。
 profile を削除して読み込ませず、対応する固定構成を使ってください。
 
@@ -69,10 +69,13 @@ profile を削除して読み込ませず、対応する固定構成を使って
 | 2 | `nnue-threat,threat-profile-same-class-major-pawn` |
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
+| 5 | `nnue-threat,threat-profile-center-symdedup` |
+| 6 | `nnue-threat,threat-profile-compact-symdedup` |
+| 7 | `nnue-threat,threat-profile-compact-direct` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 固定構成は FT・寸法も一致させます。profile feature はモデルと一致するものを1つだけ
-選びます。profile 4 と0は次元数が同じでも特徴の意味が異なるため、互換ではありません。
+選びます。profile 0・4・5は次元数が同じでも特徴の意味が異なるため、互換ではありません。
 未統合の `Factorizer`、未知の FT、サイズ不一致、範囲外のバケット数は読込エラーとして
 扱い、推論用の再出力または適合する edition を選び直してください。
 
@@ -143,13 +146,13 @@ LayerStacks 2304-15-64（SplitSkip）は `fc_0` の 1 出力を skip 専用に�
 
 ### LayerStacks-DenseConcat
 
-`Head=DenseConcat,` を持つモデル向けに 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
+`Head=DenseConcat,` を持つモデル向けに 768-16-64 / 1024-16-64 / 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
 8192-16-64 / 12288-16-64 の固定構成があります。数字は FT 幅、`fc_0` 出力数、
 `fc_1` 出力数を表します。`fc_0` と `fc_1` の全出力に SCReLU と CReLU を適用し、
 両層の活性化を連結した 160 要素を `fc_2` に渡します。`fc_0` の末尾 2 要素の差が skip になります。
 
-モデルの FT 幅と Threat 幅に合う [DenseConcat 専用 edition](./build.md#layerstacks-denseconcat) を選びます。
-4096 以上の FT 幅は DenseConcat 専用です。Threat 付きモデルの `Features=` の入力次元は、駒特徴の 73,305 に
+モデルの FT の種類・FT 幅・Threat 幅・ThreatProfile の IDに合う [DenseConcat 専用 edition](./build.md#layerstacks-denseconcat) を選びます。
+4096 以上の FT 幅は DenseConcat 専用です。Threat 付きモデルの `Features=` の入力次元は、駒特徴の 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) に
 `Threat=` の次元数を加えた値です。
 DenseConcat の重みを対象とする SPSA、prepacked 形式、EffectBucket、YaneuraOu 形式への変換は未対応です。
 

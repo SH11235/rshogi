@@ -50,7 +50,7 @@ cargo run --release -p tools --bin bench_nnue_eval -- \
 専用モードではモデルを読み直します。静的な LayerStacks 専用の読み込み処理を使うので、ほかのクレートから universal edition の `nnue-runtime-dimensions` が同じビルドに加わっていても静的な構造を保てます。L2 の中間出力も指定した幅で計算します。
 
 - L2=64 の SplitSkip モデルでは寸法に合わせて `--features layerstacks-1024x15x64`、`--features layerstacks-1536x15x64`、`--features layerstacks-2304x15x64`、`--features layerstacks-3072x15x64` のいずれかをビルド時に指定します。
-- DenseConcat では `--no-default-features` を付け、FT 幅と Threat 幅に合う [DenseConcat 専用 edition](eval_sfens.md#layerstacks-denseconcat) を `--features` で指定します。
+- DenseConcat では `--no-default-features` を付け、FT の種類・FT 幅・Threat 幅・ThreatProfile の IDに合う [DenseConcat 専用 edition](eval_sfens.md#layerstacks-denseconcat) を `--features` で指定します。
 
 ## 出力の読み方
 

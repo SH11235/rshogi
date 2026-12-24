@@ -115,7 +115,7 @@
 | ツール | 用途 |
 |---|---|
 | [`compare_eval_nnue`](compare_eval_nnue.md) | PSV から抽出した同じ局面で教師と生徒の NNUE の静的評価や探索結果を比べる |
-| [`eval_sfens`](eval_sfens.md) | SFEN 局面集から LayerStacks の振り分け先・生の出力・評価値を TSV に出す。DenseConcat は FT 幅と Threat 幅に合う edition を使う |
+| [`eval_sfens`](eval_sfens.md) | SFEN 局面集から LayerStacks の振り分け先・生の出力・評価値を TSV に出す。DenseConcat は FT の種類・FT 幅・Threat 幅・ThreatProfile の ID に合う edition を使う |
 | [`nnue_saturation`](nnue_saturation.md) | LayerStacks の活性が量子化の上限に達した割合を層別・振り分け先別に集計する |
 | [`verify_nnue_accumulator`](verify_nnue_accumulator.md) | LayerStacks の差分更新と再計算で評価値が一致するか検証する |
 | [`dump_effect_bucket_golden`](dump_effect_bucket_golden.md) | 利きの区分ごとに有効な特徴番号を出力し、学習側の実装と照合できるようにする |

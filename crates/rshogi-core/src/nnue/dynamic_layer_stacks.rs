@@ -269,6 +269,18 @@ impl DynamicLayerStacksNetwork {
         if super::spec::parse_threat_width(arch, l1).map_err(invalid)? != l1 {
             return Err(invalid("partial Threat width requires a matching static Threat edition"));
         }
+        // 利きの除外規則はビルド時に決まるので、除外ありのビルドでは profile 0 のモデルを
+        // 正しく評価できない。次元数が profile 0 と同じ profile もあり、次元だけでは見分けられない。
+        #[cfg(feature = "nnue-threat")]
+        if threat_dimensions != 0 && super::threat_exclusion::THREAT_PROFILE_ID != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "Dynamic LayerStacks reader supports only threat profile 0, but this build selects profile {}",
+                    super::threat_exclusion::THREAT_PROFILE_ID
+                ),
+            ));
+        }
         #[cfg(feature = "nnue-threat")]
         if threat_dimensions != 0 && threat_dimensions != super::threat_features::THREAT_DIMENSIONS
         {
@@ -1790,7 +1802,12 @@ mod tests {
         let threat_dimensions = {
             #[cfg(feature = "nnue-threat")]
             {
-                super::super::threat_features::THREAT_DIMENSIONS
+                // 動的ローダーは profile 0 以外のビルドで Threat 付きモデルを拒否する。
+                if crate::nnue::threat_exclusion::THREAT_PROFILE_ID == 0 {
+                    super::super::threat_features::THREAT_DIMENSIONS
+                } else {
+                    0
+                }
             }
             #[cfg(not(feature = "nnue-threat"))]
             {
@@ -2825,6 +2842,39 @@ mod tests {
         crate::nnue::reset_layer_stack_progress_kpabs_weights();
 
         drop(routing_guard);
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    #[test]
+    fn profile_zero_threat_model_requires_profile_zero_build() {
+        use crate::nnue::threat_exclusion::THREAT_PROFILE_ID;
+        let arch = format!(
+            "Features=HalfKaHmMerged[{}->32x2],LayerStacks,l2=4,l3=2,Threat={}",
+            RuntimeLsFeature::HalfKaHmMerged.dimensions(),
+            crate::nnue::threat_features::THREAT_DIMENSIONS
+        );
+        let mut bytes = Vec::new();
+        for value in [NNUE_VERSION_LAYERSTACK_NUM_BUCKETS, 0, arch.len() as u32] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(arch.as_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+
+        let error = DynamicLayerStacksNetwork::read_with_source(
+            &mut Cursor::new(bytes),
+            None,
+            #[cfg(feature = "prepacked-nnue")]
+            None,
+        )
+        .err()
+        .expect("重みの無いモデルは読めない");
+        // profile 0 のビルドはヘッダーを受理し、続く重みの不足で止まる。
+        let expected = if THREAT_PROFILE_ID == 0 {
+            io::ErrorKind::UnexpectedEof
+        } else {
+            io::ErrorKind::Unsupported
+        };
+        assert_eq!(error.kind(), expected, "{error}");
     }
 
     #[test]

@@ -179,7 +179,7 @@ shortcut 1 個を持ち、NNUE ヘッダーの `l2` は出力の合計である 
 | activation (HalfKX) | `crelu` / `screlu` / `pairwise` | ✗ | ✓ |
 | ft (LS / HalfKX 共通) | `halfkp` / `halfka_split` / `halfka_merged` / `halfka_hm_split` / `halfka_hm_merged` | ✗ | ✓ |
 | size (LS) | [対応する11構成](./nnue-supported-architectures.md#layerstacks)から選択 | ✗ | ✓ |
-| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` | ✓ | ✓ |
+| ext (LS) | `psqt` / `threat` / `psqt_threat` / `threat256` / `threat512` / `threat768` / `threat_symdedup` / `threat512_symdedup` / `threat512_center_symdedup` / `threat512_compact_symdedup` / `threat512_compact_direct` | ✓ | ✓ |
 
 - slot の省略は alias `edition-halfkx` / `edition-layerstacks` 以外では不可。全候補を
   dispatch したいときは `any` を書く。
@@ -489,7 +489,8 @@ AVX2 以上の環境では、L2 層の出力 32 の専用経路は 32 幅の融�
 
 LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc_2` に 160 要素を渡します。
 
-ヘッダーに `Head=DenseConcat,` がある HalfKaHmMerged モデルには、FT 幅と Threat 幅に合う固定 edition を使います。
+ヘッダーに `Head=DenseConcat,` があるモデルには、FT の種類・FT 幅・Threat 幅に合う固定 edition を使います。
+HalfKaMerged の preset は FT 幅 1024 / 1536 の Threat 512 だけです。ほかの preset はすべて HalfKaHmMerged 用です。
 
 すべての構成に `nnue-progress-diff` が含まれます。
 
@@ -537,7 +538,7 @@ cargo clippy -p rshogi-core --all-targets --no-default-features --features editi
 
 Cargo の edition feature は preset 名に `edition-` を付けた名前です。
 構成部品を直接指定する場合は、モデルの FT 幅に合う `layerstacks-dense-concat-<FT幅>x16x64` と、
-`mode-specific`、`layerstack-arch`、`ft-halfka_hm_merged` を有効にし、既定 feature を無効にします。
+`mode-specific`、`layerstack-arch`、モデルの FT に合う `ft-halfka_hm_merged` か `ft-halfka_merged` を有効にし、既定 feature を無効にします。
 Threat 付きのモデルには `nnue-threat` を足し、部分幅のモデルにはさらに対応する `threat-width-*` を足します。
 構成部品の直接指定は rshogi-core を build するとき向けです。tools と rshogi-usi は、crate ごとに feature の受け渡しが違うので、上の edition feature で build します。
 4096 / 6144 / 8192 / 12288 の内部寸法 feature `layerstacks-<FT幅>x15x64` は DenseConcat 専用です。
@@ -547,6 +548,30 @@ Threat 付きのモデルには `nnue-threat` を足し、部分幅のモデル�
 `nnue-psqt` を足して build します (例: `cargo build --release -p rshogi-usi --no-default-features
 --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none,rshogi-core/nnue-psqt`)。
 EffectBucket と `prepacked-nnue` との組み合わせは build 時に拒否します。
+
+### FT 幅 1024 / 1536 と Threat 512
+
+xtask preset は `layerstacks-dense-concat-<FT>-<FT幅>x16x64-<末尾>` です。モデルの FT と ThreatProfile の ID に合う末尾を選びます。
+
+| 末尾 | ThreatProfile の ID | Threat の次元数 | `halfka_hm_merged` | `halfka_merged` |
+|---|---|---|---|---|
+| `threat512` | 0 | 216,720 | ✓ | — |
+| `threat512_symdedup` | 4 | 216,720 | ✓ | — |
+| `threat512_center_symdedup` | 5 | 216,720 | ✓ | — |
+| `threat512_compact_symdedup` | 6 | 198,288 | ✓ | ✓ |
+| `threat512_compact_direct` | 7 | 198,288 | ✓ | ✓ |
+
+次元数が同じでも、ID が違うモデルの重みは使い回せません。ID 6 は玉の位置に応じて Threat のマスを左右反転し、ID 7 は反転しません。
+
+CPU 命令はビルド時に決まります。次の例は、実行先の CPU に合う方だけを実行します。同じ edition の出力先は共通なので、両方残す場合は先にできた方の名前を変えます。
+
+```bash
+ed=layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct
+# AVX2
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
+# AVX-512 VNNI
+RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni" cargo xtask build --edition "$ed" --profile production
+```
 
 ## xtask の WebAssembly target
 

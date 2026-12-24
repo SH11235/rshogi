@@ -1,4 +1,4 @@
-<!-- i18n-source: 4f714b30a695c6b1ae818f415587db3ad0a20555 -->
+<!-- i18n-source: d9c8b64a89ec8e25ebc588133a3957aad0a3296d -->
 [日本語](nnue-supported-architectures.md) | [English](nnue-supported-architectures.en.md) | [简体中文](nnue-supported-architectures.zh-CN.md) | **繁體中文**
 
 # 支援的 NNUE 架構
@@ -26,7 +26,7 @@
 | LayerStacks 的 FT | 上述 5 種、HalfKaHmMerged 的 EffectBucket | 需在建置時包含 FT 與 EffectBucket 設定 |
 | HalfKX 的形狀 | 各寬度 1～16384。PairwiseCReLU 的 L1 須為偶數。標頭與 payload 須一致 | 下述靜態組態與建置的組合 |
 | LayerStacks 的形狀 | L1 須為正偶數、L2 為 2 以上、L3 為 1 以上，各寬度皆為 16384 以下 | 建置時從下述 11 種組態中選擇 |
-| LayerStacks-DenseConcat | 不支援 | HalfKaHmMerged 的專用 edition。FT 寬度 1536 / 2304 / 4096 / 6144 / 8192 / 12288、後段 16-64 |
+| LayerStacks-DenseConcat | 不支援 | 專用 edition。HalfKaHmMerged 的 FT 寬度為 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288，HalfKaMerged 的 FT 寬度為 1024 / 1536（preset 僅限 Threat 512）。兩者的後段皆為 16-64 |
 | HalfKX 的活化函數 | CReLU / SCReLU / PairwiseCReLU | 僅限建置時包含的活化函數 |
 | LayerStacks 的活化 | 具備 Product Pooling、混合 SCReLU 與 CReLU 以及 skip 的專用結構 | 相同的專用結構。不支援任意活化圖 |
 | PSQT | 從 LayerStacks 的標頭載入 | 包含 `nnue-psqt` 的組態 |
@@ -59,7 +59,7 @@ family edition 有時也需要額外加入擴充功能。
 ### ThreatProfile 與無法使用的模型
 
 使用 universal 載入非零的 ThreatProfile 時，會回報
-`Threat dimensions mismatch: model=…, runtime=…` 載入錯誤；而維度數相同的 profile 4 則會回報
+`Threat dimensions mismatch: model=…, runtime=…` 載入錯誤；而維度數相同的 profile 4 和 5 則會回報
 `runtime threat profiles other than profile 0 are not yet supported` 載入錯誤。
 請勿刪除 profile 來強行載入，而應改用對應的固定組態。
 
@@ -70,10 +70,13 @@ family edition 有時也需要額外加入擴充功能。
 | 2 | `nnue-threat,threat-profile-same-class-major-pawn` |
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
+| 5 | `nnue-threat,threat-profile-center-symdedup` |
+| 6 | `nnue-threat,threat-profile-compact-symdedup` |
+| 7 | `nnue-threat,threat-profile-compact-direct` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 固定組態也必須確保 FT 與尺寸一致。profile feature 請僅選擇與模型相符的 1 個。
-即使 profile 4 與 0 的維度數相同，兩者的特徵意義仍不同，因此互不相容。
+即使 profile 0、4 和 5 的維度數相同，各自的特徵意義仍不同，因此互不相容。
 未整合的 `Factorizer`、未知的 FT、大小不符、超出範圍的 bucket 數均視為載入錯誤，
 請重新匯出為推論用格式，或重新選擇合適的 edition。
 
@@ -144,13 +147,13 @@ LayerStacks 2304-15-64（SplitSkip）會將 `fc_0` 的 1 個輸出專門保留�
 
 ### LayerStacks-DenseConcat
 
-針對帶有 `Head=DenseConcat,` 的模型，提供 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
+針對帶有 `Head=DenseConcat,` 的模型，提供 768-16-64 / 1024-16-64 / 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
 8192-16-64 / 12288-16-64 的固定組態。這組數字分別代表 FT 寬度、`fc_0` 輸出數與
 `fc_1` 輸出數。系統會對 `fc_0` 與 `fc_1` 的所有輸出套用 SCReLU 與 CReLU，
 並將兩層活化結果串接後的 160 個元素傳遞給 `fc_2`。`fc_0` 最後 2 個元素的差值則作為 skip。
 
-請選擇符合模型 FT 寬度與 Threat 寬度的 [DenseConcat 專用 edition](build.zh-TW.md#layerstacks-denseconcat)。
-4096 以上的 FT 寬度為 DenseConcat 專用。含 Threat 模型的 `Features=` 輸入維度，為棋子特徵的 73,305 加上
+請選擇符合模型 FT 類型、FT 寬度、Threat 寬度與 ThreatProfile ID 的 [DenseConcat 專用 edition](build.zh-TW.md#layerstacks-denseconcat)。
+4096 以上的 FT 寬度為 DenseConcat 專用。含 Threat 模型的 `Features=` 輸入維度，為棋子特徵的 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) 加上
 `Threat=` 的維度數。
 目前尚未支援針對 DenseConcat 權重的 SPSA、prepacked 格式、EffectBucket，以及轉換為 YaneuraOu 格式。
 

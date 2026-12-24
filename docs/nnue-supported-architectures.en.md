@@ -1,4 +1,4 @@
-<!-- i18n-source: 4f714b30a695c6b1ae818f415587db3ad0a20555 -->
+<!-- i18n-source: d9c8b64a89ec8e25ebc588133a3957aad0a3296d -->
 [日本語](nnue-supported-architectures.md) | **English** | [简体中文](nnue-supported-architectures.zh-CN.md) | [繁體中文](nnue-supported-architectures.zh-TW.md)
 
 # Supported NNUE Architectures
@@ -19,7 +19,7 @@ The shape `L1×L2×L3` is rshogi's notation representing the FT output width, th
 | LayerStacks FT | The 5 types above, plus EffectBucket for HalfKaHmMerged | Include the FT and EffectBucket settings in the build |
 | HalfKX shape | Each width 1-16384. L1 must be even for PairwiseCReLU. Header and payload must be consistent | Combination of the static configurations below and the build |
 | LayerStacks shape | L1 is a positive even integer, L2 is at least 2, L3 is at least 1. Each width is at most 16384 | Select at build time from the 11 configurations below |
-| LayerStacks-DenseConcat | Not supported | Dedicated edition for HalfKaHmMerged. FT width 1536 / 2304 / 4096 / 6144 / 8192 / 12288, subsequent layers 16-64 |
+| LayerStacks-DenseConcat | Not supported | Dedicated editions. HalfKaHmMerged: FT width 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288. HalfKaMerged: FT width 1024 / 1536 (presets for Threat 512 only). Subsequent layers are 16-64 for both |
 | HalfKX activation | CReLU / SCReLU / PairwiseCReLU | Only the activation included in the build |
 | LayerStacks activation | Dedicated structure with Product Pooling, mixed SCReLU and CReLU, and skip | Same dedicated structure. Arbitrary activation graphs are not supported |
 | PSQT | Loaded from the LayerStacks header | Configuration including `nnue-psqt` |
@@ -46,7 +46,7 @@ The dimension limits are not a guarantee of memory usage. Weight size increases 
 ### ThreatProfile and Unsupported Models
 
 Loading a non-zero ThreatProfile with universal produces a load error:
-`Threat dimensions mismatch: model=…, runtime=…`, or for profile 4 (which has the same number of dimensions),
+`Threat dimensions mismatch: model=…, runtime=…`, or for profiles 4 and 5 (which have the same number of dimensions),
 `runtime threat profiles other than profile 0 are not yet supported`.
 Do not strip the profile to force loading; use the corresponding fixed configuration instead.
 
@@ -57,10 +57,13 @@ Do not strip the profile to force loading; use the corresponding fixed configura
 | 2 | `nnue-threat,threat-profile-same-class-major-pawn` |
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
+| 5 | `nnue-threat,threat-profile-center-symdedup` |
+| 6 | `nnue-threat,threat-profile-compact-symdedup` |
+| 7 | `nnue-threat,threat-profile-compact-direct` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 Match the FT and dimensions in the fixed configuration as well. Select only the single profile feature
-that matches the model. Although profile 4 and profile 0 have the same number of dimensions, their features have different meanings and are not compatible.
+that matches the model. Although profiles 0, 4 and 5 have the same number of dimensions, their features have different meanings and are not compatible.
 Uncoalesced `Factorizer` weights, unknown FTs, size mismatches, and out-of-range bucket counts are treated as load errors;
 re-export for inference or choose a compatible edition.
 
@@ -131,13 +134,13 @@ Headers for this structure do not include `Head=`.
 
 ### LayerStacks-DenseConcat
 
-Fixed configurations 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
+Fixed configurations 768-16-64 / 1024-16-64 / 1536-16-64 / 2304-16-64 / 4096-16-64 / 6144-16-64 /
 8192-16-64 / 12288-16-64 are available for models with `Head=DenseConcat,`. The numbers represent the FT width, `fc_0` output count,
 and `fc_1` output count. Both SCReLU and CReLU are applied to all outputs of `fc_0` and `fc_1`,
 and the 160 concatenated activation elements from both layers are passed to `fc_2`. The difference between the last 2 elements of `fc_0` serves as the skip connection.
 
-Choose a [dedicated DenseConcat edition](build.en.md#layerstacks-denseconcat) that matches the model's FT width and Threat width.
-FT widths of 4096 and above are exclusive to DenseConcat. For models with Threat, the input dimension in `Features=` is 73,305 (piece features) plus
+Choose a [dedicated DenseConcat edition](build.en.md#layerstacks-denseconcat) that matches the model's FT type, FT width, Threat width and ThreatProfile ID.
+FT widths of 4096 and above are exclusive to DenseConcat. For models with Threat, the input dimension in `Features=` is 73,305 (HalfKaHmMerged) / 131,949 (HalfKaMerged) (piece features) plus
 the dimension count in `Threat=`.
 SPSA targeting DenseConcat weights, prepacked format, EffectBucket, and conversion to YaneuraOu format are not supported.
 

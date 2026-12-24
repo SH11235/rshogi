@@ -84,6 +84,11 @@ run -p rshogi-usi --all-targets --features search-tree-sample
 run -p tools --all-targets --no-default-features --features rshogi-core/edition-halfkp-crelu
 run -p tools --all-targets --no-default-features \
   --features rshogi-core/edition-layerstacks-halfka_hm_merged-1536x15x32-none,layerstack-arch,layerstacks-1536x15x32,ft-halfka_hm_merged
+# tools の edition は rshogi-usi と別に feature を転送するので、FT の種類ごとに 1 つ検査する。
+for ft in halfka_hm_merged halfka_merged; do
+  run -p tools --all-targets --no-default-features \
+    --features "edition-layerstacks-dense-concat-${ft}-1024x16x64-threat512_compact_direct"
+done
 
 # rshogi-usi にだけある opt-in feature。
 run -p rshogi-usi --all-targets --features mimalloc
