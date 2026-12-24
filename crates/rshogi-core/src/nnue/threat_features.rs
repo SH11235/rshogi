@@ -2077,7 +2077,7 @@ impl PinRows {
 mod tests {
     use super::*;
 
-    /// tatara の 対称重複除去 が出力する両視点の index と照合する。
+    /// tatara の対称重複除去が出力する両視点の index と照合する。
     #[cfg(any(
         feature = "threat-profile-center-symdedup",
         feature = "threat-profile-compact-symdedup",

@@ -3,6 +3,14 @@
 use super::core;
 use core::nnue::*;
 
+/// 合成 LayerStacks モデルの FT 名と入力次元。
+pub const LAYER_STACKS_FT: (&str, usize) =
+    if cfg!(all(feature = "ft-halfka_merged", not(feature = "ft-halfka_hm_merged"))) {
+        ("HalfKaMerged", HALFKA_MERGED_DIMENSIONS)
+    } else {
+        ("HalfKaHmMerged", HALFKA_HM_DIMENSIONS)
+    };
+
 pub fn for_each_model(include_l2_64: bool, mut check: impl FnMut(&str, Vec<u8>)) {
     if cfg!(any(feature = "halfkx-arch", feature = "nnue-runtime-dimensions")) {
         for_each_halfkx_model(&mut check);
@@ -17,16 +25,15 @@ pub fn for_each_model(include_l2_64: bool, mut check: impl FnMut(&str, Vec<u8>))
         if l3 == 64 && !include_l2_64 {
             continue;
         }
+        // 固定深さ探索の期待値は HalfKaHmMerged で採ったので、HalfKaMerged は l3=64 だけで使う。
         if cfg!(feature = "nnue-runtime-dimensions")
-            || (enabled && cfg!(feature = "ft-halfka_hm_merged"))
+            || (enabled
+                && (cfg!(feature = "ft-halfka_hm_merged")
+                    || (l3 == 64 && cfg!(feature = "ft-halfka_merged"))))
         {
+            let (ft, dimensions) = LAYER_STACKS_FT;
             let model = core::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
-                "HalfKaHmMerged",
-                HALFKA_HM_DIMENSIONS,
-                l1,
-                16,
-                l3,
-                4,
+                ft, dimensions, l1, 16, l3, 4,
             );
             check("LayerStacks", model.bytes);
         }

@@ -4098,6 +4098,7 @@ mod tests {
         any(
             not(ls_dense_concat),
             feature = "layerstacks-dense-concat-768x16x64",
+            feature = "layerstacks-dense-concat-1024x16x64",
             feature = "layerstacks-dense-concat-1536x16x64"
         )
     ))]
@@ -4283,6 +4284,7 @@ mod tests {
         any(
             not(ls_dense_concat),
             feature = "layerstacks-dense-concat-768x16x64",
+            feature = "layerstacks-dense-concat-1024x16x64",
             feature = "layerstacks-dense-concat-1536x16x64"
         )
     ))]
@@ -4294,6 +4296,8 @@ mod tests {
     fn packed8_search_updates_match_i16() {
         #[cfg(any(not(ls_dense_concat), feature = "layerstacks-dense-concat-768x16x64"))]
         check_packed8_accumulators::<768>();
+        #[cfg(any(not(ls_dense_concat), feature = "layerstacks-dense-concat-1024x16x64"))]
+        check_packed8_accumulators::<1024>();
         #[cfg(any(not(ls_dense_concat), feature = "layerstacks-dense-concat-1536x16x64"))]
         check_packed8_accumulators::<1536>();
     }
