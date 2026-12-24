@@ -150,7 +150,7 @@ pub(super) fn ref_is_futile(rule: impl Judge, pos: &mut Position, mv: Move, plie
 }
 
 /// `pos` から攻め方の持駒の `pt` を 1 枚、受け方 `defender` の持駒に移した局面 (SFEN で作り直す)
-fn with_piece_returned(pos: &Position, pt: PieceType, defender: Color) -> Position {
+pub(super) fn with_piece_returned(pos: &Position, pt: PieceType, defender: Color) -> Position {
     let mut hands = [pos.hand(Color::Black), pos.hand(Color::White)];
     hands[(!defender).index()] = hands[(!defender).index()].sub(pt);
     hands[defender.index()] = hands[defender.index()].add(pt);

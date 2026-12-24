@@ -8,7 +8,9 @@ use std::sync::atomic::AtomicBool;
 use rand::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use super::shortest_tests::{Judge, Rule, ref_clean, ref_defense, ref_is_futile, ref_mate};
+use super::shortest_tests::{
+    Judge, Rule, ref_clean, ref_defense, ref_is_futile, ref_mate, with_piece_returned,
+};
 use super::state::MateState;
 use super::table::TableKey;
 use super::tests::{
@@ -16,7 +18,8 @@ use super::tests::{
 };
 use super::verify::{check_mate_pv_by_rules, legal_moves_by_rules};
 use super::*;
-use crate::types::{Color, Hand, PieceType};
+use crate::bitboard::between_bb;
+use crate::types::{Color, Hand, PieceType, Square};
 
 /// 正解役で調べる手数の上限 (手順の局面から)。受け方が何種類も駒を持つと、合駒の分岐で総当たりが終わらない
 fn ref_plies(pos: &Position) -> u32 {
@@ -123,17 +126,166 @@ fn solve_and_check(sfen: &str, mode: MateMode, threads: usize) -> Option<(Vec<Mo
         assert_eq!(summary(&again), summary(&check), "{sfen} {}", pv_usi(&pv));
         assert!(check.settled && again.settled, "{sfen}");
     }
+    // 指し手を生成する順が変わっても、種類は変わらない
+    let mirrored_pv: Vec<Move> = check.pv.iter().map(|&mv| mirrored(mv)).collect();
+    let mirror = solver
+        .check_work(
+            &mut position(&mirrored_sfen(sfen)),
+            &mirrored_pv,
+            &MateLimits::default(),
+            20_000,
+            &stop,
+        )
+        .expect("左右を反転した手順も詰み手順");
+    if check.unchecked.is_empty() && mirror.unchecked.is_empty() {
+        let unmirrored = findings(&mirror, mirrored);
+        assert_eq!(findings(&check, |mv| mv), unmirrored, "{sfen} {}", pv_usi(&check.pv));
+    }
     Some((pv, check))
 }
 
-/// 手順 `line` の最初の駒が、次の応手の駒を続けて取った回数
-fn ref_leading_captures(line: &[Move]) -> usize {
-    (1..line.len() / 2 + 1)
-        .take_while(|&n| {
-            let (before, reply, capture) = (line[2 * n - 2], line[2 * n - 1], line[2 * n]);
-            !capture.is_drop() && capture.from() == before.to() && capture.to() == reply.to()
+/// 盤の左右を反転した SFEN
+fn mirrored_sfen(sfen: &str) -> String {
+    let (board, rest) = sfen.split_once(' ').unwrap();
+    let rows: Vec<String> = board
+        .split('/')
+        .map(|row| {
+            let mut squares = Vec::new();
+            let mut promoted = "";
+            for c in row.chars() {
+                if c == '+' {
+                    promoted = "+";
+                } else {
+                    squares.push(format!("{promoted}{c}"));
+                    promoted = "";
+                }
+            }
+            squares.into_iter().rev().collect()
         })
-        .count()
+        .collect();
+    format!("{} {rest}", rows.join("/"))
+}
+
+/// 左右を反転した手
+fn mirrored(mv: Move) -> Move {
+    let mirror = |sq: Square| sq.mirror();
+    if mv.is_drop() {
+        Move::new_drop(mv.drop_piece_type(), mirror(mv.to()))
+    } else {
+        Move::new_move(mirror(mv.from()), mirror(mv.to()), mv.is_promote())
+    }
+}
+
+/// 別の詰まし方と変同を、手を `map` で写して並べ直したもの。最短の手順が何通りかあると余詰・迂回・手順前後は
+/// 入れ替わりうるので、区別しない
+fn findings(check: &WorkCheck, map: impl Fn(Move) -> Move) -> Vec<(usize, String, String)> {
+    let alternatives = check.alternatives.iter().map(|a| {
+        let kind = if a.kind.is_cook() {
+            "Cook".to_string()
+        } else {
+            format!("{:?}", a.kind)
+        };
+        (a.ply, map(a.mv).to_usi(), kind)
+    });
+    let replies = check
+        .same_len_replies
+        .iter()
+        .map(|r| (r.ply, map(r.reply).to_usi(), "変同".to_string()));
+    let mut all: Vec<_> = alternatives.chain(replies).collect();
+    all.sort();
+    all
+}
+
+/// 手順と行き先か成・不成だけが違う王手の後、受け方がどう応じても手順と同じ詰まし方になるか。`pos` は、局面 `root`
+/// (手順の残りは `rest`) からその王手を指した局面で、詰み手数は `plies`。`checker` は王手した駒の升、`returned` は
+/// 取った合駒を受け方に返した局面
+fn ref_like_main_line(
+    judge: OffLine,
+    root: &Position,
+    rest: &[Move],
+    pos: &mut Position,
+    returned: &Position,
+    checker: Square,
+    plies: u32,
+) -> bool {
+    if plies as usize + 1 == rest.len() {
+        return ref_follows_main_line(root, rest, returned, checker);
+    }
+    let defender = pos.side_to_move();
+    let between = between_bb(pos.king_square(defender), checker);
+    legal_moves_by_rules(pos).into_iter().all(|reply| {
+        if ref_is_futile(judge, pos, reply, plies) {
+            return true;
+        }
+        pos.do_move_with_missing_kings(reply);
+        let ok = ref_mate(judge, pos, plies - 3)
+            || between.contains(reply.to())
+                && checks_by_rules(pos).into_iter().any(|capture| {
+                    if capture.is_drop() || capture.from() != checker || capture.to() != reply.to()
+                    {
+                        return false;
+                    }
+                    let taken = pos.piece_on(reply.to()).piece_type().unpromote();
+                    let mut returned = returned.clone();
+                    returned.do_move_with_missing_kings(reply);
+                    returned.do_move_with_missing_kings(capture);
+                    let returned = with_piece_returned(&returned, taken, defender);
+                    pos.do_move_with_missing_kings(capture);
+                    let to = reply.to();
+                    let ok = ref_defense(judge, pos, plies - 2)
+                        && ref_like_main_line(judge, root, rest, pos, &returned, to, plies - 2);
+                    pos.undo_move(capture);
+                    ok
+                });
+        pos.undo_move(reply);
+        ok
+    })
+}
+
+/// 手順の局面と、手順の最初の手で動かした駒が升 `other` にある局面 `after` に、同じ手を指して同じ手で詰むか
+fn ref_follows_main_line(root: &Position, rest: &[Move], after: &Position, other: Square) -> bool {
+    let home = rest[0].to();
+    let legal = |pos: &Position, mv: Move| {
+        legal_moves_by_rules(&mut pos.clone()).into_iter().find(|m| m.raw() == mv.raw())
+    };
+    let (mut main, mut alt) = (root.clone(), after.clone());
+    main.do_move_with_missing_kings(rest[0]);
+    // 手順の最初に動かした駒が、まだ `home` (置き換えた側では `other`) にあるか
+    let mut at_home = true;
+    let in_alt = |mv: Move, at_home: bool, alt: &Position| {
+        if !at_home || mv.is_drop() || mv.from() != home {
+            return mv;
+        }
+        let promoted = alt.piece_on(other).piece_type().is_promoted();
+        Move::new_move(other, mv.to(), mv.is_promote() && !promoted)
+    };
+    for &mv in &rest[1..rest.len() - 1] {
+        let attacks = main.side_to_move() == root.side_to_move();
+        let Some(same) = legal(
+            &alt,
+            if attacks {
+                in_alt(mv, at_home, &alt)
+            } else {
+                mv
+            },
+        ) else {
+            return false;
+        };
+        let taken = [home, other].contains(&mv.to());
+        if at_home && taken && home != other {
+            return false;
+        }
+        at_home &= !(taken || attacks && !mv.is_drop() && mv.from() == home);
+        main.do_move_with_missing_kings(mv);
+        alt.do_move_with_missing_kings(same);
+        if attacks && !alt.in_check() {
+            return false;
+        }
+    }
+    checks_by_rules(&mut main).into_iter().any(|last| {
+        check_mate_pv_by_rules(&main, &[last], true)
+            && check_mate_pv_by_rules(&alt, &[in_alt(last, at_home, &alt)], true)
+    })
 }
 
 /// 検証の結果を正解役と比べる。戻り値は (別の詰まし方, 変同) の数
@@ -196,11 +348,48 @@ fn assert_matches_reference(sfen: &str, check: &WorkCheck) -> (usize, usize) {
                     }
                     (None, None) => {}
                 }
-                if let Some(a) = found.filter(|a| a.shortest) {
-                    assert_eq!(a.kind == AlternativeKind::FinalMove, d == 1);
-                    assert!(
-                        a.kind != AlternativeKind::Placement
-                            || a.line.len() <= d as usize + 2 * ref_leading_captures(&a.line),
+                if let Some(a) = found.filter(|a| a.shortest && a.line.len() as u32 <= max_plies) {
+                    let same_square = mv.to() == main.to();
+                    let narrower = same_square
+                        && main.is_promote()
+                        && matches!(
+                            pos.piece_on(mv.from()).piece_type(),
+                            PieceType::Pawn | PieceType::Bishop | PieceType::Rook
+                        );
+                    let like_main = |pos: &mut Position| {
+                        let len = a.line.len() as u32 - 1;
+                        if !super::work::varies_one_choice(main, mv) || same_square && len + 1 != d
+                        {
+                            return false;
+                        }
+                        let root = pos.clone();
+                        pos.do_move_with_missing_kings(mv);
+                        let ok = ref_like_main_line(
+                            judge,
+                            &root,
+                            &pv[i..],
+                            pos,
+                            &pos.clone(),
+                            mv.to(),
+                            len,
+                        );
+                        pos.undo_move(mv);
+                        ok
+                    };
+                    let expected = if d == 1 {
+                        Some(AlternativeKind::FinalMove)
+                    } else if narrower || like_main(&mut pos) {
+                        Some(if same_square {
+                            AlternativeKind::Promotion
+                        } else {
+                            AlternativeKind::Placement
+                        })
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        Some(a.kind).filter(|k| !k.is_cook()),
+                        expected,
                         "{} {}",
                         label(i, mv),
                         pv_usi(&a.line)
@@ -304,7 +493,7 @@ fn alternatives_are_classified() {
     let cases = [
         (
             "9/9/k8/2+B6/9/+L1+n6/9/9/4K4 b G 1",
-            "G*8c 9c9d 7d8d / 0:G*9b:Cook 2:8c8d:FinalMove 2:9f8e:FinalMove / ",
+            "G*8c 9c9d 7d8d / 0:G*9b:Placement 2:8c8d:FinalMove 2:9f8e:FinalMove / ",
         ),
         (
             "8G/9/Kp+b6/9/9/9/9/9/9 w Lsn 1",
@@ -349,6 +538,22 @@ fn alternatives_are_classified() {
         (
             "8k/8s/9/7B+N/9/9/9/9/9 b G 1",
             "2d3c+ 1a2a G*2b / 0:2d3c:Promotion 2:3c4c:FinalMove 2:G*3b:FinalMove / ",
+        ),
+        // 合駒を取ると手順に戻る応手のほかに、同じ長さで戻らない応手がある
+        (
+            "8k/9/9/3N5/9/2+B6/9/9/9 b BGg 1",
+            "B*3c 1a1b 7f2a 1b1c G*2d / 2:7f6g:Cook 4:2a2b:FinalMove 4:2a3a:FinalMove / 3:1b2a 3:1b2c",
+        ),
+        // 手順の最後の手では詰まないが、手順でも詰む別の手で詰む
+        (
+            "5S3/7k1/8P/8S/9/9/9/9/9 b 2Gp 1",
+            "G*3b 2b1a G*1b / 0:G*2c:Placement 2:1c1b+:FinalMove 2:1c1b:FinalMove 2:3b2b:FinalMove \
+             2:G*2a:FinalMove 2:G*2b:FinalMove / ",
+        ),
+        (
+            "3S5/1k7/P8/S8/9/9/9/9/9 b 2Gp 1",
+            "G*7b 8b9a G*8a / 0:G*8c:Placement 2:7b8b:FinalMove 2:9c9b+:FinalMove 2:9c9b:FinalMove \
+             2:G*8b:FinalMove 2:G*9b:FinalMove / ",
         ),
         (
             "9/8K/7r1/9/9/9/9/9/9 w L2g 1",
@@ -422,6 +627,28 @@ fn replies_after_a_cook_can_turn_it_into_a_dual() {
     }
 }
 
+/// 解いた手順には予算内に調べきれない王手が残るが、変同の応手を選ぶと残らない
+#[test]
+fn lines_without_unchecked_checks_are_preferred() {
+    let sfen = "9/9/9/9/5+R1Rg/9/5S1Lk/9/6S2 b 2b3g2s4n3l18p 1";
+    let stop = AtomicBool::new(false);
+    for mode in MateMode::ALL {
+        let mut pos = position(sfen);
+        let mut solver = solver_for(mode, 1);
+        let MateResult::Mate(pv) = solver.solve(&mut pos, &MateLimits::default(), &stop, |_| {})
+        else {
+            panic!("詰む局面");
+        };
+        let check = solver
+            .check_work(&mut pos, &pv, &MateLimits::default(), 3_000, &stop)
+            .expect("解いた手順は詰み手順");
+        assert_ne!(pv, check.pv, "{mode:?}");
+        assert!(check.unchecked.is_empty() && check.settled, "{mode:?}: {check:?}");
+        assert!(!check.alternatives.iter().any(|a| a.kind.is_cook()), "{mode:?}: {check:?}");
+        assert!(check.same_len_replies.iter().any(|r| r.reply == pv[r.ply]), "{mode:?}");
+    }
+}
+
 #[test]
 fn check_work_reports_what_it_could_not_check() {
     let sfen = "9/9/k8/2+B6/9/+L1+n6/9/9/4K4 b G 1";
@@ -442,7 +669,7 @@ fn check_work_reports_what_it_could_not_check() {
 
         let shallow = check(&pv, 0, 1).unwrap();
         assert!(shallow.complete);
-        let cook = full.alternatives.iter().find(|a| a.kind.is_cook()).unwrap();
-        assert!(shallow.unchecked.contains(&(cook.ply, cook.mv)), "{shallow:?}");
+        let first = &full.alternatives[0];
+        assert!(shallow.unchecked.contains(&(first.ply, first.mv)), "{shallow:?}");
     }
 }
