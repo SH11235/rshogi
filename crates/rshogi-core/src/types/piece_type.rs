@@ -57,28 +57,22 @@ impl PieceType {
     /// 成り駒を返す（成れない場合はNone）
     #[inline]
     pub const fn promote(self) -> Option<PieceType> {
-        match self {
-            PieceType::Pawn => Some(PieceType::ProPawn),
-            PieceType::Lance => Some(PieceType::ProLance),
-            PieceType::Knight => Some(PieceType::ProKnight),
-            PieceType::Silver => Some(PieceType::ProSilver),
-            PieceType::Bishop => Some(PieceType::Horse),
-            PieceType::Rook => Some(PieceType::Dragon),
-            _ => None,
+        if self.can_promote() {
+            // SAFETY: 成れる駒種は 1..=6 で、成駒の値は生駒の値 + 8 (9..=14)。
+            Some(unsafe { std::mem::transmute::<u8, PieceType>(self as u8 + 8) })
+        } else {
+            None
         }
     }
 
     /// 生駒を返す（既に生駒の場合はそのまま）
     #[inline]
     pub const fn unpromote(self) -> PieceType {
-        match self {
-            PieceType::ProPawn => PieceType::Pawn,
-            PieceType::ProLance => PieceType::Lance,
-            PieceType::ProKnight => PieceType::Knight,
-            PieceType::ProSilver => PieceType::Silver,
-            PieceType::Horse => PieceType::Bishop,
-            PieceType::Dragon => PieceType::Rook,
-            _ => self,
+        if self.is_promoted() {
+            // SAFETY: 成駒の値は 9..=14 で、生駒の値は成駒の値 - 8 (1..=6)。
+            unsafe { std::mem::transmute::<u8, PieceType>(self as u8 - 8) }
+        } else {
+            self
         }
     }
 
