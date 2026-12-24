@@ -59,7 +59,7 @@ family edition 有時也需要額外加入擴充功能。
 ### ThreatProfile 與無法使用的模型
 
 使用 universal 載入非零的 ThreatProfile 時，會回報
-`Threat dimensions mismatch: model=…, runtime=…` 載入錯誤；而維度數相同的 profile 4 則會回報
+`Threat dimensions mismatch: model=…, runtime=…` 載入錯誤；而維度數相同的 profile 4 和 5 則會回報
 `runtime threat profiles other than profile 0 are not yet supported` 載入錯誤。
 請勿刪除 profile 來強行載入，而應改用對應的固定組態。
 
@@ -70,10 +70,11 @@ family edition 有時也需要額外加入擴充功能。
 | 2 | `nnue-threat,threat-profile-same-class-major-pawn` |
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
+| 5 | `nnue-threat,threat-profile-center-symdedup` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 固定組態也必須確保 FT 與尺寸一致。profile feature 請僅選擇與模型相符的 1 個。
-即使 profile 4 與 0 的維度數相同，兩者的特徵意義仍不同，因此互不相容。
+即使 profile 0、4 和 5 的維度數相同，各自的特徵意義仍不同，因此互不相容。
 未整合的 `Factorizer`、未知的 FT、大小不符、超出範圍的 bucket 數均視為載入錯誤，
 請重新匯出為推論用格式，或重新選擇合適的 edition。
 

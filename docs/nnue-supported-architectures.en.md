@@ -46,7 +46,7 @@ The dimension limits are not a guarantee of memory usage. Weight size increases 
 ### ThreatProfile and Unsupported Models
 
 Loading a non-zero ThreatProfile with universal produces a load error:
-`Threat dimensions mismatch: model=…, runtime=…`, or for profile 4 (which has the same number of dimensions),
+`Threat dimensions mismatch: model=…, runtime=…`, or for profiles 4 and 5 (which have the same number of dimensions),
 `runtime threat profiles other than profile 0 are not yet supported`.
 Do not strip the profile to force loading; use the corresponding fixed configuration instead.
 
@@ -57,10 +57,11 @@ Do not strip the profile to force loading; use the corresponding fixed configura
 | 2 | `nnue-threat,threat-profile-same-class-major-pawn` |
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
+| 5 | `nnue-threat,threat-profile-center-symdedup` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 Match the FT and dimensions in the fixed configuration as well. Select only the single profile feature
-that matches the model. Although profile 4 and profile 0 have the same number of dimensions, their features have different meanings and are not compatible.
+that matches the model. Although profiles 0, 4 and 5 have the same number of dimensions, their features have different meanings and are not compatible.
 Uncoalesced `Factorizer` weights, unknown FTs, size mismatches, and out-of-range bucket counts are treated as load errors;
 re-export for inference or choose a compatible edition.
 

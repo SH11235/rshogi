@@ -40,6 +40,7 @@ threat-profile-same-class = ["rshogi-core/threat-profile-same-class"]
 threat-profile-same-class-major-pawn = ["rshogi-core/threat-profile-same-class-major-pawn"]
 threat-profile-step-attacker = ["rshogi-core/threat-profile-step-attacker"]
 threat-profile-full-symdedup = ["rshogi-core/threat-profile-full-symdedup"]
+threat-profile-center-symdedup = ["rshogi-core/threat-profile-center-symdedup"]
 threat-profile-cross-side = ["rshogi-core/threat-profile-cross-side"]
 threat-refresh = ["nnue-threat", "threat-profile-cross-side", "rshogi-core/threat-refresh"]
 

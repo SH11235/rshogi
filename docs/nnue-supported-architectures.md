@@ -58,7 +58,7 @@ FT・サイズ・拡張のすべての組合せに名前付き preset がある�
 ### ThreatProfile と利用できないモデル
 
 非ゼロの ThreatProfile を universal で読むと
-`Threat dimensions mismatch: model=…, runtime=…`、または次元数が同じ profile 4 では
+`Threat dimensions mismatch: model=…, runtime=…`、または次元数が同じ profile 4・5 では
 `runtime threat profiles other than profile 0 are not yet supported` という読込エラーになります。
 profile を削除して読み込ませず、対応する固定構成を使ってください。
 
@@ -69,10 +69,11 @@ profile を削除して読み込ませず、対応する固定構成を使って
 | 2 | `nnue-threat,threat-profile-same-class-major-pawn` |
 | 3 | `nnue-threat,threat-profile-step-attacker` |
 | 4 | `nnue-threat,threat-profile-full-symdedup` |
+| 5 | `nnue-threat,threat-profile-center-symdedup` |
 | 10 | `nnue-threat,threat-profile-cross-side` |
 
 固定構成は FT・寸法も一致させます。profile feature はモデルと一致するものを1つだけ
-選びます。profile 4 と0は次元数が同じでも特徴の意味が異なるため、互換ではありません。
+選びます。profile 0・4・5は次元数が同じでも特徴の意味が異なるため、互換ではありません。
 未統合の `Factorizer`、未知の FT、サイズ不一致、範囲外のバケット数は読込エラーとして
 扱い、推論用の再出力または適合する edition を選び直してください。
 

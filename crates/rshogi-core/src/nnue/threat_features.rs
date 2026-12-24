@@ -618,7 +618,7 @@ static ATTACK_OFFSET_TABLE: LazyLock<AttackOffsetTable> = LazyLock::new(AttackOf
 // Threat index 計算
 // =============================================================================
 
-/// full-symdedup profile: この edge が canonical-dead か（emit 時に落とす対象）。
+/// 対称重複除去: この edge が canonical-dead か（emit 時に落とす対象）。
 ///
 /// 逆向き edge (`attacked_class @ to_sq, target_color` が `from_sq` を攻撃) がこの
 /// edge の active な全局面で必ず active な「相互含意」edge のうち、視点非依存の
@@ -629,13 +629,9 @@ static ATTACK_OFFSET_TABLE: LazyLock<AttackOffsetTable> = LazyLock::new(AttackOf
 /// `ATTACK_OFFSET_TABLE` の逆引き（O(1)、active edge は from→to 区間が空なので実盤面
 /// 到達と一致）。
 ///
-/// tie-break は perspective swap と HM (Half-Mirror) file 反転のどちらでも不変な量で
-/// なければならない（正規化後の index を両視点で突き合わせるため）。`ThreatClass`
-/// discriminant の大小はミラー・回転・視点反転いずれにも不変なので、class が違う pair
-/// は大きい class を attacker とする側を残し小さい側 (`ac < dc`) を dead にする。同
-/// class pair は raw マス番号でしか順序付けできず、raw file 順は HM ミラーで反転する
-/// （ミラー等価な 2 局面で残す側が逆転し正規化 index 空間の HM 等価性・dead 保証が
-/// 壊れる）ため dedup せず両側を emit する。
+/// 異種なら小さい class を落とす。center-symdedup では同種の場合も、筋、段の順に
+/// 中央からの距離が小さい側を落とす。左右反転・180度回転でも順位は変わらない。
+/// 同順位では対称性を保つため両方向を残す。
 #[cfg(feature = "nnue-threat")]
 #[inline]
 fn is_canonical_dead(
@@ -645,9 +641,20 @@ fn is_canonical_dead(
     target_color: Color,
     to_sq: Square,
 ) -> bool {
+    if !cfg!(any(
+        feature = "threat-profile-full-symdedup",
+        feature = "threat-profile-center-symdedup"
+    )) {
+        return false;
+    }
+    let center_key = |sq: Square| (sq.file().index().abs_diff(4), sq.rank().index().abs_diff(4));
+    let drop_direction = (attacker_class as u8) < (attacked_class as u8)
+        || (cfg!(feature = "threat-profile-center-symdedup")
+            && attacker_class == attacked_class
+            && center_key(from_sq) < center_key(to_sq));
     let rev_pattern = attack_pattern_id(attacked_class, target_color);
     let mutual = ATTACK_OFFSET_TABLE.get(rev_pattern, to_sq, from_sq) != AttackOffsetTable::INVALID;
-    mutual && (attacker_class as u8) < (attacked_class as u8)
+    mutual && drop_direction
 }
 
 /// 照合用の Threat index 計算（perspective 基準 + 色別 LUT）
@@ -832,7 +839,6 @@ pub fn append_active_threat_indices(
 
                 let attacked_side = if target_color == friend_color { 0 } else { 1 };
 
-                #[cfg(feature = "threat-profile-full-symdedup")]
                 if is_canonical_dead(attacker_class, from_sq, attacked_class, target_color, to_sq) {
                     continue;
                 }
@@ -964,15 +970,7 @@ pub fn for_each_active_threat_index<F: FnMut(usize)>(
 
                 let target_color = target_pc.color();
 
-                if cfg!(feature = "threat-profile-full-symdedup")
-                    && is_canonical_dead(
-                        attacker_class,
-                        from_sq,
-                        attacked_class,
-                        target_color,
-                        to_sq,
-                    )
-                {
+                if is_canonical_dead(attacker_class, from_sq, attacked_class, target_color, to_sq) {
                     continue;
                 }
 
@@ -1043,15 +1041,7 @@ pub fn for_each_active_threat_index_both<F: FnMut(Color, usize)>(pos: &Position,
 
                 let target_color = target_pc.color();
 
-                if cfg!(feature = "threat-profile-full-symdedup")
-                    && is_canonical_dead(
-                        attacker_class,
-                        from_sq,
-                        attacked_class,
-                        target_color,
-                        to_sq,
-                    )
-                {
+                if is_canonical_dead(attacker_class, from_sq, attacked_class, target_color, to_sq) {
                     continue;
                 }
 
@@ -1349,9 +1339,7 @@ fn append_threat_edge(
         return true;
     };
     let target_color = target.color();
-    if cfg!(feature = "threat-profile-full-symdedup")
-        && is_canonical_dead(ac, from, dc, target_color, to)
-    {
+    if is_canonical_dead(ac, from, dc, target_color, to) {
         return true;
     }
     for (source, output) in sources().into_iter().zip(output) {
@@ -1692,9 +1680,7 @@ pub fn append_changed_threat_indices(
                         new_count,
                         pos,
                     ) {
-                        if cfg!(feature = "threat-profile-full-symdedup")
-                            && is_canonical_dead(class, sq_s, t.class, t.color, to_sq)
-                        {
+                        if is_canonical_dead(class, sq_s, t.class, t.color, to_sq) {
                             continue;
                         }
                         if let Some(idx) = source.index(t.color, t.class, to_sq) {
@@ -1722,9 +1708,7 @@ pub fn append_changed_threat_indices(
                     let target_pt = target_pc.piece_type();
                     if let Some(target_class) = ThreatClass::from_piece_type(target_pt) {
                         let target_color = target_pc.color();
-                        if cfg!(feature = "threat-profile-full-symdedup")
-                            && is_canonical_dead(class, sq_s, target_class, target_color, to_sq)
-                        {
+                        if is_canonical_dead(class, sq_s, target_class, target_color, to_sq) {
                             continue;
                         }
                         if let Some(idx) = source.index(target_color, target_class, to_sq) {
@@ -1763,9 +1747,7 @@ pub fn append_changed_threat_indices(
                     new_count,
                     pos,
                 ) {
-                    if cfg!(feature = "threat-profile-full-symdedup")
-                        && is_canonical_dead(info.class, sq_s, t.class, t.color, to_sq)
-                    {
+                    if is_canonical_dead(info.class, sq_s, t.class, t.color, to_sq) {
                         continue;
                     }
                     if let Some(idx) = source.index(t.color, t.class, to_sq) {
@@ -1801,9 +1783,7 @@ pub fn append_changed_threat_indices(
                     let target_pt = target_pc.piece_type();
                     if let Some(target_class) = ThreatClass::from_piece_type(target_pt) {
                         let target_color = target_pc.color();
-                        if cfg!(feature = "threat-profile-full-symdedup")
-                            && is_canonical_dead(class, sq_s, target_class, target_color, to_sq)
-                        {
+                        if is_canonical_dead(class, sq_s, target_class, target_color, to_sq) {
                             continue;
                         }
                         if let Some(idx) = source.index(target_color, target_class, to_sq) {
@@ -2045,6 +2025,35 @@ impl PinRows {
 #[cfg(all(test, feature = "nnue-threat"))]
 mod tests {
     use super::*;
+
+    /// tatara の CenterSymDedup が出力する両視点の index と照合する。
+    #[cfg(feature = "threat-profile-center-symdedup")]
+    #[test]
+    fn center_symdedup_matches_tatara() {
+        let cases: &[(&str, &[usize], &[usize])] = &[
+            // 同種の金とその左右反転。外側からの利きだけが残る。
+            ("4k4/5GG2/9/9/9/9/9/9/4K4 b - 1", &[16803], &[129140]),
+            ("4k4/2GG5/9/9/9/9/9/9/4K4 b - 1", &[16999], &[128944]),
+            // 5筋を挟んで対称な飛車は同順位なので、両向きを残す。
+            ("4k4/9/9/9/3r1R3/9/9/9/4K4 b - 1", &[57172, 154147], &[57172, 154147]),
+            // 同じ筋で向き合う歩は段の距離で決まる。
+            ("4k4/7p1/7P1/9/9/9/9/9/4K4 b - 1", &[108369], &[710]),
+        ];
+        for &(sfen, black, white) in cases {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen).unwrap();
+            let mut both = [Vec::new(), Vec::new()];
+            for_each_active_threat_index_both(&pos, |side, i| both[side.index()].push(i));
+            for (side, expected) in [(Color::Black, black), (Color::White, white)] {
+                let mut single = Vec::new();
+                for_each_active_threat_index(&pos, side, pos.king_square(side), |i| single.push(i));
+                single.sort_unstable();
+                both[side.index()].sort_unstable();
+                assert_eq!(single, expected, "{sfen} {side:?}");
+                assert_eq!(both[side.index()], expected, "{sfen} {side:?}");
+            }
+        }
+    }
 
     #[test]
     fn shared_full_refresh_indices_match_per_perspective() {
@@ -2361,12 +2370,8 @@ mod tests {
             }
         }
         assert!(non_excluded_count > 0, "should have some non-excluded pairs");
-        // profile 0 と full-symdedup (id 4) は pair 除外なし (index 空間が同一) なので
-        // index 計算段階の excluded は 0。full-symdedup の active 間引きは列挙時の
-        // canonical-dead drop が担い、index 算出には現れない。他 profile は pair 除外あり。
-        if threat_exclusion::THREAT_PROFILE_ID == 0
-            || cfg!(feature = "threat-profile-full-symdedup")
-        {
+        // 対称重複除去は列挙時のみで、index 空間は full と同一。
+        if matches!(threat_exclusion::THREAT_PROFILE_ID, 0 | 4 | 5) {
             assert_eq!(excluded_count, 0);
         } else {
             assert!(
@@ -2424,6 +2429,7 @@ mod tests {
         feature = "threat-profile-same-class-major-pawn",
         feature = "threat-profile-step-attacker",
         feature = "threat-profile-full-symdedup",
+        feature = "threat-profile-center-symdedup",
         feature = "threat-profile-cross-side",
     )))]
     fn test_canonical_startpos_threat_indices() {
