@@ -680,9 +680,9 @@ impl MovePicker {
             let pc = m.moved_piece_after();
 
             if pos.capture_stage(m) {
-                // 捕獲手は駒価値 + 大きなボーナス
+                // 捕獲手は駒価値 + 履歴の和 (最大でも数万) を必ず超えるボーナス
                 let captured = pos.piece_on(to);
-                ext.value = piece_value(captured) + (1 << 28);
+                ext.value = piece_value(captured) + CAPTURE_EVASION_BONUS;
             } else {
                 // 静かな手はHistory
                 let mut value = history.main_history.get(us, m) as i32;
@@ -798,8 +798,15 @@ impl MovePicker {
 // ユーティリティ関数
 // =============================================================================
 
-/// この手数以下は挿入ソートで並べる。短い列は挿入ソートのほうが速い。
-const INSERTION_SORT_MAX: usize = 16;
+/// 王手の回避手で、駒を取る手を静かな手より先に並べるための加点。
+/// `sort_descending_by_rank` で並べられる範囲に収める。
+const CAPTURE_EVASION_BONUS: i32 = 1 << 20;
+
+/// この手数以下は挿入ソートで並べる。ごく短い列は挿入ソートのほうが速い。
+const INSERTION_SORT_MAX: usize = 6;
+
+/// この手数以下は順位を数えて並べる。手数の 2 乗の比較をするので、極端に長い列には使わない。
+const RANK_SORT_MAX: usize = 128;
 
 /// 部分ソート。
 ///
@@ -835,10 +842,60 @@ fn partial_insertion_sort(moves: &mut [ExtMove], end: usize, limit: i32) -> usiz
             }
             prefix[q] = tmp;
         }
-    } else {
+    } else if prefix.len() > RANK_SORT_MAX || !sort_descending_by_rank(prefix) {
         sort_descending_stable(prefix);
     }
     sorted_end
+}
+
+/// 値の降順に並べる。同じ値の手は元の順を保つ。値が広すぎて並べられないときは何もせず `false` を返す。
+///
+/// 値と元の位置を 1 つの i32 に詰め、自分より大きいキーの数をそのまま行き先にする。
+/// 値の大小による分岐が無く、比較は SIMD でまとめて進む。
+#[inline(never)]
+fn sort_descending_by_rank(moves: &mut [ExtMove]) -> bool {
+    const INDEX_BITS: u32 = RANK_SORT_MAX.trailing_zeros();
+    const VALUE_LIMIT: i32 = 1 << (31 - INDEX_BITS);
+    const _: () = assert!(RANK_SORT_MAX.is_power_of_two());
+    let n = moves.len();
+    assert!(n <= RANK_SORT_MAX);
+    // 余りの升は最小値のままなので、どの手よりも前には数えられない。
+    let mut keys = [i32::MIN; RANK_SORT_MAX];
+    let mut copy = [ExtMove::new(Move::NONE, 0); RANK_SORT_MAX];
+    copy[..n].copy_from_slice(moves);
+    let mut too_wide = false;
+    for (i, (key, ext)) in keys.iter_mut().zip(&*moves).enumerate() {
+        too_wide |= !(-VALUE_LIMIT..VALUE_LIMIT).contains(&ext.value);
+        *key = (ext.value << INDEX_BITS) | (RANK_SORT_MAX - 1 - i) as i32;
+    }
+    if too_wide {
+        return false;
+    }
+    let copy = &copy[..n];
+    match n {
+        0..=16 => place_by_rank::<16>(&keys, copy, moves),
+        17..=32 => place_by_rank::<32>(&keys, copy, moves),
+        33..=64 => place_by_rank::<64>(&keys, copy, moves),
+        65..=96 => place_by_rank::<96>(&keys, copy, moves),
+        _ => place_by_rank::<RANK_SORT_MAX>(&keys, copy, moves),
+    }
+    true
+}
+
+/// `copy` の各手を、先頭 `N` 個のキーのうち自分より大きいものの数の位置へ書く。
+///
+/// 比較する数を定数にすると、端数の処理の無い SIMD のループになる。
+#[inline(always)]
+fn place_by_rank<const N: usize>(
+    keys: &[i32; RANK_SORT_MAX],
+    copy: &[ExtMove],
+    moves: &mut [ExtMove],
+) {
+    let others: &[i32; N] = keys[..N].try_into().expect("N <= RANK_SORT_MAX");
+    for (&key, ext) in keys.iter().zip(copy) {
+        let rank: i32 = others.iter().map(|&other| i32::from(other > key)).sum();
+        moves[rank as usize] = *ext;
+    }
 }
 
 /// 値の降順に並べる。同じ値の手は元の順を保つ (挿入ソートと同じ並びになる)。
@@ -1235,6 +1292,35 @@ mod tests {
             let pairs =
                 |m: &[ExtMove]| m.iter().map(|m| (m.mv.to_u32(), m.value)).collect::<Vec<_>>();
             assert_eq!(pairs(&moves), pairs(&expected), "len={len} end={end} limit={limit}");
+        }
+    }
+
+    #[test]
+    fn rank_sort_matches_stable_sort_at_every_length() {
+        use rand::{RngCore, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(17);
+        let limit = i32::MAX / RANK_SORT_MAX as i32;
+        for len in 0..=RANK_SORT_MAX {
+            for spread in [3, 40, limit] {
+                let mut moves: Vec<_> = (0..len)
+                    .map(|i| {
+                        let value = (rng.next_u32() % (2 * spread) as u32) as i32 - spread;
+                        ExtMove::new(Move::from_u16(i as u16 + 1), value)
+                    })
+                    .collect();
+                let mut expected = moves.clone();
+                expected.sort_by_key(|m| std::cmp::Reverse(m.value));
+                assert!(sort_descending_by_rank(&mut moves));
+                let pairs =
+                    |m: &[ExtMove]| m.iter().map(|m| (m.mv.to_u32(), m.value)).collect::<Vec<_>>();
+                assert_eq!(pairs(&moves), pairs(&expected), "len={len} spread={spread}");
+            }
+        }
+        for value in [i32::MIN, -limit - 2, limit + 1, i32::MAX] {
+            let mut moves = [ExtMove::new(Move::NONE, 0), ExtMove::new(Move::NONE, value)];
+            assert!(!sort_descending_by_rank(&mut moves));
+            assert_eq!(moves.map(|m| m.value), [0, value]);
         }
     }
 
