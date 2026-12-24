@@ -488,7 +488,7 @@ On other AVX2 environments, it processes 32 elements at a time and performs a si
 LayerStacks-DenseConcat activates all 16 outputs of `fc_0` and passes 160 elements to `fc_2`.
 
 For models with `Head=DenseConcat,` in the header, use a fixed edition matching the FT type, FT width, and Threat width.
-HalfKaMerged is supported only with FT width 1024 / 1536 and Threat 512; all other configurations are for HalfKaHmMerged.
+HalfKaMerged presets exist only for FT width 1024 / 1536 with Threat 512; all other presets are for HalfKaHmMerged.
 All configurations include `nnue-progress-diff`.
 
 | Threat | xtask preset for 1536-16-64 | xtask preset for 2304-16-64 |

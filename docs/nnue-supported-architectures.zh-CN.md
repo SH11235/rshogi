@@ -1,4 +1,4 @@
-<!-- i18n-source: fceee88dab78042f5c55f7f4f73aee7de64bd36f -->
+<!-- i18n-source: c96d34d2092e752c421fc00a48740b5cd6977465 -->
 [日本語](nnue-supported-architectures.md) | [English](nnue-supported-architectures.en.md) | **简体中文** | [繁體中文](nnue-supported-architectures.zh-TW.md)
 
 # 支持的 NNUE 架构
@@ -19,7 +19,7 @@
 | LayerStacks 的 FT | 上述 5 种，以及 HalfKaHmMerged 的 EffectBucket | 需在构建中包含 FT 和 EffectBucket 设置 |
 | HalfKX 的形状 | 各宽度为 1~16384。PairwiseCReLU 的 L1 须为偶数。要求头部与 payload 一致 | 下文所述静态配置与构建的组合 |
 | LayerStacks 的形状 | L1 为正偶数，L2 为 2 及以上，L3 为 1 及以上。各宽度不超过 16384 | 构建时从下文所述 11 种配置中选择 |
-| LayerStacks-DenseConcat | 不支持 | 专用 edition。HalfKaHmMerged 的 FT 宽度为 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288，HalfKaMerged 的 FT 宽度为 1024 / 1536（仅限 Threat 512）。两者的后段均为 16-64 |
+| LayerStacks-DenseConcat | 不支持 | 专用 edition。HalfKaHmMerged 的 FT 宽度为 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288，HalfKaMerged 的 FT 宽度为 1024 / 1536（preset 仅限 Threat 512）。两者的后段均为 16-64 |
 | HalfKX 的激活函数 | CReLU / SCReLU / PairwiseCReLU | 仅限构建中包含的激活函数 |
 | LayerStacks 的激活 | 包含 Product Pooling、SCReLU 与 CReLU 混合以及 skip 的专用结构 | 相同的专用结构。不支持任意激活图 |
 | PSQT | 从 LayerStacks 的头部读取 | 包含 `nnue-psqt` 的配置 |

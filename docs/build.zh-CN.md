@@ -395,7 +395,7 @@ cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-230
 LayerStacks-DenseConcat 会对 `fc_0` 的全部 16 个输出进行激活，并将 160 个元素传入 `fc_2`。
 
 对于文件头包含 `Head=DenseConcat,` 的模型，请使用与 FT 类型、FT 宽度和 Threat 宽度相匹配的固定 edition。
-HalfKaMerged 仅支持 FT 宽度 1024 / 1536 且 Threat 512 的配置，其余配置均为 HalfKaHmMerged 专用。
+HalfKaMerged 仅提供 FT 宽度 1024 / 1536 且 Threat 512 的 preset，其余 preset 均用于 HalfKaHmMerged。
 所有配置均包含 `nnue-progress-diff`。
 
 | Threat | 1536-16-64 的 xtask preset | 2304-16-64 的 xtask preset |

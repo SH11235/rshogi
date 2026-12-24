@@ -490,7 +490,7 @@ AVX2 以上の環境では、L2 層の出力 32 の専用経路は 32 幅の融�
 LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc_2` に 160 要素を渡します。
 
 ヘッダーに `Head=DenseConcat,` があるモデルには、FT の種類・FT 幅・Threat 幅に合う固定 edition を使います。
-HalfKaMerged は FT 幅 1024 / 1536 の Threat 512 だけに対応し、ほかの構成は HalfKaHmMerged 専用です。
+HalfKaMerged の preset は FT 幅 1024 / 1536 の Threat 512 だけです。ほかの preset はすべて HalfKaHmMerged 用です。
 
 すべての構成に `nnue-progress-diff` が含まれます。
 

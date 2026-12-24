@@ -1,4 +1,4 @@
-<!-- i18n-source: fceee88dab78042f5c55f7f4f73aee7de64bd36f -->
+<!-- i18n-source: c96d34d2092e752c421fc00a48740b5cd6977465 -->
 [日本語](nnue-supported-architectures.md) | **English** | [简体中文](nnue-supported-architectures.zh-CN.md) | [繁體中文](nnue-supported-architectures.zh-TW.md)
 
 # Supported NNUE Architectures
@@ -19,7 +19,7 @@ The shape `L1×L2×L3` is rshogi's notation representing the FT output width, th
 | LayerStacks FT | The 5 types above, plus EffectBucket for HalfKaHmMerged | Include the FT and EffectBucket settings in the build |
 | HalfKX shape | Each width 1-16384. L1 must be even for PairwiseCReLU. Header and payload must be consistent | Combination of the static configurations below and the build |
 | LayerStacks shape | L1 is a positive even integer, L2 is at least 2, L3 is at least 1. Each width is at most 16384 | Select at build time from the 11 configurations below |
-| LayerStacks-DenseConcat | Not supported | Dedicated editions. HalfKaHmMerged: FT width 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288. HalfKaMerged: FT width 1024 / 1536 (Threat 512 only). Subsequent layers are 16-64 for both |
+| LayerStacks-DenseConcat | Not supported | Dedicated editions. HalfKaHmMerged: FT width 768 / 1024 / 1536 / 2304 / 4096 / 6144 / 8192 / 12288. HalfKaMerged: FT width 1024 / 1536 (presets for Threat 512 only). Subsequent layers are 16-64 for both |
 | HalfKX activation | CReLU / SCReLU / PairwiseCReLU | Only the activation included in the build |
 | LayerStacks activation | Dedicated structure with Product Pooling, mixed SCReLU and CReLU, and skip | Same dedicated structure. Arbitrary activation graphs are not supported |
 | PSQT | Loaded from the LayerStacks header | Configuration including `nnue-psqt` |
