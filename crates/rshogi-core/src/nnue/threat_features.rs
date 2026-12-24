@@ -628,6 +628,18 @@ static ATTACK_OFFSET_TABLE: LazyLock<AttackOffsetTable> = LazyLock::new(AttackOf
 // Threat index 計算
 // =============================================================================
 
+/// 盤の中央からの距離を筋・段の辞書順に並べた順位。同順位の両向きは残す。
+#[cfg(feature = "nnue-threat")]
+const CENTER_RANK: [u8; 81] = {
+    let mut ranks = [0; 81];
+    let mut sq = 0usize;
+    while sq < 81 {
+        ranks[sq] = ((sq / 9).abs_diff(4) * 5 + (sq % 9).abs_diff(4)) as u8;
+        sq += 1;
+    }
+    ranks
+};
+
 /// 対称重複除去: この edge が canonical-dead か（emit 時に落とす対象）。
 ///
 /// 逆向き edge (`attacked_class @ to_sq, target_color` が `from_sq` を攻撃) がこの
@@ -639,7 +651,7 @@ static ATTACK_OFFSET_TABLE: LazyLock<AttackOffsetTable> = LazyLock::new(AttackOf
 /// `ATTACK_OFFSET_TABLE` の逆引き（O(1)、active edge は from→to 区間が空なので実盤面
 /// 到達と一致）。
 ///
-/// 異種なら小さい class を落とす。center-symdedup と compact-symdedup では同種の場合も、筋、段の順に
+/// 異種なら小さい class を落とす。中央距離を使う profile では同種の場合も、筋、段の順に
 /// 中央からの距離が小さい側を落とす。左右反転・180度回転でも順位は変わらない。
 /// 同順位では対称性を保つため両方向を残す。
 #[cfg(feature = "nnue-threat")]
@@ -659,17 +671,18 @@ fn is_canonical_dead(
     )) {
         return false;
     }
-    let center_key = |sq: Square| (sq.file().index().abs_diff(4), sq.rank().index().abs_diff(4));
     let drop_direction = (attacker_class as u8) < (attacked_class as u8)
         || (cfg!(any(
             feature = "threat-profile-center-symdedup",
             feature = "threat-profile-compact-symdedup",
             feature = "threat-profile-compact-direct"
         )) && attacker_class == attacked_class
-            && center_key(from_sq) < center_key(to_sq));
+            && CENTER_RANK[from_sq.index()] < CENTER_RANK[to_sq.index()]);
+    if !drop_direction {
+        return false;
+    }
     let rev_pattern = attack_pattern_id(attacked_class, target_color);
-    let mutual = ATTACK_OFFSET_TABLE.get(rev_pattern, to_sq, from_sq) != AttackOffsetTable::INVALID;
-    mutual && drop_direction
+    ATTACK_OFFSET_TABLE.get(rev_pattern, to_sq, from_sq) != AttackOffsetTable::INVALID
 }
 
 /// 照合用の Threat index 計算（perspective 基準 + 色別 LUT）
@@ -2142,6 +2155,21 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn center_rank_preserves_distance_order_and_ties() {
+        let key = |sq: Square| (sq.file().index().abs_diff(4), sq.rank().index().abs_diff(4));
+        for a in 0..81 {
+            let from = Square::from_u8(a).unwrap();
+            for b in 0..81 {
+                let to = Square::from_u8(b).unwrap();
+                assert_eq!(
+                    CENTER_RANK[from.index()].cmp(&CENTER_RANK[to.index()]),
+                    key(from).cmp(&key(to))
+                );
             }
         }
     }
