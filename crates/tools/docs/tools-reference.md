@@ -107,7 +107,7 @@
 | [`benchmark`](benchmark.md) | 内部 API または USI で探索時間・ノード数・NPS と並列効率を測る |
 | [`search_only_ab`](search_only_ab.md) | 2 つの USI エンジンを交互に動かし、探索中のノードあたりのサイクル数と命令数を比べる。`--dl-stats` で [DL の推論回数・推論局面数・平均バッチサイズ](search_only_ab.md#dl-エンジンを訪問数で比べる)も比べられる |
 | [`compare_nodes`](compare_nodes.md) | 2 つの USI エンジンの深さ別の探索ノード数と、探索終了時の最善手を比べる。`--strict` で評価値・PV の不一致や指定深さへの未到達も検出する |
-| [`mate_bench`](mate_bench.md) | 局面集を df-pn で解き、詰み探索の正解数・探索量・時間を測る |
+| [`mate_bench`](mate_bench.md) | 局面集を df-pn で解き、詰み探索の正解数・探索量・時間を測る。詰将棋の作品の余詰・非限定・変同も調べる |
 | [`bench_nnue_eval`](bench_nnue_eval.md) | NNUE の推論 1 回あたりの時間を処理別に測る |
 
 ### NNUE の診断と変換

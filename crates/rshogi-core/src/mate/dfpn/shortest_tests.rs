@@ -68,22 +68,39 @@ fn shortest_len(sfen: &str, shortest: ShortestMode, nodes: u64) -> usize {
 // 正解役 (総当たり)
 // ---------------------------------------------------------------------------
 
+/// 正解役の数え方
+pub(super) trait Judge: Copy {
+    /// 取り返せる合駒も、ほかの条件を満たせば無駄合い
+    fn recapturable_futile(self) -> bool;
+
+    /// 局面が `plies` 手以内に詰むかを、読まずに決める局面なら `Some`
+    fn settled(self, _pos: &Position, _plies: u32) -> Option<bool> {
+        None
+    }
+}
+
 /// 受け方が取り返せる合駒の扱い
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rule {
+pub(super) enum Rule {
     /// 必ず有効な合駒 (既定)
     Standard,
     /// ほかの条件を満たせば無駄合い
     RecapturableFutile,
 }
 
+impl Judge for Rule {
+    fn recapturable_futile(self) -> bool {
+        self == Rule::RecapturableFutile
+    }
+}
+
 const RULES: [Rule; 2] = [Rule::Standard, Rule::RecapturableFutile];
 
 /// `plies` 手以内に詰ませたい受け方の局面 `pos` (王手されている) の応手 `mv` が無駄合いか: 駒打ちの合駒を
-/// 王手している駒が取り (成・不成のどちらか)、受け方がその駒を取り返せず (`Rule::Standard` だけの条件)、
+/// 王手している駒が取り (成・不成のどちらか)、受け方がその駒を取り返せず (`Judge::recapturable_futile` でなければ)、
 /// 取った駒を受け方の持駒に戻した局面 M の詰み手数が、駒打ち以外の応手の詰み手数 + 1 の最大
 /// (無ければ 0) 以下。M が `plies` 手以内に詰まなければ無駄合いとしない
-fn ref_is_futile(rule: Rule, pos: &mut Position, mv: Move, plies: u32) -> bool {
+pub(super) fn ref_is_futile(rule: impl Judge, pos: &mut Position, mv: Move, plies: u32) -> bool {
     let checkers = pos.checkers();
     if !mv.is_drop() || checkers.count() != 1 {
         return false;
@@ -101,7 +118,7 @@ fn ref_is_futile(rule: Rule, pos: &mut Position, mv: Move, plies: u32) -> bool {
         let recapture = legal_moves_by_rules(pos).iter().any(|r| !r.is_drop() && r.to() == mv.to());
         let mut returned = with_piece_returned(pos, mv.drop_piece_type(), defender);
         pos.undo_move(cap);
-        if rule == Rule::Standard && recapture {
+        if !rule.recapturable_futile() && recapture {
             continue;
         }
         let len = (0..=plies).step_by(2).find(|&n| ref_defense(rule, &mut returned, n));
@@ -169,7 +186,10 @@ fn hand_sfen(hands: [Hand; 2]) -> String {
 }
 
 /// 攻め方の手番の `pos` が、無駄合いを数えない手数で `plies` 手以内に詰むか
-fn ref_mate(rule: Rule, pos: &mut Position, plies: u32) -> bool {
+pub(super) fn ref_mate(rule: impl Judge, pos: &mut Position, plies: u32) -> bool {
+    if let Some(mated) = rule.settled(pos, plies) {
+        return mated;
+    }
     if plies == 0 {
         return false;
     }
@@ -185,7 +205,10 @@ fn ref_mate(rule: Rule, pos: &mut Position, plies: u32) -> bool {
 }
 
 /// 受け方の手番の `pos` が `plies` 手以内に詰むか (無駄合いは詰みとして数えない)
-fn ref_defense(rule: Rule, pos: &mut Position, plies: u32) -> bool {
+pub(super) fn ref_defense(rule: impl Judge, pos: &mut Position, plies: u32) -> bool {
+    if let Some(mated) = rule.settled(pos, plies) {
+        return mated;
+    }
     for mv in legal_moves_by_rules(pos) {
         if ref_is_futile(rule, pos, mv, plies) {
             continue;
@@ -209,7 +232,13 @@ fn ref_len(rule: Rule, pos: &mut Position, max: u32) -> Option<u32> {
 }
 
 /// 詰み手数 `d` の局面から、両者が正解手順の候補を選んで詰上りで攻め方の持駒が空になる手順があるか
-fn ref_clean(rule: Rule, pos: &mut Position, d: u32, or_node: bool, attacker: Color) -> bool {
+pub(super) fn ref_clean(
+    rule: Rule,
+    pos: &mut Position,
+    d: u32,
+    or_node: bool,
+    attacker: Color,
+) -> bool {
     if or_node {
         for mv in checks_by_rules(pos) {
             pos.do_move_with_missing_kings(mv);

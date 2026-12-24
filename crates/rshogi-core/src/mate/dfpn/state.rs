@@ -120,6 +120,16 @@ pub(super) trait MateState: Send + Sized + 'static {
         false
     }
 
+    /// [`MateState::plain_after`] を使うか
+    const HAS_PLAIN: bool = false;
+
+    /// 指せる手を減らした規則 (`super::work`) の局面で、指し手 `m` を指した後の局面の、減らす前の規則での識別子と
+    /// 詰み手数の上限。減らす前の規則の不詰と、この上限以下の手数の詰みは、減らした規則でも成り立つ。
+    /// 使える結果が無い局面では `None`
+    fn plain_after(&self, _m: Self::Mv, _attacker: Color) -> Option<(TableKey, u16)> {
+        None
+    }
+
     /// 指し手を進める
     fn do_move(&mut self, m: Self::Mv);
 

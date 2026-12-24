@@ -342,7 +342,7 @@ impl Slot {
     }
 }
 
-fn splitmix64_finalize(mut x: u64) -> u64 {
+pub(super) fn splitmix64_finalize(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
@@ -1306,6 +1306,16 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
                 if PIECES && usable.is_none() && probed.is_some() {
                     usable = self.table.probe_unsettled(child_table_key);
                 }
+                if S::HAS_PLAIN
+                    && usable.is_none_or(|v| v.pn != 0 && v.dn != 0)
+                    && let Some(v) = self.plain_result(st, mv, child_len_limit)
+                {
+                    usable = Some(TableValue {
+                        hand: child_table_key.hand,
+                        ..v
+                    });
+                    child.first_visit = false;
+                }
                 if usable.is_some_and(|v| v.pn != 0 && v.dn != 0 && v.min_depth < child_depth) {
                     has_old_child = true;
                 }
@@ -1369,6 +1379,18 @@ impl<'a, S: MateState, const PIECES: bool> Searcher<'a, S, PIECES> {
         }
         self.link_delayed(st, or_node);
         Ok(has_old_child)
+    }
+
+    /// 指し手 `mv` を指した後の局面の、減らす前の規則 (`MateState::plain_after`) で確定した、`len_limit` 以内で使える値
+    fn plain_result(&self, st: &S, mv: S::Mv, len_limit: u16) -> Option<TableValue> {
+        let (key, max_len) = st.plain_after(mv, self.attacker)?;
+        let value = if self.table.has_proof_pieces() {
+            self.table.probe::<true>(key)
+        } else {
+            self.table.probe::<false>(exact_key(key.key))
+        }?;
+        (value.dn == 0 || value.pn == 0 && value.mate_len <= max_len.min(len_limit))
+            .then_some(value)
     }
 
     /// 受け方の局面の子 (現在のフレームの末尾、`scratch.moves` と同じ順) のうち、展開した時点で上限内に

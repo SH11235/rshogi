@@ -74,33 +74,10 @@ pub(super) fn shortest_pv<'a, S: MateState + Clone + Send, const PIECES: bool>(
     };
     let len = shortest.len;
 
-    let mut walker = Walker {
-        memo: HashMap::new(),
-        buffers: Vec::new(),
-        tie_break: tsume,
-    };
-    let Some(walked) = walker.choose(searcher, st, len, true, 0)? else {
+    let Some((pv, exact)) = Walker::new(tsume).line(searcher, st, len)? else {
         return Ok(None);
     };
-    let mut pv = Vec::with_capacity(usize::from(len));
-    let mut d = len;
-    let mut complete = false;
-    while let Some(choice) = walker.memo.get(&(st.key(), d)) {
-        let Some(mv) = choice.mv else {
-            complete = d == 0;
-            break;
-        };
-        st.do_move(mv);
-        pv.push(mv);
-        d -= 1;
-    }
-    for &mv in pv.iter().rev() {
-        st.undo_move(mv);
-    }
-    if !complete {
-        return Ok(None);
-    }
-    if shortest.exact && walked.exact {
+    if shortest.exact && exact {
         Ok(Some(pv))
     } else {
         on_line(MateLineKind::Bounded, &pv, searcher.nodes());
@@ -337,7 +314,7 @@ fn verify_hypotheses<S: MateState + Clone + Send, const PIECES: bool>(
 }
 
 /// 手順 `pv` を `at` 手進めた局面 `st` を、`to` 手進めた局面にする
-fn walk_line<S: MateState>(st: &mut S, pv: &[S::Mv], at: &mut usize, to: usize) {
+pub(super) fn walk_line<S: MateState>(st: &mut S, pv: &[S::Mv], at: &mut usize, to: usize) {
     while *at < to {
         st.do_move(pv[*at]);
         *at += 1;
@@ -423,16 +400,54 @@ struct Walked {
 /// 2 段の呼び出しだが、使うスタックは探索の 1 手 (`search` と `search_node`) より小さいので 1 手と数える
 const WALK_PLIES_PER_MOVE: usize = 1;
 
-struct Walker<M> {
+pub(super) struct Walker<M> {
     /// (局面のキー, 詰み手数) ごとの選んだ手
     memo: HashMap<(u64, u16), Choice<M>>,
     /// 指し手の作業領域。手順の深さごとに 2 本使い、局面ごとに確保し直さない
     buffers: Vec<Vec<M>>,
-    /// 持駒が余らない手順を探す (詰将棋のルール)。探さなければ最初の候補を選ぶ
+    /// 持駒が余らない手順を探す。探さなければ最初の候補を選ぶ
     tie_break: bool,
 }
 
 impl<M: Copy + Eq> Walker<M> {
+    /// `tie_break` なら持駒が余らない手順を探す (詰将棋のルール)
+    pub fn new(tie_break: bool) -> Self {
+        Self {
+            memo: HashMap::new(),
+            buffers: Vec::new(),
+            tie_break,
+        }
+    }
+
+    /// 詰み手数 `len` の攻め方の局面 `st` の正解手順と、深さの上限で打ち切った読みに頼らずに確かめたか。
+    /// 探索の結果が食い違って手順を作れなければ `None`
+    pub fn line<S: MateState<Mv = M>, const PIECES: bool>(
+        &mut self,
+        searcher: &mut Searcher<'_, S, PIECES>,
+        st: &mut S,
+        len: u16,
+    ) -> Result<Option<(Vec<M>, bool)>, Abort> {
+        let Some(walked) = self.choose(searcher, st, len, true, 0)? else {
+            return Ok(None);
+        };
+        let mut pv = Vec::with_capacity(usize::from(len));
+        let mut d = len;
+        let mut complete = false;
+        while let Some(choice) = self.memo.get(&(st.key(), d)) {
+            let Some(mv) = choice.mv else {
+                complete = d == 0;
+                break;
+            };
+            st.do_move(mv);
+            pv.push(mv);
+            d -= 1;
+        }
+        for &mv in pv.iter().rev() {
+            st.undo_move(mv);
+        }
+        Ok(complete.then_some((pv, walked.exact)))
+    }
+
     fn take_buffer(&mut self) -> Vec<M> {
         self.buffers
             .pop()
@@ -677,7 +692,7 @@ impl<M: Copy + Eq> Walker<M> {
     }
 }
 
-fn hand_count(hand: Hand) -> u32 {
+pub(super) fn hand_count(hand: Hand) -> u32 {
     PieceType::HAND_PIECES.iter().map(|&pt| hand.count(pt)).sum()
 }
 
@@ -702,11 +717,7 @@ pub(super) fn leftover_variations<'a, S: MateState + Clone + Send, const PIECES:
     per_reply: u64,
 ) -> Leftovers<S::Mv> {
     searcher.enable_shortest(true, tables);
-    let mut walker = Walker {
-        memo: HashMap::new(),
-        buffers: Vec::new(),
-        tie_break: true,
-    };
+    let mut walker = Walker::new(true);
     let mut out = Leftovers {
         found: Vec::new(),
         unchecked: 0,
