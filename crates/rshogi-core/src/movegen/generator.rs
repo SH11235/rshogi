@@ -1,9 +1,9 @@
 //! 指し手生成器
 
 use crate::bitboard::{
-    Bitboard, FILE_BB, RANK_BB, between_bb, bishop_effect, check_candidate_bb, dragon_effect,
-    gold_effect, horse_effect, king_effect, knight_effect, lance_effect, line_bb, pawn_effect,
-    rook_effect, silver_effect,
+    Bitboard, FILE_BB, RANK_BB, SQUARE_BB, between_bb, bishop_effect, check_candidate_bb,
+    dragon_effect, gold_effect, horse_effect, king_effect, knight_effect, lance_effect, line_bb,
+    pawn_effect, rook_effect, silver_effect,
 };
 use crate::position::Position;
 use crate::types::{Color, Move, Piece, PieceType, Square};
@@ -1501,16 +1501,11 @@ impl Position {
 
         let from = mv.from();
         let to = mv.to();
-        let to_pc = self.piece_on(to);
+        debug_assert!(!self.pieces_c(us).contains(to));
 
-        // 移動先に自駒がある/敵玉がいる手は非合法
-        if to_pc.is_some() {
-            if to_pc.color() == us {
-                return false;
-            }
-            if to_pc.piece_type() == PieceType::King {
-                return false;
-            }
+        // 敵玉を取る手は非合法
+        if self.piece_on(to) == Piece::new(!us, PieceType::King) {
+            return false;
         }
 
         // 玉の移動
@@ -1520,7 +1515,7 @@ impl Position {
 
         // pinされている駒
         let pinned = self.blockers_for_king(us);
-        if pinned.contains(from) {
+        if (pinned & SQUARE_BB[from]).is_not_empty() {
             // pinライン上の移動のみ許可
             return line_bb(king_sq, from).contains(to);
         }
@@ -1545,16 +1540,14 @@ impl Position {
         let us = self.side_to_move();
         let them = !us;
         let them_king = self.king_square(them);
-        let file_mask = FILE_BB[to.file().index()];
 
         // 二歩
-        if !(self.pieces(us, PieceType::Pawn) & file_mask).is_empty() {
+        if (self.pieces(us, PieceType::Pawn) & FILE_BB[to.file().index()]).is_not_empty() {
             return false;
         }
 
         // 歩を打つ升が敵玉の頭でなければOK
-        let pawn_attack = pawn_effect(us, to);
-        if !pawn_attack.contains(them_king) {
+        if (pawn_effect(us, to) & SQUARE_BB[them_king]).is_empty() {
             return true;
         }
 
