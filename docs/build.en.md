@@ -195,23 +195,6 @@ activated outputs of `fc_0` excluding the shortcut. For example, `2304x15x64` ha
 - Slots are separated by `-`, and compound words within a slot use `_` (the same architecture as `halfka-hm-merged` in tatara
   is written as `halfka_hm_merged`).
 
-### DenseConcat 1024x16x64 / 1536x16x64 Threat 512 SIMD
-
-For 1024x16x64 / 1536x16x64, both `halfka_hm_merged` and `halfka_merged` support
-`threat512_compact_symdedup` (ID 6, mirrored Threat) and `threat512_compact_direct`
-(ID 7, unmirrored Threat). Both have 198,288 inputs but require different weights.
-`threat512_symdedup` (ID 4) and `threat512_center_symdedup` (ID 5) require `halfka_hm_merged`.
-CPU instructions are selected at build time. Run one Bash command for the target CPU.
-Rename the first binary before building the same edition again to keep both.
-
-```bash
-ed=layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct
-# AVX2
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
-# AVX-512 VNNI
-RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni" cargo xtask build --edition "$ed" --profile production
-```
-
 ## cargo xtask reference
 
 ### `cargo xtask build`
@@ -504,7 +487,8 @@ On other AVX2 environments, it processes 32 elements at a time and performs a si
 
 LayerStacks-DenseConcat activates all 16 outputs of `fc_0` and passes 160 elements to `fc_2`.
 
-For HalfKaHmMerged models with `Head=DenseConcat,` in the header, use a fixed edition matching the FT width and Threat width.
+For models with `Head=DenseConcat,` in the header, use a fixed edition matching the FT type, FT width, and Threat width.
+HalfKaMerged is supported only with FT width 1024 / 1536 and Threat 512; all other configurations are for HalfKaHmMerged.
 All configurations include `nnue-progress-diff`.
 
 | Threat | xtask preset for 1536-16-64 | xtask preset for 2304-16-64 |
@@ -541,7 +525,7 @@ cargo clippy -p rshogi-core --all-targets --no-default-features --features editi
 
 The Cargo edition feature name is the preset name prefixed with `edition-`.
 When specifying component features directly, enable `layerstacks-dense-concat-<FT width>x16x64` matching the model's FT width, along with
-`mode-specific`, `layerstack-arch`, and `ft-halfka_hm_merged`, and disable default features.
+`mode-specific`, `layerstack-arch`, and either `ft-halfka_hm_merged` or `ft-halfka_merged` to match the model's FT, and disable default features.
 For models with Threat, add `nnue-threat`, and for partial-width models, also add the corresponding `threat-width-*`.
 Directly specifying component features is intended for building rshogi-core. Since tools and rshogi-usi forward features differently per crate, build them using the edition features above.
 The internal dimension feature `layerstacks-<FT width>x15x64` for 4096 / 6144 / 8192 / 12288 is exclusively for DenseConcat.
@@ -551,6 +535,30 @@ For models with `PSQT=` in the header, build by adding `nnue-psqt` to the editio
 (e.g., `cargo build --release -p rshogi-usi --no-default-features
 --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none,rshogi-core/nnue-psqt`).
 Combining EffectBucket with `prepacked-nnue` is rejected at build time.
+
+### FT widths 1024 / 1536 with Threat 512
+
+The xtask preset is `layerstacks-dense-concat-<FT>-<FT width>x16x64-<suffix>`. Choose the suffix that matches the model's FT and ThreatProfile ID.
+
+| Suffix | ThreatProfile ID | Threat inputs | `halfka_hm_merged` | `halfka_merged` |
+|---|---|---|---|---|
+| `threat512` | 0 | 216,720 | ✓ | — |
+| `threat512_symdedup` | 4 | 216,720 | ✓ | — |
+| `threat512_center_symdedup` | 5 | 216,720 | ✓ | — |
+| `threat512_compact_symdedup` | 6 | 198,288 | ✓ | ✓ |
+| `threat512_compact_direct` | 7 | 198,288 | ✓ | ✓ |
+
+Weights cannot be reused between IDs, even when the number of inputs is the same. ID 6 mirrors Threat squares left to right depending on the king position; ID 7 does not.
+
+CPU instructions are selected at build time. Run only the command that matches the target CPU. Builds of the same edition share an output path, so rename the first binary if you want to keep both.
+
+```bash
+ed=layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct
+# AVX2
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo xtask build --edition "$ed" --profile production
+# AVX-512 VNNI
+RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni" cargo xtask build --edition "$ed" --profile production
+```
 
 ## WebAssembly targets in xtask
 

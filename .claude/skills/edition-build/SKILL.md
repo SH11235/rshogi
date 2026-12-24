@@ -171,12 +171,15 @@ feature は 5 カテゴリの組み合わせ:
    `1536x15x64` のいずれかが必要 (`crates/rshogi-core/build/checks.rs`)。
 5. **Threat profile** (Threat 使用時に任意で 1 つ): `threat-profile-same-class` (id1) /
    `threat-profile-same-class-major-pawn` (id2) / `threat-profile-step-attacker` (id3) /
-   `threat-profile-full-symdedup` (id4、dims は full と同一) / `threat-profile-cross-side` (id10)。
+   `threat-profile-full-symdedup` (id4、dims は full と同一) /
+   `threat-profile-center-symdedup` (id5、dims は full と同一) / `threat-profile-compact-symdedup` (id6) /
+   `threat-profile-compact-direct` (id7、dims は id6 と同一) / `threat-profile-cross-side` (id10)。
    除外 pair で次元を削減した変種で、未指定は full (id0)。edition grammar に profile 軸は
    無いが、需要のある profile は ext 値に複合語として畳んだ concrete preset を整備する
    (例: `layerstacks-halfka_hm_merged-1024x15x32-threat_same_class` /
    `…-threat_same_class_major_pawn` / `…-threat_step_attacker` /
-   `layerstacks-halfka_hm_merged-1536x15x32-threat_symdedup`)。preset が無い profile は `nnue-threat` に
+   `layerstacks-halfka_hm_merged-1536x15x32-threat_symdedup` /
+   `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct`)。preset が無い profile は `nnue-threat` に
    `threat-profile-*` を手動で 1 つ足す。engine と学習 net の profile は
    一致必須 (不一致は EvalFile load 時に dims mismatch で reject)。
 
