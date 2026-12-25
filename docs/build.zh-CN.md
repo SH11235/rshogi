@@ -1,4 +1,4 @@
-<!-- i18n-source: 2c1208772bb263f468eaf008526870849825c190 -->
+<!-- i18n-source: e2263f201b4752e355cab3ea4dabef963c85515d -->
 [日本語](build.md) | [English](build.en.md) | **简体中文** | [繁體中文](build.zh-TW.md)
 
 # 构建指南
@@ -490,6 +490,10 @@ WASM 构建会拒绝非空的 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS`、`CARGO_B
 空的全局 flags 会从构建子进程中移除，target 专用 flags 则会原样传递给 Cargo。
 该检查仅针对环境变量，不会检查用户 Cargo 配置中的 `build.rustflags` 等设置。
 SIMD128 通过 target 专用 flags 中的 `-C target-feature=+simd128` / `-C target-feature=-simd128` 切换。
+在支持 Relaxed SIMD 的环境中，若要使用针对 7 位输入的 NNUE 点积指令，
+请在 target 专用 flags 中指定 `-C target-feature=+simd128,+relaxed-simd`。
+不支持这些指令的环境无法加载包含它们的模块。若需兼容两类环境，
+请将普通 SIMD128 版本另存为不同的文件，并在加载前检测是否支持 Relaxed SIMD。
 即使 SIMD flags 不同，相同 edition、附加 features 与 target 的构建产物也会相互覆盖。
 manifest 不会保存完整的 rustflags 记录。
 
