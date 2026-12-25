@@ -142,17 +142,14 @@
 //! 異なる利きを参照する点に注意。
 
 #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
-use crate::bitboard::{
-    BISHOP_STEP, ROOK_STEP, between_bb_aligned, direct_of, king_effect, lance_step_effect,
-    ray_effect,
-};
+use crate::bitboard::{BISHOP_STEP, ROOK_STEP, king_effect, lance_step_effect};
 use crate::bitboard::{
     Bitboard, bishop_effect, dragon_effect, gold_effect, horse_effect, knight_effect, lance_effect,
     pawn_effect, rook_effect, silver_effect,
 };
 #[cfg(feature = "nnue-threat")]
 use crate::position::Position;
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 use crate::types::Piece;
 use crate::types::{Color, PieceType, Square};
 
@@ -640,6 +637,15 @@ const CENTER_RANK: [u8; 81] = {
     ranks
 };
 
+/// 相互に含意する辺の片側を列挙時に落とす profile か。
+#[cfg(feature = "nnue-threat")]
+const HAS_CANONICAL_DEAD: bool = cfg!(any(
+    feature = "threat-profile-full-symdedup",
+    feature = "threat-profile-center-symdedup",
+    feature = "threat-profile-compact-symdedup",
+    feature = "threat-profile-compact-direct"
+));
+
 /// 対称重複除去: この edge が canonical-dead か（emit 時に落とす対象）。
 ///
 /// 逆向き edge (`attacked_class @ to_sq, target_color` が `from_sq` を攻撃) がこの
@@ -663,12 +669,7 @@ fn is_canonical_dead(
     target_color: Color,
     to_sq: Square,
 ) -> bool {
-    if !cfg!(any(
-        feature = "threat-profile-full-symdedup",
-        feature = "threat-profile-center-symdedup",
-        feature = "threat-profile-compact-symdedup",
-        feature = "threat-profile-compact-direct"
-    )) {
+    if !HAS_CANONICAL_DEAD {
         return false;
     }
     let drop_direction = (attacker_class as u8) < (attacked_class as u8)
@@ -1032,56 +1033,36 @@ fn pawns_attacking_occupied(color: Color, pawns: Bitboard, occupied: Bitboard) -
 pub fn for_each_active_threat_index_both<F: FnMut(Color, usize)>(pos: &Position, mut f: F) {
     count_threat_full!();
     count_threat_full!();
-    let contexts = [Color::Black, Color::White]
-        .map(|p| ThreatIndexContext::new(p, threat_mirror(pos.king_square(p), p)));
+    let edges = ThreatEdges::new(pos);
     let occupied = pos.occupied();
+    let kings = pos.pieces_pt(PieceType::King);
 
     for attacker_color in [Color::Black, Color::White] {
         // 歩は枚数が多く、利き先が空のことが多い。利き先に駒がある歩だけを先に絞る。
         let pawns = pos.pieces(attacker_color, PieceType::Pawn);
-        let mut attacker_bb = (pos.pieces_c(attacker_color) & !pawns)
+        let mut attacker_bb = (pos.pieces_c(attacker_color) & !pawns & !kings)
             | pawns_attacking_occupied(attacker_color, pawns, occupied);
         while !attacker_bb.is_empty() {
             let from_sq = attacker_bb.pop();
             let pc = pos.piece_on(from_sq);
-            let pt = pc.piece_type();
-
-            let Some(attacker_class) = ThreatClass::from_piece_type(pt) else {
-                continue;
-            };
-
-            let attack_bb = attacks_from_piece(pt, attacker_color, from_sq, occupied);
-            let mut targets = attack_bb & occupied;
+            let mut targets =
+                attacks_from_piece(pc.piece_type(), attacker_color, from_sq, occupied)
+                    & occupied
+                    & !kings;
             if targets.is_empty() {
                 continue;
             }
-            let sources = contexts
-                .each_ref()
-                .map(|ctx| ctx.source(attacker_color, attacker_class, from_sq));
+            let source = edges.source(from_sq, pc);
             while !targets.is_empty() {
                 let to_sq = targets.pop();
-                let target_pc = pos.piece_on(to_sq);
-                let target_pt = target_pc.piece_type();
-
-                let Some(attacked_class) = ThreatClass::from_piece_type(target_pt) else {
-                    continue;
-                };
-
-                let target_color = target_pc.color();
-
-                if is_canonical_dead(attacker_class, from_sq, attacked_class, target_color, to_sq) {
+                let target = pos.piece_on(to_sq);
+                if source.is_skipped(target, to_sq) {
                     continue;
                 }
-
-                for perspective in [Color::Black, Color::White] {
-                    let Some(idx) =
-                        sources[perspective.index()].index(target_color, attacked_class, to_sq)
-                    else {
-                        continue;
-                    };
-                    debug_assert!(idx < THREAT_DIMENSIONS);
-                    f(perspective, idx);
-                }
+                let [black, white] = source.indices(target, source.order(to_sq));
+                debug_assert!(black.max(white) < THREAT_DIMENSIONS as u32);
+                f(Color::Black, black as usize);
+                f(Color::White, white as usize);
             }
         }
     }
@@ -1358,6 +1339,7 @@ fn canonical_piece(pc: Piece) -> Piece {
     }
 }
 
+/// `sq` に短い利きが届く駒 (玉を除く)。
 #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
 fn threat_short_attackers(pos: &Position, sq: Square) -> Bitboard {
     let pawns = pos.pieces_pt(PieceType::Pawn);
@@ -1376,35 +1358,252 @@ fn threat_short_attackers(pos: &Position, sq: Square) -> Bitboard {
     steps(Color::Black) | steps(Color::White) | (king_effect(sq) & majors)
 }
 
+/// 利きを数える駒か (空き升と玉を除く)。
 #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
 #[inline]
-fn append_threat_edge(
-    from: Square,
-    ac: ThreatClass,
-    to: Square,
-    target: Piece,
-    sources: impl FnOnce() -> [ThreatSource; 2],
-    output: &mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
-) -> bool {
-    let Some(dc) = ThreatClass::from_piece_type(target.piece_type()) else {
-        return true;
-    };
-    let target_color = target.color();
-    if is_canonical_dead(ac, from, dc, target_color, to) {
-        return true;
+fn is_threat_piece(pc: Piece) -> bool {
+    !pc.is_none() && pc.piece_type() != PieceType::King
+}
+
+/// 1 本の辺から両視点の index を求める表。
+///
+/// 後手視点の升は先手視点を 180 度回したものなので、駒種の中での利きの順位は逆順になる。
+/// 先手視点の順位を、先手側では先頭の番号に足し、後手側では末尾の番号から引く。
+#[cfg(feature = "nnue-threat")]
+struct ThreatEdgeTable {
+    /// `[利きの形][from][to]`: 下位 16 bit は順位、上位 16 bit は左右反転した升での順位。
+    orders: [[[u32; 81]; 81]; NUM_ATTACK_PATTERNS],
+    /// `[攻め駒][届く先の駒]`: 先手視点の先頭の番号と、後手視点の末尾の番号。
+    pairs: [[[u32; 2]; Piece::NUM]; Piece::NUM],
+    /// 駒から利きの形への変換。
+    patterns: [u8; Piece::NUM],
+}
+
+#[cfg(feature = "nnue-threat")]
+const EXCLUDED_EDGE: u32 = u32::MAX;
+
+// 両視点の辺の数を 1 つの長さで管理できるよう、除外が視点によらないことを保証する。
+#[cfg(feature = "nnue-threat")]
+const _: () = {
+    let mut i = 0;
+    while i < NUM_PAIRS / 2 {
+        let attacked_side = i % 18 / 9;
+        let opposite = i - attacked_side * 9 + (1 - attacked_side) * 9 + NUM_PAIRS / 2;
+        assert!(
+            (PAIR_DATA.0[i] == EXCLUDED_PAIR_BASE) == (PAIR_DATA.0[opposite] == EXCLUDED_PAIR_BASE)
+        );
+        i += 1;
     }
-    for (source, output) in sources().into_iter().zip(output) {
-        let Some(index) = source.index(target_color, dc, to) else {
-            continue;
-        };
-        if output.len() == MAX_CHANGED_THREAT_FEATURES || !output.push(index) {
-            return false;
+};
+
+#[cfg(feature = "nnue-threat")]
+static THREAT_EDGE_TABLE: LazyLock<Box<ThreatEdgeTable>> = LazyLock::new(|| {
+    let mut table = Box::new(ThreatEdgeTable {
+        orders: [[[0; 81]; 81]; NUM_ATTACK_PATTERNS],
+        pairs: [[[EXCLUDED_EDGE; 2]; Piece::NUM]; Piece::NUM],
+        patterns: [0; Piece::NUM],
+    });
+    for (pattern, orders) in table.orders.iter_mut().enumerate() {
+        for (from, row) in orders.iter_mut().enumerate() {
+            let from = Square::from_u8(from as u8).unwrap();
+            for (to, order) in row.iter_mut().enumerate() {
+                let to = Square::from_u8(to as u8).unwrap();
+                let plain = ATTACK_OFFSET_TABLE.get(pattern, from, to);
+                let mirrored = ATTACK_OFFSET_TABLE.get(pattern, from.mirror(), to.mirror());
+                *order = u32::from(plain) | u32::from(mirrored) << 16;
+            }
         }
     }
-    true
+    let pieces = || {
+        [Color::Black, Color::White].into_iter().flat_map(|color| {
+            (1..=PieceType::NUM as u8).filter_map(move |pt| {
+                let pt = PieceType::from_u8(pt)?;
+                Some((Piece::new(color, pt), color, ThreatClass::from_piece_type(pt)?))
+            })
+        })
+    };
+    for (attacker, attacker_color, class) in pieces() {
+        table.patterns[attacker.index()] = attack_pattern_id(class, attacker_color) as u8;
+        for (target, target_color, target_class) in pieces() {
+            let base = |perspective: Color| {
+                PAIR_BASE[usize::from(attacker_color != perspective) * 162
+                    + class as usize * 18
+                    + usize::from(target_color != perspective) * 9
+                    + target_class as usize]
+            };
+            if base(Color::Black) != EXCLUDED_PAIR_BASE {
+                table.pairs[attacker.index()][target.index()] = [
+                    base(Color::Black) as u32,
+                    (base(Color::White) + ATTACKS_PER_COLOR[class as usize] - 1) as u32,
+                ];
+            }
+        }
+    }
+    table
+});
+
+/// 現局面の左右反転を当てた `ThreatEdgeTable`。
+#[cfg(feature = "nnue-threat")]
+struct ThreatEdges {
+    table: &'static ThreatEdgeTable,
+    shifts: [u32; 2],
+}
+
+#[cfg(feature = "nnue-threat")]
+impl ThreatEdges {
+    #[inline]
+    fn new(pos: &Position) -> Self {
+        Self {
+            table: &THREAT_EDGE_TABLE,
+            shifts: [Color::Black, Color::White]
+                .map(|p| u32::from(threat_mirror(pos.king_square(p), p)) * 16),
+        }
+    }
+
+    /// `piece` は玉以外の駒。
+    #[inline]
+    fn source(&self, from: Square, piece: Piece) -> ThreatEdgeSource {
+        let pattern = usize::from(self.table.patterns[piece.index()]);
+        ThreatEdgeSource {
+            piece,
+            from,
+            shifts: self.shifts,
+            orders: &self.table.orders[pattern][from.index()],
+            pairs: &self.table.pairs[piece.index()],
+        }
+    }
+}
+
+/// 差分の辺を両視点の index にして書き込む。
+#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+struct ThreatEdgeWriter<'a> {
+    rows: &'a mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
+    len: usize,
+}
+
+#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+impl ThreatEdgeWriter<'_> {
+    fn new(rows: &mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2]) -> ThreatEdgeWriter<'_> {
+        // 1 つの長さで両視点を伸ばすので、違っていると未初期化の要素を公開してしまう。
+        assert_eq!(rows[0].len(), rows[1].len());
+        let len = rows[0].len();
+        ThreatEdgeWriter { rows, len }
+    }
+
+    /// `reserve` 1 回につき書いてよい辺の数。
+    ///
+    /// 1 枚の駒から出る辺は 8 本以下、1 つの升に届く短い利きは隣の 8 升と桂の 4 升の 12 本以下。
+    const RESERVED: usize = 20;
+
+    #[inline]
+    fn reserve(&self) -> bool {
+        self.len + Self::RESERVED <= MAX_CHANGED_THREAT_FEATURES
+    }
+
+    /// `keep` が偽の辺は、次の書き込みで上書きされる。
+    ///
+    /// # Safety
+    /// 直前に `reserve` が真を返してから、`RESERVED` 本を超えて書いてはならない。
+    #[inline]
+    unsafe fn write(&mut self, indices: [u32; 2], keep: bool) {
+        debug_assert!(self.len < MAX_CHANGED_THREAT_FEATURES);
+        for (row, index) in self.rows.iter_mut().zip(indices) {
+            debug_assert!(!keep || (index as usize) < THREAT_DIMENSIONS);
+            // SAFETY: caller が reserve で len < MAX_CHANGED_THREAT_FEATURES を確かめている。
+            unsafe { row.as_mut_ptr().add(self.len).write(index) };
+        }
+        self.len += usize::from(keep);
+    }
+
+    fn finish(self) {
+        for row in self.rows {
+            // SAFETY: 両視点の開始時の長さは new で等しく、それ以降の要素は write が両方に書いている。
+            //         reserve により len は容量を超えない。
+            unsafe { row.set_len(self.len) };
+        }
+    }
+}
+
+/// 攻め駒 1 枚ぶんの index の計算。
+#[cfg(feature = "nnue-threat")]
+#[derive(Clone, Copy)]
+struct ThreatEdgeSource {
+    piece: Piece,
+    from: Square,
+    shifts: [u32; 2],
+    orders: &'static [u32; 81],
+    pairs: &'static [[u32; 2]; Piece::NUM],
+}
+
+#[cfg(feature = "nnue-threat")]
+impl ThreatEdgeSource {
+    #[inline]
+    fn order(&self, to: Square) -> [u32; 2] {
+        let packed = self.orders[to.index()];
+        let order = self.shifts.map(|shift| packed >> shift & 0xffff);
+        debug_assert!(!order.contains(&u32::from(AttackOffsetTable::INVALID)));
+        order
+    }
+
+    #[inline]
+    fn indices(&self, target: Piece, order: [u32; 2]) -> [u32; 2] {
+        let [first, last] = self.pairs[target.index()];
+        [first.wrapping_add(order[0]), last.wrapping_sub(order[1])]
+    }
+
+    /// この profile が落とす辺か。
+    #[inline]
+    fn is_skipped(&self, target: Piece, to: Square) -> bool {
+        if HAS_EXCLUDED_PAIRS && self.pairs[target.index()][0] == EXCLUDED_EDGE {
+            return true;
+        }
+        HAS_CANONICAL_DEAD
+            && is_canonical_dead(
+                ThreatClass::from_piece_type(self.piece.piece_type()).unwrap(),
+                self.from,
+                ThreatClass::from_piece_type(target.piece_type()).unwrap(),
+                target.color(),
+                to,
+            )
+    }
+
+    /// # Safety
+    /// `ThreatEdgeWriter::write` と同じ。
+    #[cfg(any(test, feature = "layerstack-arch"))]
+    #[inline]
+    unsafe fn write(&self, to: Square, target: Piece, output: &mut ThreatEdgeWriter<'_>) {
+        let indices = self.indices(target, self.order(to));
+        // SAFETY: caller が保証する。
+        unsafe { output.write(indices, !self.is_skipped(target, to)) };
+    }
+}
+
+/// 変化した升を通りうる、動いていない長い利きの駒。
+#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[inline]
+fn threat_sliders_through(pos: &Position, changed: Bitboard, unchanged: Bitboard) -> Bitboard {
+    let black_lances = pos.pieces(Color::Black, PieceType::Lance);
+    let white_lances = pos.pieces(Color::White, PieceType::Lance);
+    let mut diagonals = Bitboard::EMPTY;
+    let mut straights = Bitboard::EMPTY;
+    let mut lances = Bitboard::EMPTY;
+    let mut squares = changed;
+    while !squares.is_empty() {
+        let sq = squares.pop();
+        diagonals |= BISHOP_STEP[sq.index()];
+        straights |= ROOK_STEP[sq.index()];
+        lances |= (lance_step_effect(Color::White, sq) & black_lances)
+            | (lance_step_effect(Color::Black, sq) & white_lances);
+    }
+    unchanged & ((diagonals & pos.bishop_horse()) | (straights & pos.rook_dragon()) | lances)
 }
 
 /// 祖先と現局面の物理差分を一度列挙し、両視点の index に変換する。
+///
+/// 差分の辺は次の 3 組に分かれ、互いに重ならない。
+/// - 変化した升の駒から出る辺
+/// - 動いていない駒の短い利きが、変化した升に届く辺
+/// - 動いていない駒の長い利きのうち、遮蔽か届く先の駒が変わった辺
 #[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
 pub(crate) fn append_threat_endpoint_diff(
     before: &ThreatAncestor<'_>,
@@ -1419,133 +1618,119 @@ pub(crate) fn append_threat_endpoint_diff(
     let pos = before.pos;
     let old_occ = before.occupied;
     let new_occ = pos.occupied();
-    let occupied = old_occ | new_occ;
-    let occupancy_changed = old_occ ^ new_occ;
     let unchanged = new_occ & !changed;
-    let contexts = [Color::Black, Color::White]
-        .map(|p| ThreatIndexContext::new(p, threat_mirror(pos.king_square(p), p)));
-    let sources_for =
-        |from, color, class| contexts.each_ref().map(|ctx| ctx.source(color, class, from));
-    let mut visited = Bitboard::EMPTY;
+    let edges = ThreatEdges::new(pos);
+    let old_piece = |sq: Square| {
+        if changed.contains(sq) {
+            before.pieces[sq.index()]
+        } else {
+            pos.piece_on(sq)
+        }
+    };
+    // 玉は遮蔽駒としてだけ数え、届く先からは外す。
+    // 玉は取られないので、変化した升に元の玉がいたなら、今の玉も変化した升にいる。
+    let new_kings = pos.pieces_pt(PieceType::King);
+    let mut old_kings = new_kings & !changed;
+    if (new_kings & changed).is_not_empty() {
+        let mut squares = changed;
+        while !squares.is_empty() {
+            let sq = squares.pop();
+            let pc = before.pieces[sq.index()];
+            if !pc.is_none() && pc.piece_type() == PieceType::King {
+                old_kings.set(sq);
+            }
+        }
+    }
+    let old_targets = old_occ & !old_kings;
+    let new_targets = new_occ & !new_kings;
+    let mut removed = ThreatEdgeWriter::new(removed);
+    let mut added = ThreatEdgeWriter::new(added);
+
     let mut squares = changed;
     while !squares.is_empty() {
         let sq = squares.pop();
         let old_pc = before.pieces[sq.index()];
         let new_pc = pos.piece_on(sq);
-        let bishop_sources = BISHOP_STEP[sq.index()] & unchanged & pos.bishop_horse();
-        let rook_sources = ROOK_STEP[sq.index()]
-            & unchanged
-            & (pos.rook_dragon()
-                | (lance_step_effect(Color::White, sq)
-                    & pos.pieces(Color::Black, PieceType::Lance))
-                | (lance_step_effect(Color::Black, sq)
-                    & pos.pieces(Color::White, PieceType::Lance)));
-        let sliders = bishop_sources | rook_sources;
-        let is_threat_piece = |pc: Piece| !pc.is_none() && pc.piece_type() != PieceType::King;
-        let short_attackers = if is_threat_piece(old_pc) || is_threat_piece(new_pc) {
-            threat_short_attackers(pos, sq) & unchanged
-        } else {
-            Bitboard::EMPTY
-        };
-
-        let mut nearest = Bitboard::EMPTY;
-        if bishop_sources.is_not_empty() {
-            nearest |= bishop_effect(sq, occupied) & occupied;
+        let has_old = is_threat_piece(old_pc);
+        let has_new = is_threat_piece(new_pc);
+        if !(has_old || has_new) {
+            continue;
         }
-        if rook_sources.is_not_empty() {
-            nearest |= rook_effect(sq, occupied) & occupied;
+        if !(removed.reserve() && added.reserve()) {
+            return false;
         }
-        // 両端にいる最初の駒より奥の占有差分は、この升への利きに影響しない。
-        let common = nearest & !occupancy_changed;
-        let mut old_nearest = common;
-        let mut new_nearest = common;
-        let mut differing = nearest & occupancy_changed;
-        while !differing.is_empty() {
-            let blocker = differing.pop();
-            let dir = direct_of(sq, blocker).unwrap();
-            if old_occ.contains(blocker) {
-                old_nearest.set(blocker);
-                new_nearest |= ray_effect(dir, sq, new_occ) & new_occ;
-            } else {
-                new_nearest.set(blocker);
-                old_nearest |= ray_effect(dir, sq, old_occ) & old_occ;
+        if has_old {
+            let source = edges.source(sq, old_pc);
+            let mut targets =
+                attacks_from_piece(old_pc.piece_type(), old_pc.color(), sq, old_occ) & old_targets;
+            while !targets.is_empty() {
+                let to = targets.pop();
+                // SAFETY: この升で書く辺は RESERVED 本以下。
+                unsafe { source.write(to, old_piece(to), &mut removed) };
             }
         }
-
-        for (pc, occ, nearest, is_before, output) in [
-            (old_pc, old_occ, old_nearest, true, &mut *removed),
-            (new_pc, new_occ, new_nearest, false, &mut *added),
-        ] {
-            let sliding_attackers = nearest & sliders;
-            if pc.is_none() {
-                // この端点で空いている升を挟む辺は、反対側の端点では必ず遮られる。
-                let mut sources = sliding_attackers;
-                while !sources.is_empty() {
-                    let from = sources.pop();
-                    let dir = direct_of(from, sq).unwrap();
-                    let targets = ray_effect(dir, sq, Bitboard::EMPTY) & nearest & unchanged;
-                    let Some(to) = targets.lsb() else {
-                        continue;
-                    };
-                    if visited.is_not_empty()
-                        && (visited & between_bb_aligned(from, to)).is_not_empty()
-                    {
-                        continue;
-                    }
-                    let source = pos.piece_on(from);
-                    let class = ThreatClass::from_piece_type(source.piece_type()).unwrap();
-                    if !append_threat_edge(
-                        from,
-                        class,
-                        to,
-                        pos.piece_on(to),
-                        || sources_for(from, source.color(), class),
-                        output,
-                    ) {
-                        return false;
-                    }
-                }
-            } else if let Some(class) = ThreatClass::from_piece_type(pc.piece_type()) {
-                let color = pc.color();
-                let mut targets = attacks_from_piece(pc.piece_type(), color, sq, occ) & occ;
-                if targets.is_not_empty() {
-                    let sources = sources_for(sq, color, class);
-                    while !targets.is_empty() {
-                        let to = targets.pop();
-                        let target = if is_before && changed.contains(to) {
-                            before.pieces[to.index()]
-                        } else {
-                            pos.piece_on(to)
-                        };
-                        if !append_threat_edge(sq, class, to, target, || sources, output) {
-                            return false;
-                        }
-                    }
-                }
-                // 変化升を始点とする辺は、その升から出る辺の列挙に任せる。
-                let mut sources = short_attackers | sliding_attackers;
-                while !sources.is_empty() {
-                    let from = sources.pop();
-                    let source = pos.piece_on(from);
-                    let class = ThreatClass::from_piece_type(source.piece_type()).unwrap();
-                    if !append_threat_edge(
-                        from,
-                        class,
-                        sq,
-                        pc,
-                        || sources_for(from, source.color(), class),
-                        output,
-                    ) {
-                        return false;
-                    }
-                }
+        if has_new {
+            let source = edges.source(sq, new_pc);
+            let mut targets =
+                attacks_from_piece(new_pc.piece_type(), new_pc.color(), sq, new_occ) & new_targets;
+            while !targets.is_empty() {
+                let to = targets.pop();
+                // SAFETY: この升で書く辺は RESERVED 本以下。
+                unsafe { source.write(to, pos.piece_on(to), &mut added) };
             }
         }
-        // 同じ辺を複数の空き升から見つけたときは、最初の升だけで列挙する。
-        if occupancy_changed.contains(sq) {
-            visited.set(sq);
+        // 駒が無い側には有る側の番号を仮に書き、長さを増やさないことで分岐を避ける。
+        let old_target = if has_old { old_pc } else { new_pc };
+        let new_target = if has_new { new_pc } else { old_pc };
+        let mut attackers = threat_short_attackers(pos, sq) & unchanged;
+        while !attackers.is_empty() {
+            let from = attackers.pop();
+            let source = edges.source(from, pos.piece_on(from));
+            let order = source.order(sq);
+            // SAFETY: この升で書く辺は RESERVED 本以下。
+            unsafe {
+                removed.write(
+                    source.indices(old_target, order),
+                    has_old && !source.is_skipped(old_target, sq),
+                );
+                added.write(
+                    source.indices(new_target, order),
+                    has_new && !source.is_skipped(new_target, sq),
+                );
+            }
         }
     }
+
+    let mut sliders = threat_sliders_through(pos, changed, unchanged);
+    while !sliders.is_empty() {
+        let from = sliders.pop();
+        let piece = pos.piece_on(from);
+        let view = |occupied: Bitboard| match piece.piece_type() {
+            PieceType::Lance => lance_effect(piece.color(), from, occupied),
+            PieceType::Bishop | PieceType::Horse => bishop_effect(from, occupied),
+            _ => rook_effect(from, occupied),
+        };
+        let old_view = view(old_occ) & old_targets;
+        let new_view = view(new_occ) & new_targets;
+        let mut lost = old_view & (changed | !new_view);
+        let mut gained = new_view & (changed | !old_view);
+        if !(removed.reserve() && added.reserve()) {
+            return false;
+        }
+        let source = edges.source(from, piece);
+        while !lost.is_empty() {
+            let to = lost.pop();
+            // SAFETY: 1 枚の駒から出る辺は RESERVED 本以下。
+            unsafe { source.write(to, old_piece(to), &mut removed) };
+        }
+        while !gained.is_empty() {
+            let to = gained.pop();
+            // SAFETY: 1 枚の駒から出る辺は RESERVED 本以下。
+            unsafe { source.write(to, pos.piece_on(to), &mut added) };
+        }
+    }
+    removed.finish();
+    added.finish();
     true
 }
 
@@ -2519,6 +2704,58 @@ mod tests {
     }
 
     #[test]
+    fn edge_table_matches_index_context_exhaustively() {
+        let pieces: Vec<_> = [Color::Black, Color::White]
+            .into_iter()
+            .flat_map(|color| {
+                (1..=PieceType::NUM as u8)
+                    .map(move |pt| Piece::new(color, PieceType::from_u8(pt).unwrap()))
+            })
+            .filter(|pc| pc.piece_type() != PieceType::King)
+            .collect();
+        for mirrors in [[false, false], [false, true], [true, false], [true, true]] {
+            let edges = ThreatEdges {
+                table: &THREAT_EDGE_TABLE,
+                shifts: mirrors.map(|mirror| u32::from(mirror) * 16),
+            };
+            let contexts = [Color::Black, Color::White]
+                .map(|p| ThreatIndexContext::new(p, mirrors[p.index()]));
+            for &piece in &pieces {
+                let class = ThreatClass::from_piece_type(piece.piece_type()).unwrap();
+                for from in (0..81).map(|raw| Square::from_u8(raw).unwrap()) {
+                    let edge = edges.source(from, piece);
+                    let sources =
+                        contexts.each_ref().map(|ctx| ctx.source(piece.color(), class, from));
+                    let mut targets = attacks_bb_colored(class, piece.color(), from);
+                    while !targets.is_empty() {
+                        let to = targets.pop();
+                        for &target in &pieces {
+                            let target_class =
+                                ThreatClass::from_piece_type(target.piece_type()).unwrap();
+                            let expected = sources
+                                .map(|source| source.index(target.color(), target_class, to));
+                            let dead =
+                                is_canonical_dead(class, from, target_class, target.color(), to);
+                            assert_eq!(
+                                edge.is_skipped(target, to),
+                                dead || expected.contains(&None)
+                            );
+                            if expected != [None; 2] {
+                                assert_eq!(
+                                    edge.indices(target, edge.order(to))
+                                        .map(|index| Some(index as usize)),
+                                    expected,
+                                    "{mirrors:?} {piece:?} {from:?} -> {target:?} {to:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_startpos_active_threats() {
         // 初期局面での threat 列挙が正常に動作することを確認
         let mut pos = Position::new();
@@ -3039,6 +3276,60 @@ mod tests {
             ancestor.undo(entry);
         }
         assert_endpoint_diff_matches_full(&old, &ancestor);
+    }
+
+    #[test]
+    fn endpoint_diff_respects_capacity_at_every_prefill() {
+        use crate::movegen::generate_legal_all;
+
+        const FILLER: usize = 7;
+        let filled = |len: usize| {
+            std::array::from_fn::<_, 2, _>(|_| {
+                let mut list = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
+                for _ in 0..len {
+                    assert!(list.push(FILLER));
+                }
+                list
+            })
+        };
+        let (mut fits, mut overflows) = (false, false);
+        for sfen in [
+            "l4S2l/4g1gs1/5p1p1/pr2N1pkp/4Gn3/PP3PPPP/2GPP4/1K7/L3r+s2L w BS2N5Pb 1",
+            "4k4/9/9/9/R1S1S1p2/9/9/9/4K4 b - 1",
+        ] {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen).unwrap();
+            let mut list = MoveList::new();
+            generate_legal_all(&pos, &mut list);
+            for &mv in &list {
+                let dirty = pos.do_move(mv, pos.gives_check(mv));
+                let mut ancestor = ThreatAncestor::new(&pos);
+                ancestor.undo(&dirty);
+                let mut expected = [filled(0), filled(0)];
+                let [removed, added] = &mut expected;
+                assert!(append_threat_endpoint_diff(&ancestor, removed, added));
+                for len in 150..=MAX_CHANGED_THREAT_FEATURES {
+                    for lens in [[len, 0], [0, len], [len, len]] {
+                        let mut actual = lens.map(filled);
+                        let [removed, added] = &mut actual;
+                        let ok = append_threat_endpoint_diff(&ancestor, removed, added);
+                        fits |= ok;
+                        overflows |= !ok;
+                        for ((actual, expected), len) in actual.iter().zip(&expected).zip(lens) {
+                            for (actual, expected) in actual.iter().zip(expected) {
+                                let mut want = vec![FILLER; len];
+                                if ok {
+                                    want.extend(expected.iter());
+                                }
+                                assert_eq!(actual.iter().collect::<Vec<_>>(), want);
+                            }
+                        }
+                    }
+                }
+                pos.undo_move(mv);
+            }
+        }
+        assert!(fits && overflows);
     }
 
     #[test]
