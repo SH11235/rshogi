@@ -315,6 +315,17 @@ impl DynamicAffine {
             let weights_ptr = self.weights.as_ptr();
             let mut output_index = 0;
 
+            // QA=255 の入力もあるため、パディングを含む全バイトの上位ビットを確認する。
+            // 判定を出力ごとに繰り返さず、4出力に満たない層では走査しない。
+            #[cfg(target_feature = "relaxed-simd")]
+            let seven_bit = self.output_dim >= 4 && {
+                let mut bits = i32x4_splat(0);
+                for chunk in 0..chunks {
+                    bits = v128_or(bits, v128_load(input_ptr.add(chunk * 16).cast()));
+                }
+                i8x16_bitmask(bits) == 0
+            };
+
             while output_index + 4 <= self.output_dim {
                 let mut acc0 = i32x4_splat(0);
                 let mut acc1 = i32x4_splat(0);
@@ -327,6 +338,19 @@ impl DynamicAffine {
                 for chunk in 0..chunks {
                     let offset = chunk * 16;
                     let input_vec = v128_load(input_ptr.add(offset).cast::<v128>());
+                    // 第2引数が 0..=127 なら符号の解釈によらず、2積の和も i16 に収まる。
+                    #[cfg(target_feature = "relaxed-simd")]
+                    if seven_bit {
+                        let w0 = v128_load(row0.add(offset).cast());
+                        let w1 = v128_load(row1.add(offset).cast());
+                        let w2 = v128_load(row2.add(offset).cast());
+                        let w3 = v128_load(row3.add(offset).cast());
+                        acc0 = i32x4_relaxed_dot_i8x16_i7x16_add(w0, input_vec, acc0);
+                        acc1 = i32x4_relaxed_dot_i8x16_i7x16_add(w1, input_vec, acc1);
+                        acc2 = i32x4_relaxed_dot_i8x16_i7x16_add(w2, input_vec, acc2);
+                        acc3 = i32x4_relaxed_dot_i8x16_i7x16_add(w3, input_vec, acc3);
+                        continue;
+                    }
                     let input_lo = i16x8_extend_low_u8x16(input_vec);
                     let input_hi = i16x8_extend_high_u8x16(input_vec);
                     acc0 = i32x4_add(
@@ -870,6 +894,30 @@ mod tests {
         check::<512, 32>();
         check::<17, 5>();
         check::<32, 1>();
+    }
+
+    #[test]
+    fn dynamic_affine_reference_switches_at_high_bit() {
+        // 端数行も含めて、同じ層で 7bit と全 u8 の経路を交互に通す。
+        let mut affine = zero_affine(64, 5);
+        for (i, w) in affine.weights.make_mut().iter_mut().enumerate() {
+            *w = [-128, 127, 1, -3, 45][i % 5];
+        }
+        let mut input = [127u8; 64];
+        for high in [None, Some(0), Some(31), Some(63), None] {
+            input.fill(127);
+            if let Some(i) = high {
+                input[i] = 255;
+            }
+            let mut out = [0; 5];
+            affine.propagate(&input, &mut out);
+            for (row, value) in out.into_iter().enumerate() {
+                let expected = input.iter().enumerate().fold(0, |sum, (i, &x)| {
+                    sum + i32::from(x) * i32::from(affine.weights[row * 64 + i])
+                });
+                assert_eq!(value, expected);
+            }
+        }
     }
 
     fn zero_affine(input_dim: usize, output_dim: usize) -> DynamicAffine {
