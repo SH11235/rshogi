@@ -120,3 +120,7 @@ fn main() -> Result<()> {
     let matches = Args::command().mut_arg("model", |arg| arg.required(true)).get_matches();
     run(&Args::from_arg_matches(&matches)?)
 }
+
+#[cfg(test)]
+#[path = "psv_to_hcpe3_policy/tests.rs"]
+mod tests;
