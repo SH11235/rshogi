@@ -1,4 +1,4 @@
-<!-- i18n-source: 2c1208772bb263f468eaf008526870849825c190 -->
+<!-- i18n-source: e2263f201b4752e355cab3ea4dabef963c85515d -->
 [日本語](build.md) | [English](build.en.md) | [简体中文](build.zh-CN.md) | **繁體中文**
 
 # 建置指南
@@ -497,6 +497,10 @@ WASM 建置會拒絕非空的 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS`、`CARGO_B
 空的全域 flags 會從建置子行程中移除，而 target 專用 flags 則會原封不動傳給 Cargo。
 此檢查僅針對環境變數，不會檢查使用者端 Cargo config 中的 `build.rustflags` 等設定。
 SIMD128 可透過 target 專用 flags 中的 `-C target-feature=+simd128` / `-C target-feature=-simd128` 切換。
+在支援 Relaxed SIMD 的環境中，若要使用針對 7 位元輸入的 NNUE 內積指令，
+請在 target 專用 flags 中指定 `-C target-feature=+simd128,+relaxed-simd`。
+不支援這些指令的環境無法載入含有這些指令的模組。若需同時支援兩種環境，
+請將一般 SIMD128 版本另存為不同的檔案，並在載入前檢查是否支援 Relaxed SIMD。
 相同 edition、額外 features 與 target 的建置產物，即使 SIMD flags 不同也會互相覆寫。
 manifest 不會保存完整的 rustflags 紀錄。
 

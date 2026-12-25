@@ -1,4 +1,4 @@
-<!-- i18n-source: 2c1208772bb263f468eaf008526870849825c190 -->
+<!-- i18n-source: e2263f201b4752e355cab3ea4dabef963c85515d -->
 [日本語](build.md) | **English** | [简体中文](build.zh-CN.md) | [繁體中文](build.zh-TW.md)
 
 # Build Guide
@@ -590,6 +590,10 @@ To prevent host flags such as `target-cpu=native` from leaking in, unset them an
 Empty global flags are stripped from the build subprocess, while target-specific flags are passed to Cargo unchanged.
 This check applies only to environment variables. Settings such as `build.rustflags` in the user's Cargo config are not checked.
 SIMD128 is toggled via `-C target-feature=+simd128` / `-C target-feature=-simd128` in target-specific flags.
+To use the NNUE dot product for 7-bit inputs on runtimes that support Relaxed SIMD,
+set `-C target-feature=+simd128,+relaxed-simd` in the target-specific flags.
+Runtimes without support cannot load a module containing these instructions.
+For mixed deployments, keep a separate standard SIMD128 build and check support before loading.
 Artifacts with the same edition, additional features, and target overwrite each other even if their SIMD flags differ.
 The manifest does not record the full rustflags.
 
