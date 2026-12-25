@@ -22,7 +22,7 @@ function run(bin, commands, model='ramu') {
   });
   if (r.error || r.status !== 0 || !r.stdout.includes('readyok') ||
       /Error parsing position|Error loading NNUE|Error: No NNUE/i.test(r.stdout)) {
-    console.error(r.stdout, r.stderr, r.error);
+    console.error(r.stdout, r.stderr, r.error, r.signal, bin);
     throw Error('engine initialization or benchmark failed: '+r.status);
   }
   if (false) console.log(r.stderr.split('\n').filter(x=>x.includes('SPARSE_DENSITY')).at(-1));

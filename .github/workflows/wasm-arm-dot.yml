@@ -13,13 +13,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.24.0'
       - name: Toolchain and system
         run: |
           rustup show
           rustup target add wasm32-wasip1
           node -p 'JSON.stringify(process.versions)'
           lscpu
+          free -m
+          cat /sys/fs/cgroup/memory.max || true
       - name: Download published RAMU model for compatibility and performance testing
         run: |
           mkdir -p sparse-data
@@ -54,6 +59,7 @@ jobs:
       - name: RAMU hybrid
         run: TRIALS=8 DEPTH=11 node scripts/l1-study/paired.mjs base dot repeat control
       - name: COCO hybrid
+        if: ${{ always() && !cancelled() }}
         run: TRIALS=8 DEPTH=11 node scripts/l1-study/coco.mjs base dot repeat control
       - name: Cleanup
         if: always()
