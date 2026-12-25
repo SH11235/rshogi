@@ -44,11 +44,15 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
     // 移動可能先（自駒以外）
     let bb_move = !pos.pieces_c(us);
     let near_king = king_effect(sq_king);
+    let targets = bb_move & near_king;
 
     // DRAGON
     for from in pos.pieces(us, PieceType::Dragon).iter() {
+        if ((rook_step_effect(from) | king_effect(from)) & targets).is_empty() {
+            continue;
+        }
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = dragon_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = dragon_effect(from, slide) & targets;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
@@ -81,8 +85,11 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
 
     // ROOK
     for from in pos.pieces(us, PieceType::Rook).iter() {
+        if (rook_step_effect(from) & targets).is_empty() {
+            continue;
+        }
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = rook_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = rook_effect(from, slide) & targets;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
@@ -128,8 +135,11 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
 
     // HORSE
     for from in pos.pieces(us, PieceType::Horse).iter() {
+        if ((bishop_step_effect(from) | king_effect(from)) & targets).is_empty() {
+            continue;
+        }
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = horse_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = horse_effect(from, slide) & targets;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
@@ -161,8 +171,11 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
 
     // BISHOP
     for from in pos.pieces(us, PieceType::Bishop).iter() {
+        if (bishop_step_effect(from) & targets).is_empty() {
+            continue;
+        }
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = bishop_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = bishop_effect(from, slide) & targets;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
@@ -315,7 +328,7 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
         check_cand_bb(us, PieceTypeCheck::Silver, sq_king) & pos.pieces(us, PieceType::Silver);
     while bb.is_not_empty() {
         let from = bb.pop();
-        let mut bb_check = silver_effect(us, from) & bb_move & near_king;
+        let mut bb_check = silver_effect(us, from) & targets;
         if bb_check.is_empty() {
             continue;
         }
