@@ -108,6 +108,8 @@ pub struct StateInfo {
     pub check_squares: [Bitboard; CHECK_SQUARES_SIZE],
     /// 捕獲した駒
     pub captured_piece: Piece,
+    /// 2・4・…・16 手前の `board_key` の上位 8 ビットを、下位バイトから順に詰めた値
+    pub(super) repetition_tags: u64,
     /// 千日手判定用カウンタ
     pub repetition: i32,
     /// 千日手繰り返し回数
@@ -146,6 +148,7 @@ impl StateInfo {
             repetition: 0,
             repetition_times: 0,
             repetition_type: RepetitionState::None,
+            repetition_tags: 0,
             material_value: Value::ZERO,
             last_move: Move::NONE,
         }
@@ -222,6 +225,7 @@ impl StateInfo {
             repetition: 0,
             repetition_times: 0,
             repetition_type: RepetitionState::None,
+            repetition_tags: 0,
             material_value: self.material_value,
             last_move: Move::NONE,
         }

@@ -112,6 +112,17 @@ static COMPOSITE_MASKS: [CompositeMasks; 16] = {
     masks
 };
 
+/// 4 手以上前に `board_key` が一致し得る局面があるか。偽なら一致する局面は無い。
+#[inline]
+fn may_match_repetition_tags(tags: u64, board_key: u64) -> bool {
+    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+    // 最下位バイトは、反復の対象にならない 2 手前の局面。
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8000;
+    // 一致するバイトは 0 になる。桁借りで余計に真になることはあるが、0 のバイトは見逃さない。
+    let diff = tags ^ (LOW_BITS * (board_key >> 56));
+    diff.wrapping_sub(LOW_BITS) & !diff & HIGH_BITS != 0
+}
+
 /// 将棋の局面
 #[derive(Clone)]
 pub struct Position {
@@ -214,6 +225,7 @@ impl Position {
     fn push_state(&mut self, mut st: StateInfo) {
         let next_idx = self.state_idx + 1;
         st.previous = self.state_idx;
+        st.repetition_tags = self.next_repetition_tags();
         if self.state_stack.len() > next_idx {
             // SAFETY: 上の条件で next_idx < state_stack.len() を保証済み。
             unsafe { *self.state_stack.get_unchecked_mut(next_idx) = st };
@@ -221,6 +233,18 @@ impl Position {
             self.state_stack.push(st);
         }
         self.state_idx = next_idx;
+    }
+
+    /// 次に積む状態の `repetition_tags` を求める。
+    #[inline]
+    fn next_repetition_tags(&self) -> u64 {
+        // 次の状態の 2 手前は、現在の状態の 1 手前。
+        let Some(idx) = self.state_idx.checked_sub(1) else {
+            return 0;
+        };
+        // SAFETY: idx < state_idx < state_stack.len()。
+        let st = unsafe { self.state_stack.get_unchecked(idx) };
+        (st.repetition_tags << 8) | (st.board_key >> 56)
     }
 
     /// 現局面から引き継ぐフィールドだけを次のStateInfoへ直接コピーし、現在位置を進める。
@@ -231,6 +255,7 @@ impl Position {
     fn push_partial_state_in_place(&mut self) {
         let previous_idx = self.state_idx;
         let next_idx = previous_idx + 1;
+        let repetition_tags = self.next_repetition_tags();
         if self.state_stack.len() <= next_idx {
             self.state_stack.push(StateInfo::new());
         }
@@ -260,6 +285,7 @@ impl Position {
             pinners: _,
             check_squares: _,
             captured_piece: _,
+            repetition_tags: _,
             repetition: _,
             repetition_times: _,
             repetition_type: _,
@@ -278,6 +304,7 @@ impl Position {
         next.hand_key = hand_key;
         next.material_value = material_value;
         next.previous = previous_idx;
+        next.repetition_tags = repetition_tags;
 
         self.state_idx = next_idx;
     }
@@ -2057,11 +2084,12 @@ impl Position {
         // 初期化
         let side = self.side_to_move;
         let current_idx = self.state_idx;
-        let (plies_from_null, board_key, hand_snapshot, cc_side, cc_opp) = {
+        let (plies_from_null, board_key, repetition_tags, hand_snapshot, cc_side, cc_opp) = {
             let st = self.cur_state();
             (
                 st.plies_from_null,
                 st.board_key,
+                st.repetition_tags,
                 st.hand_snapshot,
                 st.continuous_check[side.index()],
                 st.continuous_check[(!side).index()],
@@ -2076,7 +2104,7 @@ impl Position {
         let mut repetition_times = 0;
         let mut repetition_type = RepetitionState::None;
 
-        if max_back >= 4 {
+        if max_back >= 4 && may_match_repetition_tags(repetition_tags, board_key) {
             // 千日手は最短4手で成立するため4手前から比較開始
             let mut dist = 4;
             while dist <= max_back {
@@ -3223,6 +3251,110 @@ mod tests {
             1,
             RepetitionState::Superior,
         );
+    }
+
+    #[test]
+    fn repetition_tags_match_every_ancestor_within_range() {
+        for dist in (4..=16).step_by(2) {
+            for tag in 0..=255u64 {
+                let key = tag << 56 | 0x1234;
+                // 他のバイトは tag と異なる値で埋める。
+                let shift = (dist / 2 - 1) * 8;
+                let others = 0x0101_0101_0101_0101 * (tag ^ 0xff);
+                let tags = others & !(0xff << shift) | tag << shift;
+                assert!(may_match_repetition_tags(tags, key), "dist={dist} tag={tag:#x}");
+                assert!(!may_match_repetition_tags(others, key), "tag={tag:#x}");
+            }
+        }
+    }
+
+    /// 玉の往復に null move とパスと戻しを混ぜ、反復の情報が履歴の総当たりと一致することを見る。
+    #[test]
+    fn repetition_info_matches_full_history_scan() {
+        use crate::movegen::{MoveList, generate_legal_all};
+        use rand::{Rng, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        fn expected(pos: &Position) -> (i32, i32, RepetitionState) {
+            let st = pos.cur_state();
+            let side = pos.side_to_move();
+            let limit = st.plies_from_null.min(16).min(pos.state_idx as i32);
+            for dist in (4..=limit).step_by(2) {
+                let prev = &pos.state_stack[pos.state_idx - dist as usize];
+                if prev.board_key != st.board_key {
+                    continue;
+                }
+                if prev.hand_snapshot == st.hand_snapshot {
+                    let times = prev.repetition_times + 1;
+                    let mut kind = if dist <= st.continuous_check[side.index()] {
+                        RepetitionState::Lose
+                    } else if dist <= st.continuous_check[(!side).index()] {
+                        RepetitionState::Win
+                    } else {
+                        RepetitionState::Draw
+                    };
+                    if prev.repetition_times > 0 && prev.repetition_type != kind {
+                        kind = RepetitionState::Draw;
+                    }
+                    return (if times >= 3 { -dist } else { dist }, times, kind);
+                }
+                if st.hand_snapshot.is_superior_or_equal(prev.hand_snapshot) {
+                    return (dist, 0, RepetitionState::Superior);
+                }
+                if prev.hand_snapshot.is_superior_or_equal(st.hand_snapshot) {
+                    return (dist, 0, RepetitionState::Inferior);
+                }
+            }
+            (0, 0, RepetitionState::None)
+        }
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(1);
+        let mut found = 0;
+        for sfen in ["4k4/9/9/9/9/9/9/9/4K4 b - 1", "k8/9/9/9/9/9/9/9/K7R w - 1"] {
+            let mut pos = Position::new();
+            pos.set_sfen(sfen).unwrap();
+            pos.set_pass_rights_enabled(true);
+            pos.set_pass_rights_pair(15, 15);
+            let mut undo: Vec<Move> = Vec::new();
+            for _ in 0..20_000 {
+                let choice = rng.random_range(0..20);
+                if choice < 4 || undo.len() > 60 {
+                    match undo.pop() {
+                        Some(Move::NULL) => pos.undo_null_move(),
+                        Some(Move::PASS) => pos.undo_pass_move(),
+                        Some(mv) => pos.undo_move(mv),
+                        None => {}
+                    }
+                    continue;
+                }
+                if choice == 4 && !pos.in_check() {
+                    pos.do_null_move();
+                    undo.push(Move::NULL);
+                    continue;
+                }
+                if choice == 5 && pos.can_pass() {
+                    pos.do_pass_move();
+                    undo.push(Move::PASS);
+                } else {
+                    let mut list = MoveList::new();
+                    generate_legal_all(&pos, &mut list);
+                    if list.is_empty() {
+                        continue;
+                    }
+                    let mv = list.at(rng.random_range(0..list.len()));
+                    if mv.is_pass() {
+                        continue;
+                    }
+                    pos.do_move(mv, pos.gives_check(mv));
+                    undo.push(mv);
+                }
+                let st = pos.cur_state();
+                let actual = (st.repetition, st.repetition_times, st.repetition_type);
+                assert_eq!(actual, expected(&pos), "{}", pos.to_sfen());
+                found += usize::from(st.repetition != 0);
+            }
+        }
+        assert!(found > 100, "found={found}");
     }
 
     #[test]
