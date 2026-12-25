@@ -1,0 +1,45 @@
+name: Wasm dynamic affine input bounds
+on:
+  push:
+    branches: [experiment/wasm-affine-input-bounds-20261226]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Compare old and new kernels on narrow and full range values
+        run: |
+          rustup target add wasm32-wasip1
+          node -p 'JSON.stringify(process.versions)'
+          lscpu
+          cat scripts/l1-study/bounds.rs >> crates/rshogi-core/src/nnue/dynamic_halfkx.rs
+          export CARGO_TARGET_WASM32_WASIP1_RUNNER="node $GITHUB_WORKSPACE/scripts/run_wasi.mjs"
+          RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo test --release -p rshogi-core --lib --target wasm32-wasip1 bench_input_bounds -- --nocapture --test-threads=1
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Format and check paths
+        run: |
+          cargo fmt
+          git diff --stat
+          git diff -- crates/rshogi-core/src/nnue
+          bash scripts/check-tracked-abs-paths.sh
+      - name: Clippy
+        if: always()
+        run: |
+          cargo clippy --fix --allow-dirty --tests
+          git diff --stat
+          git diff -- crates/rshogi-core/src/nnue
+          git restore .
+      - name: Workspace tests
+        if: always()
+        run: cargo test --quiet
