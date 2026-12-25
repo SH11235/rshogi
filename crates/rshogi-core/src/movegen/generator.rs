@@ -180,9 +180,10 @@ fn generate_br_moves(
                     add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
                 }
             }
-            for to in non_promo_targets.iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-            }
+            buffer.push_moves_to(
+                non_promo_targets,
+                Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+            );
         }
     }
 }
@@ -223,9 +224,10 @@ fn generate_gold_major_moves<const KING: bool>(
         } else {
             (king_effect(from), Piece::make(us, PieceType::King))
         };
-        for to in (attacks & target).iter() {
-            add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-        }
+        buffer.push_moves_to(
+            attacks & target,
+            Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+        );
     }
 }
 
@@ -265,15 +267,17 @@ fn generate_lance_moves(
 
         // Pass 1: 成り手 (敵陣内の移動先)
         let promo_targets = attacks & promo_ranks;
-        for to in promo_targets.iter() {
-            add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-        }
+        buffer.push_moves_to(
+            promo_targets,
+            Move::new_move_with_piece(from, Square::SQ_11, true, promoted_pc),
+        );
 
         // Pass 2: 不成手 (eligible な移動先)
         let non_promo_targets = attacks & non_promo_mask;
-        for to in non_promo_targets.iter() {
-            add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
-        }
+        buffer.push_moves_to(
+            non_promo_targets,
+            Move::new_move_with_piece(from, Square::SQ_11, false, moved_pc),
+        );
     }
 }
 
@@ -346,9 +350,10 @@ fn generate_silver_moves(pos: &Position, target: Bitboard, buffer: &mut ExtMoveB
                 add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
                 add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
             }
-            for to in non_promo_targets.iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
-            }
+            buffer.push_moves_to(
+                non_promo_targets,
+                Move::new_move_with_piece(from, Square::SQ_11, false, moved_pc),
+            );
         }
     }
 }
@@ -358,22 +363,18 @@ fn generate_silver_moves(pos: &Position, target: Bitboard, buffer: &mut ExtMoveB
 // ============================================================================
 
 /// 二歩にならない升のBitboardを返す
-///
-/// 手番は受け取るが、処理は筋単位で対称のため色依存しない。
-fn pawn_drop_mask(us: Color, our_pawns: Bitboard) -> Bitboard {
-    match us {
-        Color::Black | Color::White => {} // 手番引数はシグネチャ整合のため保持（対称処理）
-    }
-    let mut mask = Bitboard::ALL;
-
-    for file_bb in &FILE_BB {
-        if !(our_pawns & *file_bb).is_empty() {
-            // この筋には歩があるので打てない
-            mask &= !*file_bb;
-        }
-    }
-
-    mask
+fn pawn_drop_mask(our_pawns: Bitboard) -> Bitboard {
+    // 各筋の最下段 (bit 9k)。歩のある筋だけ最下段に 1 を集め、0x1FF 倍で筋全体に広げる。
+    // 筋の 9 段は同じ語に収まるので、語をまたぐ桁は無い。
+    const BOTTOM: Bitboard = Bitboard::new(0x0040_2010_0804_0201, 0x201);
+    let files = |pawns: u64, bottom: u64| {
+        let low8 = bottom * 0xFF;
+        // 下位 8 段のどれかがあれば加算で 9 段目へ繰り上がり、9 段目の歩はそのまま残る。
+        let top = (((pawns & low8) + low8) | pawns) >> 8;
+        (top & bottom) * 0x1FF
+    };
+    Bitboard::ALL
+        & !Bitboard::new(files(our_pawns.p0(), BOTTOM.p0()), files(our_pawns.p1(), BOTTOM.p1()))
 }
 
 /// 歩の駒打ちを生成
@@ -393,7 +394,7 @@ fn generate_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuf
 
     // 二歩のチェック
     let our_pawns = pos.pieces(us, PieceType::Pawn);
-    let mut valid_targets = valid_targets & pawn_drop_mask(us, our_pawns);
+    let mut valid_targets = valid_targets & pawn_drop_mask(our_pawns);
 
     // 打ち歩詰めチェック — 王手になる升は玉の前の1升のみ事前特定して1回だけ判定
     let them = !us;
@@ -406,9 +407,10 @@ fn generate_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuf
     }
 
     let dropped_pc = crate::types::Piece::make(us, PieceType::Pawn);
-    for to in valid_targets.iter() {
-        add_move(buffer, Move::new_drop_with_piece(PieceType::Pawn, to, dropped_pc));
-    }
+    buffer.push_moves_to(
+        valid_targets,
+        Move::new_drop_with_piece(PieceType::Pawn, Square::SQ_11, dropped_pc),
+    );
 }
 
 /// 歩以外の駒打ちを生成
@@ -583,10 +585,10 @@ fn generate_king_evasions(pos: &Position, buffer: &mut ExtMoveBuffer) {
 
     // 玉の駒情報（王手回避手に付加するため）
     let moved_pc = Piece::make(us, PieceType::King);
-    for to in king_targets.iter() {
-        // 移動先に敵の利きがないかは後でis_legalでチェック
-        add_move(buffer, Move::new_move_with_piece(king_sq, to, false, moved_pc));
-    }
+    buffer.push_moves_to(
+        king_targets,
+        Move::new_move_with_piece(king_sq, Square::SQ_11, false, moved_pc),
+    );
 }
 
 /// 王手回避のうち、玉以外で取る手と合駒を成・不成ともに追記する。
@@ -750,13 +752,15 @@ fn generate_moves_from_sq(
             };
             let promoted_pc = pc.promote().unwrap();
             // Pass 1: 成り手
-            for to in (attacks & promo_ranks).iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-            }
+            buffer.push_moves_to(
+                attacks & promo_ranks,
+                Move::new_move_with_piece(from, Square::SQ_11, true, promoted_pc),
+            );
             // Pass 2: 不成手
-            for to in (attacks & non_promo_mask).iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-            }
+            buffer.push_moves_to(
+                attacks & non_promo_mask,
+                Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+            );
         }
         PieceType::Knight => {
             let rank12 = rank12_bb(us);
@@ -784,9 +788,10 @@ fn generate_moves_from_sq(
                     add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
                     add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
                 }
-                for to in (attacks & !promo_ranks).iter() {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
+                buffer.push_moves_to(
+                    attacks & !promo_ranks,
+                    Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+                );
             }
         }
         PieceType::Bishop | PieceType::Rook => {
@@ -805,16 +810,16 @@ fn generate_moves_from_sq(
                         add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
                     }
                 }
-                for to in (attacks & !promo_ranks).iter() {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
+                buffer.push_moves_to(
+                    attacks & !promo_ranks,
+                    Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+                );
             }
         }
         // 成れない駒（金相当・馬・龍・玉）
         _ => {
-            for to in attacks.iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-            }
+            buffer
+                .push_moves_to(attacks, Move::new_move_with_piece(from, Square::SQ_11, false, pc));
         }
     }
 }
@@ -856,9 +861,10 @@ fn generate_direct_check_from_sq(
             promo_dst & promo_ranks
         };
 
-        for to in promo_dst.iter() {
-            add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-        }
+        buffer.push_moves_to(
+            promo_dst,
+            Move::new_move_with_piece(from, Square::SQ_11, true, promoted_pc),
+        );
 
         // --- Pass 2: 不成王手 ---
         // 不成で王手になる移動先
@@ -874,9 +880,10 @@ fn generate_direct_check_from_sq(
                     PromotionMode::PromoteOnly => !promo_ranks, // All=false: 非敵陣のみ
                     PromotionMode::Both => !rank1,              // All=true: 1段目以外
                 };
-                for to in (nonpro_dst & mask).iter() {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
+                buffer.push_moves_to(
+                    nonpro_dst & mask,
+                    Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+                );
             }
             PieceType::Lance => {
                 // 香の不成王手:
@@ -889,23 +896,26 @@ fn generate_direct_check_from_sq(
                 } else {
                     !rank12
                 };
-                for to in (nonpro_dst & mask).iter() {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
+                buffer.push_moves_to(
+                    nonpro_dst & mask,
+                    Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+                );
             }
             PieceType::Knight => {
                 // 桂の不成王手:
                 //   rank >= 3 (先手) つまり !rank12。AllフラグはKNIGHTに影響しない
                 let rank12 = rank12_bb(us);
-                for to in (nonpro_dst & !rank12).iter() {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
+                buffer.push_moves_to(
+                    nonpro_dst & !rank12,
+                    Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+                );
             }
             PieceType::Silver => {
                 // 銀の不成王手: 常に生成
-                for to in nonpro_dst.iter() {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
+                buffer.push_moves_to(
+                    nonpro_dst,
+                    Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+                );
             }
             PieceType::Bishop | PieceType::Rook => {
                 // 角・飛の不成王手:
@@ -918,9 +928,10 @@ fn generate_direct_check_from_sq(
                 } else {
                     !promo_ranks // to が非敵陣のときのみ不成を生成
                 };
-                for to in (nonpro_dst & mask).iter() {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
+                buffer.push_moves_to(
+                    nonpro_dst & mask,
+                    Move::new_move_with_piece(from, Square::SQ_11, false, pc),
+                );
             }
             _ => unreachable!(),
         }
@@ -928,9 +939,7 @@ fn generate_direct_check_from_sq(
         // 成れない駒（金相当・馬・龍）: check_squares(pt) で直接マッチ
         let check_sq = pos.check_squares(pt);
         let dst = effect & check_sq & target;
-        for to in dst.iter() {
-            add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-        }
+        buffer.push_moves_to(dst, Move::new_move_with_piece(from, Square::SQ_11, false, pc));
     }
 }
 
@@ -1028,7 +1037,7 @@ fn generate_checks(
         if !check_target.is_empty() {
             let rank1 = rank1_bb(us);
             let our_pawns = pos.pieces(us, PieceType::Pawn);
-            let valid = check_target & !rank1 & pawn_drop_mask(us, our_pawns);
+            let valid = check_target & !rank1 & pawn_drop_mask(our_pawns);
             let dropped_pc = crate::types::Piece::make(us, PieceType::Pawn);
             for to in valid.iter() {
                 // 歩の王手 = 必ず敵玉の頭なので打ち歩詰め判定が必要
@@ -1425,12 +1434,7 @@ impl Position {
         let horses = self.pieces(c, PieceType::Horse);
         let dragons = self.pieces(c, PieceType::Dragon);
         let hd = horses | dragons;
-
-        let gold_like = self.pieces(c, PieceType::Gold)
-            | self.pieces(c, PieceType::ProPawn)
-            | self.pieces(c, PieceType::ProLance)
-            | self.pieces(c, PieceType::ProKnight)
-            | self.pieces(c, PieceType::ProSilver);
+        let gold_like = self.golds_c(c);
 
         let knights = knight_effect(them, pawn_sq) & self.pieces(c, PieceType::Knight);
         let silvers = silver_effect(them, pawn_sq) & (self.pieces(c, PieceType::Silver) | hd);
@@ -1657,12 +1661,31 @@ mod tests {
     }
 
     #[test]
+    fn pawn_drop_mask_closes_each_file_that_has_a_pawn() {
+        for ranks in 0..512u64 {
+            // 筋ごとに違う段の組を置き、隣の筋に影響しないことも確かめる。
+            let mut pawns = Bitboard::EMPTY;
+            for (file, file_bb) in FILE_BB.iter().enumerate() {
+                let bits = (ranks * (file as u64 + 1)) & 0x1FF;
+                for rank in (0..9).filter(|rank| bits >> rank & 1 != 0) {
+                    pawns |= *file_bb & RANK_BB[rank];
+                }
+            }
+            let mut expected = Bitboard::ALL;
+            for file_bb in FILE_BB.iter().filter(|&&file| !(pawns & file).is_empty()) {
+                expected &= !*file_bb;
+            }
+            assert_eq!(pawn_drop_mask(pawns), expected, "{pawns:?}");
+        }
+    }
+
+    #[test]
     fn test_pawn_drop_mask() {
         // 5筋に歩がある場合
         let sq55 = Square::new(File::File5, Rank::Rank5);
         let pawns = Bitboard::from_square(sq55);
 
-        let mask = pawn_drop_mask(Color::Black, pawns);
+        let mask = pawn_drop_mask(pawns);
 
         // 5筋には打てない
         assert!(!mask.contains(Square::new(File::File5, Rank::Rank6)));

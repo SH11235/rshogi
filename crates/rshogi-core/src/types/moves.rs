@@ -71,6 +71,13 @@ impl Move {
         Move(m)
     }
 
+    /// 移動先が `Square::SQ_11` の手から、移動先だけを替えた手を作る
+    #[inline]
+    pub(crate) const fn with_target(self, to: Square) -> Move {
+        debug_assert!(self.0 & Self::TO_MASK == 0);
+        Move(self.0 | to.raw() as u32)
+    }
+
     /// 駒打ちの指し手を生成（駒情報なし）
     #[inline]
     pub const fn new_drop(piece_type: PieceType, to: Square) -> Move {

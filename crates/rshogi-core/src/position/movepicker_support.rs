@@ -423,8 +423,7 @@ impl Position {
             res ^= 1;
 
             // 最も価値の低い攻撃駒を選択
-            let (attacker_sq, attacker_value) =
-                self.least_valuable_attacker(stm_attackers, stm, to, occupied);
+            let (attacker_sq, attacker_value) = self.least_valuable_attacker(stm_attackers);
 
             // swap = PieceValue[pt] - swap; if (swap < res) break;
             swap = attacker_value - swap;
@@ -448,24 +447,14 @@ impl Position {
             if let Some(dir) = direct_of(to, attacker_sq) {
                 let ray = ray_effect(dir, to, occupied);
                 let extras = match dir {
-                    Direct::RU | Direct::RD | Direct::LU | Direct::LD => {
-                        ray & (self.pieces_pt(PieceType::Bishop) | self.pieces_pt(PieceType::Horse))
-                    }
+                    Direct::RU | Direct::RD | Direct::LU | Direct::LD => ray & self.bishop_horse(),
                     Direct::U => {
-                        let rookers =
-                            self.pieces_pt(PieceType::Rook) | self.pieces_pt(PieceType::Dragon);
-                        let lance = self.pieces(Color::White, PieceType::Lance);
-                        ray & (rookers | lance)
+                        ray & (self.rook_dragon() | self.pieces(Color::White, PieceType::Lance))
                     }
                     Direct::D => {
-                        let rookers =
-                            self.pieces_pt(PieceType::Rook) | self.pieces_pt(PieceType::Dragon);
-                        let lance = self.pieces(Color::Black, PieceType::Lance);
-                        ray & (rookers | lance)
+                        ray & (self.rook_dragon() | self.pieces(Color::Black, PieceType::Lance))
                     }
-                    Direct::L | Direct::R => {
-                        ray & (self.pieces_pt(PieceType::Rook) | self.pieces_pt(PieceType::Dragon))
-                    }
+                    Direct::L | Direct::R => ray & self.rook_dragon(),
                 };
                 attackers |= extras;
             }
@@ -474,14 +463,8 @@ impl Position {
         res != 0
     }
 
-    /// 最も価値の低い攻撃駒を探す（成りは考慮しない）
-    fn least_valuable_attacker(
-        &self,
-        attackers: Bitboard,
-        stm: Color,
-        _to: Square,
-        _occupied: Bitboard,
-    ) -> (Square, i32) {
+    /// 最も価値の低い攻撃駒を探す（成りは考慮しない）。`attackers` は片方の手番の駒だけで、空でないこと。
+    fn least_valuable_attacker(&self, attackers: Bitboard) -> (Square, i32) {
         // 価値の低い順にチェック（成り考慮なし）
         // Pawn(90) → Lance(315) → Knight(405) → Silver(495)
         // → GOLDS(540): Gold,ProPawn,ProLance,ProKnight,ProSilver
@@ -489,63 +472,58 @@ impl Position {
         // 注: Rook(990)がHorse(945)より先は（価値昇順ではない）
 
         // Pawn
-        let bb = attackers & self.pieces(stm, PieceType::Pawn);
+        let bb = attackers & self.pieces_pt(PieceType::Pawn);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Pawn));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Pawn));
         }
         // Lance
-        let bb = attackers & self.pieces(stm, PieceType::Lance);
+        let bb = attackers & self.pieces_pt(PieceType::Lance);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Lance));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Lance));
         }
         // Knight
-        let bb = attackers & self.pieces(stm, PieceType::Knight);
+        let bb = attackers & self.pieces_pt(PieceType::Knight);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Knight));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Knight));
         }
         // Silver (495 < Gold 540)
-        let bb = attackers & self.pieces(stm, PieceType::Silver);
+        let bb = attackers & self.pieces_pt(PieceType::Silver);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Silver));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Silver));
         }
         // GOLDS (Gold, ProPawn, ProLance, ProKnight, ProSilver) — すべて540
         // 結合bitboardのLSBを選択する（個別駒種ごとにチェックすると
         // 異なるマスが選ばれ、x-ray discoveryが変わる）
-        let golds_bb = self.pieces_pt(PieceType::Gold)
-            | self.pieces_pt(PieceType::ProPawn)
-            | self.pieces_pt(PieceType::ProLance)
-            | self.pieces_pt(PieceType::ProKnight)
-            | self.pieces_pt(PieceType::ProSilver);
-        let bb = attackers & golds_bb & self.pieces_c(stm);
+        let bb = attackers & self.golds();
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Gold));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Gold));
         }
         // Bishop (855)
-        let bb = attackers & self.pieces(stm, PieceType::Bishop);
+        let bb = attackers & self.pieces_pt(PieceType::Bishop);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Bishop));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Bishop));
         }
         // Rook(990) を Horse(945) より先に選択
         // この順序は SEE の取り返し駒の選択に影響するため、固定した bench のノード数を保つよう変えない
         // Rook (990)
-        let bb = attackers & self.pieces(stm, PieceType::Rook);
+        let bb = attackers & self.pieces_pt(PieceType::Rook);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Rook));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Rook));
         }
         // Horse (945)
-        let bb = attackers & self.pieces(stm, PieceType::Horse);
+        let bb = attackers & self.pieces_pt(PieceType::Horse);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Horse));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Horse));
         }
         // Dragon
-        let bb = attackers & self.pieces(stm, PieceType::Dragon);
+        let bb = attackers & self.pieces_pt(PieceType::Dragon);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::Dragon));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::Dragon));
         }
         // King
-        let bb = attackers & self.pieces(stm, PieceType::King);
+        let bb = attackers & self.pieces_pt(PieceType::King);
         if !bb.is_empty() {
-            return (bb.lsb().unwrap(), see_piece_value(PieceType::King));
+            return (bb.lsb_unchecked(), see_piece_value(PieceType::King));
         }
 
         unreachable!(
