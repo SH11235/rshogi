@@ -420,7 +420,7 @@ manifest の `dataset_content_sha256` は、shard 順の metadata digest（各�
 ## モデル
 
 token の埋め込み (語彙 121) と位置の埋め込み (96) を足し、pre-LayerNorm の encoder を通します。
-attention は全 96 token 間の双方向です。既定の構成は畳み込みを使いません
+既定の attention は全 96 token 間の双方向です。既定の構成は畳み込みを使いません
 (`--model-config` の `ffn_depthwise_conv_kernel` で FFN に盤上の畳み込みを足せます)。
 
 | 構成 | 層 | 幅 | head | FFN |
@@ -430,9 +430,9 @@ attention は全 96 token 間の双方向です。既定の構成は畳み込み
 
 - policy: マス token 0..80 に共有の線形層 (幅 → 27) を掛け、`[B, 81, 27]` を channel が先に来る
   `[B, 2187]` に並べ替えます。
-- value: 位置 95 の token から 1 個の logit を出します。学習時は logit のまま BCE に渡し、ONNX では
+- value: 末尾の手番 token から 1 個の logit を出します。学習時は logit のまま BCE に渡し、ONNX では
   sigmoid を付けて `[0, 1]` にします。
-- 既定で無効の読み出し・入力の設定 (`--model-config`): `value_mean_readout` は value を全 96 token の平均から
+- 既定で無効の読み出し・入力の設定 (`--model-config`): `value_mean_readout` は value を encoder の全 token の平均から
   読みます。`policy_hidden_layer` は policy の線形層の前に幅を保つ線形層と GELU を挟みます。
   `input_conv_kernel` (K) は埋め込みの後のマス token を 9×9 に並べ、全 channel の K×K の畳み込みを残差として
   足してから encoder に入れます。どれも出力の形は変わりません。
@@ -469,7 +469,7 @@ engine では `EnteringKingRule` と `MaxMovesToDraw` を学習時と揃えて�
 
 `SquareTransformer(config, attention_backend="sdpa")` は PyTorch の
 `scaled_dot_product_attention` を使います。既定の `"explicit"` は QK の積・softmax・V との積を
-個別に計算します。どちらも全 96 token 間の双方向 attention で、dropout は使いません。
+個別に計算します。どちらも encoder の全 token 間の双方向 attention で、dropout は使いません。
 SDPA の実際の kernel は device・dtype・PyTorch の設定に依存します。
 
 この指定は実行方式だけを変え、model config・parameter 名・checkpoint の形式は共通です。
@@ -537,8 +537,10 @@ python -m rshogi_dl.trainer \
 | `--sgd-momentum M` / `--sgd-nesterov` | SGD の momentum（0以上1未満、既定0）と Nesterov 加速。Nesterov 加速には正の momentum が必要 |
 | `--clip-grad-norm N` | 逆伝播後に全パラメータの勾配を L2 ノルム N でクリップ。0 で無効 |
 | `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。ONNX は主方策と価値の 2 出力。 |
+| `--model-config` の `"ffn_only_layers": [2, 4, 6]` | 指定した層から attention とその直前の正規化を除き、FFN とその正規化・残差加算だけを残す。層番号は 0 始まりで重複なく昇順に並べ、少なくとも 1 層は attention を残す。`nested_blocks`、`loop_steps`、モデルの拡張とは併用できない。既定は空配列で無効 |
+| `--model-config` の `"hand_token_pool": true` | 埋め込みと入力畳み込みの後で持駒の 7 token を自分と相手で別々に合計し、それぞれ 1 token にまとめる。入力は変えず、encoder は盤上 81、持駒 2、手番 1 の 84 token を使う。`relative_position_bias`、`rotary_position_2d`、`move_geometry_bias`、`smolgen`、`nested_blocks`、`loop_steps`、`--fuse-packed-attention`、`--fuse-ffn-expand-bias-gradient` とこれらに依存する設定は併用できない。既定は無効 |
 | `--model-config` の `"ffn_depthwise_conv_kernel": K` | FFN の活性化の後の中間層を 9×9 の盤に並べ、channel ごとの K×K の畳み込み (bias なし、盤の外は 0) を掛けてから射影する。K は 17 以下の奇数、0 (既定) で無効。持駒・手番の token は畳み込まない。重みは中央だけ 1 の恒等写像から始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-ffn-expand-bias-gradient` とは併用できない。ONNX では層ごとに Conv が 1 個 |
-| `--model-config` の `"value_mean_readout": true` | value head の入力を位置 95 の token から全 96 token の平均に替える。重みの形は変わらない。既定は無効 |
+| `--model-config` の `"value_mean_readout": true` | value head の入力を末尾の手番 token から encoder の全 token の平均に替える。重みの形は変わらない。既定は無効 |
 | `--model-config` の `"policy_hidden_layer": true` | policy の線形層 (`policy_head`) の前に、マスごとの幅 → 幅の線形層と GELU (`policy_hidden`) を挟む。`policy_hidden` は `policy_head` の群に入り、方策教師の無い更新では勾配を持たない。Muon では AdamW 側で更新する。`expand` とは併用できない。既定は無効 |
 | `--model-config` の `"input_conv_kernel": K` | 埋め込み (追加の特徴を含む) の後、最初の層の前にマス token を 9×9 に並べ、全 channel の K×K の畳み込み (bias なし、盤の外は 0) を残差として足す。持駒・手番の token は通さない。K は 9 以下の奇数、0 (既定) で無効。重みは 0 から始めるので、有効にした直後の出力は畳み込みの無い構成と同じ。重みは `input_conv` の群に入り、Muon では AdamW 側で更新する。`expand` とは併用できない。ONNX では Conv が 1 個増える |
 | `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの筋・段 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに筋方向と段方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプションとは併用できない。既定は無効 |

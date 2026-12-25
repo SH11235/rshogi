@@ -13,6 +13,8 @@ from . import token_features
 from .contract import (
     CONTEXT_POSITION,
     INPUT_FORMAT,
+    OPPONENT_HAND_POSITION,
+    OWN_HAND_POSITION,
     POLICY_CHANNELS,
     POLICY_SIZE,
     SQUARE_COUNT,
@@ -26,7 +28,7 @@ AUXILIARY_HEADS = ("opponent_policy_head", "moves_left_head", "game_end_head")
 _OPTIONAL_FLAGS = (
     "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head", *AUXILIARY_HEADS,
     "attack_features", "position_features", "move_geometry_bias", "hl_gauss",
-    "value_mean_readout", "policy_hidden_layer", "smolgen", "gated_attention",
+    "value_mean_readout", "policy_hidden_layer", "smolgen", "gated_attention", "hand_token_pool",
 )
 _OPTIONAL_INTS = ("ffn_depthwise_conv_kernel", "loop_steps", "input_conv_kernel", "nested_blocks")
 _ARCH_DEFAULTS = {"ffn_activation": "gelu", "norm": "layernorm", "linear_bias": True}
@@ -65,6 +67,12 @@ class ModelConfig:
     ffn_activation: str = "gelu"
     norm: str = "layernorm"
     linear_bias: bool = True
+    ffn_only_layers: tuple[int, ...] = ()
+    hand_token_pool: bool = False
+
+    @property
+    def encoder_tokens(self) -> int:
+        return SQUARE_COUNT + 3 if self.hand_token_pool else TOKEN_COUNT
 
     @property
     def requires_explicit_attention(self) -> bool:
@@ -80,6 +88,23 @@ class ModelConfig:
                 raise ValueError(f"{name} must be a positive integer")
         if any(type(getattr(self, name)) is not bool for name in _OPTIONAL_FLAGS):
             raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
+        indices = self.ffn_only_layers
+        if not isinstance(indices, (list, tuple)) or any(
+            type(i) is not int or not 0 <= i < self.layers for i in indices
+        ):
+            raise ValueError("ffn_only_layers must contain integer indices in [0, layers)")
+        if any(a >= b for a, b in zip(indices, indices[1:])):
+            raise ValueError("ffn_only_layers must be strictly increasing")
+        if len(indices) == self.layers:
+            raise ValueError("ffn_only_layers must leave at least one attention layer")
+        object.__setattr__(self, "ffn_only_layers", tuple(indices))
+        if indices and (self.nested_blocks or self.loop_steps):
+            raise ValueError("ffn_only_layers cannot be combined with nested_blocks or loop_steps")
+        if self.hand_token_pool:
+            for name in ("relative_position_bias", "rotary_position_2d", "move_geometry_bias",
+                         "smolgen", "nested_blocks", "loop_steps"):
+                if getattr(self, name):
+                    raise ValueError(f"hand_token_pool cannot be combined with {name}")
         if self.width % self.heads != 0:
             raise ValueError("width must be divisible by heads")
         if type(self.linear_bias) is not bool:
@@ -130,9 +155,13 @@ class ModelConfig:
             + (token_features.SQUARE_BLOCK if self.attack_features else 0)
         )
 
-    def to_dict(self) -> dict[str, int | bool | str]:
+    def to_dict(self) -> dict[str, int | bool | str | list[int]]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
+        if self.ffn_only_layers:
+            result["ffn_only_layers"] = list(self.ffn_only_layers)
+        else:
+            del result["ffn_only_layers"]
         for name in (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS):
             if not result[name]:
                 del result[name]
@@ -149,7 +178,7 @@ class ModelConfig:
     def from_dict(cls, raw: object) -> ModelConfig:
         """:meth:`to_dict` の出力から復元する。過不足のある key は拒否する。"""
         required = {"layers", "width", "heads", "ffn_width"}
-        optional = (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS, *_ARCH_DEFAULTS)
+        optional = (*_OPTIONAL_FLAGS, *_OPTIONAL_INTS, *_ARCH_DEFAULTS, "ffn_only_layers")
         if type(raw) is not dict or not required <= raw.keys() <= required | set(optional):
             raise ValueError(
                 f"model config requires layers, width, heads, ffn_width with optional {', '.join(optional)}"
@@ -309,12 +338,13 @@ class SelfAttention(nn.Module):
     def __init__(
         self, width: int, heads: int, attention_backend: str = "explicit", qk_norm: bool = False,
         relative_position_bias: bool = False, rotary_position_2d: bool = False, move_geometry_bias: bool = False,
-        linear_bias: bool = True,
+        linear_bias: bool = True, token_count: int = TOKEN_COUNT,
     ) -> None:
         super().__init__()
         if attention_backend not in ATTENTION_BACKENDS:
             raise ValueError(f"attention_backend must be one of {ATTENTION_BACKENDS}")
         self.attention_backend = attention_backend
+        self.token_count = token_count
         self.heads = heads
         self.head_width = width // heads
         self.scale = self.head_width**-0.5
@@ -364,10 +394,10 @@ class SelfAttention(nn.Module):
         """連結した ``[B, T, 3 * width]`` の射影のうち Q と K を正規化する。"""
         if self.query_norm_weight is None:
             return packed
-        parts = packed.view(-1, TOKEN_COUNT, 3, self.heads, self.head_width)
+        parts = packed.view(-1, self.token_count, 3, self.heads, self.head_width)
         weight = torch.stack((self.query_norm_weight, self.key_norm_weight)).unsqueeze(1)
         normalized = _rms_normalize(parts[:, :, :2], weight)
-        return torch.cat((normalized, parts[:, :, 2:]), dim=2).view(-1, TOKEN_COUNT, 3 * self.heads * self.head_width)
+        return torch.cat((normalized, parts[:, :, 2:]), dim=2).view(-1, self.token_count, 3 * self.heads * self.head_width)
 
     def pack_qkv(self) -> None:
         projections = (self.query, self.key, self.value)
@@ -380,7 +410,7 @@ class SelfAttention(nn.Module):
 
     def _split_heads(self, x: torch.Tensor) -> torch.Tensor:
         # batch 軸だけを -1 にすると、export した graph に動的な shape 計算が入らない。
-        return x.view(-1, TOKEN_COUNT, self.heads, self.head_width).transpose(1, 2)
+        return x.view(-1, self.token_count, self.heads, self.head_width).transpose(1, 2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.qkv is None:
@@ -413,7 +443,7 @@ class SelfAttention(nn.Module):
             weights = torch.softmax(scores, dim=-1)
             attended = torch.matmul(weights, value)
         mixed = attended.transpose(1, 2)
-        mixed = mixed.reshape(-1, TOKEN_COUNT, self.heads * self.head_width)
+        mixed = mixed.reshape(-1, self.token_count, self.heads * self.head_width)
         if self.gate is not None:
             mixed = mixed * torch.sigmoid(self.gate(x))
         return self.output(mixed)
@@ -481,14 +511,15 @@ class EncoderBlock(nn.Module):
 
     def __init__(
         self, config: ModelConfig, attention_backend: str = "explicit", *, defer_options: bool = False,
+        ffn_only: bool = False,
     ) -> None:
         super().__init__()
         if config.requires_explicit_attention and attention_backend != "explicit":
             raise ValueError("these encoder options require explicit attention")
-        self.attention_norm = _norm(config)
-        self.attention = SelfAttention(
+        self.attention_norm = None if ffn_only else _norm(config)
+        self.attention = None if ffn_only else SelfAttention(
             config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias,
-            config.rotary_position_2d, config.move_geometry_bias, config.linear_bias,
+            config.rotary_position_2d, config.move_geometry_bias, config.linear_bias, config.encoder_tokens,
         )
         self.ffn_norm = _norm(config)
         self.ffn = FeedForward(config.width, config.ffn_width, config.ffn_depthwise_conv_kernel, bias=config.linear_bias)
@@ -499,13 +530,16 @@ class EncoderBlock(nn.Module):
         width = self.ffn.expand.in_features
         if config.ffn_activation == "swiglu":
             self.ffn.gate = nn.Linear(width, self.ffn.expand.out_features, bias=config.linear_bias)
+        if self.attention is None:
+            return
         if config.smolgen:
             self.attention.smolgen = _Smolgen(width, config.heads, config.linear_bias)
         if config.gated_attention:
             self.attention.gate = nn.Linear(width, width, bias=config.linear_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attention(self.attention_norm(x))
+        if self.attention is not None:
+            x = x + self.attention(self.attention_norm(x))
         return x + self.ffn(self.ffn_norm(x))
 
 
@@ -528,7 +562,7 @@ class SquareTransformer(nn.Module):
     """token 列から policy logit と value logit を出す。
 
     policy はマス token 0..80 に共有の線形層を掛け、value は最後の token (元の手番) から読む。
-    ``value_mean_readout`` では value を全 96 token の平均から読む。``policy_hidden_layer`` では policy の
+    ``value_mean_readout`` では value を encoder の全 token の平均から読む。``policy_hidden_layer`` では policy の
     線形層の前に幅を保つ線形層と GELU を挟む。``input_conv_kernel`` が正なら、埋め込みの後のマス token を
     9×9 に並べた全 channel の畳み込みを残差として足す (重みは 0 から始め、持駒・手番の token は通さない)。
     """
@@ -542,8 +576,10 @@ class SquareTransformer(nn.Module):
         self.token_embedding = nn.Embedding(VOCAB_SIZE, config.width)
         self.position_embedding = nn.Parameter(torch.empty(TOKEN_COUNT, config.width))
         self.blocks = nn.ModuleList(
-            _NestedBlock(config) if config.nested_blocks else EncoderBlock(config, attention_backend, defer_options=True)
-            for _ in range(config.layers)
+            _NestedBlock(config) if config.nested_blocks else EncoderBlock(
+                config, attention_backend, defer_options=True, ffn_only=i in config.ffn_only_layers,
+            )
+            for i in range(config.layers)
         )
         self.final_norm = _norm(config)
         self.policy_head = nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias)
@@ -558,8 +594,8 @@ class SquareTransformer(nn.Module):
         nn.init.normal_(self.token_embedding.weight, std=0.02)
         nn.init.normal_(self.position_embedding, std=0.02)
         if config.packed_qkv:
-            for block in self.blocks:
-                block.attention.pack_qkv()
+            for attention in self._attentions():
+                attention.pack_qkv()
 
         self.soft_policy_head = nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias) if config.soft_policy_head else None
         # 補助の出力は主の重みの後に作り、無効のときの初期値と state_dict を変えない。
@@ -600,6 +636,9 @@ class SquareTransformer(nn.Module):
             else:
                 yield block
 
+    def _attentions(self):
+        return (block.attention for block in self._encoders() if block.attention is not None)
+
     def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing():
             if tokens.dtype != torch.int64:
@@ -608,7 +647,7 @@ class SquareTransformer(nn.Module):
             if tokens.dim() != 2 or tokens.shape[1] != width:
                 raise ValueError(f"tokens must have shape [B, {width}]")
         if not (self.config.attack_features or self.config.position_features):
-            return self._apply_input_conv(self.token_embedding(tokens) + self.position_embedding)
+            return self._finish_embedding(self.token_embedding(tokens) + self.position_embedding)
         position = squares = None
         with torch.no_grad(), torch.autocast(tokens.device.type, enabled=False):
             board = tokens[:, :TOKEN_COUNT]
@@ -619,10 +658,16 @@ class SquareTransformer(nn.Module):
                 position = token_features.position_features(board, tokens[:, TOKEN_COUNT:], attacks)
             if self.config.attack_features:
                 squares = token_features.square_features(board, attacks)
-        return self._apply_input_conv(self._embed_features(tokens[:, :TOKEN_COUNT], position, squares))
+        return self._finish_embedding(self._embed_features(tokens[:, :TOKEN_COUNT], position, squares))
 
-    def _apply_input_conv(self, x: torch.Tensor) -> torch.Tensor:
-        return x if self.input_conv is None else self.input_conv(x)
+    def _finish_embedding(self, x: torch.Tensor) -> torch.Tensor:
+        if self.input_conv is not None:
+            x = self.input_conv(x)
+        if not self.config.hand_token_pool:
+            return x
+        own = x[:, OWN_HAND_POSITION:OPPONENT_HAND_POSITION].sum(dim=1, keepdim=True)
+        opponent = x[:, OPPONENT_HAND_POSITION:CONTEXT_POSITION].sum(dim=1, keepdim=True)
+        return torch.cat((x[:, :SQUARE_COUNT], own, opponent, x[:, CONTEXT_POSITION:]), dim=1)
 
     def _embed_features(
         self, tokens: torch.Tensor, position: torch.Tensor | None, squares: torch.Tensor | None
@@ -647,7 +692,7 @@ class SquareTransformer(nn.Module):
             offset += token_features.POSITION_FEATURES
         if self.config.attack_features:
             squares = rows[:, offset:].reshape(-1, SQUARE_COUNT, token_features.SQUARE_FEATURES)
-        x = self._apply_input_conv(self._embed_features(tokens, position, squares))
+        x = self._finish_embedding(self._embed_features(tokens, position, squares))
         return self._readout(self._run_blocks(x))
 
     def _policy_logits(self, x: torch.Tensor) -> torch.Tensor:
@@ -658,7 +703,7 @@ class SquareTransformer(nn.Module):
 
     def _value_logits(self, x: torch.Tensor) -> torch.Tensor:
         """平滑化前の価値 logit。"""
-        return self.value_head(x.mean(dim=1) if self.config.value_mean_readout else x[:, CONTEXT_POSITION])
+        return self.value_head(x.mean(dim=1) if self.config.value_mean_readout else x[:, self.config.encoder_tokens - 1])
 
     def _readout(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         policy = self._policy_logits(x)
@@ -718,7 +763,7 @@ class SquareTransformer(nn.Module):
         """
         x = self._encode(tokens)
         policy, value = self._readout(x)
-        squares, context = x[:, :SQUARE_COUNT], x[:, CONTEXT_POSITION]
+        squares, context = x[:, :SQUARE_COUNT], x[:, self.config.encoder_tokens - 1]
         outputs = {}
         if self.soft_policy_head is not None:
             outputs["soft_policy"] = flatten_policy(self.soft_policy_head(squares))
@@ -745,11 +790,11 @@ class SquareTransformer(nn.Module):
         return parameters
 
     def relative_position_parameters(self) -> list[nn.Parameter]:
-        tables = (block.attention.relative_position_bias_table for block in self._encoders())
+        tables = (attention.relative_position_bias_table for attention in self._attentions())
         return [table for table in tables if table is not None]
 
     def rotary_position_parameters(self) -> list[nn.Parameter]:
-        frequencies = (block.attention.rotary_frequencies for block in self._encoders())
+        frequencies = (attention.rotary_frequencies for attention in self._attentions())
         return [frequency for frequency in frequencies if frequency is not None]
 
     def board_conv_parameters(self) -> list[nn.Parameter]:
@@ -782,9 +827,10 @@ class SquareTransformer(nn.Module):
                 norm.extend(block.down_norm.parameters())
                 norm.extend(block.up_norm.parameters())
         for block in self._encoders():
-            attention.extend(p for p in block.attention.parameters() if id(p) not in position_ids)
+            if block.attention is not None:
+                attention.extend(p for p in block.attention.parameters() if id(p) not in position_ids)
+                norm.extend(block.attention_norm.parameters())
             ffn.extend(block.ffn.parameters())
-            norm.extend(block.attention_norm.parameters())
             norm.extend(block.ffn_norm.parameters())
         groups = {
             "token_embedding": [self.token_embedding.weight],

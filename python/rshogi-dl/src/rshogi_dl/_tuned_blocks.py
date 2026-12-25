@@ -75,11 +75,12 @@ def tuned_training_forward(
     def forward(tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         residual = model._embed(tokens)
         for block in model.blocks:
-            attention_input = block.attention_norm(residual)
-            attention = (
-                block.attention(attention_input) if run_attention is None else run_attention(block.attention, attention_input)
-            )
-            residual = residual + attention
+            if block.attention is not None:
+                attention_input = block.attention_norm(residual)
+                attention = (
+                    block.attention(attention_input) if run_attention is None else run_attention(block.attention, attention_input)
+                )
+                residual = residual + attention
             ffn_input = block.ffn_norm(residual)
             update = block.ffn(ffn_input) if run_ffn is None else run_ffn(block.ffn, ffn_input)
             residual = residual + update

@@ -63,6 +63,15 @@ def _fixture_tokens() -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class FeatureModelTest(unittest.TestCase):
+    def test_hand_pool_with_features_and_input_conv(self) -> None:
+        tokens, plies = _fixture_tokens()
+        config = replace(TEST_CONFIG, hand_token_pool=True, ffn_only_layers=(1,), input_conv_kernel=3,
+                         attack_features=True, position_features=True)
+        model = SquareTransformer(config)
+        _perturb_features(model)
+        torch.testing.assert_close(model.forward_rows(_rows(tokens, plies, config)),
+                                   model(_training_inputs(tokens, plies, config)))
+
     def test_v1_config_and_names_are_unchanged(self) -> None:
         self.assertEqual(TEST_CONFIG.input_format, INPUT_FORMAT)
         self.assertEqual(TEST_CONFIG.input_width, TOKEN_COUNT)

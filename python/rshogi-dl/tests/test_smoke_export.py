@@ -35,6 +35,30 @@ def run_cli(main, argv: list[str]) -> tuple[int, str, str]:
     return code, stdout.getvalue(), stderr.getvalue()
 
 
+class EncoderShapeExportTest(unittest.TestCase):
+    def test_onnx_parity(self) -> None:
+        options = export.onnxruntime.SessionOptions()
+        options.intra_op_num_threads = 1
+        for indices, pool in (((0,), False), ((), True), ((1,), True)):
+            with self.subTest(indices=indices, pool=pool):
+                config = replace(TEST_CONFIG, ffn_only_layers=indices, hand_token_pool=pool,
+                                 packed_qkv=True, qk_norm=True, ffn_depthwise_conv_kernel=3)
+                model = SquareTransformer(config, attention_backend="sdpa").eval()
+                perturb_board_options(model)
+                data = export.onnx_bytes(model)
+                session = export.onnxruntime.InferenceSession(data, options, providers=["CPUExecutionProvider"])
+                self.assertEqual(session.get_inputs()[0].shape[1], 96)
+                metadata = session.get_modelmeta().custom_metadata_map
+                self.assertEqual(json.loads(metadata["rshogi.model_config"]), config.to_dict())
+                for rows in (1, 3):
+                    tokens = torch.tensor([random_tokens(random.Random(i)) for i in range(rows)])
+                    with torch.no_grad():
+                        expected = ExportModule(model)(tokens)
+                    actual = session.run(None, {"tokens": tokens.numpy()})
+                    for want, got in zip(expected, actual, strict=True):
+                        np.testing.assert_allclose(got, want.numpy(), rtol=CPU_PARITY_RTOL, atol=CPU_PARITY_ATOL)
+
+
 class DefaultExportTest(unittest.TestCase):
     def test_default_operator_counts(self) -> None:
         for config, counts in (

@@ -26,12 +26,13 @@ from rshogi_dl._step_graph import AccumulatingStepGraph
 from rshogi_dl._tuned_blocks import tuned_training_forward
 from rshogi_dl.contract import POLICY_SIZE
 from rshogi_dl.export import export_onnx, onnx_bytes
+from rshogi_dl.loss import policy_value_loss
 from rshogi_dl.model import TEST_CONFIG, FeedForward, SelfAttention, SquareTransformer
 from rshogi_dl.parity import check_parity, open_session
 from rshogi_dl.paths import ArtifactPathError
 from rshogi_dl.psv_stream import iter_psv_batches
 from rshogi_dl.sharded import DatasetError, compress_dataset, convert_jsonl, dataset_info, iter_batches
-from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, _settings, evaluate, main, run_training
+from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, _settings, _transfer, evaluate, main, run_training
 from rshogi_dl.trainer_checkpoint import (
     ResumeError, capture_rng, load_resume, restore_rng, validate_scaler_state,
 )
@@ -106,6 +107,31 @@ class TrainerTest(unittest.TestCase):
                 self.assert_nested_equal(first, second)
         else:
             self.assertEqual(left, right)
+
+    def test_encoder_shape_resume(self) -> None:
+        for indices, pool in (((0,), False), ((), True), ((1,), True)):
+            with self.subTest(indices=indices, pool=pool):
+                model = replace(TEST_CONFIG, packed_qkv=True, ffn_only_layers=indices, hand_token_pool=pool)
+                name = f"encoder-{bool(indices)}-{pool}"
+                settings = replace(self.config, max_steps=4, checkpoint_every=2, attention_backend="sdpa")
+                self.run_training(name, settings, model_config=model)
+                self.run_training(name + "-more", settings, model_config=model,
+                                  resume=self.root / name / "resume-0000000002.pt")
+                full = load_resume(self.root / name / "resume-final.pt")
+                resumed = load_resume(self.root / (name + "-more") / "resume-final.pt")
+                self.assertEqual(full["model_config"], model.to_dict())
+                for field in ("model_state", "optimizer_state", "progress", "rng"):
+                    self.assert_nested_equal(full[field], resumed[field])
+                self.assertEqual(load_checkpoint(self.root / name / "checkpoint.pt").model.config, model)
+
+    def test_hand_pool_rejects_fixed_token_kernels(self) -> None:
+        model = replace(TEST_CONFIG, packed_qkv=True, hand_token_pool=True)
+        graph = replace(self.config, execution="cuda-graph-fused-norm", device="cuda", precision="bf16",
+                        fused_optimizer=True, attention_backend="sdpa")
+        for config in (replace(graph, fuse_packed_attention=True, fuse_packed_attention_backward=True),
+                       replace(graph, compile_ffn=True, fuse_norm_cast=True, fuse_ffn_expand_bias_gradient=True)):
+            with self.assertRaisesRegex(TrainingError, "hand_token_pool"):
+                self.run_training("fixed", config, model_config=model)
 
     def test_training_exits_and_augmentation(self):
         model = replace(TEST_CONFIG, layers=8, loop_steps=2, move_geometry_bias=True, hl_gauss=True)
@@ -1670,6 +1696,72 @@ class TrainerTest(unittest.TestCase):
                             {"compile_mode": "reduce-overhead"}):
                 with self.subTest(execution=execution, invalid=invalid), self.assertRaises(ValueError):
                     replace(self.config, **(options | invalid))
+
+    def test_encoder_shape_tuned_forward(self) -> None:
+        tokens = next(iter_batches(self.train, 2)).tokens
+        config = replace(TEST_CONFIG, layers=5, ffn_only_layers=(0, 2, 3), hand_token_pool=True, packed_qkv=True)
+        model = SquareTransformer(config, attention_backend="sdpa")
+        with torch.no_grad():
+            for i, block in enumerate(model.blocks):
+                block.ffn_norm.bias.fill_(0.1 * (i + 1))
+
+        def normalize(x, update, weight, bias, eps, **kwargs):
+            x = x + update
+            y = torch.nn.functional.layer_norm(x, weight.shape, weight, bias, eps)
+            return (x, y) if kwargs.get("return_residual", True) else y.bfloat16()
+
+        module = mock.Mock(ffn_residual_norm=normalize)
+        with mock.patch("torch.compile", side_effect=lambda fn, **kwargs: fn), torch.autocast("cpu", dtype=torch.bfloat16):
+            expected = model(tokens)
+            final_bf16 = model._readout(model._encode(tokens).bfloat16())
+            plain = tuned_training_forward(model, 2, fused_norm=False, compile_ffn=True, compile_attention=True)
+            torch.testing.assert_close(plain(tokens), expected, rtol=0, atol=0)
+            for fuse in (False, True):
+                for cast in (False, True):
+                    dtypes = []
+
+                    def run_ffn(layer, x):
+                        dtypes.append(x.dtype)
+                        return layer(x)
+
+                    for final in ((False, True) if cast else (False,)):
+                        dtypes.clear()
+                        with mock.patch.dict("sys.modules", {"rshogi_dl._ffn_residual_norm": module}):
+                            forward = compiled_residual_forward(
+                                model, run_ffn=run_ffn, cast_output=cast, fuse_ffn_residual_norm=fuse,
+                                fuse_attention_residual_norm=cast, fuse_final_residual_norm=final,
+                            )
+                        torch.testing.assert_close(forward(tokens), final_bf16 if final else expected, rtol=0, atol=0)
+                        self.assertEqual(dtypes, [torch.bfloat16 if cast else torch.float32] * config.layers)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_encoder_shape_fused_loss_and_gradients(self) -> None:
+        batch = _transfer(next(iter_batches(self.train, 3)), torch.device("cuda"))
+        for indices, pool in (((0, 2, 3), False), ((), True), ((0, 2, 3), True)):
+            with self.subTest(indices=indices, pool=pool):
+                torch.manual_seed(13)
+                config = replace(TEST_CONFIG, layers=4, width=128, ffn_width=512, packed_qkv=True,
+                                 ffn_only_layers=indices, hand_token_pool=pool)
+                model = SquareTransformer(config, attention_backend="sdpa").cuda()
+
+                def loss_and_gradients(forward):
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        loss = policy_value_loss(*forward(batch.tokens), batch).total
+                    grads = torch.autograd.grad(loss, tuple(model.parameters()))
+                    return loss.detach(), torch.cat([g.flatten() for g in grads])
+
+                expected, reference = loss_and_gradients(model)
+                for backward in (False, True):
+                    fused = tuned_training_forward(
+                        model, 3, fused_norm=True, cast_norm=True, fuse_ffn_residual_norm=True,
+                        fuse_ffn_residual_norm_backward=backward, fuse_attention_residual_norm=True,
+                        fuse_final_residual_norm=True, fuse_packed_attention=not pool,
+                        fuse_packed_attention_backward=not pool, tile_packed_attention_backward=not pool,
+                        tile_packed_attention_forward=not pool,
+                    )
+                    actual, grads = loss_and_gradients(fused)
+                    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-4)
+                    self.assertLess(float((grads - reference).norm() / reference.norm()), 0.02)
 
     def test_residual_norm_forward_matches_native_without_compiler(self) -> None:
         model = SquareTransformer(replace(TEST_CONFIG, packed_qkv=True))

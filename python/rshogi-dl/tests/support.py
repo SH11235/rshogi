@@ -162,6 +162,6 @@ def perturb_board_options(model, seed: int = 13) -> None:
             if block.ffn.board_conv_weight is not None:
                 weight = block.ffn.board_conv_weight
                 weight.add_(0.3 * torch.randn(weight.shape, generator=generator, dtype=weight.dtype))
-            if block.attention.rotary_frequencies is not None:
+            if block.attention is not None and block.attention.rotary_frequencies is not None:
                 frequencies = block.attention.rotary_frequencies
                 frequencies.add_(0.5 * torch.randn(frequencies.shape, generator=generator, dtype=frequencies.dtype))
