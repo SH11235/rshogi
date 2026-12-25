@@ -23,7 +23,7 @@ function runWorkerBuild(): Promise<void> {
     // sysroot キャッシュと混在して codegen が壊れることがある。Workers の
     // wasm32 ビルドは `Swatinem/rust-cache` の `shared-key: wasm32` 経路と
     // 揃える必要があり、そこも RUSTFLAGS="" で固定済 (workers-smoke.yml /
-    // rust-ci.yml `wasm-build` job / deploy-workers.yml の 3 箇所と同契約)。
+    // deploy-workers.yml と同契約)。
     const child = spawn("worker-build", ["--release"], {
       cwd: WORKER_ROOT,
       stdio: "inherit",
