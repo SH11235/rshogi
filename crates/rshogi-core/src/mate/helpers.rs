@@ -334,11 +334,7 @@ pub fn can_pawn_drop(pos: &Position, us: Color, sq: Square) -> bool {
 
     // 同筋に自分の歩があると二歩
     let file_bb = FILE_BB[sq.file().index()];
-    if !(pos.pieces(us, PieceType::Pawn) & file_bb).is_empty() {
-        return false;
-    }
-
-    true
+    (pos.pieces(us, PieceType::Pawn) & file_bb).is_empty()
 }
 
 fn attacks_around_king_non_slider_in_avoiding(

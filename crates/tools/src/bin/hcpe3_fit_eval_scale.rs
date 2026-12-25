@@ -83,7 +83,7 @@ fn fit(counts: &[[u64; 3]]) -> Fit {
         a,
         inverse_a: a.map(f64::recip),
         samples,
-        draw_rate: (samples > 0).then(|| draws as f64 / samples as f64),
+        draw_rate: (samples > 0).then_some(draws as f64 / samples as f64),
     }
 }
 

@@ -209,16 +209,11 @@ impl AccumulatorStackVariant {
     /// 現在のバリアントがHalfKPかどうか
     #[inline]
     pub fn is_halfkp(&self) -> bool {
-        if matches!(self, Self::HalfKP(_)) {
-            return true;
-        }
-        #[cfg(feature = "nnue-runtime-dimensions")]
-        {
-            matches!(self, Self::DynamicHalfKx(stack) if stack.borrow().is_halfkp())
-        }
-        #[cfg(not(feature = "nnue-runtime-dimensions"))]
-        {
-            false
+        match self {
+            Self::HalfKP(_) => true,
+            #[cfg(feature = "nnue-runtime-dimensions")]
+            Self::DynamicHalfKx(stack) => stack.borrow().is_halfkp(),
+            _ => false,
         }
     }
 }

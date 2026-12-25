@@ -168,7 +168,7 @@ impl Totals {
             nn_positions,
             cache_hits,
             memory_full_runs,
-            mean_batch: (nn_calls > 0).then(|| nn_positions as f64 / nn_calls as f64),
+            mean_batch: (nn_calls > 0).then_some(nn_positions as f64 / nn_calls as f64),
         }
     }
     pub(super) fn sum<'a>(mut samples: impl Iterator<Item = &'a Self>) -> Option<Self> {

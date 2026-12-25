@@ -507,7 +507,7 @@ impl Inner {
         let progress = position.map(|(completed, total)| {
             let elapsed = fields.progress_started.elapsed().as_secs_f64();
             let advanced = completed.saturating_sub(fields.skipped);
-            let rate = (elapsed > 0.0 && advanced > 0).then(|| advanced as f64 / elapsed);
+            let rate = (elapsed > 0.0 && advanced > 0).then_some(advanced as f64 / elapsed);
             let eta_secs = match (rate, total) {
                 (Some(rate), Some(total)) => {
                     Some((total.saturating_sub(completed) as f64 / rate).ceil() as u64)

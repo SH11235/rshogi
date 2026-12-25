@@ -728,13 +728,9 @@ mod tests {
         // [perspective][trigger][dimension] 構造
         let mut acc = Accumulator::new();
         // 先手視点: 64（ClippedReLU後も64、127以下なのでクランプされない）
-        for i in 0..TRANSFORMED_FEATURE_DIMENSIONS {
-            acc.accumulation[Color::Black.index()][0].0[i] = 64;
-        }
+        acc.accumulation[Color::Black.index()][0].0.fill(64);
         // 後手視点: 100（ClippedReLU後も100、127以下なのでクランプされない）
-        for i in 0..TRANSFORMED_FEATURE_DIMENSIONS {
-            acc.accumulation[Color::White.index()][0].0[i] = 100;
-        }
+        acc.accumulation[Color::White.index()][0].0.fill(100);
         acc.computed_accumulation = true;
 
         let mut output = [0u8; TRANSFORMED_FEATURE_DIMENSIONS * 2];

@@ -676,29 +676,32 @@ mod tests {
         let hcpe3 = dir.path().join("fixture.hcpe3");
         std::fs::write(&psv, [black.to_bytes(), white.to_bytes()].concat())?;
         let exe = std::env::current_exe()?;
-        let bins = exe
-            .parent()
-            .and_then(std::path::Path::parent)
-            .context("bin のディレクトリが不明")?;
-        let converted =
-            Command::new(bins.join(format!("psv_to_hcpe3{}", std::env::consts::EXE_SUFFIX)))
-                .arg("--input")
-                .arg(&psv)
-                .arg("--output")
-                .arg(&hcpe3)
-                .args(["--threads", "1"])
-                .output()?;
+        // テスト実行ファイルの深さは Cargo の版で変わるので、親をたどって bin を探す。
+        let bin = |name: &str| {
+            let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+            exe.ancestors()
+                .skip(1)
+                .map(|dir| dir.join(&name))
+                .find(|path| path.is_file())
+                .with_context(|| format!("{name} が見つからない"))
+        };
+        let converted = Command::new(bin("psv_to_hcpe3")?)
+            .arg("--input")
+            .arg(&psv)
+            .arg("--output")
+            .arg(&hcpe3)
+            .args(["--threads", "1"])
+            .output()?;
         assert!(converted.status.success(), "{}", String::from_utf8_lossy(&converted.stderr));
-        let replay =
-            Command::new(bins.join(format!("hcpe3_to_dl_rows{}", std::env::consts::EXE_SUFFIX)))
-                .args([
-                    "--value-eval-weight",
-                    "0.25",
-                    "--value-eval-scale",
-                    &DEFAULT_EVAL_SCALE.to_string(),
-                ])
-                .arg(hcpe3)
-                .output()?;
+        let replay = Command::new(bin("hcpe3_to_dl_rows")?)
+            .args([
+                "--value-eval-weight",
+                "0.25",
+                "--value-eval-scale",
+                &DEFAULT_EVAL_SCALE.to_string(),
+            ])
+            .arg(hcpe3)
+            .output()?;
         assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
         let mut args = args();
         args.inputs = vec![psv];

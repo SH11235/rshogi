@@ -1624,7 +1624,7 @@ mod tests {
             b_bestmove: "7g7f".to_string(),
             bestmove_match: true,
             final_nodes_diff: final_a as i64 - final_b as i64,
-            final_nodes_ratio: (final_b > 0).then(|| final_a as f64 / final_b as f64),
+            final_nodes_ratio: (final_b > 0).then_some(final_a as f64 / final_b as f64),
             elapsed_secs: 1.0,
         }
     }

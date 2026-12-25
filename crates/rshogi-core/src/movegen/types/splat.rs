@@ -163,9 +163,9 @@ mod tests {
             actual.splat_drops(targets, drops);
         }
         assert_eq!(entries(&actual), entries(&expected), "{targets:?} {drops:?}");
-        for i in actual.len..MAX_MOVES {
+        for (i, entry) in actual.buf.iter().enumerate().skip(actual.len) {
             // SAFETY: テスト冒頭で末尾まで初期化し、生成後の長さ以降は上書きされない契約。
-            let tail = unsafe { actual.buf[i].assume_init_ref() };
+            let tail = unsafe { entry.assume_init_ref() };
             assert_eq!((tail.mv, tail.value), (Move::NULL, i as i32 + 1));
         }
     }

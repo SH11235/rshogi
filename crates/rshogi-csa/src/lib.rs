@@ -130,13 +130,9 @@ pub fn initial_position() -> Position {
     pos.board[2][2] = Some(Piece::new(PieceType::Rook, Color::White, false));
     pos.board[2][8] = Some(Piece::new(PieceType::Bishop, Color::White, false));
     // Rank 3: pawns
-    for x in 1..=9 {
-        pos.board[3][x] = Some(Piece::new(PieceType::Pawn, Color::White, false));
-    }
+    pos.board[3][1..=9].fill(Some(Piece::new(PieceType::Pawn, Color::White, false)));
     // Rank 7: black pawns
-    for x in 1..=9 {
-        pos.board[7][x] = Some(Piece::new(PieceType::Pawn, Color::Black, false));
-    }
+    pos.board[7][1..=9].fill(Some(Piece::new(PieceType::Pawn, Color::Black, false)));
     // Rank 8: black bishop/rook (SFEN: "1B5R1")
     pos.board[8][2] = Some(Piece::new(PieceType::Bishop, Color::Black, false));
     pos.board[8][8] = Some(Piece::new(PieceType::Rook, Color::Black, false));
@@ -358,10 +354,10 @@ impl Position {
     pub fn to_sfen(&self) -> String {
         // board strings from rank 1 (top) to 9 (bottom)
         let mut out = String::new();
-        for y in 1..=9 {
+        for (y, rank) in self.board.iter().enumerate().skip(1) {
             let mut empty = 0u8;
-            for x in 1..=9 {
-                if let Some(pc) = self.board[y][x] {
+            for &square in &rank[1..] {
+                if let Some(pc) = square {
                     if empty > 0 {
                         write!(out, "{empty}").unwrap();
                         empty = 0;
@@ -407,11 +403,11 @@ impl Position {
     pub fn to_csa_board(&self) -> String {
         let mut out = String::new();
         // P1-P9
-        for y in 1..=9 {
+        for (y, rank) in self.board.iter().enumerate().skip(1) {
             write!(out, "P{y}").unwrap();
             // CSA の P1 行は 9筋(左) → 1筋(右) の順。内部 x=1 が9筋。
-            for x in 1..=9 {
-                if let Some(pc) = self.board[y][x] {
+            for &square in &rank[1..] {
+                if let Some(pc) = square {
                     let side = match pc.color {
                         Color::Black => '+',
                         Color::White => '-',

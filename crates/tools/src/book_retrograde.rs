@@ -357,11 +357,11 @@ impl<'a, G: Game> Solver<'a, G> {
             (next, *count) = (next + *count, next);
         }
         let mut leaves = vec![0u32; next as usize];
-        for v in 0..self.n {
+        for (v, &start) in self.arc_start[..self.n].iter().enumerate() {
             for j in 0..game.degree(v) {
                 if let Some(level) = leaf_level(v, j) {
                     let slot = levels.get_mut(&level).expect("数えた閾値");
-                    leaves[*slot as usize] = self.arc_start[v] + j as u32;
+                    leaves[*slot as usize] = start + j as u32;
                     *slot += 1;
                 }
             }
