@@ -45,7 +45,6 @@ rand_distr = "0.5.1"
 rand_xoshiro = "0.7"
 regex = "1.13.1"
 toml = "0.8"
-smallvec = "1.15"
 thiserror = "2.0"
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "io-util", "sync", "fs"] }
 # getrandom with wasm_js feature for WebAssembly support
