@@ -2,7 +2,7 @@
 
 # rshogi-dl-usi
 
-policy/value モデルを使う MCTS の USI エンジンです。basic形式または `stm-tokens-v1` 形式の ONNX モデルと、ONNX Runtime API 24 対応の共有ライブラリが必要です。モデルは同梱していません。
+policy/value モデルを使う MCTS の USI エンジンです。basic 形式、`stm-tokens-v1` 形式、または `stm-tokens-v2-*` 形式の ONNX モデルと、ONNX Runtime API 24 対応の共有ライブラリが必要です。モデルは同梱していません。
 
 ```bash
 cargo build --release -p rshogi-dl-usi --features onnx
@@ -66,8 +66,8 @@ go nodes 128
 | CpuctStdevScaleMilli | 0 | 標準偏差で探索係数を補正する割合の千倍。0 で無効 |
 | CpuctStdevPriorMilli | 200 | 勝率尺度での標準偏差の事前値の千倍 |
 | CpuctStdevPriorWeightMilli | 2000 | 分散の事前値の重みの千倍 |
-| StagedExpansion | false | 子を事前確率に比例する時機で 1 本ずつ選択候補に加える。`FpuMode=Visited`、根の Dirichlet 雑音・強制訪問・事前確率の持ち上げとは併用できない |
-| RootExpansionTemperature | 100 | 根の事前確率に、根の勝率に応じた指数をかける温度の百倍。100 で無効 |
+| StagedExpansion | false | 子を事前確率に比例するタイミングで 1 つずつ選択候補に加える。`FpuMode=Visited`、根の Dirichlet ノイズ・強制訪問・事前確率の引き上げとは併用できない |
+| RootExpansionTemperature | 100 | 根の事前確率に、根の勝率に応じた指数を適用する際の温度を百倍した値。100 で無効 |
 | UCT_Threads | 1 | 同じ木を探索するワーカー数。1〜8 |
 | WorkerBatches | 2 | 共有木で各ワーカーが保持する batch 数。1〜2。`UCT_Threads=1` の直列探索には影響しない |
 | Eval_Coef | 600 | 表示する勝率の対数オッズに掛ける係数。1〜10000 |
@@ -93,16 +93,16 @@ go nodes 128
 | PropagateOutcomeBounds | false | 子の勝敗の上下限を反転して親へ伝え、上下限が一致した局面を確定する。Mover では内部の引き分けを確定しない |
 | CorrectProvenValues | false | 結果が確定した節点と祖先で、過去の訪問の価値を確定値に補正する |
 | PreferMateDistance | false | 勝ち確定手は短い順、負け確定手は長い順で優先する |
-| BestMoveMode | LowerConfidenceBound | 確定勝ち、引き分け・未確定、確定負けの順に優先する。Visits は結果と有効な詰み距離の条件が同じなら最多訪問手。VisitGatedQ は根の結果が未確定で基準手が中間順位の訪問済みの手なら、同順位で必要訪問数を超える候補を Q で比較する。LowerConfidenceBound は同じ場合に、訪問数が最多訪問手の一定割合以上の候補を勝率の下側信頼限界で比較する。どちらも VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
+| BestMoveMode | LowerConfidenceBound | 確定勝ち、引き分け・未確定、確定負けの順に優先する。Visits は、結果と有効な詰み距離の条件が同じなら最多訪問手を選ぶ。VisitGatedQ は、根の結果が未確定で基準手が中間順位かつ訪問済みの手なら、同順位で必要訪問数を超える候補を Q で比較する。LowerConfidenceBound は同じ条件なら、訪問数が最多訪問手の一定割合以上の候補を勝率の下側信頼限界で比較する。どちらも VisitLeadEarlyStop と併用不可。時間延長と訪問分布による早期終了は併用でき、これらの時間判定では訪問数の首位を基準にする。序盤の抽選が有効な手数では抽選を優先 |
 | BestQExponent | 40 | `VisitGatedQ` で通常時に使う必要訪問割合の指数 |
 | BestQFloorMilli | 180 | `VisitGatedQ` で通常時に使う必要訪問割合の下限（千分率） |
 | BestQStrictExponent | 25 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の指数 |
 | BestQStrictFloorMilli | 325 | `VisitGatedQ` で少数訪問時に使う必要訪問割合の下限（千分率） |
 | BestQStrictBelowVisits | 100 | `VisitGatedQ` で根の訪問数がこの値未満なら少数訪問用の条件を使う |
-| BestLcbSpread | Fixed | `LowerConfidenceBound` の標準誤差の取り方。Fixed は勝率で 0.25 の固定の標準偏差、Measured は子の値の 2 乗和から求めた標準誤差 |
+| BestLcbSpread | Fixed | `LowerConfidenceBound` の標準誤差の求め方。Fixed は勝率で 0.25 に固定した標準偏差、Measured は子の値の 2 乗和から求めた標準誤差 |
 | BestLcbStdevsMilli | 1960 | `LowerConfidenceBound` で平均から引く標準誤差の倍数（千分率） |
-| BestLcbMinVisitsMilli | 150 | `LowerConfidenceBound` で比べる候補に要る、最多訪問手に対する訪問数の割合（千分率）。割合ちょうどの候補も含む |
-| BestLcbInPV | false | `LowerConfidenceBound` で読み筋の 2 手目以降も同じ規則でたどる |
+| BestLcbMinVisitsMilli | 150 | `LowerConfidenceBound` で比較する候補に必要な、最多訪問手に対する訪問数の割合（千分率）。その割合ちょうどの候補も含む |
+| BestLcbInPV | false | `LowerConfidenceBound` のとき、読み筋の 2 手目以降も同じ規則でたどる |
 | VirtualLoss | false | true では batch の評価待ちの訪問を一時的に勝率 0 として辺の平均に含め、探索中の手を選ぶ |
 | DiscardPendingLeafCollisions | false | 推論待ちの葉に衝突した試行を破棄し、仮訪問を batch 終了まで保持する。`DNN_Batch_Size` を試行数の上限にする |
 | GpuProvider | CUDA | `Device` が 0 以上のときの実行プロバイダー。CUDA または DirectML（Windows のみ） |
@@ -113,7 +113,7 @@ go nodes 128
 | TensorRTBatchProfiles | `<empty>` | 基本形式の TensorRT モデルで使う追加バッチ上限。例は `16,32,48,64`。1 以上 `DNN_Batch_Size` 未満の整数を重複なしの昇順で指定し、`DNN_Batch_Size` は自動で末尾に入る。空欄は単一プロファイル。token 形式と `TensorRTGraph` との併用はエラー |
 | InferenceThreads | 1 | ONNX Runtime が 1 つの演算の中で使うスレッド数。1〜256。`Device=-1` の CPU 推論を複数コアで実行する |
 | NNCacheStorage | FullPolicy | キャッシュ 1 件に保存する policy。FullPolicy は 2187 個すべて、LegalMoves は合法手の分だけ |
-| NNCacheWays | 1 | 1 つの局面を置けるキャッシュの枠の数（1〜16）。1 は hash で 1 か所に決まり、衝突すると上書きする。2 以上は連続した枠のどこかに置く。FullPolicy は空きが無ければ最も前に使った枠を置き換え、LegalMoves は最も前に書き込んだ項目の枠を置き換える（項目自体は書き込み順に古いものから上書きされる）。FullPolicy では枠ごとの使用時刻の分だけ同じ NNCacheMiB での件数が少し減る |
+| NNCacheWays | 1 | 1 つの局面を置けるキャッシュの枠の数（1〜16）。1 では hash で 1 か所に決まり、衝突すると上書きする。2 以上では連続した枠のどこかに置く。FullPolicy は空きがなければ最後に使ったのが最も古い枠を置き換え、LegalMoves は書き込んだのが最も古い項目の枠を置き換える（項目自体は書き込み順に古いものから上書きされる）。FullPolicy では枠ごとの使用時刻の分だけ、同じ NNCacheMiB での件数が少し減る |
 | NNMinBatchSize | 1 | 最小実行幅（1〜DNN_Batch_Size）。不足行は同じ局面を複製し、実局面の出力だけを使う |
 | TensorRTPadToGraph | false | TensorRTGraph 有効時に端数のバッチも DNN_Batch_Size 行まで埋めて CUDA Graph で実行。追加行の出力は捨てる |
 | MoveHorizonTime | false | 手数と MaxMovesToDraw から最小・最適・最大時間を計算。false は残り時間の 1/30 に加算と秒読みを足す固定式 |
@@ -122,25 +122,25 @@ go nodes 128
 | MinimumThinkingTime | 2000 | 同じ式の最小思考時間（ms）。残り時計が優先 |
 | SlowMover | 100 | 同じ式の最適時間の倍率（%） |
 | RoundUpToFullSecond | true | 同じ式で思考時間を秒境界に切り上げる |
-| VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりより首位の差が大きいと終了。合法手が一つなら最小時間で終了。BestMoveMode=Visits のときだけ使える |
+| VisitLeadEarlyStop | false | 通常予算の 1/10 と最小時間が経過した後、首位と比較対象の手（通常は次点）の訪問数の差が残り訪問の見積もりより大きいと終了。合法手が一つなら最小時間で終了。BestMoveMode=Visits のときだけ使える |
 | ExtendCloseSearch | false | 21 手目以降、残り持ち時間が判定時の通常予算の 2 倍を超え、上位 2 手の訪問が僅差か次点の勝率が上なら、一度だけ最大 2 倍に延長 |
 | VisitDistributionInterval | 100 | 根の完了訪問を何回積むごとに分布を比較するか |
 | MinVisitKLGainMicros | 0 | 前回からの訪問分布の KL 増分が 1 訪問当たり設定値の百万分の一を下回れば最小時間以降に停止。0 で無効 |
 | PolicyKLTime | false | 訪問分布から方策への KL の 4 倍（0.5〜4 倍）を実績補正前の通常予算に掛ける。UseTimeHistory 併用時も KL 補正による増加は元の予算の 4 倍まで。最小・最大時間と絶対期限を守り、僅差延長の成立後は再補正しない |
 | CompareConvergingLines | false | VisitLeadEarlyStop の判定で、通常予算の 1/8 以降に首位と次点の読み筋が 2 手先か 4 手先で合流したら三番手と比較 |
-| LcbLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、残り訪問の見積もりを他の手がそれぞれすべて得て標準誤差が縮んでも、`LowerConfidenceBound` で選ぶ手の下側信頼限界を超える手が無ければ終了。平均は今の値のまま据え置き、選ぶ手の平均が下がる場合は見込まない近似。BestLcbMinVisitsMilli の割合に届かない手は除き、届き得る未訪問の手があるか、最多訪問手が残り訪問をすべて得ると選ぶ手がこの割合を割り得るなら終了しない。合法手が一つなら最小時間で終了。残り持ち時間があるときだけ働き、BestMoveMode=LowerConfidenceBound のときだけ使える。CompareConvergingLines はこの判定に使わず、ExtendCloseSearch の延長は通常予算に達してから判定する |
-| FutileVisitsThresholdMilli | 0 | 根の手の訪問数に残り訪問の上限を足しても、最多訪問手の訪問数のこの割合（千分率）に届かない手を根で選ばない。0 で無効。残り訪問の上限は、訪問数の上限の残りと、時間の上限がある探索（`go movetime` を含む）では通常予算の 1/10 以降に、ExtendCloseSearch の延長を含めて届き得る予算の残りとそれまでの訪問の速さから見積もった数の小さい方。PolicyKLTime による後からの予算の増加は見積もりに含まない。選べる手が除外した手だけなら、その中から選ぶ |
+| LcbLeadEarlyStop | false | 通常予算の 1/10 と最小時間の経過後、他の手がそれぞれ残り訪問の見積もりをすべて得て標準誤差が縮んでも、`LowerConfidenceBound` で選ぶ手の下側信頼限界を超える手がなければ終了。平均は現在の値のまま据え置き、選ぶ手の平均が下がることは見込まない近似。BestLcbMinVisitsMilli の割合に届かない手は除き、この割合に届く可能性がある未訪問の手があるか、最多訪問手が残り訪問をすべて得たときに選ぶ手がこの割合を割る可能性があるなら終了しない。合法手が一つなら最小時間で終了。残り持ち時間があるときだけ働き、BestMoveMode=LowerConfidenceBound のときだけ使える。CompareConvergingLines はこの判定に使わず、ExtendCloseSearch の延長は通常予算に達してから判定する |
+| FutileVisitsThresholdMilli | 0 | 根では、訪問数に残り訪問の上限を足しても最多訪問手の訪問数のこの割合（千分率）に届かない手を選ばない。0 で無効。残り訪問の上限には、訪問数の上限の残りを使う。時間の上限がある探索（`go movetime` を含む）では通常予算の 1/10 以降、ExtendCloseSearch の延長を含めて到達し得る予算の残りとそれまでの訪問速度から見積もった数と比べ、小さい方を使う。PolicyKLTime による後からの予算の増加は見積もりに含まない。選べる手が除外された手だけなら、その中から選ぶ |
 | UseTimeHistory | false | 同一対局での実時間 ÷ 通常予算の平均で次の通常予算を割る。補正は 0.5〜2 倍で、最小・最大時間の範囲内。対局開始・終了、手順の巻き戻し・分岐で初期化。GUI が毎手 `position sfen <現局面>` だけを送ると履歴は毎手初期化され、補正は働かない |
 | CountBatchDuplicateMisses | false | キャッシュ有効かつ batch 幅が 2 以上のとき、同じ batch 内の先行 miss と入力が一致した行数を探索ごとに合計し、`info string nn_batch_duplicate_misses` で表示する。推論には重複行も渡す |
 | ImmediateCacheHits | false | batch 収集中、NN キャッシュに命中した葉を即座に展開し、その訪問を次の選択に反映する。命中した分の推論行は補充しない |
 | ImmediateKnownLeaves | false | batch 収集中、終局・確定済み・深さ上限の葉を即座に反映し、収集を続ける。即時反映は 1 batch の幅まで |
 | BatchTreePercent | 0 | 各 batch の収集開始時に、木のノード数の指定割合（1〜100%、端数切り捨て、最低 1 行）まで収集する。0 は無効。いずれも `DNN_Batch_Size` と評価器の容量が上限 |
-| PrefetchRows | 0 | 各 batch の指定行数を先読みに取っておく（`UCT_Threads` 2 以上、`NNCacheMiB` 1 以上、`DNN_Batch_Size` 未満、`StagedExpansion` とは併用不可）。葉はこの行数を除いた幅まで集め、残りの行と、葉が足りずに空いた行を、選択の点数が高い順に下りて見つけた未評価の局面で埋める。先読みなしと同じ葉の数で比べるには `DNN_Batch_Size` を設定値だけ上げる。先読みの結果は NN キャッシュにだけ登録し、訪問・木の統計は変えない。有効時は探索ごとの先読みの行数を `info string nn_prefetch_rows` で表示する。0 は無効 |
+| PrefetchRows | 0 | 各 batch の指定行数を先読み用に確保する（`UCT_Threads` 2 以上、`NNCacheMiB` 1 以上、`DNN_Batch_Size` 未満、`StagedExpansion` とは併用不可）。葉はこの行数を除いた数まで集め、残りの行と葉が足りずに空いた行を、選択スコアが高い順に下って見つけた未評価の局面で埋める。先読みなしと同じ葉の数で比較するには、`DNN_Batch_Size` を設定値分だけ増やす。先読みの結果は NN キャッシュのみに登録し、訪問・木の統計は変えない。有効時は探索ごとの先読み行数を `info string nn_prefetch_rows` で表示する。0 は無効 |
 | ReuseSubtree | false | 手数を含む開始 SFEN が同じで着手列が続いていれば、実際に指された枝の訪問統計と読み筋を引き継ぐ |
 | ReuseSubtreeMaxNodes | 0 | 根に付け替える部分木の節点数の上限。0 で件数制限を解除 |
 | MovePathSubtreeReuse | false | `ReuseSubtree=true` のとき `DrawValueMode=Mover` や通常の反復で確定した部分木も再利用できる。直列探索では半容量を超える部分木も対象 |
-| GraphSearch | false | 手順前後で同じ局面になる子を 1 つの節点にまとめ、節点の勝率を自身の評価と、辺の訪問数で重み付けした子の勝率から計算し直す。駒取り・駒打ち・成り・歩香桂の移動の後で、盤面が経路上の局面と違う子だけを手数ごとに共有し、それ以外の子は直前の手順ごとに分ける。`UCT_Threads=1` だけで使え、`CorrectProvenValues`・`PV_Mate_Search_Threads`・`RootChildMateSearchThreads` とは併用不可。木の持ち越しはせず、毎手新しい木で探索する。鍵と表 (1 節点あたり最大約 110 バイト、`TranspositionStats` 併用で約 150 バイト) を `TreeMemoryMB` に含めるので、節点数の上限は下がる |
-| TranspositionStats | false | 探索を変えずに、新しく作った子の局面が既に木にあった数と、`GraphSearch` の規則で共有できた数、それらを通った訪問の数、千日手・連続王手・探索内同一局面・持駒の優劣で閉じた葉の数 (`path_results`) と、そのうち祖先に共有できる節点があるもの (`below_shared`)、その祖先より上の局面と一致したもの (`crossing_shared`、別の手順に結果が使われ得る) を探索ごとに `info string transpositions` で表示する。`UCT_Threads=1` だけで使える。`GraphSearch` を使わないときは、数えるための鍵と表 (1 節点あたり最大約 150 バイト) を `TreeMemoryMB` の外に探索器の作成時に確保する |
+| GraphSearch | false | 手順前後で同じ局面になる子を 1 つの節点にまとめ、節点の勝率を自身の評価と、辺の訪問数で重み付けした子の勝率から計算し直す。駒取り・駒打ち・成り・歩香桂の移動の後で、盤面が経路上の局面と異なる子だけを手数ごとに共有し、それ以外の子は直前の手順ごとに分ける。`UCT_Threads=1` でのみ使用でき、`CorrectProvenValues`・`PV_Mate_Search_Threads`・`RootChildMateSearchThreads` とは併用不可。木の持ち越しはせず、毎手新しい木で探索する。鍵と表 (1 節点あたり最大約 110 バイト、`TranspositionStats` 併用で約 150 バイト) を `TreeMemoryMB` に含めるため、節点数の上限は下がる |
+| TranspositionStats | false | 探索自体は変えずに、新しく作った子の局面が既に木にあった数、`GraphSearch` の規則で共有できた数、それらを通った訪問の数、千日手・連続王手・探索内同一局面・持駒の優劣で閉じた葉の数 (`path_results`)、およびそのうち祖先に共有できる節点があるものの数 (`below_shared`) と、その祖先より上の局面と一致したものの数 (`crossing_shared`、別の手順に結果が使われ得る) を探索ごとに `info string transpositions` で表示する。`UCT_Threads=1` でのみ使える。`GraphSearch` を使わないときは、探索器の作成時に集計用の鍵と表 (1 節点あたり最大約 150 バイト) を `TreeMemoryMB` の外に確保する |
 | USI_Ponder | false | `go ponder` と `ponderhit` を受理し、読み筋の応手を `bestmove` に付ける |
 | Stochastic_Ponder | false | ponder 中は予想手を戻した相手番を探索する |
 | LeafMatePlies | 0 | 根以外の未展開局面で、推論前に調べる短手数の詰みの上限（0・1・3・5）。0 で無効。詰みを確認した葉は勝ちを確定する。 |
@@ -149,9 +149,9 @@ go nodes 128
 | RootDfpnNodesLimit | 0 | 根の df-pn のノード数上限。0 でノード数上限なし。 |
 | RootDfpnTimeMillis | 300 | 時計付きの探索で MCTS が先に終わった場合、df-pn の終了を `go` からこの時間（ms）まで待つ。手番の時間上限と絶対期限も適用する。0、明示的な `go nodes`、`stop` では追加で待たない。別名は `DfPn_Min_Search_Millisecs`。 |
 | DfPn_Hash | 2048 | 根の df-pn に使う置換表のサイズ（1〜4096 MiB）。有効時に専用スレッドとともに確保し、手番をまたいで領域を再利用する。 |
-| PV_Mate_Search_Threads | 0 | 根から訪問数最大の手をたどり、まだ調べていない局面（根を除く）を別スレッドの df-pn で調べるスレッド数（0〜8）。0 で無効。対局履歴・手数上限に照らして確認できた詰みを節点の勝ちとして木に書く。調べた印はその手番の探索の間だけ持つ。`CorrectProvenValues` とは併用できない。補助スレッドは探索スレッド・根の df-pn と CPU を分け合う。 |
+| PV_Mate_Search_Threads | 0 | 根から訪問数最大の手をたどり、未調査の局面（根を除く）を df-pn で調べる別スレッドの数（0〜8）。0 で無効。対局履歴・手数上限に照らして確認できた詰みを節点の勝ちとして木に記録する。調査済みの印はその手番の探索の間だけ保持する。`CorrectProvenValues` とは併用できない。補助スレッドは探索スレッド・根の df-pn と CPU を共有する。 |
 | PV_Mate_Search_Nodes | 500000 | 読み筋上の局面 1 つあたりの df-pn のノード数上限（1〜10000000）。置換表はノード数上限に比例させて 1〜1024 MiB を確保する。 |
-| RootChildMateSearchThreads | 0 | 根の子を訪問数の多い順に別スレッドの df-pn で調べるスレッド数（0〜8）。0 で無効。詰みの扱いと併用の制約は `PV_Mate_Search_Threads` と同じ。読み筋側とは別に印を持ち、同じ局面もそれぞれのノード数上限で調べる。 |
+| RootChildMateSearchThreads | 0 | 根の子を訪問数の多い順に df-pn で調べる別スレッドの数（0〜8）。0 で無効。詰みの扱いと併用の制約は `PV_Mate_Search_Threads` と同じ。印は読み筋側とは別に管理し、同じ局面でもそれぞれのノード数上限で調べる。 |
 | RootChildMateSearchNodes | 20000 | 根の子 1 つあたりの df-pn のノード数上限（1〜10000000）。 |
 
 根・葉の df-pn は、受け方の全合法応手をたどり、対局履歴と終局設定の下ですべての枝が詰むことを確認してから採用します。枝を復元できない場合や、検証予算を使い切った場合は MCTS の探索を使います。根で詰みを採用した場合、検証した最長の枝を表示します。`LeafMatePlies` も詰みを証明した枝すべてで対局ルールを確認します。判定の詳細と計測方法は [rshogi-mcts の README](../rshogi-mcts/README.md) を参照してください。
@@ -180,7 +180,7 @@ go nodes 128
 
 必要訪問割合は、基準手との Q の差を 2 倍して 0〜1 に収めた値を d として、`max((1 − d)^指数, 下限)` です。候補の訪問数が最多訪問数とこの割合の積を厳密に超えた場合に限り、Q の高い手に切り替えます。根が 100 訪問未満なら既定で指数 25・下限 0.325、100 訪問以上なら指数 40・下限 0.18 を使います。
 
-`BestMoveMode=LowerConfidenceBound` の順位と基準手は VisitGatedQ と同じですが、最多訪問手が複数あるときの基準手は Q ではなく事前確率の高い手です。訪問数が基準手の訪問数の BestLcbMinVisitsMilli / 1000 倍以上ある同順位の候補について、Q から k × 標準誤差を引いた下側信頼限界を比べ、最大の手を選びます（k は BestLcbStdevsMilli / 1000）。限界が等しければ訪問数・事前確率の順で上の手を残します。標準誤差は Fixed では `0.25 / √(訪問数 + 1)`、Measured では子の値の 2 乗和から求めた分散を訪問数で割った値の平方根です。Measured は少数訪問で分散が 0 に潰れないよう、勝率の幅の最大の分散 0.25 を重み `1 / 訪問数²` で混ぜ、子の統計が無い手は標準偏差 0.5 とします。確定引き分けの手は幅を 0 とします。値の 2 乗和は Measured のときだけ別の領域に持つので、木の上限件数は変わりません。
+`BestMoveMode=LowerConfidenceBound` の順位と基準手は VisitGatedQ と同じですが、最多訪問手が複数あるときの基準手は Q ではなく事前確率の高い手です。訪問数が基準手の訪問数の BestLcbMinVisitsMilli / 1000 倍以上ある同順位の候補について、Q から k × 標準誤差を引いた下側信頼限界を比べ、最大の手を選びます（k は BestLcbStdevsMilli / 1000）。下側信頼限界が等しければ、訪問数・事前確率の順で上の手を残します。標準誤差は Fixed では `0.25 / √(訪問数 + 1)`、Measured では子の値の 2 乗和から求めた分散を訪問数で割った値の平方根です。Measured では、訪問数が少ないときに分散が 0 に潰れないよう、勝率の幅における最大の分散 0.25 を重み `1 / 訪問数²` で混ぜ、子の統計がない手は標準偏差を 0.5 とします。確定引き分けの手は幅を 0 とします。値の 2 乗和は Measured のときだけ別の領域に持つので、木の上限件数は変わりません。
 
 候補の勝率は根の手番から見て勝ち確定なら 1.0、負け確定なら 0.0、それ以外は完了訪問の平均です。`score cp` の換算では勝率を 0.001〜0.999 に収めます。
 
@@ -212,9 +212,9 @@ bestmove・PV・value の一致や、速度・棋力の改善を保証しませ�
 
 `OutgoingVisitStats=true` では節点の訪問数と勝率和に、その節点から着手した結果だけを集計します。葉の初回評価は着手元の辺に返します。根の初回評価も `go nodes` に数えず、`info nodes` は根の辺を通った新規の完了訪問数を示します。`FpuMode=Cumulative` と組み合わせると、FPU は着手の結果の和を完了訪問と仮訪問の合計で割り、累積事前確率に応じて引き下げます。この組み合わせで結果の和が 0 のとき、FPU は 0 です。
 
-`StagedExpansion=true` では、事前確率の降順に並べた手の重みを「得た席の数 + 1」で割った値が最大の手へ、親の訪問ごとに 1 席を配ります。まだ選択候補にない手へ席が回った訪問ではその手へ降り、それ以外の訪問では候補にある手だけを PUCT で比べます。未訪問の手が FPU で候補と競うことはありません。親から出た選択の数には推論待ちの仮訪問も含めます。候補が勝ち確定などで降りられないときは、席が回る前でも次の手を候補に加えます。候補が推論待ちで降りられないだけなら次の手は加えず、ほかの推論待ちの葉と同じ扱いにします。
+`StagedExpansion=true` では、親の訪問ごとに、事前確率の降順に並べた各手の重みを「割り当て済みの席数 + 1」で割った値が最大の手に 1 席を割り当てます。まだ選択候補にない手に席が割り当てられた訪問ではその手へ降り、それ以外の訪問では候補にある手だけを PUCT で比べます。未訪問の手が FPU で候補と競うことはありません。親からの選択数には推論待ちの仮訪問も含めます。候補が勝ち確定などで降りられないときは、席が割り当てられる前でも次の手を候補に加えます。候補が推論待ちで降りられないだけの場合は次の手は加えず、ほかの推論待ちの葉と同じ扱いにします。
 
-`RootExpansionTemperature` で温度 T を指定すると、根の事前確率を `prior^(w + (1 - w) / T)` に変えます（w は根の勝率）。勝率が低いほど T の効きが強く、T > 1 なら事前確率を平らにします。`StagedExpansion=true` では席の配分の重みにだけ使い、PUCT の事前確率は変えません。`StagedExpansion=false` では正規化し直した値を根の PUCT の事前確率に使います。
+`RootExpansionTemperature` で温度 T を指定すると、根の事前確率を `prior^(w + (1 - w) / T)` に変えます（w は根の勝率）。勝率が低いほど T が強く効き、T > 1 なら事前確率を平坦にします。`StagedExpansion=true` では席の配分の重みにだけ使い、PUCT の事前確率は変えません。`StagedExpansion=false` では正規化し直した値を根の PUCT の事前確率に使います。
 
 `DiscardPendingLeafCollisions=true` では、推論待ちの葉も選択対象にし、衝突した試行を経路ごと破棄します。その経路の仮訪問は batch の推論が終わるまで Q の分母と探索項に含めます。キャッシュ命中と既知の葉はその場で反映し、それぞれ衝突と同様に 1 試行を消費します。`DNN_Batch_Size=128` なら最大128試行です。指定の完了訪問数を超えないよう、有効な予約数も数えます。`UCT_Threads=1` では、`InferenceSlots` が 2 以上でも木の担当は 1 本で、推論は投入順に反映します。
 
@@ -315,7 +315,7 @@ MCTS の batch workspace と cache の batch workspace はそれぞれ別枠で�
 | rshogi.policy_format | direction-destination-2187-v1 |
 | rshogi.value_format | stm-expected-score-sigmoid-v1 |
 
-`stm-tokens-v2-attacks`・`stm-tokens-v2-position`・`stm-tokens-v2-attacks-position` のモデルは u8 の `tokens:[B,W]` を受けます。先頭 96 列は `stm-tokens-v1` と同じ token で、続けて局面全体の特徴 6 列（`position` を含む形式）とマスごとの利き・当たりの特徴 81×33 列（`attacks` を含む形式）を置きます。局面全体の特徴の入玉宣言に要る点数は `EnteringKingRule`、引き分けまでの手数は `MaxMovesToDraw` から作るので、学習時と同じ値を設定してください。引き分けまでの手数は推論のキャッシュの照合に含めます。
+`stm-tokens-v2-attacks`・`stm-tokens-v2-position`・`stm-tokens-v2-attacks-position` のモデルは u8 の `tokens:[B,W]` を受け取ります。先頭 96 列は `stm-tokens-v1` と同じ token で、続けて局面全体の特徴 6 列（`position` を含む形式）と、マスごとの利き・駒の当たりの特徴 81×33 列（`attacks` を含む形式）を配置します。駒の当たりは、マスにある駒に相手の利きがあるか、相手の利きがあって自分の利きがないか、その駒が歩以外の相手の駒 2 枚以上に利いているかを表します。metadata の `rshogi.input_format` には形式名を書き、ほかの 2 項目は `stm-tokens-v1` と同じ値にします。局面全体の特徴のうち、入玉宣言に必要な点数は `EnteringKingRule`、引き分けまでの手数は `MaxMovesToDraw` から生成するため、学習時と同じ値を設定してください。引き分けまでの手数は推論キャッシュの照合に含めます。
 
 value は手番側の期待スコア（勝ち1、引き分け0.5、負け0）です。モデルの学習ルールと `EnteringKingRule` 等の設定を揃えて使ってください。token形式のモデル定義・export は [Python package](../../python/rshogi-dl/README.md) を参照してください。既存 tools の basic 専用 API では token モデルを受理しません。
 

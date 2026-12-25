@@ -223,9 +223,9 @@ build 後、`engines/rshogi-usi-<edition slug>` と `<binary>.meta.toml` がペ�
 
 #### 追加 feature (`--features`)
 
-Edition 軸と直交する opt-in feature (`mimalloc` / `prepacked-nnue` / `search-stats` /
-`nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats` など) を preset edition に重ねて build する。指定できる名前は
-`crates/rshogi-usi/Cargo.toml` の `[features]` に定義されたもので、次は拒否する:
+Edition とは独立したオプトインの feature (`mimalloc` / `prepacked-nnue` / `search-stats` /
+`nnue-stats` / `tt-trace` / `diagnostics` / `allocation-stats` / `tt-write-stats` など) を preset edition に追加して build する。指定できる名前は
+`crates/rshogi-usi/Cargo.toml` の `[features]` に定義されたもので、以下は受け付けない:
 
 - rshogi-usi に存在しない名前
 - `default` (xtask は `--no-default-features` で edition を 1 つに固定する)
@@ -241,14 +241,14 @@ Edition 軸と直交する opt-in feature (`mimalloc` / `prepacked-nnue` / `sear
 feature 同士の排他 (`mimalloc` と `allocation-stats` 等) は xtask では検査せず、
 cargo build のエラーで検出される。
 
-`use-lazy-evaluate` は TT hit 時の非 PV ノードで NNUE を再評価せず TT の eval を再利用する。
+`use-lazy-evaluate` は TT hit 時の非 PV ノードで NNUE を再評価せず、TT の eval を再利用する。
 置換表の衝突で別局面の eval を使うと探索木が変わるため、
-無効時とは探索ノード数や指し手が変わることがある。Cargo の既定 build と `cargo xtask build` では有効になる。
+無効時とは探索ノード数や指し手が変わることがある。Cargo の既定の build と `cargo xtask build` では有効になる。
 xtask に従来どおり `--features use-lazy-evaluate` を指定することもできる。
 Cargo で `--no-default-features` を使う場合は、edition とともに `use-lazy-evaluate` を明示すると有効になる。
-TT eval を再利用したノードでは EvalHash hit と同じく NNUE アキュムレータを更新せず、後で評価する子孫ノードが
-計算済みの祖先から差分適用するか refresh する。祖先をたどれる範囲が親だけの threat / HalfKX 系の net では
-その分 refresh が増える。progresskpabs の bucket もその子孫で全駒から計算し直す。
+TT の eval を再利用したノードでは EvalHash hit と同じく NNUE アキュムレータを更新せず、後で評価する子孫ノードが
+計算済みの祖先から差分を適用するか refresh する。祖先をたどれる範囲が親だけの threat / HalfKX 系の net では
+その分 refresh が増える。progresskpabs の bucket も、その子孫ノードで全駒から計算し直す。
 
 #### SPSA の値を焼き込む
 
@@ -267,8 +267,8 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
   実行ファイルには `--usi-option SPSA_*=...` が届きません。`spsa` は、調整する定数が広告されていなければエラーで止まります。
   調整や定数を変えた対局には、焼き込まない build を使います。
 - 値は build 時に数値に直して埋め込み、`.params` のテキストは実行ファイルに残しません。
-- 起動時に `info string SPSA params embedded: N parameters` を標準出力に出します。知らない名前の行は警告します。
-  値の行が 1 つも無いファイルを指定すると build が止まります。
+- 起動時に `info string SPSA params embedded: N parameters (clamped: M)` を標準出力に出力します。M は範囲外のため範囲内に収めた値の数です。未知の名前を含む行については警告します。
+  値の行が 1 つもないファイルを指定すると build が停止します。
 - 焼き込んだ値は結果を変えるので、`rshogi-usi --source-version` の末尾に `+embedded-spsa-<内容の hash>` が付きます
   (git の作業木で build してソースの id が分かるときだけ。分からなければ他の feature と同じく `unknown` になります)。
 - 相対パスは build script の作業ディレクトリ (crate の dir) からになり意図とずれるので、絶対パスだけを受け付けます。
@@ -490,7 +490,7 @@ AVX2 以上の環境では、L2 層の出力 32 の専用経路は 32 幅の融�
 LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc_2` に 160 要素を渡します。
 
 ヘッダーに `Head=DenseConcat,` があるモデルには、FT の種類・FT 幅・Threat 幅に合う固定 edition を使います。
-HalfKaMerged の preset は FT 幅 1024 / 1536 の Threat 512 だけです。ほかの preset はすべて HalfKaHmMerged 用です。
+HalfKaMerged の preset は、FT 幅 1024 / 1536・Threat 幅 512 のものだけです。ほかの preset はすべて HalfKaHmMerged 用です。
 
 すべての構成に `nnue-progress-diff` が含まれます。
 
@@ -507,11 +507,10 @@ HalfKaMerged の preset は FT 幅 1024 / 1536 の Threat 512 だけです。ほ
 `--no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features` です。
 
 FT 幅 768・Threat 部分幅 256 には `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256` を使います。
-削り方 10 のモデルを局面ごとに再計算するには、静的 Threat edition に
+`ThreatProfile=10` のモデルで局面ごとに再計算するには、静的 Threat edition に
 `threat-refresh` を加えます。たとえば FT 幅 768・Threat 部分幅 256 なら
 `cargo build --release -p rshogi-usi --no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256,threat-refresh`
-でビルドできます。この構成は `ThreatProfile=10` のモデルで
-`Threat=96320` と、守りの印付きの `Threat=192640,ThreatDefended=1` を読み込めます。
+でビルドできます。この構成は、`Threat=96320` と、守りの印付きの `Threat=192640,ThreatDefended=1` を読み込めます。
 
 
 FT 幅 4096 / 6144 / 8192 / 12288 の xtask preset は
@@ -537,12 +536,11 @@ cargo clippy -p rshogi-core --all-targets --no-default-features --features editi
 ```
 
 Cargo の edition feature は preset 名に `edition-` を付けた名前です。
-構成部品を直接指定する場合は、モデルの FT 幅に合う `layerstacks-dense-concat-<FT幅>x16x64` と、
-`mode-specific`、`layerstack-arch`、モデルの FT に合う `ft-halfka_hm_merged` か `ft-halfka_merged` を有効にし、既定 feature を無効にします。
-Threat 付きのモデルには `nnue-threat` を足し、部分幅のモデルにはさらに対応する `threat-width-*` を足します。
-構成部品の直接指定は rshogi-core を build するとき向けです。tools と rshogi-usi は、crate ごとに feature の受け渡しが違うので、上の edition feature で build します。
-4096 / 6144 / 8192 / 12288 の内部寸法 feature `layerstacks-<FT幅>x15x64` は DenseConcat 専用です。
-`threat-width-3072` は 6144、`threat-width-2816` は 8192 の固定 DenseConcat edition 専用で、他の部分幅 feature とは排他です。
+構成要素を直接指定する場合は、モデルの FT 幅に合う `layerstacks-dense-concat-<FT幅>x16x64`、`mode-specific`、`layerstack-arch`、およびモデルの FT に合う `ft-halfka_hm_merged` か `ft-halfka_merged` を有効にし、既定の feature を無効にします。
+Threat 付きのモデルには `nnue-threat` を追加し、部分幅のモデルにはさらに対応する `threat-width-*` を追加します。
+構成要素の直接指定は rshogi-core を build する場合向けです。tools と rshogi-usi は crate ごとに feature の受け渡しが異なるため、上記の edition feature で build します。
+4096 / 6144 / 8192 / 12288 の内部次元 feature `layerstacks-<FT幅>x15x64` は DenseConcat 専用です。
+`threat-width-3072` は 6144、`threat-width-2816` は 8192 の固定 DenseConcat edition 専用で、他の部分幅 feature とは排他的です。
 
 ヘッダーに `PSQT=` があるモデルは、FT 幅と Threat 幅に合う edition に
 `nnue-psqt` を足して build します (例: `cargo build --release -p rshogi-usi --no-default-features
@@ -563,7 +561,7 @@ xtask preset は `layerstacks-dense-concat-<FT>-<FT幅>x16x64-<末尾>` です�
 
 次元数が同じでも、ID が違うモデルの重みは使い回せません。ID 6 は玉の位置に応じて Threat のマスを左右反転し、ID 7 は反転しません。
 
-CPU 命令はビルド時に決まります。次の例は、実行先の CPU に合う方だけを実行します。同じ edition の出力先は共通なので、両方残す場合は先にできた方の名前を変えます。
+CPU 命令はビルド時に決まります。次の例では、実行先の CPU に合う方だけを実行します。同じ edition の出力先は共通なので、両方残す場合は先にできた方の名前を変えます。
 
 ```bash
 ed=layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512_compact_direct

@@ -1,4 +1,4 @@
-<!-- i18n-source: fc414dfffe05a59f73217ad85254e8b7583e675f -->
+<!-- i18n-source: 2c1208772bb263f468eaf008526870849825c190 -->
 [日本語](build.md) | [English](build.en.md) | **简体中文** | [繁體中文](build.zh-TW.md)
 
 # 构建指南
@@ -193,7 +193,7 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 - 启动时生效，并将搜索常量作为固定值处理。用于调参的 `SPSA_*` / `SPSA_NET_*` 不会通过 `usi` 声明（不会出现在 GUI 的设置界面中，GUI 也不会回传默认值覆盖已嵌入的值）。通过 `setoption` 指定名称仍可覆盖，也可以通过 `engine_options.txt` 固定。由 `SPSAParamsFile` 指定的文件或同目录下的 `spsa.params` 也会在此基础上叠加加载。
 - rshogi 的工具（`spsa`、`tournament` 等）仅向 `usi` 声明过的选项发送 `setoption`，因此 `--usi-option SPSA_*=...` 不会传递给已嵌入参数的可执行文件。如果待调优的常量未被声明，`spsa` 会报错中止。进行调参或修改常量进行对局时，请使用未嵌入参数的构建。
 - 构建时会将参数值转换为数值嵌入，可执行文件中不会保留 `.params` 的文本内容。
-- 启动时会向标准输出写入 `info string SPSA params embedded: N parameters`。遇到未知名称的行时会发出警告。如果指定的文件中没有任何参数值行，构建将中止。
+- 启动时会向标准输出写入 `info string SPSA params embedded: N parameters (clamped: M)`，其中 M 是因超出范围而被截断的值的数量。遇到未知名称的行时会发出警告。如果指定的文件中没有任何参数值行，构建将中止。
 - 由于嵌入的参数值会影响运行结果，`rshogi-usi --source-version` 末尾会附加 `+embedded-spsa-<内容 hash>`（仅在 git 工作树中构建且能获取源码 ID 时生效；若无法获取，则与其他 feature 一样显示为 `unknown`）。
 - 相对路径会以 build script 的工作目录（crate 目录）为基准进行解析，容易与预期不符，因此仅接受绝对路径。
 
@@ -406,7 +406,13 @@ HalfKaMerged 仅提供 FT 宽度 1024 / 1536 且 Threat 512 的 preset，其余 
 | 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
 | 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
+对于带有 `PinnedPieces=1` 的 full Threat 模型，请指定对应的静态 Threat edition 和 `king-features`。
+1536×16×64、Threat 宽度为 512 时，使用 `--no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features`。
+
 FT 宽度为 768、Threat 部分宽度为 256 时，使用 `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256`。
+若要对 `ThreatProfile=10` 的模型逐局面重新计算，请在静态 Threat edition 的基础上添加 `threat-refresh`。
+例如，FT 宽度为 768、Threat 部分宽度为 256 时，可使用 `cargo build --release -p rshogi-usi --no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256,threat-refresh` 进行构建。
+该配置可加载 `Threat=96320` 以及带有受保护标记的 `Threat=192640,ThreatDefended=1`。
 
 FT 宽度为 4096 / 6144 / 8192 / 12288 的 xtask preset 名称为 `layerstacks-dense-concat-halfka_hm_merged-<FT宽度>x16x64-<后缀>`。
 

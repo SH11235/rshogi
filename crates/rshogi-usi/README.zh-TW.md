@@ -1,4 +1,4 @@
-<!-- i18n-source: 67226175ac55ab226f9b7f01bda24ba777985c2c -->
+<!-- i18n-source: 3b71f4e5602f085c1650061d1d4347edd5c48c3e -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi-usi
@@ -100,7 +100,7 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `EvalHashLargePages` | 嘗試為 EvalHash 配置 Large Pages（設為 false 時使用一般 Vec 配置） | true |
 | `NetworkDelay` | 網路延遲補償（ms） | 0 |
 | `NetworkDelay2` | 不確定情況下的額外延遲 | 0 |
-| `NodesTime` | 非 0 時將 1 ms 計為 N 個搜尋節點，依節點數管理用時（基本用時、讀秒、加秒）。同一局面、同一用時下的著法不受機器速度與負載影響（單執行緒、清空置換表時）。節點預算由一局中第一次 `go` 的時間產生，之後不再使用 GUI 傳送的剩餘時間（`usinewgame` 與變更該值時重建）。該值應遠小於實際 NPS ÷ 1000，否則會在 GUI 的計時中超時。`go movetime` 也依節點數計（在 `movetime` × N 個節點時停止）。`go ponder` 的搜尋與定跡著法不扣除剩餘，也不加秒。停止判斷每 512 個節點進行一次，不使用 `GameMateThreads` 的詰將棋搜尋。不要與對局工具的 `--nps-scaling`（會重複修正時鐘）及 `USI_Ponder` 同時使用 | 0 |
+| `NodesTime` | 非 0 時將 1 ms 計為 N 個搜尋節點，依節點數管理用時（基本用時、讀秒、加秒）。同一局面、同一用時下的著法不受機器速度與負載影響（單執行緒、清空置換表時）。節點預算依一局中第一次 `go` 的時間建立，之後不再使用 GUI 傳送的剩餘時間（`usinewgame` 與變更此值時重建）。此值應遠小於實際 NPS ÷ 1000，否則會在 GUI 的計時中逾時。`go movetime` 也依節點數計算（在 `movetime` × N 個節點時停止）。`go ponder` 的搜尋與定跡著法不扣除剩餘量，也不加秒。每 512 個節點進行一次停止判斷，且不使用 `GameMateThreads` 的將死搜尋。請勿與對局工具的 `--nps-scaling`（會重複修正計時）及 `USI_Ponder` 同時使用 | 0 |
 | `SoftStopVotePct` | 非 0 時，在多執行緒的計時搜尋中，各執行緒依自己最佳著法的穩定度判斷是否達到目標用時，達到的執行緒數不少於全部的該百分比（無條件進位）時停止（50 為過半數）。主執行緒也計為一票，依最大用時截止仍只由主執行緒判斷。沒有進行搜尋的輔助執行緒時（如單執行緒）、`go ponder`、`go rtime` 與讀秒用盡的局面仍只由主執行緒判斷。僅限原生版本。0 為只由主執行緒判斷 | 0 |
 | `EvalFile` | NNUE 模型路徑 | `eval/nn.bin` |
 | `LS_BUCKET_MODE` | LayerStacks 的外部 routing 設定。`progresskpabs`、`progresskpabsq16`、`kingrank9` | 未設定 |
@@ -110,13 +110,13 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `SPSA_*` | 用於調整搜尋常數。在已內嵌數值的建置中不會宣告此選項（但仍可透過 `setoption` 指定） | 各常數的預設值 |
 | `SPSA_NET_*` | 由 `--spsa-net-spec` 宣告的 LayerStacks net 係數差值。在已內嵌數值的建置中不會宣告此選項 | 0 |
 | `TreeSamplePpm` | 僅在使用 `--features search-tree-sample` 建置時宣告。對搜尋樹中實際計算過靜態評估的局面取樣的機率（百萬分率，0〜1000000）。只取樣安靜的局面：未被將軍、至少有一手安靜的合法著手、且沒有 SEE 為正的吃子和 SEE 不小於 0 的升變。0 表示不取樣。只對一般搜尋取樣，`go mate` 和定跡著手不取樣。一次 `go` 最多保留 65,536 個樣本，超出的部分從搜尋後半段的局面開始捨棄；1 億節點的搜尋建議設為 300 左右。只有搜尋的 main 執行緒會取樣 | 0 |
-| `TreeSampleOut` | 儲存取樣局面的資料夾。每個程序新建自己的 `tree-sample-<pid>-<檔案建立時刻>.psv` 寫入（多台機器寫入同一個資料夾也不會寫到同一個檔案）。PSV（40 位元組）中的評估值、著手、勝負皆為 0，評估值請用 [rescore_psv](../tools/docs/rescore_psv.md) 加上。每次 `go` 會在 `bestmove` 之前輸出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不為 0 表示 `TreeSamplePpm` 過高。寫入失敗時輸出警告並捨棄樣本，檔案還原到最後一次成功的位置；還原也失敗時會輸出警告並不再寫入，需要檢查檔案末端。可以指定 NFS、sshfs 等掛載路徑，但寫入卡住時 `bestmove` 和 `stop` 也會卡住（寫到本機、再另行傳輸已關閉的檔案較安全）。`TreeSamplePpm` 為 0 或未設定時不取樣 | 未設定 |
+| `TreeSampleOut` | 儲存取樣局面的資料夾。每個程序新建自己的 `tree-sample-<pid>-<檔案建立時刻>.psv` 寫入（多台機器寫入同一個資料夾也不會寫到同一個檔案）。PSV（40 位元組）中的評估值、著手、勝負皆為 0，評估值請用 [rescore_psv](../tools/docs/rescore_psv.md) 加上。每次 `go` 會在 `bestmove` 之前輸出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不為 0 表示 `TreeSamplePpm` 過高。寫入失敗時輸出警告並捨棄樣本，檔案還原到最後一次成功的位置；還原也失敗時會輸出警告並不再寫入，需要檢查檔案末端。可以指定 NFS、sshfs 等掛載路徑，但寫入卡住時 `bestmove` 和 `stop` 也會卡住（寫到本機、再另行傳輸已關閉的檔案較安全）。`TreeSamplePpm` 為 0 或 `TreeSampleOut` 未設定時不取樣 | 未設定 |
 | `TreeSampleSeed` | 取樣的亂數種子。每次 `go` 使用不同的序列。0 表示依程序由時刻和 pid 決定；非 0 時，依相同順序對相同局面做靜態評估會取到相同的局面（平行搜尋或依時間停止的搜尋中評估順序會變） | 0 |
 | `MateHashMB` | `go mate`（df-pn）的置換表大小（MB） | 64 |
 | `MateThreads` | `go mate` 求解單一局面時使用的執行緒數，所有執行緒共用置換表。前 1 萬個節點以單一執行緒求解，若未得出結果才切換為平行處理（簡單局面不受影響）。設為 2 以上時能加快困難題目的求解速度（8 執行緒約快 2〜3 倍），但搜尋節點數將不再具決定性 | 1 |
 | `GameMateThreads` | 一般對局中用於將死搜尋的最大執行緒數。設為 0 表示停用。僅限原生版 | 0 |
 | `MateShortest` | `go mate` 求取走法順序的方式。`Off`（一般：快速檢查是否可將死，所得走法不一定為最短）、`Tsume`（最短將死路線（詰將棋規則）：不計入無用合駒，同手數時避免留有剩餘持駒）、`All`（最短將死路線（所有應手）：將所有合駒皆視為守方應手計入）、`Estimate`（作意推估：不證明最短，快速推估詰將棋規則下的解題走法）。詳情請見下方的「將死搜尋」。各模式對將死與無強制將死的判定皆相同，但求取最短將死路線會花費相應的額外時間 | Off |
-| `MateRecapturableFutile` | 當 `MateShortest` 為 `Tsume` 或 `Estimate` 時，即使守方能夠吃回吃掉合駒的棋子，只要不延長將死手數，該合駒也視為無用合駒。詳情請見下方的「將死搜尋」 | false |
+| `MateRecapturableFutile` | 當 `MateShortest` 為 `Tsume` 或 `Estimate` 時，即使守方能夠將吃掉合駒的棋子吃回，只要不延長將死手數，該合駒也視為無用合駒。詳情請見下方的「最短將死路線」 | false |
 | `MateMode` | `go mate` 的搜尋方式。`Speed`（速度優先，適合多數為無強制將死的叫殺（詰めろ）判定：置換表僅比對完全一致的局面，也不預估子節點的初始值）、`Power`（解題能力優先：透過證明駒與反證駒將結果沿用至持駒不同的局面，依局面預估子節點 pn/dn 的初始值，並以 WPNS 計算攻方局面的 dn。在可將死、長手數與高難度題目中能減少節點數，也能以較小的置換表解出更多題目，但單一節點開銷較高，且在判定無強制將死時節點數會增加） | Power |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate` 用於設定可選的有限過手權規則。所有建置版本的局面處理與棋步產生皆支援此規則，且 `PassMoveBonus` 始終生效。只有在建置引擎時啟用 `search-pass-rules` feature（預設停用，在 `cargo xtask build` 的 preset 中亦為停用），搜尋才會加入過手權評估項（`PassRightValueEarly` / `PassRightValueLate`）並在 null-move 剪枝中使用 PASS。若未啟用該 feature，開啟 `PassRights` 時引擎會輸出一則提示訊息。
@@ -204,7 +204,7 @@ go mate infinite      # 持續至 stop（僅輸入 go mate 或設為 0 毫秒亦
 
 `Tsume` / `All` / `Estimate` 皆適用以下規則：
 
-- 不回報餘詰與變同（僅回傳其中一種走法順序）。
+- 不回報餘詰與變同（僅回傳其中一種走法順序）。`Tsume` 走法順序的餘詰、非限定與變同，可用 `mate_bench` 的 `--check-work` 檢查（[使用方式](../tools/docs/mate_bench.md)）。
 - 若在求得走法順序前達到時間限制或收到 `stop`，便回傳 `checkmate timeout`（`Tsume` 的無用合駒判定與剩餘持駒比較也會持續執行直到算完為止）。
 - 在求取走法順序的階段中，用於證明最短性的搜尋（例如 `Tsume` 證明縮短 2 手即無法將死），以及推估階段（`Estimate` 與 `Tsume` 中途的推估）用來縮短將死手數的搜尋，會使用 `MateThreads` 指定的執行緒數求解；挑選走法順序的搜尋則以 1 個執行緒求解。
 

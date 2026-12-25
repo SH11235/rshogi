@@ -1,4 +1,4 @@
-<!-- i18n-source: 67226175ac55ab226f9b7f01bda24ba777985c2c -->
+<!-- i18n-source: 3b71f4e5602f085c1650061d1d4347edd5c48c3e -->
 [日本語](README.md) | [English](README.en.md) | **简体中文** | [繁體中文](README.zh-TW.md)
 
 # rshogi-usi
@@ -117,7 +117,7 @@ SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字�
 | `EvalHashLargePages` | 尝试为 EvalHash 分配 Large Pages（设为 false 时使用常规 Vec 分配） | true |
 | `NetworkDelay` | 网络延迟补偿（ms） | 0 |
 | `NetworkDelay2` | 针对不确定情况的额外延迟 | 0 |
-| `NodesTime` | 非 0 时把 1 ms 计为 N 个搜索节点，按节点数管理用时（基本用时、读秒、加秒）。同一局面、同一用时下的着法不受机器速度和负载影响（单线程、清空置换表时）。节点预算由一局中第一次 `go` 的时间生成，之后不再使用 GUI 发送的剩余时间（`usinewgame` 和修改该值时重建）。该值应远小于实际 NPS ÷ 1000，否则会在 GUI 的计时中超时。`go movetime` 也按节点数计（在 `movetime` × N 个节点时停止）。`go ponder` 的搜索和定式着法不扣除剩余，也不加秒。停止判断每 512 个节点进行一次，不使用 `GameMateThreads` 的诘将棋搜索。不要与对局工具的 `--nps-scaling`（会重复修正时钟）及 `USI_Ponder` 同时使用 | 0 |
+| `NodesTime` | 非 0 时将 1 ms 计为 N 个搜索节点，按节点数管理用时（基本用时、读秒、加秒）。同一局面、同一用时下的着法不受机器速度和负载影响（单线程、清空置换表时）。节点预算根据一局中首次 `go` 的时间生成，之后不再使用 GUI 发送的剩余时间（在 `usinewgame` 或修改该值时重新生成）。该值应远小于实际 NPS ÷ 1000，否则会在 GUI 的计时中超时。`go movetime` 也按节点数计算（达到 `movetime` × N 个节点时停止）。`go ponder` 的搜索和定式着法不扣除剩余预算，也不加秒。每 512 个节点进行一次停止判断，不使用 `GameMateThreads` 的将死搜索。请勿与对局工具的 `--nps-scaling`（会重复修正时钟）或 `USI_Ponder` 同时使用 | 0 |
 | `SoftStopVotePct` | 非 0 时，在多线程的计时搜索中，各线程根据自己最佳着法的稳定度判断是否达到目标用时，达到的线程数不少于全部的该百分比（向上取整）时停止（50 为过半数）。主线程也计为一票，按最大用时截止仍只由主线程判断。没有进行搜索的辅助线程时（如单线程）、`go ponder`、`go rtime` 和读秒用尽的局面仍只由主线程判断。仅限原生版本。0 为只由主线程判断 | 0 |
 | `EvalFile` | NNUE 模型路径 | `eval/nn.bin` |
 | `LS_BUCKET_MODE` | LayerStacks 的外部 routing 设置。可选 `progresskpabs`、`progresskpabsq16`、`kingrank9` | 未设置 |
@@ -127,13 +127,13 @@ SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字�
 | `SPSA_*` | 用于调整搜索常量。在已嵌入参数值的构建中不会对外通告（但仍接受通过 `setoption` 指定） | 各常量的默认值 |
 | `SPSA_NET_*` | 由 `--spsa-net-spec` 通告的 LayerStacks 网络系数增量。在已嵌入参数值的构建中不会对外通告 | 0 |
 | `TreeSamplePpm` | 仅在使用 `--features search-tree-sample` 构建时通告。对搜索树中实际计算过静态评估的局面采样的概率（百万分率，0〜1000000）。只采样安静的局面：不被将军、至少有一步安静的合法着法、且没有 SEE 为正的吃子和 SEE 不小于 0 的升变。0 表示不采样。只对普通搜索采样，`go mate` 和定式着法不采样。一次 `go` 最多保留 65,536 个样本，超出部分从搜索后半段的局面开始丢弃；1 亿节点的搜索建议设为 300 左右。只有搜索的 main 线程会采样 | 0 |
-| `TreeSampleOut` | 保存采样局面的文件夹。每个进程新建自己的 `tree-sample-<pid>-<文件创建时刻>.psv` 写入（多台机器写入同一个文件夹也不会写到同一个文件）。PSV（40 字节）中的评估值、着法、胜负均为 0，评估值请用 [rescore_psv](../tools/docs/rescore_psv.md) 添加。每次 `go` 会在 `bestmove` 之前输出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不为 0 说明 `TreeSamplePpm` 过高。写入失败时输出警告并丢弃样本，文件恢复到最后一次成功的位置；恢复也失败时会输出警告并不再写入，需要检查文件末尾。可以指定 NFS、sshfs 等挂载路径，但写入卡住时 `bestmove` 和 `stop` 也会卡住（写到本地、再另行传输已关闭的文件更安全）。`TreeSamplePpm` 为 0 或未设置时不采样 | 未设置 |
+| `TreeSampleOut` | 保存采样局面的文件夹。每个进程新建自己的 `tree-sample-<pid>-<文件创建时刻>.psv` 写入（多台机器写入同一个文件夹也不会写到同一个文件）。PSV（40 字节）中的评估值、着法、胜负均为 0，评估值请用 [rescore_psv](../tools/docs/rescore_psv.md) 添加。每次 `go` 会在 `bestmove` 之前输出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不为 0 说明 `TreeSamplePpm` 过高。写入失败时输出警告并丢弃样本，文件恢复到最后一次成功的位置；恢复也失败时会输出警告并不再写入，需要检查文件末尾。可以指定 NFS、sshfs 等挂载路径，但写入卡住时 `bestmove` 和 `stop` 也会卡住（写到本地、再另行传输已关闭的文件更安全）。`TreeSamplePpm` 为 0 或 `TreeSampleOut` 未设置时不采样 | 未设置 |
 | `TreeSampleSeed` | 采样的随机数种子。每次 `go` 使用不同的序列。0 表示按进程由时刻和 pid 决定；非 0 时，按相同顺序对相同局面做静态评估会采到相同的局面（并行搜索或按时间停止的搜索中评估顺序会变） | 0 |
 | `MateHashMB` | `go mate`（df-pn）的置换表大小（MB） | 64 |
 | `MateThreads` | 使用 `go mate` 求解单个局面时的线程数。所有线程共享置换表。前 1 万个节点使用单线程求解，若仍未得出结论则切换为并行（简单局面不受影响）。设为 2 及以上时可加速难题求解（8 线程约提速 2~3 倍），但搜索的节点数将不再具有确定性 | 1 |
 | `GameMateThreads` | 常规对局中用于将死搜索的最大线程数。0 表示禁用。仅限原生版 | 0 |
 | `MateShortest` | `go mate` 的走法求解方式。`Off`（常规：快速判断是否能够将死，走法序列不一定最短）、`Tsume`（最短将死路线（诘将棋规则）：不计入无用合驹，手数相同时避免剩余持驹）、`All`（最短将死路线（全部应手）：将所有合驹均视为守方应手计入）、`Estimate`（作意推定：不证明最短性，快速推定诘将棋规则下的解题走法）。详见下文的“将死搜索”。无论哪种方式，将死与无强制将死的判定结果完全相同，但求解最短将死路线会相应增加耗时 | Off |
-| `MateRecapturableFutile` | 当 `MateShortest` 为 `Tsume` 或 `Estimate` 时，即使守方能反吃吃掉合驹的棋子，只要不延长将死手数，该合驹也视为无用合驹。详见下文的“将死搜索” | false |
+| `MateRecapturableFutile` | 当 `MateShortest` 为 `Tsume` 或 `Estimate` 时，即使守方能将吃掉合驹的棋子反吃，只要不延长将死手数，该合驹也视为无用合驹。详见下文的“最短将死路线” | false |
 | `MateMode` | `go mate` 的搜索策略。`Speed`（速度优先，适用于无强制将死居多的叫杀判定：置换表仅匹配完全一致的局面，也不估算子节点的初始值）、`Power`（解题能力优先：利用证明驹与反证驹将结果复用到持驹不同的局面，根据局面估算子节点的 pn/dn 初始值，并使用 WPNS 计算攻方局面的 dn。在能够将死的问题、长手数问题及难题中可减少节点数，并能在较小置换表下解出更多问题，但单节点开销更大，且在判定无强制将死时节点数会增加） | Power |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate`
@@ -234,7 +234,7 @@ go mate infinite      # 直到 stop（仅 go mate 或 0 毫秒效果相同）
 
 `Tsume` / `All` / `Estimate` 三种模式均遵循以下说明：
 
-- 不报告余诘和变同（仅返回其中 1 条走法序列）。
+- 不报告余诘和变同（仅返回其中 1 条走法序列）。`Tsume` 走法序列的余诘、非限定和变同可用 `mate_bench` 的 `--check-work` 检查（[用法](../tools/docs/mate_bench.md)）。
 - 若在求出走法序列之前达到时间限制或收到 `stop`，则返回 `checkmate timeout`（`Tsume` 的无用合驹判定和剩余持驹比较也会一直执行到计算完毕）。
 - 在求解走法序列的各阶段中，证明最短性的搜索（例如 `Tsume` 中证明缩短 2 手无法将死）以及推定过程（`Estimate` 和 `Tsume` 中途的推定）中用于缩短将死手数的搜索，会使用 `MateThreads` 指定的线程数求解；选择走法序列的搜索则使用 1 个线程求解。
 

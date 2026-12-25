@@ -1,4 +1,4 @@
-<!-- i18n-source: fc414dfffe05a59f73217ad85254e8b7583e675f -->
+<!-- i18n-source: 2c1208772bb263f468eaf008526870849825c190 -->
 [日本語](build.md) | **English** | [简体中文](build.zh-CN.md) | [繁體中文](build.zh-TW.md)
 
 # Build Guide
@@ -266,8 +266,8 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
   `--usi-option SPSA_*=...` will not reach an executable with embedded parameters. `spsa` stops with an error if the constants to tune are not advertised.
   Use a build without embedded parameters for tuning or games with modified constants.
 - Values are converted to numbers and embedded at build time; the text of `.params` is not left in the executable.
-- At startup, `info string SPSA params embedded: N parameters` is printed to stdout. Lines with unrecognized names emit a warning.
-  Specifying a file with no value lines stops the build.
+- At startup, `info string SPSA params embedded: N parameters (clamped: M)` is printed to stdout, where M is the number of out-of-range values that were clamped. Lines with unrecognized names trigger a warning.
+  Specifying a file with no value lines aborts the build.
 - Because embedded values change search results, `+embedded-spsa-<content hash>` is appended to the end of `rshogi-usi --source-version`
   (only when built in a git working tree where the source ID can be determined; otherwise it becomes `unknown`, just like other features).
 - Relative paths would resolve from the build script's working directory (the crate directory), diverging from intent, so only absolute paths are accepted.
@@ -499,7 +499,15 @@ All configurations include `nnue-progress-diff`.
 | 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
 | 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
+For full Threat models with `PinnedPieces=1`, specify the corresponding static Threat edition together with `king-features`.
+For 1536×16×64 with Threat width 512, use
+`--no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features`.
+
 For FT width 768 and partial Threat width 256, use `layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256`.
+To recompute a `ThreatProfile=10` model for each position, add `threat-refresh` to the static Threat edition.
+For example, for FT width 768 and partial Threat width 256, build with
+`cargo build --release -p rshogi-usi --no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256,threat-refresh`.
+This configuration can load models with either `Threat=96320` or `Threat=192640,ThreatDefended=1` (which includes defended flags).
 
 The xtask preset for FT widths 4096 / 6144 / 8192 / 12288 is
 `layerstacks-dense-concat-halfka_hm_merged-<FT width>x16x64-<suffix>`.

@@ -255,7 +255,7 @@ TensorRT はこの前処理に対応しています。グラフが分割され�
 uv run python/rshogi-dl/scripts/compact_basic_onnx.py --packed /path/to/model.onnx /path/to/model-packed.onnx
 ```
 
-入力は `input1_packed`（`[N,628]`、盤上の 62 plane を plane・升の順に下位ビットから詰めたもの）と
-`input2_packed`（`[N,8]`、持駒と王手の 57 plane を 1 plane 1 bit で詰めたもの）の uint8 で、1 局面 636 B です。
+入力はいずれも uint8 の `input1_packed`（`[N,628]`、盤上の 62 plane を plane・升の順に下位ビットから詰めたもの）と
+`input2_packed`（`[N,8]`、持駒と王手の 57 plane を 1 plane 1 bit で詰めたもの）で、1 局面あたり 636 B です。
 グラフの先頭で Cast・Mul・Floor・Sub・Reshape・Slice・Expand を使って f32 の plane に戻すので、
 元モデルと同じ値の入力で計算します。BitShift は使いません。変換の条件は u8 形式と同じです。

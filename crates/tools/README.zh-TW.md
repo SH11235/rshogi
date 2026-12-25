@@ -1,4 +1,4 @@
-<!-- i18n-source: 6e72536e06b626183118b18dca6e060453675c29 -->
+<!-- i18n-source: 73347d17f7523b3d75257f4b58e54f7c8e791336 -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi tools
@@ -15,14 +15,20 @@
 | 透過對局一次測量多個功能開關與係數的效果 | [spsa 的測量](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
 | 產生訓練資料 | [gensfen](docs/gensfen.md) / [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | 加工、前處理或重新評估訓練資料 | [如何選擇資料處理方式](docs/pack_tools.md) / [preprocess_psv](docs/preprocess_psv.md) / [rescore_psv](docs/rescore_psv.md) |
+| 將 NNUE 的評估值與原訓練資料的評估值混合後用於蒸餾 | [psv_dual_label distill-scores](docs/psv_dual_label.md#nnue-の静的評価から蒸留用の-sidecar-を作る) |
 | 製作 DL 訓練用資料 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | 量測搜尋速度，比較兩個引擎在搜尋階段的效能 | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | 比較深度學習引擎的推論統計資料 | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |
 | 驗證搜尋結果是否一致 | [compare_nodes](docs/compare_nodes.md) |
+| 量測詰將棋的解題時間，檢查作品的餘詰、非限定與變同 | [mate_bench](docs/mate_bench.md) |
 | 檢查 DL 策略/價值一致率及與訓練資料的重疊 | [dl_accuracy](docs/dl_accuracy.md) |
 | 診斷或轉換 NNUE 模型 | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | 搜尋開局庫樹並登錄至來源資料 | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
-| 檢查與匯出開局庫來源資料 | [book_mine](docs/book_mine.md#元データの管理) |
+| 減少多台機器對同一局面的同時搜尋 | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
+| 輸出搜尋中的樹快照與接下來要搜尋的局面（可透過 `--memo-dir` 重複使用判定結果） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
+| 檢查與匯出開局庫來源資料（登錄與新增時會檢查手數的奇偶與行棋方是否一致） | [book_mine](docs/book_mine.md#元データの管理) |
+| 將他人的對局與開局庫的 main 路線對照，根據各出口的勝、和、負，尋找勝負與開局庫數值相矛盾的出口與對局、對手的開局庫延伸得更遠的淺出口，以及出口局面評估值良好的對局 | [book_mine master game-exits](docs/book_mine.md#master-game-exits-他者の対局を-main-の線に当てた出口) |
+| 沿著開局庫的主線前進，尋找打破循環的棋步 | [book_mine master main-line](docs/book_mine.md#master-main-line-main-対-main-で定跡が切れる所) |
 | 對局前確認開局庫選項 | [book_option_check](docs/book_option_check.md) |
 | 從 GUI 或腳本呼叫工具 | [從其他程式呼叫工具](docs/job-interface.md) |
 | 尋找其他工具 | [依用途分類的所有工具一覽](docs/tools-reference.md) |
