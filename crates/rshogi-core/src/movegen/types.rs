@@ -184,8 +184,12 @@ impl ExtMoveBuffer {
     #[inline]
     pub(in crate::movegen) fn push_moves_to(&mut self, targets: Bitboard, base: Move) {
         // 移動先は 0〜1 升のことが多いので、盤の升の数だけ空きがあれば個数を数えない。
-        if self.len > MAX_MOVES - Square::NUM && targets.count() as usize > MAX_MOVES - self.len {
-            debug_assert!(false, "ExtMoveBuffer overflow: tried to add {targets:?}");
+        if self.len > MAX_MOVES - Square::NUM
+            && self.len.saturating_add(targets.count() as usize) > MAX_MOVES
+        {
+            for to in targets.iter() {
+                self.push_move(base.with_target(to));
+            }
             return;
         }
         let mut len = self.len;
@@ -392,6 +396,26 @@ mod tests {
         expected.push((Move::new_drop_with_piece(PieceType::Gold, Square::SQ_99, pc).raw32(), 0));
         let actual: Vec<_> = buffer.iter().map(|ext| (ext.mv.raw32(), ext.value)).collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn push_moves_to_fills_the_remaining_capacity() {
+        let targets = Bitboard::from_u64_pair(1 | 1 << 62, 1);
+        let base = Move::new_move(Square::SQ_55, Square::SQ_11, false);
+        for prefix in [
+            MAX_MOVES - Square::NUM,
+            MAX_MOVES - Square::NUM + 1,
+            MAX_MOVES - 3,
+        ] {
+            let mut buffer = ExtMoveBuffer::new();
+            for _ in 0..prefix {
+                buffer.push_move(Move::NULL);
+            }
+            buffer.push_moves_to(targets, base);
+            let added: Vec<_> = buffer.iter().skip(prefix).map(|ext| ext.mv.raw32()).collect();
+            let expected: Vec<_> = targets.iter().map(|to| base.with_target(to).raw32()).collect();
+            assert_eq!(added, expected);
+        }
     }
 
     #[test]

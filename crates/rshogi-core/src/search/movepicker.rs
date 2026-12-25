@@ -1277,12 +1277,16 @@ mod tests {
         use rand_xoshiro::Xoshiro256PlusPlus;
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x50_27);
         for round in 0..4000 {
-            // 挿入ソートとの切り替えの前後 (16・17 手)、作業用の配列の上限の前後 (600・601 手) を必ず通す。
+            // 並べ方と比較する数が切り替わる手数の前後を必ず通す。
             let len = match round % 16 {
-                0 => 16,
-                1 => 17,
+                0 => INSERTION_SORT_MAX,
+                1 => INSERTION_SORT_MAX + 1,
                 2 => crate::movegen::MAX_MOVES,
                 3 => crate::movegen::MAX_MOVES + 1,
+                6 => 16,
+                7 => 17,
+                8 => RANK_SORT_MAX,
+                9 => RANK_SORT_MAX + 1,
                 4 | 5 => (rng.next_u32() % 130) as usize + 400,
                 _ => (rng.next_u32() % 130) as usize,
             };
