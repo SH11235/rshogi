@@ -42,7 +42,7 @@ for (const opening of ['position startpos','position startpos moves 2g2f 8c8d 2f
 writeFileSync('sparse-positions.json',JSON.stringify(positions,null,2));
 console.log('POSITIONS', JSON.stringify(positions));
 assert(positions.length >= 12);
-const depth=8, warmDepth=7;
+const depth=10, warmDepth=8;
 const command = (pos,d) => ['usinewgame','position sfen '+pos,'eval','go depth '+d];
 const commands = [...positions.slice(0,3).flatMap(p=>command(p,warmDepth)), ...positions.flatMap(p=>command(p,depth))];
 function parse(lines) {

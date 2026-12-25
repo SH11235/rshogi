@@ -39,7 +39,7 @@ if sys.argv[1] == "runner":
             "stop" => {
                 self.cmd_stop();''')
     p.write_text(s)
-elif sys.argv[1] in ("candidate","trace"):
+elif sys.argv[1] in ("candidate","trace","gate"):
     p=Path("crates/rshogi-core/src/nnue/dynamic_halfkx.rs")
     s=p.read_text()
     s=once(s, "impl DynamicAffine {", """impl DynamicAffine {
@@ -140,6 +140,17 @@ elif sys.argv[1] in ("candidate","trace"):
 
     #[inline]
     pub(crate) fn propagate(&self, input: &[u8], output: &mut [i32]) {""")
+    if sys.argv[1] == "gate":
+        a=s.index("            let mut indices = [0u16; 384];")
+        b=s.index("            let z = i32x4_splat(0);",a)
+        s=s[:a]+s[b:]
+        s=once(s, """            for &idx in &indices[..len] {
+                let idx = idx as usize;
+                let x = i16x8_extend_low_u8x16(i32x4_splat(inp.add(idx * 4).cast::<i32>().read_unaligned()));""",
+                """            for idx in 0..384 {
+                let word = inp.add(idx * 4).cast::<i32>().read_unaligned();
+                if word == 0 { continue; }
+                let x = i16x8_extend_low_u8x16(i32x4_splat(word));""")
     if sys.argv[1] == "trace":
         s=s.replace("/* TRACE_INSERT */", """{
             use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
