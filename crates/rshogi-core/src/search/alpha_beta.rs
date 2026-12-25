@@ -3088,7 +3088,6 @@ impl SearchWorker {
             }
 
             let is_capture = pos.is_capture(mv);
-            prefetch_child(pos, mv, ctx.tt, ctx.eval_hash);
             let gives_check = pos.gives_check(mv);
 
             let mut new_depth = depth - 1;
@@ -3170,6 +3169,9 @@ impl SearchWorker {
                 }
                 Step14Outcome::Continue => {}
             }
+
+            // 枝刈りで捨てる手の子局面はキーを計算しない。
+            prefetch_child(pos, mv, ctx.tt, ctx.eval_hash);
 
             // =============================================================
             // Singular Extension（Step14の後に実行）

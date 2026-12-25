@@ -341,7 +341,7 @@ pub(super) fn prefetch_child_continuation(st: &SearchState, ply: i32, mv: Move) 
     }
 }
 
-/// 合法な通常手の子局面を、枝刈り判定より前にプリフェッチする。
+/// 合法な通常手の子局面を、着手より前にプリフェッチする。
 #[inline]
 pub(super) fn prefetch_child<P: TtPrefetch>(
     pos: &Position,
