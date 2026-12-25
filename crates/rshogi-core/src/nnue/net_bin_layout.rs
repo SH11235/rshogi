@@ -461,6 +461,8 @@ impl LayerStacksBinLayout {
             .map_err(invalid)?
             .unwrap_or(0);
         let threat_width = super::spec::parse_threat_width(&architecture, l1).map_err(invalid)?;
+        let header_threat_profile =
+            super::spec::parse_threat_profile(&architecture).map_err(invalid)?;
         let ft_input_dimensions = parse_ft_input_dimensions(&architecture, threat_dimensions)?;
         let ft_hash = cursor.take(4, "FT hash")?;
         let (feature_transformer, ft_biases) = parse_leb128_ft(&mut cursor, ft_hash, l1)?;
@@ -479,8 +481,11 @@ impl LayerStacksBinLayout {
         } else {
             None
         };
-        let threat_profile = if architecture.contains("ThreatProfile=") {
-            Some(cursor.take(4, "Threat profile")?)
+        let threat_profile = if let Some(header) = header_threat_profile {
+            let start = cursor.position;
+            let stored = cursor.read_u32("Threat profile")?;
+            super::spec::check_stored_threat_profile(header, stored).map_err(invalid)?;
+            Some(start..cursor.position)
         } else {
             None
         };
@@ -1753,6 +1758,26 @@ mod tests {
         assert_eq!(psqt.weights.len(), layout.ft_input_dimensions * layout.num_buckets * 4);
         assert_eq!(layout.threat_profile.expect("profile").len(), 4);
         assert_eq!(layout.threat_weights.expect("threat").len(), 5 * layout.l1);
+    }
+
+    #[test]
+    fn rejects_threat_profile_that_differs_from_header() {
+        let synthetic = build_synthetic_layer_stacks_with_ft_encoding(
+            "HalfKP",
+            <HalfKPFeatureSet as FeatureSetTrait>::DIMENSIONS,
+            32,
+            4,
+            3,
+            2,
+            SyntheticFtEncoding::Leb128Split,
+        );
+        let mut bytes = with_psqt_and_threat(&synthetic.bytes);
+        let stored = LayerStacksBinLayout::from_bytes(&bytes).unwrap().threat_profile.unwrap();
+
+        bytes[stored].copy_from_slice(&5u32.to_le_bytes());
+        let error = LayerStacksBinLayout::from_bytes(&bytes).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("header ThreatProfile=0, stored id=5"), "{error}");
     }
 
     #[test]

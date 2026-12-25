@@ -328,6 +328,52 @@ fn pinned_pieces_header_token_is_unambiguous() {
     assert!(parse_pinned_pieces("PinnedPieces=1,PinnedPieces=1").is_err());
 }
 
+/// ヘッダの `ThreatProfile` の ID を返す。token がないモデルでは `None`。
+pub(crate) fn parse_threat_profile(arch: &str) -> Result<Option<u32>, String> {
+    let mut tokens = arch.split(',').filter(|part| part.contains("ThreatProfile="));
+    let Some(token) = tokens.next() else {
+        return Ok(None);
+    };
+    let id = token
+        .strip_prefix("ThreatProfile=")
+        .and_then(|value| value.parse::<u32>().ok().filter(|id| id.to_string() == value));
+    if id.is_none() || tokens.next().is_some() {
+        return Err("malformed ThreatProfile token".to_owned());
+    }
+    Ok(id)
+}
+
+/// ヘッダの ID と、Threat の重みの直前に書かれた ID が同じかを確かめる。
+///
+/// profile によって特徴番号の意味が変わるので、食い違うファイルはどちらの ID でも評価できない。
+pub(crate) fn check_stored_threat_profile(header: u32, stored: u32) -> Result<(), String> {
+    if header != stored {
+        return Err(format!(
+            "Threat profile mismatch in model file: header ThreatProfile={header}, stored id={stored}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn threat_profile_header_token_is_unambiguous() {
+    assert_eq!(parse_threat_profile("Threat=216720").unwrap(), None);
+    assert_eq!(parse_threat_profile("Threat=216720,ThreatProfile=0").unwrap(), Some(0));
+    assert_eq!(parse_threat_profile("ThreatProfile=10,Threat=96320,").unwrap(), Some(10));
+    for arch in [
+        "ThreatProfile=",
+        "ThreatProfile=abc",
+        "ThreatProfile=+5",
+        "ThreatProfile=05",
+        "ThreatProfile=4294967296",
+        "Threat=216720, ThreatProfile=5",
+        "ThreatProfile=5,ThreatProfile=5",
+    ] {
+        assert!(parse_threat_profile(arch).is_err(), "{arch}");
+    }
+}
+
 /// 守りの印を持つモデルのヘッダを検証する。
 pub(crate) fn parse_threat_defended(arch: &str) -> Result<bool, String> {
     let mut tokens = arch.split(',').filter_map(|p| p.strip_prefix("ThreatDefended="));

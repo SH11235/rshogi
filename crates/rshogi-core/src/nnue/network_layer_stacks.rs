@@ -631,10 +631,13 @@ impl<
                 }
                 // ThreatProfile= が arch_str にあれば profile id を読み込み検証
                 // なければ旧モデル (profile 0): profile id フィールド無し
-                let has_profile_field = arch_str.contains("ThreatProfile=");
-                if has_profile_field {
+                let header_profile_id = super::spec::parse_threat_profile(&arch_str)
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+                if let Some(header_profile_id) = header_profile_id {
                     reader.read_exact(&mut buf4)?;
                     let model_profile_id = u32::from_le_bytes(buf4);
+                    super::spec::check_stored_threat_profile(header_profile_id, model_profile_id)
+                        .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
                     let engine_profile_id = super::threat_exclusion::THREAT_PROFILE_ID;
                     if model_profile_id != engine_profile_id {
                         return Err(io::Error::new(
