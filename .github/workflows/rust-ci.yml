@@ -316,67 +316,6 @@ jobs:
       - name: Run security audit
         run: cargo audit --deny warnings
 
-  wasm-build:
-    # Workers crate (`rshogi-csa-server-workers`) の wasm32-unknown-unknown ビルドを検査する。
-    #
-    # 既存 `lint` / `test` job は host target でしか動かないため、
-    # `#[cfg(target_arch = "wasm32")]` 配下のコード（`game_room.rs` / `router.rs` /
-    # `lib.rs` の本体）は merge 前に検証されない。本番 deploy 直前の
-    # `worker-build --release` で初めて wasm32 ビルド退行が発覚する運用を防ぐため、
-    # PR チェックで wasm32 ビルド検査を並走させる。
-    #
-    # `cargo check` ではなく `cargo build` を使う:
-    #   `cargo check` は MIR 生成までで止まり codegen 段の退行（wasm-bindgen の
-    #   symbol 衝突・`getrandom` の wasm_js feature 不足・lld link error 等）を
-    #   検知できない。本 job の目的は「`worker-build --release` で初めて発覚する
-    #   退行を PR で止める」なので codegen を通す build を使う。
-    #
-    # clippy を回さない:
-    #   clippy は host target の `lint` job で全 crate を網羅済み。本 job の責務は
-    #   「Workers crate の wasm32 ビルドが通ること」の回帰検知に限定し、
-    #   `rshogi-core` の wasm32 clippy 整理など別 crate 範囲の lint 課題は扱わない。
-    name: Workers wasm32 Build Check
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
-    timeout-minutes: 20
-    env:
-      # workflow 上位の `-C target-cpu=x86-64-v2` は x86 専用で wasm32 では
-      # `'x86-64-v2' is not a recognized processor for this target (ignoring processor)`
-      # 警告がコンパイル単位ごとに大量出力される。本 job では空文字で上書きし、
-      # wasm32 標準の codegen に任せる（host target 用の baseline 設定の意図とも整合）。
-      RUSTFLAGS: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-      - name: Add wasm32 target to pinned toolchain
-        # `rust-toolchain.toml` が channel を pin しているため、
-        # cargo は dtolnay/rust-toolchain が install した stable では
-        # なく rust-toolchain.toml の channel を使う（`rustup show active-toolchain` で
-        # 確認できる）。dtolnay action の `targets:` パラメータは default toolchain
-        # （= stable）にのみ wasm32 target を追加するため、cargo の実行時には反映
-        # されない（`E0463: can't find crate for core` でビルドが落ちる）。
-        # rust-toolchain.toml の channel から動的に値を取り、その toolchain に
-        # 明示的に wasm32 target を追加する。channel が変わったら自動追従する。
-        run: |
-          CHANNEL=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          echo "Adding wasm32-unknown-unknown to toolchain $CHANNEL"
-          rustup target add --toolchain "$CHANNEL" wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        env:
-          RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          # host target キャッシュ (`lint` / `test` job) と完全分離する。
-          # `shared-key` 指定で本 job 専用のキャッシュ namespace を確保し、
-          # 同 base key 配下に host target sysroot が混入しないようにする。
-          shared-key: wasm32
-      - name: Build wasm32
-        run: cargo build -p rshogi-csa-server-workers --target wasm32-unknown-unknown
-
   simd-runtime:
     # NNUE の SIMD propagate 経路 (AVX2 / AVX-512 / AVX-512VNNI) を Intel SDE で
     # エミュレート実行し、各経路の数値正しさを検証する。
@@ -453,37 +392,42 @@ jobs:
           cargo test -p rshogi-core --lib --target x86_64-unknown-linux-gnu -- --test-threads=2 \
             --skip search::tests:: --skip search::engine:: --skip mate::dfpn::
 
-  nnue-wasm-runtime:
+  wasm-runtime:
+    # wasm32-wasip1 でしか通らない経路を実行して検証する。target と依存 crate を共有するので
+    # 1 job にまとめ、同じ target directory で順に build する。
+    # Workers crate の wasm32-unknown-unknown ビルドは workers-smoke.yml が
+    # `worker-build --release` で検査する。
+    #
     # rshogi-core の NNUE AffineTransform は重み格納レイアウトを target ごとに
     # 切り替える（x86 AVX2/SSSE3 はスクランブル形式、wasm SIMD / スカラーは行優先）。
     # host job (`test`) と simd-runtime job は x86 経路しか実行しないため、wasm SIMD128
-    # 経路と wasm スカラー fallback の数値正当性は CI で検証されない。affine_reference
+    # 経路と wasm スカラー fallback の数値正当性はここで検証する。affine_reference
     # テストは格納→読み出しを行優先参照と bit 一致で照合する target 非依存テストなので、
-    # wasm32-wasip1 + wasmtime で実行して wasm 経路のレイアウト整合を回帰検知する。
-    # SIMD128、Relaxed SIMD、スカラーの各経路を走らせる。
-    name: NNUE wasm32 Runtime Test
+    # wasmtime で実行して wasm 経路のレイアウト整合を回帰検知する。
+    name: Wasm Runtime Test
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.rust_code == 'true'
     timeout-minutes: 20
     env:
       # wasm32 では host 用 baseline (`-C target-cpu=x86-64-v2`) が無効なので空で上書きする。
-      # simd128 を有効化する step は個別に RUSTFLAGS を指定する。
+      # SIMD の有無は step ごとに指定する。
       RUSTFLAGS: ""
       # wasm32-wasip1 のテストバイナリは wasmtime 経由で実行する。
       CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+      # check_fixed_wasm.mjs の既定 (専用 directory) を使わず、全 step で依存 crate を共有する。
+      CARGO_TARGET_DIR: target
+      # 失敗時に見るのは assert の値で、debug 情報は使わない。省いて build とリンクを短くする。
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          toolchain: stable
-      - name: Add wasm32-wasip1 target to pinned toolchain
-        # rust-toolchain.toml が channel を pin しているため、その toolchain に
-        # wasm32-wasip1 target を明示的に追加する（wasm-build job と同じ理由）。
-        run: |
-          CHANNEL=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          echo "Adding wasm32-wasip1 to toolchain $CHANNEL"
-          rustup target add --toolchain "$CHANNEL" wasm32-wasip1
+          node-version: '24'
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-wasip1
       - name: Install wasmtime
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
@@ -496,52 +440,33 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # host / wasm32-unknown キャッシュと混在させないため専用 namespace を確保する。
           shared-key: wasm32-wasip1
+      # affine_reference は lib のテストだけにあるので `--lib` で integration test の build を省く。
+      # SIMD の指定は check_fixed_wasm.mjs と同じ文字列にする。依存 crate の build を共有できる。
+      - name: Run NNUE layout tests on wasm (scalar fallback)
+        run: cargo test -p rshogi-core --lib affine_reference --target wasm32-wasip1
+        env:
+          RUSTFLAGS: "-C target-feature=-simd128"
       - name: Run NNUE layout tests on wasm (SIMD128 path)
-        run: cargo test -p rshogi-core affine_reference --target wasm32-wasip1
+        run: cargo test -p rshogi-core --lib affine_reference --target wasm32-wasip1
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
       - name: Run NNUE layout tests on wasm (Relaxed SIMD 7-bit dot)
-        run: cargo test -p rshogi-core affine_reference --target wasm32-wasip1
+        run: cargo test -p rshogi-core --lib affine_reference --target wasm32-wasip1
         env:
           RUSTFLAGS: "-C target-feature=+simd128,+relaxed-simd"
-      - name: Run NNUE layout tests on wasm (scalar fallback)
-        run: cargo test -p rshogi-core affine_reference --target wasm32-wasip1
-
-  fixed-edition-wasm:
-    name: Fixed Edition WASI Startup
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
-    timeout-minutes: 20
-    env:
-      CARGO_BUILD_JOBS: 2
-      RUST_TEST_THREADS: 2
-      TOKIO_WORKER_THREADS: 2
-      RAYON_NUM_THREADS: 2
-      BINARYEN_CORES: 2
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-      - name: Add wasm32-wasip1 target
-        run: rustup target add wasm32-wasip1
       - name: Build and start fixed edition with SIMD128 enabled and disabled
         run: node scripts/check_fixed_wasm.mjs --ft halfka_hm_merged
-      - name: Build and start WASI artifacts through xtask
+      # fixed edition の起動は直前の step が確認するので、xtask 経由は universal だけを確認する。
+      - name: Build and start WASI artifact through xtask
         env:
-          RUSTFLAGS: ""
-          CARGO_TARGET_DIR: target/fixed-edition-wasm
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: "-C target-feature=+simd128"
         shell: bash
         run: |
-          cargo xtask build --edition universal,layerstacks-halfka_hm_merged-1536x15x32-none --target wasm32-wasip1 --profile dev
-          for edition in universal layerstacks-halfka_hm_merged-1536x15x32-none; do
-            output=$(printf 'usi\nsetoption name MaterialLevel value 1\nsetoption name USI_Hash value 1\nisready\nquit\n' | node scripts/run_wasi.mjs "engines/rshogi-usi-${edition}--wasm32-wasip1.wasm")
-            printf '%s\n' "$output"
-            grep -qx 'usiok' <<< "$output"
-            grep -qx 'readyok' <<< "$output"
-          done
+          cargo xtask build --edition universal --target wasm32-wasip1 --profile dev
+          output=$(printf 'usi\nsetoption name MaterialLevel value 1\nsetoption name USI_Hash value 1\nisready\nquit\n' | node scripts/run_wasi.mjs engines/rshogi-usi-universal--wasm32-wasip1.wasm)
+          printf '%s\n' "$output"
+          grep -qx 'usiok' <<< "$output"
+          grep -qx 'readyok' <<< "$output"
 
   abs-paths:
     # tracked file に machine 依存の絶対パスが混入していないか検査する
