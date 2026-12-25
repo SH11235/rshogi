@@ -197,6 +197,23 @@ impl DynamicAffine {
 
     #[inline]
     pub(crate) fn propagate(&self, input: &[u8], output: &mut [i32]) {
+        self.propagate_impl::<false>(input, output);
+    }
+
+    /// パディングを含む全入力が 0..=127 の層に限って使う。
+    #[inline]
+    pub(crate) fn propagate_7bit(&self, input: &[u8], output: &mut [i32]) {
+        debug_assert!(input[..self.padded_input].iter().all(|&x| x <= 127));
+        const USE_DOT: bool = cfg!(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            target_feature = "relaxed-simd"
+        ));
+        self.propagate_impl::<USE_DOT>(input, output);
+    }
+
+    #[inline]
+    fn propagate_impl<const SEVEN_BIT: bool>(&self, input: &[u8], output: &mut [i32]) {
         debug_assert!(input.len() >= self.padded_input);
         debug_assert!(output.len() >= self.output_dim);
 
@@ -327,6 +344,19 @@ impl DynamicAffine {
                 for chunk in 0..chunks {
                     let offset = chunk * 16;
                     let input_vec = v128_load(input_ptr.add(offset).cast::<v128>());
+                    // 第2引数が 0..=127 なら符号の解釈によらず、2積の和も i16 に収まる。
+                    #[cfg(target_feature = "relaxed-simd")]
+                    if SEVEN_BIT {
+                        let w0 = v128_load(row0.add(offset).cast());
+                        let w1 = v128_load(row1.add(offset).cast());
+                        let w2 = v128_load(row2.add(offset).cast());
+                        let w3 = v128_load(row3.add(offset).cast());
+                        acc0 = i32x4_relaxed_dot_i8x16_i7x16_add(w0, input_vec, acc0);
+                        acc1 = i32x4_relaxed_dot_i8x16_i7x16_add(w1, input_vec, acc1);
+                        acc2 = i32x4_relaxed_dot_i8x16_i7x16_add(w2, input_vec, acc2);
+                        acc3 = i32x4_relaxed_dot_i8x16_i7x16_add(w3, input_vec, acc3);
+                        continue;
+                    }
                     let input_lo = i16x8_extend_low_u8x16(input_vec);
                     let input_hi = i16x8_extend_high_u8x16(input_vec);
                     acc0 = i32x4_add(
@@ -645,14 +675,19 @@ impl DynamicHalfKxNetwork {
             &mut stack.ft_activated[..self.l1.input_dim],
             self.qa,
         );
-        self.l1.propagate(&stack.ft_activated, &mut stack.layer_i32);
+        // CReLU の FT は QA が 127 を超えると 8bit 全域を使いうる。
+        if self.qa <= 127 {
+            self.l1.propagate_7bit(&stack.ft_activated, &mut stack.layer_i32);
+        } else {
+            self.l1.propagate(&stack.ft_activated, &mut stack.layer_i32);
+        }
         stack.layer_u8.fill(0);
         activate_i32(
             self.activation,
             &stack.layer_i32[..self.spec.l2],
             &mut stack.layer_u8[..self.spec.l2],
         );
-        self.l2.propagate(&stack.layer_u8, &mut stack.layer2_i32);
+        self.l2.propagate_7bit(&stack.layer_u8, &mut stack.layer2_i32);
         stack.layer2_u8.fill(0);
         activate_i32(
             self.activation,
@@ -870,6 +905,34 @@ mod tests {
         check::<512, 32>();
         check::<17, 5>();
         check::<32, 1>();
+    }
+
+    #[test]
+    fn dynamic_affine_reference_seven_bit_and_full_range() {
+        // 端数行も含めて、同じ層で 7bit と全 u8 の経路を交互に通す。
+        let mut affine = zero_affine(64, 5);
+        for (i, w) in affine.weights.make_mut().iter_mut().enumerate() {
+            *w = [-128, 127, 1, -3, 45][i % 5];
+        }
+        let mut input = [127u8; 64];
+        for high in [None, Some((0, 128)), Some((31, 255)), Some((63, 128)), None] {
+            input.fill(127);
+            if let Some((i, x)) = high {
+                input[i] = x;
+            }
+            let mut out = [0; 5];
+            if high.is_none() {
+                affine.propagate_7bit(&input, &mut out);
+            } else {
+                affine.propagate(&input, &mut out);
+            }
+            for (row, value) in out.into_iter().enumerate() {
+                let expected = input.iter().enumerate().fold(0, |sum, (i, &x)| {
+                    sum + i32::from(x) * i32::from(affine.weights[row * 64 + i])
+                });
+                assert_eq!(value, expected);
+            }
+        }
     }
 
     fn zero_affine(input_dim: usize, output_dim: usize) -> DynamicAffine {

@@ -967,6 +967,18 @@ impl<const INPUT_DIM: usize, const OUTPUT_DIM: usize> AffineTransform<INPUT_DIM,
                             let w2 = v128_load(row2.add(offset) as *const v128);
                             let w3 = v128_load(row3.add(offset) as *const v128);
 
+                            // 第2引数の最上位ビットが全て0なら、relaxed dot の結果は一意。
+                            // 7bit 入力と符号付き重みの隣接2積の和は i16 に収まる。
+                            #[cfg(target_feature = "relaxed-simd")]
+                            // 入力の値域保証がないパディングを含む層は従来経路を使う。
+                            if !FULL_RANGE && INPUT_DIM == Self::PADDED_INPUT {
+                                acc0 = i32x4_relaxed_dot_i8x16_i7x16_add(w0, in_vec, acc0);
+                                acc1 = i32x4_relaxed_dot_i8x16_i7x16_add(w1, in_vec, acc1);
+                                acc2 = i32x4_relaxed_dot_i8x16_i7x16_add(w2, in_vec, acc2);
+                                acc3 = i32x4_relaxed_dot_i8x16_i7x16_add(w3, in_vec, acc3);
+                                continue;
+                            }
+
                             let dot0 = if !FULL_RANGE {
                                 let lo = i32x4_dot_i16x8(in_lo, i16x8_extend_low_i8x16(w0));
                                 let hi = i32x4_dot_i16x8(in_hi, i16x8_extend_high_i8x16(w0));
@@ -1439,6 +1451,32 @@ mod tests {
         check::<32, 1>();
         check::<512, 8>();
         check::<760, 8>();
+    }
+
+    #[test]
+    fn affine_reference_7bit_extreme_pairs() {
+        let mut bytes = vec![0; 4 * std::mem::size_of::<i32>()];
+        for weights in [[-128i8, -128], [127, 127], [-128, 127], [127, -128]] {
+            for _ in 0..16 {
+                bytes.extend(weights.map(|w| w as u8));
+            }
+        }
+        let layer = AffineTransform::<32, 4>::read(&mut &bytes[..]).unwrap();
+        for pair in [[127u8, 127], [127, 0], [0, 127], [0, 0]] {
+            let input = pair.repeat(16);
+            let mut out = [0; 4];
+            layer.propagate_7bit(&input, &mut out);
+            let [a, b] = pair.map(i32::from);
+            assert_eq!(
+                out,
+                [
+                    16 * (-128 * a - 128 * b),
+                    16 * (127 * a + 127 * b),
+                    16 * (-128 * a + 127 * b),
+                    16 * (127 * a - 128 * b),
+                ]
+            );
+        }
     }
 
     use crate::nnue::accumulator::Aligned;
