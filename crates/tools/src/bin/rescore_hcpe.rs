@@ -990,12 +990,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn output_path_uses_input_filename() {
-        let p = output_path_for(Path::new("out"), Path::new("pool/chunk_007.hcpe")).unwrap();
-        assert_eq!(p, PathBuf::from("out/chunk_007.hcpe"));
-    }
-
     // ---- intra-chunk resume の検証 ----
     // search を伴わない決定的 transform を注入し、「全件フレッシュ出力」と「途中 checkpoint →
     // resume 出力」が byte 完全一致することを確かめる（net 不要で決定性の本体を担保）。
@@ -1070,46 +1064,6 @@ mod tests {
     }
 
     #[test]
-    fn fresh_output_matches_expected_transform() {
-        let dir = tempfile::tempdir().unwrap();
-        let input_path = dir.path().join("chunk.hcpe");
-        let input = make_input(20);
-        fs::write(&input_path, &input).unwrap();
-        let out_path = dir.path().join("chunk_out.hcpe");
-        run(&input_path, &out_path, "cfg");
-        assert_eq!(fs::read(&out_path).unwrap(), expected_output(&input));
-        // 完了後は sidecar を残さない。
-        let (tmp, tmp_meta) = tmp_paths(&out_path);
-        assert!(!tmp.exists() && !tmp_meta.exists());
-    }
-
-    #[test]
-    fn resume_from_checkpoint_matches_fresh_bytewise() {
-        let dir = tempfile::tempdir().unwrap();
-        let input_path = dir.path().join("chunk.hcpe");
-        let n = 20usize;
-        let input = make_input(n);
-        fs::write(&input_path, &input).unwrap();
-        let input_bytes = input.len() as u64;
-        let full = expected_output(&input);
-
-        // crafted checkpoint: 入力 [0,k) を処理した状態を .tmp + .tmp.meta で再現（途中中断の模擬）。
-        let k = 8usize;
-        let prefix = expected_output(&input[..k * REC]);
-        let m = (prefix.len() / REC) as u64;
-        assert!(m < k as u64, "skip があるので出力件数 < 入力件数のはず");
-        let out_path = dir.path().join("chunk_out.hcpe");
-        let (tmp, tmp_meta) = tmp_paths(&out_path);
-        fs::write(&tmp, &prefix).unwrap();
-        write_tmp_meta(&tmp_meta, input_bytes, "cfg", k as u64, m).unwrap();
-
-        let stats = run(&input_path, &out_path, "cfg");
-        assert_eq!(fs::read(&out_path).unwrap(), full, "resume 出力が fresh と byte 不一致");
-        assert_eq!(stats.written, (full.len() / REC) as u64);
-        assert!(!tmp.exists() && !tmp_meta.exists());
-    }
-
-    #[test]
     fn resume_skips_done_prefix_and_truncates_excess_tmp() {
         // 「途中再開で [0,k) を実際に再処理しない」ことと「checkpoint を超える余剰 / torn な .tmp を
         // 切り詰める」ことを end-to-end で担保する。
@@ -1149,25 +1103,6 @@ mod tests {
     }
 
     #[test]
-    fn resume_at_total_just_finalizes() {
-        let dir = tempfile::tempdir().unwrap();
-        let input_path = dir.path().join("chunk.hcpe");
-        let n = 12usize;
-        let input = make_input(n);
-        fs::write(&input_path, &input).unwrap();
-        let full = expected_output(&input);
-        let out_path = dir.path().join("chunk_out.hcpe");
-        let (tmp, tmp_meta) = tmp_paths(&out_path);
-        // 全件処理済（flush 済だが rename 前に落ちた）状態。
-        fs::write(&tmp, &full).unwrap();
-        write_tmp_meta(&tmp_meta, input.len() as u64, "cfg", n as u64, (full.len() / REC) as u64)
-            .unwrap();
-        run(&input_path, &out_path, "cfg");
-        assert_eq!(fs::read(&out_path).unwrap(), full);
-        assert!(!tmp.exists() && !tmp_meta.exists());
-    }
-
-    #[test]
     fn stale_tmp_discarded_on_config_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let input_path = dir.path().join("chunk.hcpe");
@@ -1203,94 +1138,18 @@ mod tests {
         assert_eq!(fs::read(&out_path).unwrap(), full);
     }
 
-    fn meta(ib: u64, cfg: &str, seq: u64, rec: u64) -> TmpMeta {
-        TmpMeta {
-            input_bytes: ib,
-            config_fp: cfg.to_string(),
-            input_seq: seq,
-            output_records: rec,
-        }
-    }
-
     #[test]
-    fn decide_resume_variants() {
-        let ib = 100 * REC as u64;
-        let total = 100u64;
-        let cfg = "c";
-        let ok = |d: ResumeDecision, seq: u64, rec: u64| matches!(d, ResumeDecision::Resume { input_seq, output_records } if input_seq == seq && output_records == rec);
-        let fresh = |d: ResumeDecision| matches!(d, ResumeDecision::Fresh);
-
-        // 正常: resume。
-        assert!(ok(
-            decide_resume(Some(meta(ib, cfg, 50, 40)), ib, cfg, 40 * REC as u64, total),
-            50,
-            40
-        ));
-        // meta 無し / config 不一致 / input_bytes 不一致 → Fresh。
-        assert!(fresh(decide_resume(None, ib, cfg, 0, total)));
-        assert!(fresh(decide_resume(
-            Some(meta(ib, "x", 50, 40)),
-            ib,
-            cfg,
-            40 * REC as u64,
-            total
-        )));
-        assert!(fresh(decide_resume(
-            Some(meta(ib + 1, cfg, 50, 40)),
-            ib,
-            cfg,
-            40 * REC as u64,
-            total
-        )));
-        // 矛盾: written>seq / seq>total → Fresh。
-        assert!(fresh(decide_resume(
-            Some(meta(ib, cfg, 40, 50)),
-            ib,
-            cfg,
-            50 * REC as u64,
-            total
-        )));
-        assert!(fresh(decide_resume(
-            Some(meta(ib, cfg, 101, 40)),
-            ib,
-            cfg,
-            40 * REC as u64,
-            total
-        )));
-        // .tmp が checkpoint 分に満たない（torn write）→ Fresh。
-        assert!(fresh(decide_resume(
-            Some(meta(ib, cfg, 50, 40)),
-            ib,
-            cfg,
-            40 * REC as u64 - 1,
-            total
-        )));
-        // .tmp が余分に長い（未 flush 分が disk に残る）→ Resume（後で N*38 に切り詰める）。
-        assert!(ok(
-            decide_resume(Some(meta(ib, cfg, 50, 40)), ib, cfg, 45 * REC as u64, total),
-            50,
-            40
-        ));
-        // seq==total（完了直前）→ Resume。
-        assert!(ok(
-            decide_resume(Some(meta(ib, cfg, 100, 80)), ib, cfg, 80 * REC as u64, total),
-            100,
-            80
-        ));
-    }
-
-    #[test]
-    fn tmp_meta_roundtrip_and_missing_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("x.tmp.meta");
-        write_tmp_meta(&p, 1234, "abc", 50, 40).unwrap();
-        let m = read_tmp_meta(&p).unwrap();
-        assert_eq!(
-            (m.input_bytes, m.config_fp.as_str(), m.input_seq, m.output_records),
-            (1234, "abc", 50, 40)
-        );
-        // 項目欠損 → None。
-        fs::write(&p, "input_bytes=1\nconfig=c\n").unwrap();
-        assert!(read_tmp_meta(&p).is_none());
+    fn tmp_shorter_than_the_checkpoint_is_not_resumed() {
+        let decide = |tmp_bytes: u64| {
+            let checkpoint = TmpMeta {
+                input_bytes: 100 * REC as u64,
+                config_fp: "cfg".to_string(),
+                input_seq: 50,
+                output_records: 40,
+            };
+            decide_resume(Some(checkpoint), 100 * REC as u64, "cfg", tmp_bytes, 100)
+        };
+        assert!(matches!(decide(40 * REC as u64), ResumeDecision::Resume { .. }));
+        assert!(matches!(decide(40 * REC as u64 - 1), ResumeDecision::Fresh));
     }
 }

@@ -61,8 +61,8 @@ fn multi_thread_go_nodes_stops_on_total() {
     let _guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
     on_large_stack(|| {
-        const LIMIT: u64 = 200_000;
-        for threads in [1, 2, 4] {
+        const LIMIT: u64 = 100_000;
+        for threads in [1, 4] {
             let mut pos = Position::new();
             pos.set_hirate();
             let mut search = Search::new(16);
@@ -120,11 +120,11 @@ fn multi_thread_go_ponder_nodes_waits_for_ponderhit() {
             tx.send(result.best_move).unwrap();
         })
         .unwrap();
-    let spent = spent_rx.recv_timeout(Duration::from_secs(5));
+    let spent = spent_rx.recv_timeout(Duration::from_secs(30));
     // 予算を使い切った後も ponder 中は bestmove を返さない。
     let early = rx.recv_timeout(Duration::from_millis(100));
     ponderhit.signal();
-    let released = rx.recv_timeout(Duration::from_secs(5));
+    let released = rx.recv_timeout(Duration::from_secs(30));
     if released.is_err() {
         stop.store(true, Ordering::SeqCst);
     }

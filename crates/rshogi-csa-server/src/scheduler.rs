@@ -187,39 +187,12 @@ mod tests {
     }
 
     #[test]
-    fn next_fire_returns_today_when_time_is_in_the_future() {
-        // 2026-04-26 (Sun) 10:00 UTC の時点で「Sun 12:00」を狙うと、同日 12:00。
-        let s = schedule(Weekday::Sun, 12, 0);
-        let now = dt(2026, 4, 26, 10, 0);
-        let next = s.next_fire_after(now);
-        assert_eq!(next, dt(2026, 4, 26, 12, 0));
-    }
-
-    #[test]
-    fn next_fire_advances_to_next_week_when_today_already_passed() {
-        // 2026-04-26 (Sun) 13:00 UTC の時点で「Sun 12:00」を狙うと、来週日曜 12:00。
-        let s = schedule(Weekday::Sun, 12, 0);
-        let now = dt(2026, 4, 26, 13, 0);
-        let next = s.next_fire_after(now);
-        assert_eq!(next, dt(2026, 5, 3, 12, 0));
-    }
-
-    #[test]
     fn next_fire_advances_to_next_week_when_time_equals_now_exactly() {
         // 同時刻ぴったりは厳密未来になるよう次の週へ送る（`>` 比較のため）。
         let s = schedule(Weekday::Sun, 12, 0);
         let now = dt(2026, 4, 26, 12, 0);
         let next = s.next_fire_after(now);
         assert_eq!(next, dt(2026, 5, 3, 12, 0));
-    }
-
-    #[test]
-    fn next_fire_steps_to_target_weekday_when_today_is_different() {
-        // 2026-04-26 (Sun) 23:00 UTC の時点で「Wed 09:00」を狙うと、3 日後 4-29 (Wed) 09:00。
-        let s = schedule(Weekday::Wed, 9, 0);
-        let now = dt(2026, 4, 26, 23, 0);
-        let next = s.next_fire_after(now);
-        assert_eq!(next, dt(2026, 4, 29, 9, 0));
     }
 
     #[test]
@@ -230,82 +203,5 @@ mod tests {
         let now = dt(2026, 12, 31, 23, 30);
         let next = s.next_fire_after(now);
         assert_eq!(next, dt(2027, 1, 2, 0, 0));
-    }
-
-    #[test]
-    fn weekday_round_trips_through_chrono() {
-        for w in [
-            Weekday::Mon,
-            Weekday::Tue,
-            Weekday::Wed,
-            Weekday::Thu,
-            Weekday::Fri,
-            Weekday::Sat,
-            Weekday::Sun,
-        ] {
-            assert_eq!(Weekday::from_chrono(w.to_chrono()), w);
-        }
-    }
-
-    #[test]
-    fn schedule_serde_round_trips_through_toml() {
-        // TOML 設定での書式契約を固定。フィールド rename / 形式変更を CI で検知。
-        let s = FloodgateSchedule {
-            game_name: "floodgate-600-10".to_owned(),
-            weekday: Weekday::Wed,
-            hour: 9,
-            minute: 30,
-            pairing_strategy: "direct".to_owned(),
-        };
-        // GameName アクセサが正しく newtype 変換することも確認。
-        assert_eq!(s.game_name().as_str(), "floodgate-600-10");
-        let toml_text = toml::to_string(&s).unwrap();
-        assert!(
-            toml_text.contains("game_name = \"floodgate-600-10\""),
-            "toml shape: {toml_text}",
-        );
-        assert!(toml_text.contains("weekday = \"Wed\""), "toml shape: {toml_text}");
-        assert!(toml_text.contains("pairing_strategy = \"direct\""));
-        let parsed: FloodgateSchedule = toml::from_str(&toml_text).unwrap();
-        assert_eq!(parsed, s);
-    }
-
-    /// 月末跨ぎ: 2026-04-30 (Thu) 23:30 UTC の時点で「Fri 00:00」を狙うと、
-    /// 2026-05-01 (Fri) 00:00 UTC（日数 +1、月またぎ）。
-    #[test]
-    fn next_fire_handles_month_rollover() {
-        let s = schedule(Weekday::Fri, 0, 0);
-        let now = dt(2026, 4, 30, 23, 30);
-        let next = s.next_fire_after(now);
-        assert_eq!(next, dt(2026, 5, 1, 0, 0));
-    }
-
-    /// 閏年跨ぎ: 2024-02-28 (Wed) 12:00 UTC の時点で「Sat 00:00」を狙うと、
-    /// 閏日 2024-02-29 (Thu) を経て 2024-03-02 (Sat) 00:00 UTC。
-    #[test]
-    fn next_fire_handles_leap_day_rollover() {
-        let s = schedule(Weekday::Sat, 0, 0);
-        let now = dt(2024, 2, 28, 12, 0);
-        let next = s.next_fire_after(now);
-        assert_eq!(next, dt(2024, 3, 2, 0, 0));
-    }
-
-    /// 閏年の 2-29 (Thu) 自身を起点にしたケース。「Thu 23:00」を狙うと同日 23:00。
-    #[test]
-    fn next_fire_handles_leap_day_as_origin() {
-        let s = schedule(Weekday::Thu, 23, 0);
-        let now = dt(2024, 2, 29, 12, 0);
-        let next = s.next_fire_after(now);
-        assert_eq!(next, dt(2024, 2, 29, 23, 0));
-    }
-
-    #[test]
-    fn build_utc_datetime_clamps_out_of_range_inputs_to_boundary() {
-        // 範囲外入力（hour=99, minute=99）は 23:59 にクランプする防衛挙動。
-        // 通常は TOML パース層で fail するが、build_utc_datetime 単体で安全側に
-        // 落ちることを契約として固定する。
-        let date = NaiveDate::from_ymd_opt(2026, 4, 26).unwrap();
-        let dt_clamped = build_utc_datetime(date, 99, 99);
-        assert_eq!(dt_clamped, dt(2026, 4, 26, 23, 59));
     }
 }

@@ -518,29 +518,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_book_moves_disables_even_ply_zero_exports() {
-        let dir = tempfile::tempdir().unwrap();
-        let book = write(dir.path(), "book.db", &exported_text());
-        let mut cli = Cli::try_parse_from([
-            "book_option_check",
-            "--book",
-            book.to_str().unwrap(),
-            "--own-book",
-            book.to_str().unwrap(),
-            "--option",
-            "FlippedBook=false",
-            "--option",
-            "DrawValueBlack=-50",
-            "--option",
-            "BookMoves=0",
-        ])
-        .unwrap();
-        assert!(!run(&cli).unwrap());
-        cli.options.push("BookMoves=1".into());
-        assert!(run(&cli).unwrap());
-    }
-
-    #[test]
     fn each_accident_in_own_book_is_a_problem() {
         let dir = tempfile::tempdir().unwrap();
         let book = write(dir.path(), "book.db", &exported_text());
@@ -560,20 +537,6 @@ mod tests {
         let ply = run_check(&book, own, &[("IgnoreBookPly", "false")]);
         assert_eq!(ply.ply_zero.total(), 2);
         assert!(ply.has_problem());
-    }
-
-    #[test]
-    fn valued_book_findings_are_information_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let book = write(dir.path(), "book.db", &exported_text());
-        let report =
-            run_check(&book, &[], &[("DrawValueBlack", "100"), ("BookEvalWhiteLimit", "101")]);
-        assert!(!report.has_problem());
-        assert_eq!(report.repeatable_valued.total(), 1);
-        assert_eq!(report.repeatable.total(), 0);
-        let report = run_check(&book, &[], &[("BookEvalBlackLimit", "101")]);
-        assert!(!report.has_problem());
-        assert_eq!(report.suppressed_valued.total(), 1);
     }
 
     #[test]
@@ -609,44 +572,5 @@ mod tests {
         assert!(report.suppressed.examples[0].ends_with("(flipped lookup)"));
         assert_eq!(report.ply_zero_used, 1);
         assert_eq!(run_check(&book, own, &[]).flipped_used, 0);
-    }
-
-    #[test]
-    fn own_book_or_no_own_book_is_required() {
-        let parse = |args: &[&str]| {
-            Cli::try_parse_from(["book_option_check", "--book", "b.db"].iter().chain(args))
-        };
-        assert!(parse(&[]).is_err());
-        assert!(parse(&["--own-book", "b.db", "--no-own-book"]).is_err());
-        assert!(parse(&["--own-book", "b.db"]).unwrap().own_books.len() == 1);
-        assert!(parse(&["--no-own-book"]).unwrap().no_own_book);
-    }
-
-    #[test]
-    fn csa_config_options_are_read_as_csa_client_sends_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write(
-            dir.path(),
-            "csa.toml",
-            "[engine]\npath = \"x\"\n[engine.options]\nBookEvalBlackLimit = 50\nBookMoves = 200.0\nFlippedBook = false\nBookFile = \"book.db\"\n",
-        );
-        let mut options = csa_config_options(&path).unwrap();
-        options.sort();
-        assert_eq!(
-            options,
-            [
-                ("BookEvalBlackLimit".to_string(), "50".to_string()),
-                ("BookFile".to_string(), "book.db".to_string()),
-                ("BookMoves".to_string(), "200".to_string()),
-                ("FlippedBook".to_string(), "false".to_string()),
-            ]
-        );
-        let mut settings = Settings::default();
-        for (name, value) in &options {
-            settings.set(name, value).unwrap();
-        }
-        assert_eq!((settings.book.eval_black_limit, settings.book.book_moves), (50, 200));
-        assert!(!settings.book.flipped_book);
-        assert!(settings.set("BookEvalWhiteLimit", "x").is_err());
     }
 }

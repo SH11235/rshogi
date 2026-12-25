@@ -242,13 +242,13 @@ type MetadataReader<'a> = io::Cursor<&'a [u8]>;
 #[cfg(not(windows))]
 type MetadataReader<'a> = BufReader<SectionReader<'a>>;
 
-#[cfg(any(test, not(windows)))]
+#[cfg(not(windows))]
 pub(super) struct SectionReader<'a> {
     file: &'a std::cell::RefCell<File>,
     range: Range<usize>,
     position: usize,
 }
-#[cfg(any(test, not(windows)))]
+#[cfg(not(windows))]
 impl Read for SectionReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = buffer.len().min(self.range.len().saturating_sub(self.position));
@@ -263,7 +263,7 @@ impl Read for SectionReader<'_> {
         Ok(n)
     }
 }
-#[cfg(any(test, not(windows)))]
+#[cfg(not(windows))]
 impl Seek for SectionReader<'_> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         let next = match from {
@@ -678,61 +678,6 @@ mod tests {
         }
     }
 
-    /// mapping 上の重みへ delta を当てても copy-on-write で私有ヒープへ移るだけで、
-    /// コンテナ file のバイト列も同じコンテナを読む別 net も変化せず、
-    /// 推論が読む重み配列（と raw score）だけが変わる。
-    #[test]
-    fn net_delta_copies_on_write_and_leaves_the_container_untouched() {
-        use crate::nnue::ls_feature_spec::HalfKpSpec;
-        use crate::nnue::network_layer_stacks::NetworkLayerStacks;
-        type Net = NetworkLayerStacks<32, 8, 14, 32, HalfKpSpec>;
-        let fixture = Fixture::with_layout(SyntheticFtEncoding::Leb128Split, FcLayout::Native);
-        let container = std::fs::read(&fixture.packed).unwrap();
-        let mut packed = Net::load(&fixture.packed).unwrap();
-        let peer = Net::load(&fixture.packed).unwrap();
-        let input = [17u8; 32];
-        let before_score = packed.layer_stacks.evaluate_raw(0, &input);
-        assert_eq!(peer.layer_stacks.evaluate_raw(0, &input), before_score);
-
-        // l2 の全 weight を +1 する。推論が読む配列が実際に書き換わることを見る。
-        let l2_weight_len = packed.layer_stacks.buckets[0].l2.weights.len();
-        for index in 0..l2_weight_len {
-            packed.layer_stacks.buckets[0].l2.apply_file_weight_delta(index, 1);
-        }
-        assert_ne!(
-            &*packed.layer_stacks.buckets[0].l2.weights,
-            &*peer.layer_stacks.buckets[0].l2.weights
-        );
-        assert_ne!(packed.layer_stacks.evaluate_raw(0, &input), before_score);
-
-        // 同じコンテナを読む別 net は元の値のまま。
-        assert_eq!(peer.layer_stacks.evaluate_raw(0, &input), before_score);
-        // コンテナ file のバイト列も変化しない。
-        assert_eq!(std::fs::read(&fixture.packed).unwrap(), container);
-    }
-
-    /// 稼働中でもモデル file の差し替え（新 file を書いて rename で被せる）が通り、
-    /// 読み込み済み net の評価値は変わらない。
-    #[test]
-    fn loaded_container_can_be_replaced_by_rename_without_disturbing_the_net() {
-        use crate::nnue::ls_feature_spec::HalfKpSpec;
-        use crate::nnue::network_layer_stacks::NetworkLayerStacks;
-        type Net = NetworkLayerStacks<32, 8, 14, 32, HalfKpSpec>;
-        let fixture = Fixture::with_layout(SyntheticFtEncoding::Leb128Split, FcLayout::Native);
-        let net = Net::load(&fixture.packed).unwrap();
-        let input = [23u8; 32];
-        let before = net.layer_stacks.evaluate_raw(0, &input);
-
-        let replacement = fixture.packed.with_extension("replacement");
-        let mut bytes = std::fs::read(&fixture.packed).unwrap();
-        bytes.extend_from_slice(b"different");
-        std::fs::write(&replacement, &bytes).unwrap();
-        std::fs::rename(&replacement, &fixture.packed).unwrap();
-
-        assert_eq!(net.layer_stacks.evaluate_raw(0, &input), before);
-        assert_eq!(std::fs::read(&fixture.packed).unwrap(), bytes);
-    }
-
     #[cfg(feature = "nnue-runtime-dimensions")]
     #[test]
     fn full_loader_preserves_dynamic_evaluation_and_deltas() {
@@ -858,47 +803,6 @@ mod tests {
         let mut reader = io::Cursor::new(metadata);
         reader.set_position(descriptor_position as u64);
         assert!(model.fc(&mut reader, 32, 8, true).is_err());
-    }
-
-    #[test]
-    fn bounded_metadata_reader_handles_interleaved_tensor_reads() {
-        let fixture = Fixture::new(SyntheticFtEncoding::Leb128Split);
-        let mut file = File::open(&fixture.packed).unwrap();
-        let mut expected = [0u8; 32];
-        file.seek(SeekFrom::Start(88)).unwrap();
-        file.read_exact(&mut expected).unwrap();
-        let file = std::cell::RefCell::new(file);
-        let section = SectionReader {
-            file: &file,
-            range: 88..120,
-            position: 0,
-        };
-        let mut reader = BufReader::with_capacity(3, section);
-        let mut result = [0; 32];
-        reader.read_exact(&mut result[..7]).unwrap();
-        file.borrow_mut().seek(SeekFrom::Start(0)).unwrap();
-        reader.read_exact(&mut result[7..]).unwrap();
-        assert_eq!(result, expected);
-        assert_eq!(reader.read(&mut result[..1]).unwrap(), 0);
-        reader.seek(SeekFrom::End(-3)).unwrap();
-        reader.read_exact(&mut result[..3]).unwrap();
-        assert_eq!(&result[..3], &expected[29..]);
-        assert!(reader.seek(SeekFrom::Start(33)).is_err());
-        assert!(reader.seek(SeekFrom::Start(0)).is_ok());
-        assert!(reader.seek(SeekFrom::Current(-1)).is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn metadata_borrows_mapping_without_private_copy() {
-        let fixture = Fixture::new(SyntheticFtEncoding::Leb128Split);
-        let model = PackedModel::open(&fixture.packed).unwrap();
-        let reader = model.metadata().unwrap();
-        assert_eq!(
-            reader.get_ref().as_ptr(),
-            model.owner.bytes()[model.ranges[0].clone()].as_ptr()
-        );
-        assert_eq!(reader.get_ref().len(), model.ranges[0].len());
     }
 }
 

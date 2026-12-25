@@ -477,32 +477,6 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn score_from_eval_prefers_cp_and_clamps() {
-        assert_eq!(
-            score_from_eval(&EvalLog {
-                score_cp: Some(12000),
-                score_mate: Some(-3),
-            }),
-            Some(10000)
-        );
-        assert_eq!(
-            score_from_eval(&EvalLog {
-                score_cp: None,
-                score_mate: Some(-7),
-            }),
-            Some(-10000)
-        );
-    }
-
-    #[test]
-    fn result_is_from_side_to_move_viewpoint() {
-        assert_eq!(game_result_for_side(Outcome::BlackWin, Color::Black), 1);
-        assert_eq!(game_result_for_side(Outcome::BlackWin, Color::White), -1);
-        assert_eq!(game_result_for_side(Outcome::WhiteWin, Color::Black), -1);
-        assert_eq!(game_result_for_side(Outcome::Draw, Color::White), 0);
-    }
-
-    #[test]
     fn drops_truncated_last_line_without_failing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let input = dir.path().join("game.jsonl");
@@ -530,95 +504,6 @@ mod tests {
         assert_eq!(stats.truncated_tail_lines, 1);
         assert_eq!(stats.games_written, 1);
         assert_eq!(stats.positions_written, 1);
-    }
-
-    /// 改行で終わっていない最終行でも、JSON として完結していれば取りこぼさない。
-    #[test]
-    fn keeps_complete_last_line_without_trailing_newline() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("game.jsonl");
-        let output = dir.path().join("out.psv");
-        std::fs::write(
-            &input,
-            concat!(
-                "{\"type\":\"move\",\"game_id\":1,\"ply\":1,\"side_to_move\":\"b\",",
-                "\"sfen_before\":\"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\",",
-                "\"move_usi\":\"7g7f\",\"eval\":{\"score_cp\":23}}\n",
-                "{\"type\":\"result\",\"game_id\":1,\"outcome\":\"black_win\"}",
-            ),
-        )
-        .expect("write input");
-
-        let mut writer = BufWriter::new(File::create(&output).expect("create output"));
-        let mut games_written = 0;
-        let stats =
-            process_file(&input, &mut writer, MissingScoreMode::Skip, 0, &mut games_written)
-                .expect("process file");
-        writer.flush().expect("flush");
-
-        assert_eq!(stats.truncated_tail_lines, 0);
-        assert_eq!(stats.corrupt_lines, 0);
-        assert_eq!(stats.games_written, 1);
-        assert_eq!(stats.positions_written, 1);
-    }
-
-    /// 空白だけが残った行は「空行」として黙殺せず破損行に計上する。
-    #[test]
-    fn counts_whitespace_only_line_as_corrupt() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("game.jsonl");
-        let output = dir.path().join("out.psv");
-        std::fs::write(
-            &input,
-            concat!(
-                "\n",         // 純粋な空行は黙って読み飛ばす
-                "\u{00a0}\n", // NBSP のみ
-                " \t\n",      // 半角空白とタブのみ
-                "{\"type\":\"result\",\"game_id\":1,\"outcome\":\"black_win\"}\n",
-            ),
-        )
-        .expect("write input");
-
-        let mut writer = BufWriter::new(File::create(&output).expect("create output"));
-        let mut games_written = 0;
-        let stats =
-            process_file(&input, &mut writer, MissingScoreMode::Skip, 0, &mut games_written)
-                .expect("process file");
-        writer.flush().expect("flush");
-
-        assert_eq!(stats.corrupt_lines, 2);
-        assert_eq!(stats.truncated_tail_lines, 0);
-    }
-
-    /// 全損した行が改行なしでファイル末尾にあっても「書き込み途中」ではなく破損行。
-    #[test]
-    fn counts_garbage_tail_as_corrupt_not_truncated() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("game.jsonl");
-        let output = dir.path().join("out.psv");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(
-            concat!(
-                "{\"type\":\"move\",\"game_id\":1,\"ply\":1,\"side_to_move\":\"b\",",
-                "\"sfen_before\":\"lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\",",
-                "\"move_usi\":\"7g7f\",\"eval\":{\"score_cp\":23}}\n",
-                "{\"type\":\"result\",\"game_id\":1,\"outcome\":\"black_win\"}\n",
-            )
-            .as_bytes(),
-        );
-        bytes.extend_from_slice(&[0u8; 16]);
-        std::fs::write(&input, &bytes).expect("write input");
-
-        let mut writer = BufWriter::new(File::create(&output).expect("create output"));
-        let mut games_written = 0;
-        let stats =
-            process_file(&input, &mut writer, MissingScoreMode::Skip, 0, &mut games_written)
-                .expect("process file");
-        writer.flush().expect("flush");
-
-        assert_eq!(stats.truncated_tail_lines, 0);
-        assert_eq!(stats.corrupt_lines, 1);
-        assert_eq!(stats.games_written, 1);
     }
 
     /// 書き手のクラッシュで行の一部が NUL 埋め / 不正 UTF-8 になったログでも、

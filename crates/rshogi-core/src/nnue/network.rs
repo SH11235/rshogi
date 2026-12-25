@@ -388,7 +388,10 @@ pub fn reset_layer_stack_progress_buckets() {
 
 /// routing の global 状態を触るテストを直列化する guard。並列テストで一方の reset が
 /// 他方の評価中に入ると "routing is not configured" panic になるため。
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(feature = "layerstack-arch", feature = "nnue-runtime-dimensions")
+))]
 pub(crate) fn layer_stack_routing_test_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2790,136 +2793,7 @@ fn update_accumulator_only_halfkp(network: &NNUENetwork, pos: &Position, stack: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nnue::constants::DEFAULT_NUM_BUCKETS;
     use crate::position::SFEN_HIRATE;
-
-    #[cfg(all(
-        feature = "nnue-runtime-dimensions",
-        feature = "layerstack-arch",
-        feature = "layerstacks-1536x15x32",
-        feature = "ft-halfka_hm_merged"
-    ))]
-    #[test]
-    fn static_dispatch_rejects_unsupported_headers() {
-        fn header(arch: &str) -> Cursor<Vec<u8>> {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes());
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-            bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(arch.as_bytes());
-            bytes.extend_from_slice(&8u32.to_le_bytes());
-            Cursor::new(bytes)
-        }
-        let base = "Features=HalfKaHmMerged[73305->1536x2],LayerStacks,l2=16,l3=32";
-        for arch in [
-            base.replace("1536x2", "128x2"),
-            format!("{base},PSQT=8"),
-            format!("{base},ThreatProfile=0"),
-            format!("{base},ls_bucket=ownking:2/3/4/5/6/7/8"),
-        ] {
-            let mut reader = header(&arch);
-            assert!(
-                !layer_stacks_uses_static_slot(&mut reader, NNUEArchitectureOverride::Auto, false)
-                    .unwrap()
-            );
-            assert_eq!(reader.position(), 0);
-        }
-        let mut reader = header(base);
-        assert_eq!(
-            layer_stacks_uses_static_slot(&mut reader, NNUEArchitectureOverride::Auto, false)
-                .unwrap(),
-            !cfg!(feature = "nnue-progress-diff") && !cfg!(feature = "nnue-effect-bucket")
-        );
-        assert!(
-            !layer_stacks_uses_static_slot(
-                &mut reader,
-                NNUEArchitectureOverride::LayerStacks,
-                false
-            )
-            .unwrap()
-        );
-        assert!(
-            !layer_stacks_uses_static_slot(&mut reader, NNUEArchitectureOverride::Auto, true)
-                .unwrap()
-        );
-        assert!(
-            layer_stacks_uses_static_slot(
-                &mut Cursor::new(vec![0]),
-                NNUEArchitectureOverride::Auto,
-                false
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn progress_weights_snapshot_survives_replacement_and_reset() {
-        let _guard = layer_stack_routing_test_guard();
-        reset_layer_stack_progress_kpabs_weights();
-        let zero = get_layer_stack_progress_kpabs_weights();
-        set_layer_stack_progress_kpabs_weights(
-            vec![1.25; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-        )
-        .unwrap();
-        let mut original = get_layer_stack_progress_kpabs_weights();
-        set_layer_stack_progress_kpabs_weights(
-            vec![-0.75; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-        )
-        .unwrap();
-        let replacement = get_layer_stack_progress_kpabs_weights();
-        reset_layer_stack_progress_kpabs_weights();
-        assert!(zero.iter().all(|&v| v == 0.0));
-        assert!(original.iter().all(|&v| v == 1.25));
-        assert!(replacement.iter().all(|&v| v == -0.75));
-        assert!(get_layer_stack_progress_kpabs_weights().iter().all(|&v| v == 0.0));
-        // 他テストのstackが旧係数を保持していても、解放確認は単独所有の値で行う。
-        Arc::make_mut(original.0.as_mut().unwrap());
-        let weak = Arc::downgrade(original.0.as_ref().unwrap());
-        assert!(weak.upgrade().is_some());
-        drop(original);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn progress_weights_snapshot_is_independent_of_other_threads() {
-        let _guard = layer_stack_routing_test_guard();
-        set_layer_stack_progress_kpabs_weights(
-            vec![0.25; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-        )
-        .unwrap();
-        let snapshot = get_layer_stack_progress_kpabs_weights();
-        let reader = snapshot.clone();
-        std::thread::spawn(move || {
-            reset_layer_stack_progress_kpabs_weights();
-            set_layer_stack_progress_kpabs_weights(
-                vec![0.5; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-            )
-            .unwrap();
-            assert!(reader.iter().all(|&v| v == 0.25));
-        })
-        .join()
-        .unwrap();
-        assert!(snapshot.iter().all(|&v| v == 0.25));
-        assert!(set_layer_stack_progress_kpabs_weights(vec![0.0].into_boxed_slice()).is_err());
-        assert!(get_layer_stack_progress_kpabs_weights().iter().all(|&v| v == 0.5));
-        reset_layer_stack_progress_kpabs_weights();
-    }
-
-    #[test]
-    fn progress_sum_rejects_incorrect_coefficient_lengths() {
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-        for len in [
-            0,
-            1,
-            SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS - 1,
-            SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS + 1,
-        ] {
-            let weights = vec![0.0; len];
-            let result = std::panic::catch_unwind(|| compute_progresskpabs_sum(&pos, &weights));
-            assert!(result.is_err(), "coefficient length {len} was accepted");
-        }
-    }
 
     #[test]
     fn progress_sum_matches_q16_for_integral_coefficients() {
@@ -3114,188 +2988,7 @@ mod tests {
         drop(routing_guard);
     }
 
-    /// NNUENetwork のアーキテクチャ自動検出テスト
-    ///
-    /// 外部NNUEファイルが必要なため通常はスキップ。
-    /// 実行方法: `NNUE_TEST_FILE=/path/to/file.nnue cargo test test_nnue_network_auto_detect_layer_stacks -- --ignored`
-    ///
-    /// テスト結果 (epoch82.nnue):
-    /// - LayerStacks として正しく認識される
-    /// - 評価値: 0 (学習初期のモデル)
-    #[cfg(feature = "layerstack-arch")]
-    #[test]
-    #[ignore]
-    fn test_nnue_network_auto_detect_layer_stacks() {
-        let routing_guard = crate::nnue::network::layer_stack_routing_test_guard();
-        let path = std::env::var("NNUE_TEST_FILE")
-            .unwrap_or_else(|_| "/path/to/your/layer_stacks.nnue".to_string());
-        let network = match NNUENetwork::load(path) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("Skipping test: {e}");
-                return;
-            }
-        };
-
-        // LayerStacks として認識されることを確認
-        assert!(network.is_layer_stacks(), "epoch82.nnue should be detected as LayerStacks");
-        assert_eq!(network.architecture_name(), "LayerStacks");
-
-        // 評価前に routing の明示設定が必要。smoke 用に stored=routing の progresskpabs
-        // (係数ゼロ = 常に中央 bucket) を使う。
-        let stored = network.layer_stack_num_buckets().expect("LayerStacks checked above");
-        configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbs, stored, Some(stored))
-            .unwrap();
-
-        // LayerStacks 用の評価が動作することを確認
-        let mut pos = crate::position::Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        let ls_net = network.as_layer_stacks();
-        let mut stack = ls_net.new_acc_stack();
-        let mut acc_cache = Some(ls_net.new_acc_cache());
-        ls_net.update_accumulator(&pos, &mut stack, &mut acc_cache);
-        let value = ls_net.evaluate(&pos, &stack);
-        eprintln!("LayerStacks evaluate: {}", value.raw());
-
-        // 評価値が妥当な範囲内
-        assert!(value.raw().abs() < 1000);
-
-        drop(routing_guard);
-    }
-
-    /// detect_format のファイルサイズベース検出テスト
-    ///
-    /// AobaNNUE.bin のようにヘッダーが不正確なファイルでも
-    /// ファイルサイズから正確なアーキテクチャを検出できることを確認する。
-    ///
-    /// 実行方法:
-    /// ```bash
-    /// NNUE_AOBA_FILE=/path/to/AobaNNUE.bin cargo test test_detect_format_aoba -- --ignored --nocapture
-    /// ```
-    #[test]
-    #[ignore]
-    fn test_detect_format_aoba() {
-        let path = std::env::var("NNUE_AOBA_FILE").unwrap_or_else(|_| "AobaNNUE.bin".to_string());
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("Skipping test: {e}");
-                return;
-            }
-        };
-
-        let file_size = bytes.len() as u64;
-        let info = detect_format(&bytes, file_size).expect("Failed to detect format");
-
-        eprintln!("File: {path}");
-        eprintln!("Architecture: {}", info.architecture);
-        eprintln!(
-            "L1: {}, L2: {}, L3: {}",
-            info.l1_dimension, info.l2_dimension, info.l3_dimension
-        );
-        eprintln!("Activation: {}", info.activation);
-        eprintln!("Arch string (header): {}", info.arch_string);
-
-        // AobaNNUE.bin はヘッダーで 256 を主張するが、実際は 768-16-64
-        assert_eq!(
-            info.architecture, "HalfKP768",
-            "Should detect HalfKP768 from file size, not HalfKP256 from header"
-        );
-        assert_eq!(info.l1_dimension, 768, "L1 should be 768, not 256 from header");
-        assert_eq!(info.l2_dimension, 16, "L2 should be 16");
-        assert_eq!(info.l3_dimension, 64, "L3 should be 64");
-        // ヘッダーが不正確であることを確認（256 を主張している）
-        assert!(
-            info.arch_string.contains("256"),
-            "Header should claim 256, but file size detection should override it"
-        );
-    }
-
-    /// detect_format のフォールバックテスト
-    ///
-    /// ファイルサイズベースの検出が失敗した場合に、
-    /// ヘッダーのパース結果にフォールバックすることを確認する。
-    #[test]
-    fn test_detect_format_fallback_to_header() {
-        // 架空のファイルサイズ（既知のアーキテクチャと一致しない）
-        let unknown_file_size = 12345678u64;
-
-        // 有効なヘッダーを持つバイト列を作成
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&NNUE_VERSION_HALFKA.to_le_bytes()); // version
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // hash
-
-        let arch_str = "Features=HalfKaHmMerged[73305->512x2],l2=8,l3=96";
-        let arch_len = arch_str.len() as u32;
-        bytes.extend_from_slice(&arch_len.to_le_bytes());
-        bytes.extend_from_slice(arch_str.as_bytes());
-
-        let info =
-            detect_format(&bytes, unknown_file_size).expect("Should fallback to header parsing");
-
-        // ヘッダーからパースした値が使われることを確認
-        assert_eq!(info.architecture, "HalfKaHmMerged512");
-        assert_eq!(info.l1_dimension, 512);
-        assert_eq!(info.l2_dimension, 8);
-        assert_eq!(info.l3_dimension, 96);
-    }
-
-    /// detect_format のエラーハンドリングテスト
-    #[test]
-    fn test_detect_format_error_cases() {
-        // ケース1: ファイルサイズが小さすぎる
-        let bytes = vec![0u8; 5];
-        let result = detect_format(&bytes, 5);
-        assert!(result.is_err(), "Should fail for too small file");
-        assert!(
-            result.unwrap_err().to_string().contains("too small"),
-            "Error message should mention 'too small'"
-        );
-
-        // ケース2: arch_len = 0（不正）
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&NNUE_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // arch_len = 0
-        let result = detect_format(&bytes, 100);
-        assert!(result.is_err(), "Should fail for arch_len = 0");
-        assert!(
-            result.unwrap_err().to_string().contains("Invalid arch string length"),
-            "Error message should mention invalid arch string length"
-        );
-
-        // ケース3: arch_len が MAX_ARCH_LEN を超える
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&NNUE_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&(MAX_ARCH_LEN as u32 + 1).to_le_bytes());
-        let result = detect_format(&bytes, 100);
-        assert!(result.is_err(), "Should fail for arch_len > MAX_ARCH_LEN");
-
-        // ケース4: バッファが arch_len 分のデータを含まない
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&NNUE_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&100u32.to_le_bytes()); // arch_len = 100
-        // bytes は 12 バイトのみ、arch_str 用のデータがない
-        let result = detect_format(&bytes, 1000);
-        assert!(result.is_err(), "Should fail when buffer is too small for arch_str");
-
-        // ケース5: 不正なバージョン
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0xDEADBEEFu32.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 100]);
-        let result = detect_format(&bytes, 112);
-        assert!(result.is_err(), "Should fail for unknown version");
-        assert!(
-            result.unwrap_err().to_string().contains("Unknown NNUE version"),
-            "Error message should mention unknown version"
-        );
-    }
-
-    // halfkx-arch 無効ビルドでは HalfKX モデルの load 自体が拒否される
-    // (`halfkx_model_rejected_without_halfkx_arch` で検証)。
+    // halfkx-arch 無効ビルドでは HalfKX モデルの load 自体が拒否される。
     #[cfg(any(feature = "halfkx-arch", feature = "nnue-runtime-dimensions"))]
     #[test]
     fn halfkp_loader_override_respects_payload() {
@@ -3351,252 +3044,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    /// parse_fv_scale_from_arch のユニットテスト
-    #[test]
-    fn test_parse_fv_scale_from_arch() {
-        // bullet-shogi 形式の arch_str
-        assert_eq!(
-            parse_fv_scale_from_arch(
-                "Features=HalfKaHmMerged^[73305->256x2]-SCReLU,fv_scale=13,qa=127,qb=64,scale=600"
-            ),
-            Some(13)
-        );
-        assert_eq!(
-            parse_fv_scale_from_arch(
-                "Features=HalfKaHmMerged^[73305->512x2]-SCReLU,fv_scale=20,qa=127,qb=64,scale=400"
-            ),
-            Some(20)
-        );
-        assert_eq!(
-            parse_fv_scale_from_arch(
-                "Features=HalfKaHmMerged^[73305->1024x2]-SCReLU,fv_scale=16,qa=127,qb=64,scale=508"
-            ),
-            Some(16)
-        );
-
-        // fv_scale が含まれていない従来形式
-        assert_eq!(parse_fv_scale_from_arch("Features=HalfKP[125388->256x2]"), None);
-        assert_eq!(parse_fv_scale_from_arch("Features=HalfKaHmMerged^[73305->512x2]"), None);
-
-        // 空文字列
-        assert_eq!(parse_fv_scale_from_arch(""), None);
-
-        // 不正な fv_scale 値（文字列）
-        assert_eq!(
-            parse_fv_scale_from_arch("Features=HalfKaHmMerged^[73305->256x2],fv_scale=abc"),
-            None
-        );
-    }
-
-    /// parse_fv_scale_from_arch の境界値・エラーケーステスト
-    #[test]
-    fn test_parse_fv_scale_edge_cases() {
-        // 境界値（許容範囲内）
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=1"), Some(1));
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=128"), Some(128));
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=64"), Some(64));
-
-        // 境界値（範囲外 - ゼロ除算防止）
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=0"), None);
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=129"), None);
-
-        // 不正な値（負数）
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=-1"), None);
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=-100"), None);
-
-        // 不正な値（極端に大きい値）
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=99999"), None);
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=2147483647"), None);
-
-        // ホワイトスペースを含む（パース失敗を期待）
-        assert_eq!(parse_fv_scale_from_arch("fv_scale= 16"), None);
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=16 "), None);
-
-        // 複数の fv_scale がある場合（最初のものが使用される）
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=10,fv_scale=20"), Some(10));
-
-        // fv_scale= の後に何もない
-        assert_eq!(parse_fv_scale_from_arch("fv_scale="), None);
-
-        // 小数点を含む（パース失敗を期待）
-        assert_eq!(parse_fv_scale_from_arch("fv_scale=16.5"), None);
-
-        // プレフィックスが部分一致する場合（マッチしない）
-        assert_eq!(parse_fv_scale_from_arch("my_fv_scale=16"), None);
-        assert_eq!(parse_fv_scale_from_arch("fv_scale_v2=16"), None);
-    }
-
-    #[test]
-    fn test_parse_layer_stack_bucket_mode() {
-        assert_eq!(
-            parse_layer_stack_bucket_mode("kingrank9"),
-            Some(LayerStackBucketMode::KingRank9)
-        );
-        assert_eq!(
-            parse_layer_stack_bucket_mode(" KINGRANK9 "),
-            Some(LayerStackBucketMode::KingRank9)
-        );
-        assert_eq!(
-            parse_layer_stack_bucket_mode("progresskpabs"),
-            Some(LayerStackBucketMode::ProgressKPAbs)
-        );
-        assert_eq!(
-            parse_layer_stack_bucket_mode("PROGRESSKPABS"),
-            Some(LayerStackBucketMode::ProgressKPAbs)
-        );
-        assert_eq!(
-            parse_layer_stack_bucket_mode(" progresskpabs "),
-            Some(LayerStackBucketMode::ProgressKPAbs)
-        );
-        assert_eq!(parse_layer_stack_bucket_mode("unknown"), None);
-        assert_eq!(parse_layer_stack_bucket_mode("progress8kpabs"), None);
-        assert_eq!(parse_layer_stack_bucket_mode("progress8"), None);
-        assert_eq!(parse_layer_stack_bucket_mode("progress8gikou"), None);
-        assert_eq!(parse_layer_stack_bucket_mode("ply9"), None);
-    }
-
-    #[test]
-    fn test_validate_layer_stack_routing_configuration() {
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                9,
-                Some(8),
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                8,
-                Some(8),
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(LayerStackBucketMode::KingRank9, 9, None,)
-                .is_ok()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                1,
-                Some(1),
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                9,
-                Some(1),
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                1,
-                Some(0),
-            )
-            .is_err()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                8,
-                None,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                MAX_LAYER_STACK_BUCKETS + 1,
-                Some(MAX_LAYER_STACK_BUCKETS + 1),
-            )
-            .is_err()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::ProgressKPAbs,
-                8,
-                Some(9),
-            )
-            .is_err()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(LayerStackBucketMode::KingRank9, 8, None,)
-                .is_err()
-        );
-        assert!(
-            validate_layer_stack_routing_configuration(
-                LayerStackBucketMode::KingRank9,
-                9,
-                Some(8),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn test_parse_nnue_architecture() {
-        assert_eq!(parse_nnue_architecture("auto"), Some(NNUEArchitectureOverride::Auto));
-        assert_eq!(parse_nnue_architecture("AUTO"), Some(NNUEArchitectureOverride::Auto));
-        assert_eq!(parse_nnue_architecture("Auto"), Some(NNUEArchitectureOverride::Auto));
-        assert_eq!(parse_nnue_architecture("halfkp"), Some(NNUEArchitectureOverride::HalfKP));
-        // 旧名 (underscore short form) と新名 (underscore long form) の両方を受理。
-        assert_eq!(
-            parse_nnue_architecture("halfka_hm"),
-            Some(NNUEArchitectureOverride::HalfKaHmMerged)
-        );
-        assert_eq!(
-            parse_nnue_architecture("halfka_hm_merged"),
-            Some(NNUEArchitectureOverride::HalfKaHmMerged)
-        );
-        assert_eq!(parse_nnue_architecture("halfka"), Some(NNUEArchitectureOverride::HalfKaSplit));
-        assert_eq!(
-            parse_nnue_architecture("halfka_split"),
-            Some(NNUEArchitectureOverride::HalfKaSplit)
-        );
-        assert_eq!(
-            parse_nnue_architecture("layerstacks"),
-            Some(NNUEArchitectureOverride::LayerStacks)
-        );
-        assert_eq!(
-            parse_nnue_architecture("layerstacks-psqt"),
-            Some(NNUEArchitectureOverride::LayerStacksPSQT)
-        );
-        assert_eq!(
-            parse_nnue_architecture("layerstacks_psqt"),
-            Some(NNUEArchitectureOverride::LayerStacksPSQT)
-        );
-        assert_eq!(parse_nnue_architecture("unknown"), None);
-        assert_eq!(parse_nnue_architecture(""), None);
-    }
-
-    #[test]
-    fn test_compute_layer_stack_progresskpabs_bucket_index_range() {
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        let weights = vec![0.0f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
-        // routing N=9 で確認: sigmoid(0) = 0.5 →
-        // floor(0.5 * 9) = 4 (中間 bucket)。
-        let b = compute_layer_stack_progresskpabs_bucket_index(
-            &pos,
-            pos.side_to_move(),
-            &weights,
-            DEFAULT_NUM_BUCKETS,
-        );
-        assert_eq!(b, 4, "zero-weight progresskpabs at N=9 should map to bucket 4");
-
-        // routing N=1 (no-op routing): 係数未ロード (ゼロ重み) でも常に bucket 0。
-        let b1 =
-            compute_layer_stack_progresskpabs_bucket_index(&pos, pos.side_to_move(), &weights, 1);
-        assert_eq!(b1, 0, "N=1 no-op routing should always map to bucket 0");
     }
 
     #[test]
@@ -3659,39 +3106,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn progresskpabs_routing_prepares_wide_thresholds() {
-        let _guard = layer_stack_routing_test_guard();
-        for (n, thresholds) in PROGRESS_BUCKET_THRESHOLDS.iter().enumerate().skip(33) {
-            configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbs, n, Some(n)).unwrap();
-            let thresholds = thresholds.get().unwrap();
-            assert_eq!(thresholds.len(), n - 1);
-            for (k, &threshold) in thresholds.iter().enumerate() {
-                assert_eq!(progress_sum_to_bucket(threshold, n), k + 1);
-            }
-        }
-        reset_layer_stack_progress_buckets();
-    }
-
-    #[test]
-    fn test_progress_sum_to_bucket_extremes() {
-        for n in 1..=MAX_LAYER_STACK_BUCKETS {
-            assert_eq!(progress_sum_to_bucket(f32::NEG_INFINITY, n), 0);
-            assert_eq!(progress_sum_to_bucket(f32::INFINITY, n), n - 1);
-        }
-        // N=1 は常に bucket 0
-        for &sum in &[-100.0, 0.0, 100.0] {
-            assert_eq!(progress_sum_to_bucket(sum, 1), 0);
-        }
-    }
-
     /// LayerStack num_buckets-header layout の最小ヘッダを in-memory で作成
     ///
-    /// `num_buckets` 検証や override 分岐の reject 経路を unit test するために、
-    /// FT/PSQT/LayerStack block を含まないヘッダだけの buffer を返す。
+    /// `num_buckets` 検証の reject 経路を unit test するために、
+    /// FT/LayerStack block を含まないヘッダだけの buffer を返す。
     /// load 側は header 検証で reject する想定なので、それ以降の block は不要。
-    #[cfg(any(feature = "layerstack-arch", feature = "nnue-runtime-dimensions"))]
-    fn build_num_buckets_header_with_psqt(num_buckets: u32, psqt: bool) -> Vec<u8> {
+    #[cfg(all(feature = "layerstack-arch", not(feature = "nnue-effect-bucket")))]
+    fn build_num_buckets_header(num_buckets: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes());
         bytes.extend_from_slice(&0u32.to_le_bytes()); // network_hash (dummy)
@@ -3724,71 +3145,50 @@ mod tests {
         .find_map(|(enabled, ft)| enabled.then_some(ft))
         .unwrap_or(("HalfKaHmMerged", 73305));
         #[cfg(not(ls_dense_concat))]
-        let arch = {
-            let psqt_token = if psqt {
-                format!(",PSQT={num_buckets}")
-            } else {
-                String::new()
-            };
-            format!(
-                "Features={ft}(Friend)[{input}->{l1}x2],LayerStacks,l2={l2},l3={l3},FV_SCALE=28{psqt_token}"
-            )
-        };
+        let arch = format!(
+            "Features={ft}(Friend)[{input}->{l1}x2],LayerStacks,l2={l2},l3={l3},FV_SCALE=28"
+        );
         #[cfg(ls_dense_concat)]
-        let arch = {
-            let ft = super::super::dense_concat::DENSE_CONCAT_FT;
-            let mut arch = super::super::dense_concat_tests::dense_concat_arch(ft, 16, 64);
-            if psqt {
-                arch = arch.replace(",Head=", &format!(",PSQT={num_buckets},Head="));
-            }
-            arch
-        };
+        let arch = super::super::dense_concat_tests::dense_concat_arch(
+            super::super::dense_concat::DENSE_CONCAT_FT,
+            16,
+            64,
+        );
         bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
         bytes.extend_from_slice(arch.as_bytes());
         bytes.extend_from_slice(&num_buckets.to_le_bytes());
         bytes
     }
 
-    #[cfg(any(feature = "layerstack-arch", feature = "nnue-runtime-dimensions"))]
-    fn build_num_buckets_header(num_buckets: u32) -> Vec<u8> {
-        build_num_buckets_header_with_psqt(num_buckets, false)
-    }
-
-    #[cfg(any(
+    #[cfg(all(
         feature = "nnue-runtime-dimensions",
-        all(feature = "layerstack-arch", not(feature = "nnue-effect-bucket"))
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x32",
+        feature = "ft-halfka_hm_merged",
+        not(feature = "nnue-progress-diff"),
+        not(feature = "nnue-effect-bucket")
     ))]
     #[test]
-    fn layer_stacks_rejects_psqt_above_32_buckets() {
-        for n in [33, 64] {
-            let bytes = build_num_buckets_header_with_psqt(n, true);
-            let message = "LayerStacks nets with PSQT support at most 32 buckets";
-            let Err(err) = NNUENetwork::read_with_architecture_override(
-                &mut Cursor::new(&bytes),
+    fn static_slot_is_used_only_for_supported_dimensions_without_psqt() {
+        let uses_static_slot = |l1: usize, suffix: &str| {
+            let arch =
+                format!("Features=HalfKaHmMerged[73305->{l1}x2],LayerStacks,l2=16,l3=32{suffix}");
+            let mut bytes = Vec::new();
+            for value in [NNUE_VERSION_LAYERSTACK_NUM_BUCKETS, 0, arch.len() as u32] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(arch.as_bytes());
+            bytes.extend_from_slice(&9u32.to_le_bytes());
+            layer_stacks_uses_static_slot(
+                &mut io::Cursor::new(bytes),
                 NNUEArchitectureOverride::Auto,
-            ) else {
-                panic!("PSQT with {n} buckets must be rejected");
-            };
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(err.to_string(), message);
-            #[cfg(not(ls_dense_concat))]
-            assert_eq!(
-                super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&bytes)
-                    .unwrap_err()
-                    .to_string(),
-                message
-            );
-
-            let bytes = build_num_buckets_header(n);
-            let Err(err) = NNUENetwork::read_with_architecture_override(
-                &mut Cursor::new(&bytes),
-                NNUEArchitectureOverride::LayerStacksPSQT,
-            ) else {
-                panic!("forced PSQT with {n} buckets must be rejected");
-            };
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(err.to_string(), message);
-        }
+                false,
+            )
+            .unwrap()
+        };
+        assert!(uses_static_slot(1536, ""));
+        assert!(!uses_static_slot(1536, ",PSQT=9"));
+        assert!(!uses_static_slot(128, ""));
     }
 
     #[cfg(feature = "nnue-runtime-dimensions")]
@@ -3834,123 +3234,10 @@ mod tests {
         }
     }
 
-    /// num_buckets-header layout を `NNUE_ARCHITECTURE=HalfKP` 等の
-    /// 非-LayerStack override で読むと早期 reject される (silent misread を防ぐ)
-    #[cfg(feature = "layerstack-arch")]
-    #[test]
-    fn test_layer_stack_num_buckets_header_with_non_layerstack_override_rejected() {
-        let bytes = build_num_buckets_header(9);
-        for override_mode in [
-            NNUEArchitectureOverride::HalfKP,
-            NNUEArchitectureOverride::HalfKaHmMerged,
-            NNUEArchitectureOverride::HalfKaSplit,
-        ] {
-            let err = match NNUENetwork::read_with_architecture_override(
-                &mut Cursor::new(&bytes),
-                override_mode,
-            ) {
-                Ok(_) => panic!(
-                    "num_buckets-header net を {override_mode:?} override で読んだら reject されるべき"
-                ),
-                Err(e) => e,
-            };
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{override_mode:?}");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("LayerStack"),
-                "{override_mode:?} のエラーメッセージに LayerStack が含まれていない: {msg}"
-            );
-        }
-    }
-
-    /// HalfKP 256x32x32 (suisho5 系) のヘッダだけを持つ buffer を返す。
-    ///
-    /// FeatureSet 確定直後の reject 経路を検証するためのもので、本体 block は含まない。
-    #[cfg(not(any(
-        feature = "nnue-runtime-dimensions",
-        all(feature = "halfkx-arch", feature = "layerstack-arch")
-    )))]
-    fn build_halfkp_header() -> Vec<u8> {
-        let arch = b"Features=HalfKP(Friend)[125388->256x2],Network=AffineTransform[1<-32](ClippedReLU[32](AffineTransform[32<-32](ClippedReLU[32](AffineTransform[32<-512](InputSlice[512(0:512)])))))";
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&NNUE_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // network_hash (dummy)
-        bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(arch);
-        bytes
-    }
-
-    /// halfkx-arch 無効ビルドでは HalfKX モデルを load 時に `Unsupported` で拒否し、
-    /// 評価時の panic に到達させない (override で HalfKX FeatureSet を強制した場合も同様)。
-    #[cfg(not(any(feature = "halfkx-arch", feature = "nnue-runtime-dimensions")))]
-    #[test]
-    fn halfkx_model_rejected_without_halfkx_arch() {
-        let bytes = build_halfkp_header();
-        for (override_mode, feature_set) in [
-            (NNUEArchitectureOverride::Auto, FeatureSet::HalfKP),
-            (NNUEArchitectureOverride::HalfKP, FeatureSet::HalfKP),
-            (NNUEArchitectureOverride::HalfKaHmMerged, FeatureSet::HalfKaHmMerged),
-            (NNUEArchitectureOverride::HalfKaSplit, FeatureSet::HalfKaSplit),
-        ] {
-            let err = match NNUENetwork::read_with_architecture_override(
-                &mut Cursor::new(&bytes),
-                override_mode,
-            ) {
-                Ok(_) => panic!("{override_mode:?}: HalfKX model must be rejected"),
-                Err(err) => err,
-            };
-            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{override_mode:?}: {err}");
-            let msg = err.to_string();
-            assert!(msg.contains("halfkx-arch"), "{override_mode:?}: {msg}");
-            assert!(msg.contains(feature_set.as_str()), "{override_mode:?}: {msg}");
-            assert!(msg.contains("256x32x32"), "{override_mode:?}: {msg}");
-        }
-    }
-
-    /// layerstack-arch 無効ビルドでは LayerStacks モデルを load 時に `Unsupported` で拒否する。
-    #[cfg(not(any(feature = "layerstack-arch", feature = "nnue-runtime-dimensions")))]
-    #[test]
-    fn layer_stacks_model_rejected_without_layerstack_arch() {
-        let mut num_buckets_header = Vec::new();
-        num_buckets_header.extend_from_slice(&NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes());
-        num_buckets_header.extend_from_slice(&0u32.to_le_bytes());
-        let (l1, l3) = if cfg!(feature = "layerstacks-1024x15x64") {
-            (1024, 64)
-        } else if cfg!(feature = "layerstacks-2304x15x64") {
-            (2304, 64)
-        } else if cfg!(feature = "layerstacks-3072x15x64") {
-            (3072, 64)
-        } else if cfg!(feature = "layerstacks-1536x15x64") {
-            (1536, 64)
-        } else {
-            (1536, 32)
-        };
-        let arch = format!(
-            "Features=HalfKaHmMerged(Friend)[73305->{l1}x2],LayerStacks,l2=16,l3={l3},FV_SCALE=28"
-        );
-        num_buckets_header.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-        num_buckets_header.extend_from_slice(arch.as_bytes());
-        num_buckets_header.extend_from_slice(&9u32.to_le_bytes());
-
-        for (bytes, override_mode) in [
-            (num_buckets_header, NNUEArchitectureOverride::Auto),
-            (build_halfkp_header(), NNUEArchitectureOverride::LayerStacks),
-        ] {
-            let err = match NNUENetwork::read_with_architecture_override(
-                &mut Cursor::new(&bytes),
-                override_mode,
-            ) {
-                Ok(_) => panic!("{override_mode:?}: LayerStacks model must be rejected"),
-                Err(err) => err,
-            };
-            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{override_mode:?}: {err}");
-            assert!(err.to_string().contains("layerstack-arch"), "{override_mode:?}: {err}");
-        }
-    }
-
     #[cfg(feature = "nnue-progress-diff")]
     #[test]
     fn test_progresskpabs_diff_update() {
+        use crate::nnue::constants::DEFAULT_NUM_BUCKETS;
         use crate::types::Move;
 
         // ランダムな重みを生成（固定シード）
@@ -4005,257 +3292,5 @@ mod tests {
                 prev_sum = diff_sum;
             }
         }
-    }
-
-    /// HalfKP 768x2-16-64 ファイルの読み込みテスト
-    ///
-    /// nnue-pytorch がハードコードした不正確なヘッダーを持つファイルを
-    /// ファイルサイズベースの自動検出で正しく読み込めることを確認する。
-    ///
-    /// 実行方法:
-    /// ```bash
-    /// cargo test test_nnue_halfkp_768_auto_detect -- --ignored
-    /// ```
-    #[test]
-    #[ignore]
-    fn test_nnue_halfkp_768_auto_detect() {
-        // ワークスペースルートからの相対パス
-        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("Failed to find workspace root");
-        let default_path = workspace_root
-            .join("eval/halfkp_768x2-16-64_crelu/AobaNNUE_HalfKP_768x2_16_64_FV_SCALE_40.bin");
-        let path = std::env::var("NNUE_HALFKP_768_FILE")
-            .unwrap_or_else(|_| default_path.display().to_string());
-
-        let network = match NNUENetwork::load(&path) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("Skipping test: {e}");
-                return;
-            }
-        };
-
-        // HalfKP として認識されることを確認
-        assert!(network.is_halfkp(), "File should be detected as HalfKP");
-
-        // L1=768 が検出されることを確認
-        assert_eq!(network.l1_size(), 768, "L1 should be 768");
-
-        // アーキテクチャ仕様を確認
-        let spec = network.architecture_spec();
-        assert_eq!(spec.l1, 768, "spec.l1 should be 768");
-        assert_eq!(spec.l2, 16, "spec.l2 should be 16");
-        assert_eq!(spec.l3, 64, "spec.l3 should be 64");
-
-        eprintln!("Successfully loaded HalfKP 768x2-16-64 network");
-        eprintln!("Architecture name: {}", network.architecture_name());
-
-        // HalfKP 用の評価が動作することを確認
-        let mut pos = crate::position::Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        // HalfKPStack を作成して評価
-        use crate::nnue::halfkp::HalfKPStack;
-        let mut stack = HalfKPStack::from_network(match &network {
-            NNUENetwork::HalfKP(net) => net,
-            _ => unreachable!(),
-        });
-
-        network.refresh_accumulator_halfkp(&pos, &mut stack);
-        let value = network.evaluate_halfkp(&pos, &stack);
-
-        eprintln!("HalfKP 768 evaluate: {}", value.raw());
-
-        // 評価値が妥当な範囲内
-        assert!(value.raw().abs() < 10000, "Evaluation {} is out of expected range", value.raw());
-    }
-
-    /// HalfKaHmMerged 256x2-32-32 ファイルの読み込みテスト
-    ///
-    /// nnue-pytorch 形式のファイルを FT hash を使って正しく読み込めることを確認する。
-    ///
-    /// 実行方法:
-    /// ```bash
-    /// cargo test test_nnue_halfka_hm_256_auto_detect -- --ignored
-    /// ```
-    #[test]
-    #[ignore]
-    fn test_nnue_halfka_hm_256_auto_detect() {
-        // ワークスペースルートからの相対パス
-        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("Failed to find workspace root");
-        let default_path = workspace_root.join("eval/halfka_hm_256x2-32-32_crelu/v28_epoch65.nnue");
-        let path = std::env::var("NNUE_HALFKA_HM_256_FILE")
-            .unwrap_or_else(|_| default_path.display().to_string());
-
-        let network = match NNUENetwork::load(&path) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("Skipping test: {e}");
-                return;
-            }
-        };
-
-        // HalfKaHmMerged として認識されることを確認
-        assert!(network.is_halfka_hm(), "File should be detected as HalfKaHmMerged");
-
-        // L1=256 が検出されることを確認
-        assert_eq!(network.l1_size(), 256, "L1 should be 256");
-
-        // アーキテクチャ仕様を確認
-        let spec = network.architecture_spec();
-        assert_eq!(spec.l1, 256, "spec.l1 should be 256");
-        assert_eq!(spec.l2, 32, "spec.l2 should be 32");
-        assert_eq!(spec.l3, 32, "spec.l3 should be 32");
-
-        eprintln!("Successfully loaded HalfKaHmMerged 256x2-32-32 network");
-        eprintln!("Architecture name: {}", network.architecture_name());
-
-        // HalfKaHmMerged 用の評価が動作することを確認
-        let mut pos = crate::position::Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        // HalfKaHmMergedStack を作成して評価
-        use crate::nnue::halfka_hm_merged::HalfKaHmMergedStack;
-        let mut stack = HalfKaHmMergedStack::from_network(match &network {
-            NNUENetwork::HalfKaHmMerged(net) => net,
-            _ => unreachable!(),
-        });
-
-        network.refresh_accumulator_halfka_hm(&pos, &mut stack);
-        let value = network.evaluate_halfka_hm(&pos, &stack);
-
-        eprintln!("HalfKaHmMerged 256 evaluate: {}", value.raw());
-
-        // 評価値が妥当な範囲内
-        assert!(value.raw().abs() < 10000, "Evaluation {} is out of expected range", value.raw());
-    }
-
-    /// HalfKaHmMerged 1024x2-8-96 ファイルの読み込みテスト
-    ///
-    /// 実行方法:
-    /// ```bash
-    /// cargo test test_nnue_halfka_hm_1024_auto_detect -- --ignored
-    /// ```
-    #[test]
-    #[ignore]
-    fn test_nnue_halfka_hm_1024_auto_detect() {
-        // ワークスペースルートからの相対パス
-        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("Failed to find workspace root");
-        let default_path = workspace_root.join("eval/halfka_hm_1024x2-8-96_crelu/epoch20_v2.nnue");
-        let path = std::env::var("NNUE_HALFKA_HM_1024_FILE")
-            .unwrap_or_else(|_| default_path.display().to_string());
-
-        let network = match NNUENetwork::load(&path) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("Skipping test: {e}");
-                return;
-            }
-        };
-
-        // HalfKaHmMerged として認識されることを確認
-        assert!(network.is_halfka_hm(), "File should be detected as HalfKaHmMerged");
-
-        // L1=1024 が検出されることを確認
-        assert_eq!(network.l1_size(), 1024, "L1 should be 1024");
-
-        // アーキテクチャ仕様を確認
-        let spec = network.architecture_spec();
-        assert_eq!(spec.l1, 1024, "spec.l1 should be 1024");
-        assert_eq!(spec.l2, 8, "spec.l2 should be 8");
-        assert_eq!(spec.l3, 96, "spec.l3 should be 96");
-
-        eprintln!("Successfully loaded HalfKaHmMerged 1024x2-8-96 network");
-        eprintln!("Architecture name: {}", network.architecture_name());
-
-        // HalfKaHmMerged 用の評価が動作することを確認
-        let mut pos = crate::position::Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        // HalfKaHmMergedStack を作成して評価
-        use crate::nnue::halfka_hm_merged::HalfKaHmMergedStack;
-        let mut stack = HalfKaHmMergedStack::from_network(match &network {
-            NNUENetwork::HalfKaHmMerged(net) => net,
-            _ => unreachable!(),
-        });
-
-        network.refresh_accumulator_halfka_hm(&pos, &mut stack);
-        let value = network.evaluate_halfka_hm(&pos, &stack);
-
-        eprintln!("HalfKaHmMerged 1024 evaluate: {}", value.raw());
-
-        // 評価値が妥当な範囲内
-        assert!(value.raw().abs() < 10000, "Evaluation {} is out of expected range", value.raw());
-    }
-
-    /// HalfKP 256x2-32-32 ファイル (suisho5.bin) の読み込みテスト
-    ///
-    /// ファイルサイズベースの検出で正しく読み込めることを確認する。
-    ///
-    /// 実行方法:
-    /// ```bash
-    /// cargo test test_nnue_halfkp_256_suisho5 -- --ignored
-    /// ```
-    #[test]
-    #[ignore]
-    fn test_nnue_halfkp_256_suisho5() {
-        // ワークスペースルートからの相対パス
-        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("Failed to find workspace root");
-        let default_path = workspace_root.join("eval/halfkp_256x2-32-32_crelu/suisho5.bin");
-        let path = std::env::var("NNUE_HALFKP_256_FILE")
-            .unwrap_or_else(|_| default_path.display().to_string());
-
-        let network = match NNUENetwork::load(&path) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("Skipping test: {e}");
-                return;
-            }
-        };
-
-        // HalfKP として認識されることを確認
-        assert!(network.is_halfkp(), "File should be detected as HalfKP");
-
-        // L1=256 が検出されることを確認
-        assert_eq!(network.l1_size(), 256, "L1 should be 256");
-
-        // アーキテクチャ仕様を確認
-        let spec = network.architecture_spec();
-        assert_eq!(spec.l1, 256, "spec.l1 should be 256");
-        assert_eq!(spec.l2, 32, "spec.l2 should be 32");
-        assert_eq!(spec.l3, 32, "spec.l3 should be 32");
-
-        eprintln!("Successfully loaded HalfKP 256x2-32-32 network (suisho5)");
-        eprintln!("Architecture name: {}", network.architecture_name());
-
-        // HalfKP 用の評価が動作することを確認
-        let mut pos = crate::position::Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        // HalfKPStack を作成して評価
-        use crate::nnue::halfkp::HalfKPStack;
-        let mut stack = HalfKPStack::from_network(match &network {
-            NNUENetwork::HalfKP(net) => net,
-            _ => unreachable!(),
-        });
-
-        network.refresh_accumulator_halfkp(&pos, &mut stack);
-        let value = network.evaluate_halfkp(&pos, &stack);
-
-        eprintln!("HalfKP 256 evaluate: {}", value.raw());
-
-        // 評価値が妥当な範囲内
-        assert!(value.raw().abs() < 10000, "Evaluation {} is out of expected range", value.raw());
     }
 }

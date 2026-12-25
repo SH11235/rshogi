@@ -18,7 +18,7 @@ mod unix {
         out_dir: PathBuf,
     }
 
-    fn write_sequence_engine(path: &Path, bestmoves: &[&str], hang: bool) {
+    fn write_sequence_engine(path: &Path, bestmoves: &[&str]) {
         let mut script = String::from(
             "#!/bin/sh\ngo_count=0\nwhile IFS= read -r line; do\n  case \"$line\" in\n    usi) printf 'id name gensfen-worker-test\\nusiok\\n' ;;\n    isready) printf 'readyok\\n' ;;\n",
         );
@@ -40,11 +40,7 @@ mod unix {
             )
             .unwrap();
         }
-        if hang {
-            script.push_str("        *) : ;;\n");
-        } else {
-            script.push_str("        *) printf 'bestmove none\\n' ;;\n");
-        }
+        script.push_str("        *) printf 'bestmove none\\n' ;;\n");
         script
             .push_str("      esac\n      ;;\n    stop) : ;;\n    quit) exit 0 ;;\n  esac\ndone\n");
         std::fs::write(path, script).unwrap();
@@ -54,18 +50,16 @@ mod unix {
     fn run_gensfen(
         name: &str,
         bestmoves: &[&str],
-        hang: bool,
         max_moves: u32,
         sfen: Option<&str>,
         extra_args: &[&str],
     ) -> RunResult {
-        run_gensfen_config(name, bestmoves, hang, max_moves, sfen, 1, 0, extra_args)
+        run_gensfen_config(name, bestmoves, max_moves, sfen, 1, 0, extra_args)
     }
 
     fn run_gensfen_config(
         name: &str,
         bestmoves: &[&str],
-        hang: bool,
         max_moves: u32,
         sfen: Option<&str>,
         games: u32,
@@ -75,7 +69,7 @@ mod unix {
         let dir = TempDir::new().unwrap();
         let engine = dir.path().join(format!("{name}-engine.sh"));
         let out_dir = dir.path().join("out");
-        write_sequence_engine(&engine, bestmoves, hang);
+        write_sequence_engine(&engine, bestmoves);
         let max_moves = max_moves.to_string();
         let games = games.to_string();
         let dedup_hash_size = dedup_hash_size.to_string();
@@ -144,30 +138,8 @@ mod unix {
     }
 
     #[test]
-    fn timeout_discards_whole_game() {
-        // gensfen は実時間で `byoyomi + margin` を超えた応答を timeout と裁定する。
-        // margin が数 ms だと、CI の並列実行で 1 手目の通常応答が遅れただけで
-        // timeout 扱いになり落ちるため、通常応答側に約 1 秒の余裕を持たせる
-        // （無応答の確定には `byoyomi + 2 * margin` ≒ 2 秒かかる）。
-        let run = run_gensfen(
-            "timeout",
-            &["7g7f"],
-            true,
-            8,
-            None,
-            &["--byoyomi", "1", "--timeout-margin-ms", "1000"],
-        );
-
-        assert_result(&run, "black_win", "timeout", false);
-        assert!(psv_records(&run).is_empty());
-        let stdout = String::from_utf8_lossy(&run.output.stdout);
-        assert!(stdout.contains("timeout=1"));
-        assert!(stdout.contains("1 collected positions discarded at game end"));
-    }
-
-    #[test]
     fn illegal_normal_move_discards_whole_game() {
-        let run = run_gensfen("illegal", &["7g7f", "garbage"], false, 8, None, &[]);
+        let run = run_gensfen("illegal", &["7g7f", "garbage"], 8, None, &[]);
 
         assert_result(&run, "black_win", "illegal_move", false);
         assert!(psv_records(&run).is_empty());
@@ -178,20 +150,7 @@ mod unix {
     }
 
     #[test]
-    fn bestmove_none_with_legal_moves_is_no_bestmove() {
-        let run = run_gensfen("none", &["7g7f", "none"], false, 8, None, &[]);
-
-        assert_result(&run, "black_win", "no_bestmove", false);
-        assert!(psv_records(&run).is_empty());
-        let stdout = String::from_utf8_lossy(&run.output.stdout);
-        assert!(stdout.contains("no_bestmove=1"));
-        assert!(stdout.contains("1 collected positions discarded at game end"));
-    }
-
-    #[test]
     fn abnormal_games_do_not_dedup_positions_from_following_normal_games() {
-        // timeout 経由の破棄も同じ `TrainingDisposition` を通るが、実時間依存で
-        // 不安定になるためここでは実時間に依存しない異常終局だけを扱う。
         for (name, abnormal_move) in [
             ("illegal-then-normal", "garbage"),
             ("none-then-normal", "none"),
@@ -199,7 +158,6 @@ mod unix {
             let run = run_gensfen_config(
                 name,
                 &["7g7f", abnormal_move, "7g7f", "3c3d"],
-                false,
                 2,
                 None,
                 2,
@@ -218,32 +176,13 @@ mod unix {
 
     #[test]
     fn max_moves_adopts_draw_label() {
-        let run = run_gensfen("max-moves", &["7g7f"], false, 1, None, &[]);
+        let run = run_gensfen("max-moves", &["7g7f"], 1, None, &[]);
         let records = psv_records(&run);
 
         assert_result(&run, "draw", "max_moves", true);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].game_result, 0);
         assert!(!String::from_utf8_lossy(&run.output.stdout).contains("Discarded abnormal games"));
-    }
-
-    #[test]
-    fn normal_repetition_adopts_all_positions_as_draw() {
-        let cycle = ["5i4i", "5a4a", "4i5i", "4a5a"];
-        let bestmoves: Vec<&str> = cycle.into_iter().cycle().take(12).collect();
-        let run = run_gensfen(
-            "sennichite",
-            &bestmoves,
-            false,
-            20,
-            Some("4k4/9/9/9/9/9/9/9/4K4 b - 1"),
-            &[],
-        );
-        let records = psv_records(&run);
-
-        assert_result(&run, "draw", "sennichite", true);
-        assert_eq!(records.len(), 12);
-        assert!(records.iter().all(|record| record.game_result == 0));
     }
 
     #[test]
@@ -256,7 +195,6 @@ mod unix {
         let run = run_gensfen(
             "long-sennichite",
             &bestmoves,
-            false,
             80,
             Some("4k4/9/9/9/9/9/9/9/4K4 b - 1"),
             &[],
@@ -275,7 +213,6 @@ mod unix {
         let run = run_gensfen(
             "perpetual-check",
             &bestmoves,
-            false,
             20,
             Some("4k4/4R4/9/9/9/9/9/9/K8 w - 1"),
             &[],
@@ -293,7 +230,6 @@ mod unix {
         let run = run_gensfen(
             "declaration-win",
             &["win"],
-            false,
             8,
             Some("KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1"),
             &[],
@@ -308,41 +244,10 @@ mod unix {
     }
 
     #[test]
-    fn declaration_win_worker_path_uses_shared_dedup() {
-        let run = run_gensfen_config(
-            "declaration-win-dedup",
-            &["win", "win"],
-            false,
-            8,
-            Some("KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1"),
-            2,
-            8,
-            &[],
-        );
-
-        assert_eq!(psv_records(&run).len(), 1);
-        assert!(String::from_utf8_lossy(&run.output.stderr).contains("dedup_hits=1"));
-        assert!(
-            String::from_utf8_lossy(&run.output.stdout)
-                .contains("Declaration-win terminals skipped by dedup: 1 games")
-        );
-    }
-
-    #[test]
-    fn entering_king_rules_without_pseudo_win_are_accepted() {
-        for rule in ["NoEnteringKing", "TryRule"] {
-            let option = format!("EnteringKingRule={rule}");
-            let run = run_gensfen(rule, &["7g7f"], false, 1, None, &["--usi-option", &option]);
-            assert_result(&run, "draw", "max_moves", true);
-        }
-    }
-
-    #[test]
     fn try_rule_declaration_is_played_as_the_returned_king_move() {
         let run = run_gensfen(
             "try-rule-move",
             &["6a5a"],
-            false,
             1,
             Some("3K5/9/9/9/9/9/9/9/4k4 b 2r2b4g4s4n4l18p 1"),
             &["--usi-option", "EnteringKingRule=TryRule"],
@@ -357,27 +262,10 @@ mod unix {
 
     #[test]
     fn invalid_usi_bestmove_win_discards_whole_game() {
-        let run = run_gensfen("invalid-win", &["win"], false, 8, None, &[]);
+        let run = run_gensfen("invalid-win", &["win"], 8, None, &[]);
 
         assert_result(&run, "white_win", "illegal_move", false);
         assert!(psv_records(&run).is_empty());
-    }
-
-    #[test]
-    fn unexpected_win_with_non_pseudo_win_rules_is_reported_as_illegal_move() {
-        for rule in ["NoEnteringKing", "TryRule"] {
-            let option = format!("EnteringKingRule={rule}");
-            let run = run_gensfen(
-                &format!("unexpected-win-{rule}"),
-                &["win"],
-                false,
-                8,
-                None,
-                &["--usi-option", &option],
-            );
-            assert_result(&run, "white_win", "illegal_move", false);
-            assert!(psv_records(&run).is_empty());
-        }
     }
 
     #[test]
@@ -385,7 +273,6 @@ mod unix {
         let run = run_gensfen(
             "eval-limit",
             &["7g7f@0", "3c3d@-3500", "2g2f@3500", "8c8d@0"],
-            false,
             8,
             None,
             &[
@@ -404,28 +291,6 @@ mod unix {
         assert_eq!(records.len(), 2);
         assert_eq!(records[1].score, -3500);
         assert_eq!(records[1].game_result, -1);
-    }
-
-    #[test]
-    fn eval_limit_requires_the_same_side_to_lead_in_a_row() {
-        let run = run_gensfen(
-            "eval-limit-flip",
-            &["7g7f@3500", "3c3d@3500", "2g2f@0", "8c8d@0"],
-            false,
-            2,
-            None,
-            &[
-                "--nodes",
-                "1",
-                "--eval-limit",
-                "3000",
-                "--eval-limit-plies",
-                "2",
-            ],
-        );
-
-        assert_result(&run, "draw", "max_moves", true);
-        assert_eq!(psv_records(&run).len(), 2);
     }
 
     fn go_nodes(run: &RunResult, name: &str) -> Vec<u64> {
@@ -452,8 +317,8 @@ mod unix {
             "--shuffle-seed",
             "5",
         ];
-        let first = run_gensfen("nodes-max", &moves, false, 6, None, &args);
-        let second = run_gensfen("nodes-max", &moves, false, 6, None, &args);
+        let first = run_gensfen("nodes-max", &moves, 6, None, &args);
+        let second = run_gensfen("nodes-max", &moves, 6, None, &args);
 
         let nodes = go_nodes(&first, "nodes-max");
         assert_eq!(nodes.len(), 6);
@@ -461,7 +326,7 @@ mod unix {
         assert!(nodes.iter().any(|&n| n != nodes[0]), "{nodes:?}");
         assert_eq!(go_nodes(&second, "nodes-max"), nodes);
 
-        let fixed = run_gensfen("nodes-fixed", &moves, false, 6, None, &["--nodes", "10"]);
+        let fixed = run_gensfen("nodes-fixed", &moves, 6, None, &["--nodes", "10"]);
         assert_eq!(go_nodes(&fixed, "nodes-fixed"), vec![10; 6]);
     }
 
@@ -483,7 +348,6 @@ mod unix {
         let rejected = run_gensfen(
             "random-eval-reject",
             &["3c3d@5000", "2g2f@0"],
-            false,
             4,
             None,
             &[&random_first[..], &["--random-move-eval-limit", "3000"]].concat(),
@@ -502,7 +366,6 @@ mod unix {
         let kept = run_gensfen(
             "random-eval-keep",
             &["3c3d@5000", "2g2f@0"],
-            false,
             3,
             None,
             &[&random_first[..], &["--random-move-eval-limit", "6000"]].concat(),

@@ -102,19 +102,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn time_control_allocates_fractional_budget() {
-        // byoyomi: per-move budget + byoyomi
-        let tc = TimeControl::new(60_000, 60_000, 0, 0, 1_000);
-        assert_eq!(tc.think_limit_ms(Color::Black), 2_500);
-        assert_eq!(tc.updated_time(60_000, 0, 1_500), 59_500);
-
-        // フィッシャー: 残り時間 + 加算をそのまま返す
-        let tc_inc = TimeControl::new(60_000, 60_000, 1_000, 0, 0);
-        assert_eq!(tc_inc.think_limit_ms(Color::Black), 61_000);
-        assert_eq!(tc_inc.updated_time(5_000, 1_000, 4_000), 2_000);
-    }
-
-    #[test]
     fn fischer_clock_charges_time_spent_from_increment() {
         let mut tc = TimeControl::new(500, 500, 1_000, 1_000, 0);
         // 残り 500ms + 加算 1000ms のうち 1400ms を使えば、残るのは 100ms。

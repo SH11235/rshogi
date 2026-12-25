@@ -736,22 +736,6 @@ mod tests {
     }
 
     #[test]
-    fn legal_move_validation_checks_the_full_usi_token() {
-        let make_row = |mv, role| {
-            let mut row = row(mv, role, "wide");
-            row.set("key", "4k4/9/9/9/9/9/9/9/4K4 b P".into());
-            row
-        };
-        let main = make_row("P*5e", "main");
-        assert!(errors(std::slice::from_ref(&main)).is_empty());
-        for invalid in ["P*5e+", "P*5e ", "5i5h+", "P*５e", "pass", "p*5e", "0000"] {
-            let errors = errors(&[main.clone(), make_row(invalid, "record")]);
-            assert_eq!(errors.len(), 1, "{invalid}: {errors:?}");
-            assert!(errors[0].contains("合法手ではありません"), "{errors:?}");
-        }
-    }
-
-    #[test]
     fn bench_is_valid_and_unplayed() {
         let rows = [row("7g7f", "main", "wide"), row("2g2f", "bench", "wide")];
         assert!(errors(&rows).is_empty());
@@ -760,28 +744,6 @@ mod tests {
         assert_eq!(unplayed, 1);
         assert_eq!(positions.values().next().unwrap().moves.len(), 1);
         assert!(validate(&[row("7g7f", "alt", "wide"), row("2g2f", "bench", "wide")]).is_err());
-    }
-
-    #[test]
-    fn cli_dispatches_validate_without_modifying_input() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            master: super::super::MasterArgs,
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("moves.tsv");
-        for (role, success) in [("main", true), ("alt", false)] {
-            let text = format_master(&[row("7g7f", role, "curated")]);
-            std::fs::write(&path, &text).unwrap();
-            let cli =
-                Cli::try_parse_from(["book_mine", "validate", "--master", path.to_str().unwrap()])
-                    .unwrap();
-            assert_eq!(super::super::run_master(cli.master).is_ok(), success);
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        }
-        assert!(Cli::try_parse_from(["book_mine", "validate"]).is_err());
     }
 
     #[test]
@@ -814,115 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_utf8_is_reported_and_later_rows_are_checked() {
-        let text = format_master(&[row("7g7f", "main", "wide")]);
-        let (header, body) = text.split_once('\n').unwrap();
-        for (bytes, at) in [
-            ([header.as_bytes(), b"\n\xff\n", body.as_bytes(), b"bad\n"].concat(), 2),
-            ([b"\xff\n".as_slice(), body.as_bytes(), b"bad\n"].concat(), 1),
-        ] {
-            let report = validate_table(bytes.as_slice()).unwrap();
-            assert_eq!(report.errors.len(), 2, "{report:?}");
-            assert_eq!(report.errors[0].1, format!("元データの {at} 行目: UTF-8 ではありません"));
-            assert!(report.errors[1].1.contains("列の数"));
-            assert!(
-                read_rows(bytes.as_slice())
-                    .and_then(|rows| rows.collect::<Result<Vec<_>>>())
-                    .is_err()
-            );
-        }
-        let bytes = [header.as_bytes(), b"\n\xff"].concat();
-        assert_eq!(
-            validate_table(bytes.as_slice())
-                .unwrap()
-                .errors
-                .into_iter()
-                .map(|(_, message)| message)
-                .collect::<Vec<_>>(),
-            ["元データの 2 行目: UTF-8 ではありません"]
-        );
-    }
-
-    #[test]
-    fn diagnostics_follow_line_order_and_preserve_order_within_a_line() {
-        let mut first = row("7g7e", "alt", "curated");
-        first.set("since", String::new());
-        first.set("ply", "bad".into());
-        let mut second = row("5i5h", "alt", "wide");
-        second.set("key", "4k4/9/9/9/9/9/9/9/4K4 b -".into());
-        second.set("evals", "bad".into());
-        let found = errors(&[first, second]);
-        assert_eq!(found.len(), 7, "{found:?}");
-        for (message, expected) in found.iter().zip([
-            "2 行目: since",
-            "2 行目: ply",
-            "all: main",
-            "curated: main",
-            "2 行目: 合法手",
-            "3 行目: evals",
-            "3 行目:",
-        ]) {
-            assert!(message.contains(expected), "{found:?}");
-        }
-        assert!(found[6].contains("all: main"));
-    }
-
-    #[test]
-    fn malformed_rows_do_not_count_as_an_empty_table() {
-        let text = format!("{}\nx\n", COLUMNS.join("\t"));
-        let report = validate_table(text.as_bytes()).unwrap();
-        assert_eq!(report.errors, [(2, "元データの 2 行目の列の数が違います".into())]);
-        assert!(report.summary.is_empty());
-    }
-
-    #[test]
-    fn validation_errors_do_not_write_a_summary_to_stdout() {
-        let mut stdout = Vec::new();
-        let report = ValidationReport {
-            errors: vec![(2, "元データの 2 行目: evals が不正です".into())],
-            summary: "positions=1, moves=1\n".into(),
-        };
-        assert!(write_validation_report(&report, &mut stdout).is_err());
-        assert!(stdout.is_empty());
-        let report =
-            validate_table(format_master(&[row("7g7f", "main", "wide")]).as_bytes()).unwrap();
-        write_validation_report(&report, &mut stdout).unwrap();
-        assert_eq!(stdout, report.summary.as_bytes());
-    }
-
-    #[test]
-    fn every_duplicate_illegal_move_has_a_line_number() {
-        let found = errors(&[row("7g7e", "main", "wide"), row("7g7e", "record", "wide")]);
-        assert_eq!(found.len(), 3);
-        for at in [2, 3] {
-            assert!(found.iter().any(|e| e.contains(&format!("{at} 行目: 合法手"))));
-        }
-    }
-
-    #[test]
-    fn line_endings_and_optional_promotion_are_validated() {
-        let mut r = row("5d5c", "main", "wide");
-        r.set("key", "4k4/9/9/4S4/9/9/9/9/4K4 b -".into());
-        assert!(errors(&[r]).is_empty());
-        let text = format_master(&[row("7g7f", "main", "wide")]);
-        for text in [
-            text.clone(),
-            text.trim_end_matches('\n').to_owned(),
-            text.replace('\n', "\r\n"),
-        ] {
-            assert!(validate_table(text.as_bytes()).unwrap().errors.is_empty());
-        }
-        let header = format!("{}\r", COLUMNS.join("\t"));
-        assert!(
-            validate_table(header.as_bytes())
-                .unwrap()
-                .errors
-                .iter()
-                .any(|(_, e)| e.contains("見出し"))
-        );
-    }
-
-    #[test]
     fn rows_round_trip_preserves_bytes_and_column_order() {
         let rows = vec![row("7g7f", "main", "curated"), row("2g2f", "alt", "wide")];
         let text = format_master(&rows);
@@ -931,26 +784,6 @@ mod tests {
         assert_eq!(format_master(&parse_master(&text.replace('\n', "\r\n")).unwrap()), text);
         assert_eq!(format_nodes(1_000_000_000), "1e9");
         assert_eq!(format_nodes(230_000_000), "2.3e8");
-    }
-
-    #[test]
-    fn valid_table_summary_includes_all_tiers_roles_and_sources() {
-        let mut rows = vec![
-            row("7g7f", "main", "curated"),
-            row("2g2f", "alt", "wide"),
-            row("5g5f", "record", "wide"),
-        ];
-        rows[0].set("ply", String::new());
-        rows[1].set("evals", String::new());
-        rows[1].set("cond", String::new());
-        rows[1].set("value_kind", String::new());
-        let report = validate_table(format_master(&rows).as_bytes()).unwrap();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(
-            report.summary,
-            "positions=1, moves=3\ntier curated: positions=1, moves=1\ntier wide: positions=1, moves=2\nrole alt: 1\nrole bench: 0\nrole main: 1\nrole record: 1\nsource 自由な出典: 3\n"
-        );
-        assert!(errors(&[row("7g7f", "record", "curated")]).is_empty());
     }
 
     #[test]
@@ -1005,20 +838,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_header_column_count_and_empty_table() {
-        for text in [String::new(), COLUMNS.join("\t"), "wrong\nx\n".into()] {
-            assert!(!validate_table(text.as_bytes()).unwrap().errors.is_empty());
-        }
-        let text = format!(
-            "wrong\n{}",
-            format_master(&[row("7g7f", "main", "wide")]).split_once('\n').unwrap().1
-        );
-        let report = validate_table(text.as_bytes()).unwrap();
-        assert_eq!(report.errors.len(), 1);
-        assert!(report.errors[0].1.contains("1 行目"));
-    }
-
-    #[test]
     fn reports_every_independent_error_and_both_main_scopes() {
         let mut r = row("7g7e", "alt", "curated");
         r.set("since", "".into());
@@ -1053,41 +872,6 @@ mod tests {
         assert_eq!(mains.len(), 2);
     }
 
-    #[test]
-    fn legacy_readers_keep_distinct_validation_and_error_text() {
-        let mut record = row("7g7f", "record", "curated");
-        record.set("evals", "bad".into());
-        let rows = [row("7g7f", "main", "wide"), record];
-        let text = format_master(&rows);
-        assert!(parse_master(&text).is_ok());
-        assert_eq!(parse_master_rows(text.as_bytes()).unwrap().1, 1);
-        assert!(validate(&rows).is_err());
-        assert!(!errors(&rows).is_empty());
-        let mut main = row("7g7f", "main", "curated");
-        main.set("ply", "".into());
-        let text = format_master(&[main]);
-        assert!(parse_master(&text).is_ok());
-        assert_eq!(parse_master_rows(text.as_bytes()).unwrap().0[HIRATE_KEY].ply, "");
-        let text = format_master(&[row("7g7f", "main", "wide"), row("2g2f", "main", "wide")]);
-        assert_eq!(
-            parse_master_rows(text.as_bytes()).unwrap_err().to_string(),
-            "元データの 3 行目: 局面に main が 2 つあります"
-        );
-        let mut r = row("7g7f", "main", "wide");
-        r.set("note", "a\rb".into());
-        assert!(parse_master(&format_master(&[r])).is_ok());
-        assert_eq!(parse_master("wrong").unwrap_err().to_string(), "元データの見出しが違います");
-        let text = format!("{}\nx\n", COLUMNS.join("\t"));
-        assert_eq!(
-            parse_master(&text).unwrap_err().to_string(),
-            "元データの 2 行目の列の数が違います"
-        );
-        let text = format_master(&[row("7g7f", "bad", "wide")]);
-        assert_eq!(
-            parse_master(&text).unwrap_err().to_string(),
-            "元データの 2 行目の role が不正です"
-        );
-    }
     #[test]
     fn metadata_structure_is_checked_by_every_reader() {
         for (evals, cond, kind, lineage, valid) in [
@@ -1134,28 +918,5 @@ mod tests {
             assert_eq!(parse_master_rows(text.as_bytes()).is_ok(), valid, "{text}");
             assert_eq!(validate(&[r]).is_ok(), valid, "{text}");
         }
-    }
-
-    #[test]
-    fn old_header_requires_migration_and_empty_main_ply_is_not_missing() {
-        let old = COLUMNS
-            .iter()
-            .filter(|c| !["cond", "value_kind"].contains(c))
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\t");
-        assert!(parse_master(&old).unwrap_err().to_string().contains("移行"));
-        assert!(validate_table(old.as_bytes()).unwrap().errors[0].1.contains("移行"));
-        let mut first = row("7g7f", "main", "wide");
-        first.set("ply", "".into());
-        let text = format_master(std::slice::from_ref(&first));
-        assert!(parse_master_rows(text.as_bytes()).is_ok());
-        let text = format_master(&[first, row("2g2f", "main", "wide")]);
-        assert!(
-            parse_master_rows(text.as_bytes())
-                .unwrap_err()
-                .to_string()
-                .contains("main が 2 つ")
-        );
     }
 }

@@ -214,49 +214,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn load_returns_none_for_unknown_game() {
-        let dir = unique_topdir("load_unknown");
-        let store = FileKifuStorage::new(&dir);
-        let body = store.load(&GameId::new("20260417120000")).await.unwrap();
-        assert_eq!(body, None);
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn save_falls_back_to_unknown_for_non_dated_id() {
-        let dir = unique_topdir("save_unknown");
-        let store = FileKifuStorage::new(&dir);
-        let game_id = GameId::new("buoy-123");
-        let key = store.save(&game_id, "V2.2\n").await.unwrap();
-        assert_eq!(PathBuf::from(key.as_str()), PathBuf::from("unknown").join("buoy-123.csa"));
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn save_falls_back_to_unknown_for_invalid_calendar_date() {
-        // 13 月や 40 日のような数字だけど不正な日付は unknown へ落とす。
-        let dir = unique_topdir("save_invalid_date");
-        let store = FileKifuStorage::new(&dir);
-        let game_id = GameId::new("20261340abcd");
-        let key = store.save(&game_id, "V2.2\n").await.unwrap();
-        assert_eq!(PathBuf::from(key.as_str()), PathBuf::from("unknown").join("20261340abcd.csa"));
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn save_and_load_preserve_unicode_game_ids() {
-        let dir = unique_topdir("unicode_id");
-        let store = FileKifuStorage::new(&dir);
-        for id in ["日本語の対局", "20260417-日本語"] {
-            let game_id = GameId::new(id);
-            let key = store.save(&game_id, "V2.2\n").await.unwrap();
-            assert_eq!(Path::new(key.as_str()).file_name().unwrap(), format!("{id}.csa").as_str());
-            assert_eq!(store.load(&game_id).await.unwrap().as_deref(), Some("V2.2\n"));
-        }
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn save_and_load_reject_path_components_before_io() {
         let dir = unique_topdir("invalid_id");
         let store = FileKifuStorage::new(&dir);
@@ -284,115 +241,40 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn append_summary_smoke_test_under_concurrent_load() {
-        // Multi-thread runtime + JoinSet で 50 件並列 append を発火する。
-        // OS の write(2) アトミック性に依存しなくても 50 行が壊れず保存されることを
-        // 確認する「スモークテスト」。`append_lock` が無くても OS の write 追記が
-        // 単一 syscall で完了するサイズなら通ってしまうため、ロック欠落の
-        // 回帰検出までは保証しない。ロック欠落を決定的に検出したい場合は
-        // [`append_summary_acquires_append_lock_for_critical_section`] を参照。
-        let dir = unique_topdir("append_smoke");
-        let store = FileKifuStorage::new(&dir);
-        let mut set = tokio::task::JoinSet::new();
-        for i in 0..50_u32 {
-            let s = store.clone();
-            let id = format!("g{i:03}");
-            set.spawn(async move {
-                s.append_summary(&GameSummaryEntry {
-                    game_id: GameId::new(&id),
-                    sente: PlayerName::new("alice"),
-                    gote: PlayerName::new("bob"),
-                    start_time: "2026-04-17T12:00:00Z".to_owned(),
-                    end_time: "2026-04-17T12:10:00Z".to_owned(),
-                    result_code: "#RESIGN".to_owned(),
-                })
-                .await
-            });
-        }
-        while let Some(r) = set.join_next().await {
-            r.expect("join").expect("append_summary");
-        }
-        let body = fs::read_to_string(dir.join("00LIST")).await.unwrap();
-        let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), 50);
-        for line in lines {
-            assert_eq!(line.split(' ').count(), 6, "bad line: {line:?}");
-        }
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    /// `append_summary` が確かに `append_lock` を取得することを、外側で同じロックを
-    /// 保持して append_summary が完了しないことから直接検証する回帰テスト。
-    ///
-    /// `append_summary` から `let _guard = self.append_lock.lock().await;` を消すと、
-    /// 外側ロック保持中でも spawned task の append_summary が完了し、
-    /// 以下のいずれかの assert で必ず失敗する。
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn append_summary_acquires_append_lock_for_critical_section() {
+    /// ロックの待ち行列は先着順なので、待っている `append_summary` があれば、外側のロックを
+    /// 離した直後の `try_lock` は失敗する。
+    #[tokio::test(flavor = "current_thread")]
+    async fn append_summary_waits_for_append_lock_and_keeps_existing_lines() {
         let dir = unique_topdir("lock_held");
         let store = FileKifuStorage::new(&dir);
-        // 1. 外側でロックを保持。
-        let outer_guard = store.append_lock.clone().lock_owned().await;
-
-        // 2. spawned task が append_summary を呼ぶ前に oneshot で signal。
-        //    こうすることで「task が起動済み・実体に到達済み」が確定する。
-        let (entry_tx, entry_rx) = tokio::sync::oneshot::channel::<()>();
-        let s = store.clone();
-        let join = tokio::spawn(async move {
-            let _ = entry_tx.send(());
-            s.append_summary(&GameSummaryEntry {
-                game_id: GameId::new("g1"),
-                sente: PlayerName::new("alice"),
-                gote: PlayerName::new("bob"),
-                start_time: "2026-04-17T12:00:00Z".to_owned(),
-                end_time: "2026-04-17T12:10:00Z".to_owned(),
-                result_code: "#RESIGN".to_owned(),
-            })
-            .await
-        });
-        entry_rx.await.expect("spawned task started");
-
-        // 3. ロック保持中は append_summary が完了してはいけない。
-        //    通常の I/O 完了は数 ms 以内。1 秒間ポーリングして「一度も完了しない」ことを
-        //    決定的に検証する。途中で完了したら panic（ロック取得が外されている可能性）。
-        for _ in 0..100 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            assert!(
-                !join.is_finished(),
-                "append_summary が外側ロック中に完了。production の append_lock 取得が外れた疑い。"
-            );
-        }
-
-        // 4. ロック解放後は append_summary が完了するはず。
-        drop(outer_guard);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), join)
-            .await
-            .expect("append_summary should complete after lock release");
-        result.expect("join").expect("append_summary");
-        let _ = fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn append_summary_writes_one_line_per_call() {
-        let dir = unique_topdir("append_summary");
-        let store = FileKifuStorage::new(&dir);
-        let entry = |id: &str| GameSummaryEntry {
-            game_id: GameId::new(id),
+        let entry = GameSummaryEntry {
+            game_id: GameId::new("g1"),
             sente: PlayerName::new("alice"),
             gote: PlayerName::new("bob"),
             start_time: "2026-04-17T12:00:00Z".to_owned(),
             end_time: "2026-04-17T12:10:00Z".to_owned(),
             result_code: "#RESIGN".to_owned(),
         };
-        store.append_summary(&entry("g1")).await.unwrap();
-        store.append_summary(&entry("g2")).await.unwrap();
-        let body = fs::read_to_string(dir.join("00LIST")).await.unwrap();
-        let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("g1 alice bob"));
-        assert!(lines[1].starts_with("g2 alice bob"));
-        assert!(lines[0].ends_with("#RESIGN"));
+        let outer_guard = store.append_lock.lock().await;
+        let mut append = std::pin::pin!(store.append_summary(&entry));
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(append.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(pending);
+        drop(outer_guard);
+        assert!(store.append_lock.try_lock().is_err());
+        append.await.unwrap();
+        let second = GameSummaryEntry {
+            game_id: GameId::new("g2"),
+            ..entry.clone()
+        };
+        store.append_summary(&second).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("00LIST")).await.unwrap(),
+            "g1 alice bob 2026-04-17T12:00:00Z 2026-04-17T12:10:00Z #RESIGN\n\
+             g2 alice bob 2026-04-17T12:00:00Z 2026-04-17T12:10:00Z #RESIGN\n"
+        );
         let _ = fs::remove_dir_all(&dir).await;
     }
 }

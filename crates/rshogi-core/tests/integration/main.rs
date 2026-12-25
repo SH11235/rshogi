@@ -3,5 +3,4 @@
 //! ただし global allocator・global recorder・評価関数の設定などプロセス全体の状態を書き換えるテストは、
 //! `cargo test` で他のテストと同じプロセスに同居しないよう `tests/*.rs` に別バイナリとして置く。
 
-mod build_rs_checks;
 mod build_rs_result_features;

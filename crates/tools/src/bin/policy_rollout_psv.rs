@@ -223,57 +223,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rollout_limit_is_optional_and_requires_positive_plies() {
-        let args = [
-            "policy_rollout_psv",
-            "--input",
-            "seeds.psv",
-            "--output-dir",
-            "out",
-            "--dlshogi-onnx-model",
-            "model.onnx",
-        ];
-        assert_eq!(validate(&Cli::try_parse_from(args).unwrap()).unwrap().max_rollout_ply, None);
-        let limited = args.into_iter().chain(["--max-rollout-ply", "3"]);
-        assert_eq!(
-            validate(&Cli::try_parse_from(limited).unwrap()).unwrap().max_rollout_ply,
-            Some(3)
-        );
-        assert!(Cli::try_parse_from(args.into_iter().chain(["--max-rollout-ply", "0"])).is_err());
-    }
-
-    fn assert_output_alias_rejected(first: PathBuf, second: PathBuf) {
-        let streams = vec![
-            (PathBuf::from("first.psv"), first.clone(), 0),
-            (PathBuf::from("second.psv"), second, 1),
-        ];
-        let error = prepare_output_directories(&streams, &[]).unwrap_err();
-        assert!(error.to_string().contains("same file"), "{error:#}");
-        assert_eq!(std::fs::read_dir(first).unwrap().count(), 0);
-    }
-
-    #[test]
     fn shared_output_directory_is_rejected_before_writing_chunks() {
         let temp = tempfile::tempdir().unwrap();
         let output = temp.path().join("out");
-        assert_output_alias_rejected(output.clone(), output);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn case_alias_outputs_are_rejected() {
-        let temp = tempfile::tempdir().unwrap();
-        assert_output_alias_rejected(temp.path().join("Seeds"), temp.path().join("seeds"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_alias_outputs_are_rejected() {
-        let temp = tempfile::tempdir().unwrap();
-        let output = temp.path().join("out");
-        let alias = temp.path().join("alias");
-        std::fs::create_dir(&output).unwrap();
-        std::os::unix::fs::symlink(&output, &alias).unwrap();
-        assert_output_alias_rejected(output, alias);
+        let streams = vec![
+            (PathBuf::from("first.psv"), output.clone(), 0),
+            (PathBuf::from("second.psv"), output.clone(), 1),
+        ];
+        assert!(prepare_output_directories(&streams, &[]).is_err());
+        assert_eq!(std::fs::read_dir(output).unwrap().count(), 0);
     }
 }

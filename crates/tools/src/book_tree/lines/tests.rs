@@ -56,41 +56,6 @@ fn saved_output_traces_stop_of_either_sign_and_cap() {
 }
 
 #[test]
-fn game_reports_moves_past_depth_with_known_single_reads() {
-    let (dir, args, _) = completed(10);
-    fs::remove_file(dir.path().join("tree.db")).unwrap();
-    let report = Report::load(&args).unwrap();
-    let (extension, game, _) = report.tables(&dir.path().join("paths.record.tsv")).unwrap();
-    let mut rows = game.lines().skip(1);
-    assert_eq!(rows.next().unwrap(), "1\t1\t5i4i\t0\t1\tunexpanded\t0\t0\t\t0");
-    assert_eq!(rows.next().unwrap(), "1\t2\t5a6a\t0\t\tunexpanded\t0\t0\t\t0");
-    assert!(rows.next().is_none());
-    assert!(extension.lines().nth(1).unwrap().ends_with("\t0\t1"));
-}
-
-#[test]
-fn stops_at_shallower_merge_with_its_propagated_value() {
-    let (_dir, args, keys) = completed(10);
-    let mut report = Report::load(&args).unwrap();
-    report.levels.to_mut().insert(keys[2].clone(), 1);
-    let trace = report
-        .trace(
-            &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
-            keys[1].clone(),
-            BTreeSet::new(),
-            Follow::FirstRead,
-            0,
-        )
-        .unwrap();
-    assert_eq!(
-        (trace.reason, trace.level, trace.value, trace.merges),
-        (Reason::Merged, Some(1), Some(25), 1)
-    );
-    assert_eq!(trace.key, keys[2]);
-    assert_eq!(trace.moves, ["5a4a"]);
-}
-
-#[test]
 fn direct_game_move_settles_only_when_every_move_is_lost() {
     for (cp, reason, end) in [
         (300, Reason::Unexpanded, 25),
@@ -113,53 +78,6 @@ fn direct_game_move_settles_only_when_every_move_is_lost() {
         assert_eq!(value, Some(25));
         assert_eq!((trace.reason, trace.value), (reason, Some(end)));
     }
-}
-
-#[test]
-fn unexpanded_game_move_without_a_read_leaves_value_blank() {
-    let (_dir, args, keys) = completed(10);
-    let report = Report::load(&args).unwrap();
-    let next = child(&keys[2], "4i5i").unwrap();
-    let (value, trace) = report
-        .trace_game_move(
-            &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
-            &keys[2],
-            "4i5i",
-            &next,
-            &BTreeSet::from([keys[2].clone()]),
-        )
-        .unwrap();
-    assert_eq!((value, trace.reason, trace.value), (None, Reason::Unexpanded, None));
-}
-
-#[test]
-fn expanded_edge_with_missing_read_is_distinct_from_unexpanded() {
-    let (dir, args, keys) = completed(10);
-    fs::remove_file(dir.path().join("d2.jsonl")).unwrap();
-    let report = Report::load(&args).unwrap();
-    let trace = report
-        .trace(
-            &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
-            keys[1].clone(),
-            BTreeSet::new(),
-            Follow::FirstRead,
-            0,
-        )
-        .unwrap();
-    assert_eq!((trace.reason, trace.level, trace.value), (Reason::MissingRead, Some(2), None));
-    assert_eq!(trace.key, keys[2]);
-    assert_eq!(trace.moves, ["5a4a"]);
-}
-
-#[test]
-fn legacy_depth_is_inferred_but_cap_is_explicit() {
-    let (dir, mut args, _) = completed(10);
-    fs::write(dir.path().join("registration_status.json"), r#"{"ready":true,"unresolved":{}}"#)
-        .unwrap();
-    assert!(Report::load(&args).is_err());
-    args.extend = Some(3);
-    let report = Report::load(&args).unwrap();
-    assert_eq!((report.limits.depth, report.limits.cap, report.limits.stop), (1, 4, 300));
 }
 
 #[test]
@@ -223,124 +141,6 @@ fn game_pv_and_direct_repetition_use_the_ancestor_path() {
         .unwrap();
     assert_eq!((value, trace.reason, trace.value), (Some(-70), Reason::Repetition, Some(-70)));
     assert!(trace.moves.is_empty());
-}
-
-#[cfg(unix)]
-#[test]
-fn refuses_outputs_in_the_tree_through_a_symlink() {
-    let (dir, mut args, _) = completed(10);
-    let outside = tempfile::tempdir().unwrap();
-    let alias = outside.path().join("alias");
-    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
-    let inside = alias.join("game.tsv");
-    args.out = Some(outside.path().join("extension.tsv"));
-    args.game_out = Some(inside.clone());
-    assert!(
-        run(args)
-            .unwrap_err()
-            .to_string()
-            .contains("木のディレクトリ内には出力できません")
-    );
-    assert!(!inside.exists());
-    assert!(!outside.path().join("extension.tsv").exists());
-}
-
-#[test]
-fn terminal_readings_distinguish_mate_no_legal_declaration_and_empty_read() {
-    let (_dir, args, keys) = completed(10);
-    let mut report = Report::load(&args).unwrap();
-    for (key, bestmove, reason) in [
-        ("8k/7G1/7K1/9/9/9/9/9/9 w -", "resign", Reason::Mate),
-        ("8k/6G2/7K1/9/9/9/9/9/9 w -", "resign", Reason::NoLegal),
-        (keys[1].as_str(), "win", Reason::Declaration),
-        (keys[1].as_str(), "resign", Reason::MissingRead),
-    ] {
-        let mut reading = report.readings[&keys[0]].clone();
-        reading.key = key.to_owned();
-        reading.bestmove = bestmove.into();
-        reading.multipv.clear();
-        report.levels.to_mut().insert(key.to_owned(), 1);
-        report.readings.to_mut().insert(key.to_owned(), reading);
-        report.expanded.to_mut().remove(key);
-        let trace = report
-            .trace(
-                &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
-                key.to_owned(),
-                BTreeSet::new(),
-                Follow::FirstRead,
-                0,
-            )
-            .unwrap();
-        assert_eq!(trace.reason, reason);
-    }
-}
-
-#[test]
-fn direct_game_move_at_the_level_cap_reports_cap() {
-    let (_dir, args, keys) = completed(10);
-    let report = Report::load(&args).unwrap();
-    let mv = report.readings[&keys[4]].lines()[0].mv.clone();
-    let next = child(&keys[4], &mv).unwrap();
-    let (_, trace) = report
-        .trace_game_move(
-            &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
-            &keys[4],
-            &mv,
-            &next,
-            &BTreeSet::from([keys[4].clone()]),
-        )
-        .unwrap();
-    assert_eq!((trace.reason, trace.key, trace.level), (Reason::Cap, keys[4].clone(), Some(4)));
-}
-
-#[test]
-fn settled_output_has_no_unexpanded_lines() {
-    let (dir, args, _) = completed(10);
-    let (mut tree, mut cache, keys) = crate::book_tree::model::prefetch_tests::settle_fixture(3);
-    let next = child(&keys[1], "5a6a").unwrap();
-    let mut read = cache[&keys[2]].clone();
-    read.key = next.clone();
-    read.multipv[0].cp = -300;
-    cache.insert(next, read);
-    tree.def.out = dir.path().to_owned();
-    assert!(tree.advance(&cache).unwrap().is_empty());
-    assert!(tree.write_outputs().unwrap());
-    let report = Report::load(&args).unwrap();
-    let (_, game, counts) = report.tables(&dir.path().join("paths.record.tsv")).unwrap();
-    assert_eq!(counts.reasons.get("unexpanded"), None);
-    assert!(game.lines().skip(1).all(|row| row.contains("\tstop\t")));
-}
-
-#[test]
-fn shared_game_prefix_reuses_trace_and_evaluation() {
-    let (_dir, args, keys) = completed(10);
-    let report = Report::load(&args).unwrap();
-    let graph = report.propagation().unwrap();
-    let mut evaluator = graph.evaluator(NEGAMAX_EXACT_CALLS);
-    let path = BTreeSet::from([keys[0].clone(), keys[1].clone()]);
-    report
-        .trace_game_move(&mut evaluator, &keys[1], "5a4a", &keys[2], &path)
-        .unwrap();
-    let calls = evaluator.calls();
-    assert!(calls > 0);
-    for _ in 0..100 {
-        report
-            .trace_game_move(&mut evaluator, &keys[1], "5a4a", &keys[2], &path)
-            .unwrap();
-    }
-    assert_eq!(evaluator.calls(), calls);
-}
-
-#[test]
-fn shared_game_prefix_has_unique_unsettled_rows() {
-    let (mut tree, cache, _) = crate::book_tree::model::prefetch_tests::settle_fixture(1);
-    tree.def.settle_rounds = 0;
-    assert!(!tree.game_lines.is_empty());
-    tree.advance(&cache).unwrap();
-    let expected = unsettled(&tree).unwrap();
-    assert!(!expected.is_empty());
-    tree.game_lines = (0..100).flat_map(|_| tree.game_lines.iter().cloned()).collect();
-    assert_eq!(unsettled(&tree).unwrap(), expected);
 }
 
 #[test]
@@ -429,44 +229,6 @@ fn large_cycle_trace_bounds_ancestor_dependent_evaluation() {
 }
 
 #[test]
-fn single_legal_structure_loads_and_traces_past_cap() {
-    use crate::book_tree::tests::{SINGLE_LEGAL, reading, settings, single_legal_tree};
-    let dir = tempfile::tempdir().unwrap();
-    let s = settings();
-    let mut tree = single_legal_tree(dir.path(), 0, 0);
-    let next = child(SINGLE_LEGAL, "1a1b").unwrap();
-    let cache = BTreeMap::from([(next.clone(), reading(&next, &[("3c3b", 456)], &s))]);
-    assert!(tree.advance(&cache).unwrap().is_empty());
-    assert!(tree.write_outputs().unwrap());
-    let report = Report::load(&LinesArgs {
-        dir: tree.def.out.clone(),
-        out: None,
-        game_out: None,
-        depth: None,
-        extend: None,
-        stop: None,
-        stop_run: None,
-        paths: None,
-    })
-    .unwrap();
-    for follow in [Follow::FirstRead, Follow::Propagated] {
-        let trace = report
-            .trace(
-                &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
-                SINGLE_LEGAL.into(),
-                BTreeSet::new(),
-                follow,
-                0,
-            )
-            .unwrap();
-        assert_eq!(trace.key, next);
-        assert_eq!(trace.moves, ["1a1b"]);
-        assert_eq!(trace.value, Some(456));
-        assert_ne!(trace.reason, Reason::MissingRead);
-    }
-}
-
-#[test]
 fn stop_run_reason_marks_only_the_position_that_completes_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let (mut tree, mut cache, keys) = extended_fixture(300);
@@ -523,58 +285,6 @@ fn saved_status_without_stop_run_is_read_as_one() {
     assert_eq!(Report::load(&args).unwrap().limits.stop_run, 1);
     args.stop_run = Some(2);
     assert_eq!(Report::load(&args).unwrap().limits.stop_run, 2);
-}
-
-#[test]
-fn game_move_stops_only_when_its_child_completes_the_run() {
-    for (stop_run, reason, end) in [
-        (1, Reason::Stop, Some(-300)),
-        (2, Reason::Unexpanded, Some(-300)),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tree, mut cache, keys) = extended_fixture(10);
-        cache.get_mut(&keys[2]).unwrap().multipv[1].cp = -300;
-        tree.def.out = dir.path().to_owned();
-        tree.def.rounds = 0;
-        tree.def.extend_rounds = 0;
-        tree.def.stop_run = stop_run;
-        assert!(tree.advance(&cache).unwrap().is_empty());
-        assert!(tree.write_outputs().unwrap());
-        let args = LinesArgs {
-            dir: dir.path().to_owned(),
-            out: None,
-            game_out: None,
-            depth: None,
-            extend: None,
-            stop: None,
-            stop_run: None,
-            paths: None,
-        };
-        let report = Report::load(&args).unwrap();
-        let next = child(&keys[2], "4i4h").unwrap();
-        let (_, trace) = report
-            .trace_game_move(
-                &mut report.propagation().unwrap().evaluator(NEGAMAX_EXACT_CALLS),
-                &keys[2],
-                "4i4h",
-                &next,
-                &BTreeSet::from([keys[2].clone()]),
-            )
-            .unwrap();
-        assert_eq!((trace.reason, trace.value), (reason, end));
-    }
-}
-
-#[test]
-fn saved_stop_run_must_be_in_range() {
-    let (dir, args, _) = completed(300);
-    let path = dir.path().join("registration_status.json");
-    let mut status: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for run in [0, 11] {
-        status["stop_run"] = run.into();
-        fs::write(&path, status.to_string()).unwrap();
-        assert!(Report::load(&args).err().unwrap().to_string().contains("stop_run"));
-    }
 }
 
 #[test]

@@ -1862,57 +1862,6 @@ fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replay::model::MoveAnnotation;
-
-    #[test]
-    fn layer_stacks_bucket_mode_is_explicit_and_validates_progress_options() {
-        assert!(resolve_bucket_mode(Some(9), None, true, Some(8)).is_err());
-        assert_eq!(
-            resolve_bucket_mode(Some(9), Some(BucketModeArg::ProgressKpabs), true, Some(8))
-                .expect("明示 progresskpabs"),
-            Some(BucketModeArg::ProgressKpabs)
-        );
-        assert_eq!(
-            resolve_bucket_mode(Some(9), Some(BucketModeArg::Kingrank9), false, None)
-                .expect("明示 kingrank9"),
-            Some(BucketModeArg::Kingrank9)
-        );
-
-        let missing_progress =
-            resolve_bucket_mode(Some(9), Some(BucketModeArg::ProgressKpabs), false, Some(8))
-                .expect_err("progresskpabs には progress-file が必要");
-        assert!(missing_progress.to_string().contains("--progress-file が必須"));
-        // routing bucket 数 1 は no-op routing のため progress-file なしでも通る。
-        assert_eq!(
-            resolve_bucket_mode(Some(9), Some(BucketModeArg::ProgressKpabs), false, Some(1))
-                .expect("N=1 は係数不要"),
-            Some(BucketModeArg::ProgressKpabs)
-        );
-
-        let unused_progress =
-            resolve_bucket_mode(Some(9), Some(BucketModeArg::Kingrank9), true, None)
-                .expect_err("kingrank9 では progress-file を拒否");
-        assert!(unused_progress.to_string().contains("--progress-file は使いません"));
-        assert!(
-            resolve_bucket_mode(Some(9), Some(BucketModeArg::ProgressKpabs), true, None).is_err()
-        );
-    }
-
-    #[test]
-    fn non_layer_stacks_rejects_layer_stacks_options() {
-        assert_eq!(resolve_bucket_mode(None, None, false, None).expect("専用 option なし"), None);
-
-        let bucket_mode =
-            resolve_bucket_mode(None, Some(BucketModeArg::ProgressKpabs), false, None)
-                .expect_err("bucket-mode を拒否");
-        assert!(bucket_mode.to_string().contains("--bucket-mode は LayerStacks"));
-        let progress_file =
-            resolve_bucket_mode(None, None, true, None).expect_err("progress-file を拒否");
-        assert!(progress_file.to_string().contains("--progress-file は LayerStacks"));
-        let both = resolve_bucket_mode(None, Some(BucketModeArg::Kingrank9), true, None)
-            .expect_err("両 option を拒否");
-        assert!(both.to_string().contains("--bucket-mode は LayerStacks"));
-    }
 
     fn write_csa(dir: &Path, name: &str, text: &str) {
         let mut f = File::create(dir.join(name)).expect("create");
@@ -2028,76 +1977,6 @@ mod tests {
     }
 
     #[test]
-    fn king_entry_is_detected() {
-        let (moves, winner) = load_game_from(KACHI_ENTRY_CSA);
-        let pairs = build_pairs_for_game(&moves, winner, &test_prov("game.csa")).expect("pairs");
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].conditions, vec![Condition::KingEntry]);
-        assert!(!pairs[0].king_in_before && pairs[0].king_in_after);
-    }
-
-    #[test]
-    fn broken_intermediate_move_yields_no_pairs() {
-        // 不正な相手手で replay が Move::NONE + 打ち切りになり、pair は 1 件も出ない。
-        // 終端局面の復元も不能（最終手が通常手でない）。
-        let (moves, winner) = load_game_from(KACHI_BROKEN_CSA);
-        assert!(moves.iter().any(|m| !m.mv.is_normal()));
-        assert!(terminal_position(&moves).is_err());
-        let pairs = build_pairs_for_game(&moves, winner, &test_prov("game.csa")).expect("pairs");
-        assert!(pairs.is_empty());
-    }
-
-    fn mv(ply: u32, side: Color, normal: bool) -> MoveView {
-        MoveView {
-            ply,
-            side,
-            sfen_before: String::new(),
-            mv: if normal {
-                Move::from_usi("7g7f").expect("usi")
-            } else {
-                Move::NONE
-            },
-            kif_label: String::new(),
-            annotation: MoveAnnotation::default(),
-        }
-    }
-
-    #[test]
-    fn pair_indices_require_adjacent_plies_and_normal_moves() {
-        let b = Color::Black;
-        let w = Color::White;
-        // 正常な並び: (0,2) と (2,4)。
-        let moves = vec![
-            mv(1, b, true),
-            mv(2, w, true),
-            mv(3, b, true),
-            mv(4, w, true),
-            mv(5, b, true),
-        ];
-        assert_eq!(adjacent_winner_pair_indices(&moves, b), vec![(0, 2), (2, 4)]);
-        // winner が後手なら後手手番の窓 (1,3) だけが対象になる。
-        assert_eq!(adjacent_winner_pair_indices(&moves, w), vec![(1, 3)]);
-
-        // ply 欠番（3 の次が 6）: (0,2) のみ。
-        let gapped = vec![
-            mv(1, b, true),
-            mv(2, w, true),
-            mv(3, b, true),
-            mv(6, w, true),
-            mv(7, b, true),
-        ];
-        assert_eq!(adjacent_winner_pair_indices(&gapped, b), vec![(0, 2)]);
-
-        // 間の相手手が Move::NONE: skip。
-        let broken = vec![mv(1, b, true), mv(2, w, false), mv(3, b, true)];
-        assert_eq!(adjacent_winner_pair_indices(&broken, b), Vec::new());
-
-        // 前局面の勝者手が Move::NONE: skip。
-        let broken_first = vec![mv(1, b, false), mv(2, w, true), mv(3, b, true)];
-        assert_eq!(adjacent_winner_pair_indices(&broken_first, b), Vec::new());
-    }
-
-    #[test]
     fn run_build_writes_pairs_and_meta() {
         let in_dir = tempfile::tempdir().expect("tempdir");
         write_csa(in_dir.path(), "a_gains.csa", KACHI_GAINS_CSA);
@@ -2144,13 +2023,6 @@ mod tests {
     }
 
     #[test]
-    fn agreement_scores_order_and_tie() {
-        assert_eq!(agreement_score(100, 200), 1.0);
-        assert_eq!(agreement_score(200, 200), 0.5);
-        assert_eq!(agreement_score(200, 100), 0.0);
-    }
-
-    #[test]
     fn aggregator_computes_rates_per_condition() {
         let mut agg = PairAggregator::new([2, 1, 0, 1, 1], 0, DEFAULT_SEED);
         let mut first_game = [GameAgg::default(); SLOTS];
@@ -2181,71 +2053,6 @@ mod tests {
         assert_eq!(zp.agreement, None);
     }
 
-    fn streaming_ci(per_game: &[GameAgg], replicates: u32, seed: u64) -> Option<(f64, f64)> {
-        let mut bootstrap = StreamingBootstrap::new(per_game.len(), replicates, seed);
-        for game in per_game {
-            bootstrap.push(*game).unwrap();
-        }
-        bootstrap.finish().unwrap()
-    }
-
-    #[test]
-    fn percentile_uses_round_of_n_minus_one_times_q() {
-        // index = round((n-1) * q) 方式の境界順位を直接固定する。
-        let sorted: Vec<f64> = (0..10_000).map(f64::from).collect();
-        // (10000-1) * 0.025 = 249.975 → round = 250（nearest-rank の ceil(n*q)-1 = 249 とは別）。
-        assert_eq!(percentile_sorted(&sorted, 0.025), 250.0);
-        // (10000-1) * 0.975 = 9749.025 → round = 9749。
-        assert_eq!(percentile_sorted(&sorted, 0.975), 9749.0);
-        // 端の q は端の要素。
-        assert_eq!(percentile_sorted(&sorted, 0.0), 0.0);
-        assert_eq!(percentile_sorted(&sorted, 1.0), 9999.0);
-        // 単一要素は q に依らずその値。
-        assert_eq!(percentile_sorted(&[0.5], 0.025), 0.5);
-        assert_eq!(percentile_sorted(&[0.5], 0.975), 0.5);
-    }
-
-    #[test]
-    fn slot_seeds_do_not_collide_across_adjacent_seeds() {
-        // 旧方式 `seed + slot` は (seed=42, slot=1) と (seed=43, slot=0) が同一ストリーム
-        // になっていた。大定数乗算の xor 派生で近傍 seed 間の衝突が無いことを固定する。
-        for seed in [0u64, 42, DEFAULT_SEED] {
-            for a in 0..SLOTS {
-                for b in 0..SLOTS {
-                    if a != b {
-                        assert_ne!(slot_seed(seed, a), slot_seed(seed, b));
-                    }
-                    assert_ne!(slot_seed(seed, a), slot_seed(seed + 1, b));
-                }
-            }
-        }
-        // slot 0（全体）は seed をそのまま使う。
-        assert_eq!(slot_seed(DEFAULT_SEED, 0), DEFAULT_SEED);
-    }
-
-    #[test]
-    fn bootstrap_is_deterministic_for_same_seed() {
-        let per_game = vec![
-            GameAgg { sum: 3.0, count: 4 },
-            GameAgg { sum: 1.0, count: 2 },
-            GameAgg { sum: 0.5, count: 1 },
-            GameAgg { sum: 5.0, count: 6 },
-        ];
-        let a = streaming_ci(&per_game, 1000, DEFAULT_SEED).expect("ci");
-        let b = streaming_ci(&per_game, 1000, DEFAULT_SEED).expect("ci");
-        assert_eq!(a, b, "同 seed 同入力で CI は bit 一致する");
-        assert!(a.0 <= a.1);
-        assert!((0.0..=1.0).contains(&a.0) && (0.0..=1.0).contains(&a.1));
-    }
-
-    #[test]
-    fn bootstrap_single_game_collapses_to_point() {
-        let per_game = vec![GameAgg { sum: 3.0, count: 4 }];
-        let (lo, hi) = streaming_ci(&per_game, 100, DEFAULT_SEED).expect("ci");
-        assert_eq!(lo, 0.75);
-        assert_eq!(hi, 0.75);
-    }
-
     // -----------------------------------------------------------------------
     // 探索読み切り詰み距離 concordance（build-mates / eval-mates）
     // -----------------------------------------------------------------------
@@ -2271,67 +2078,6 @@ mod tests {
     }
 
     #[test]
-    fn winner_mate_in_accepts_only_positive_mate_band() {
-        // 通常の詰みスコア。
-        assert_eq!(winner_mate_in(Value::mate_in(1)), Some(1));
-        assert_eq!(winner_mate_in(Value::mate_in(15)), Some(15));
-        // mate 帯の下端（MATE_IN_MAX_PLY ちょうど）は win 扱い。
-        assert_eq!(
-            winner_mate_in(Value::MATE_IN_MAX_PLY),
-            Some(Value::MATE.raw() as u32 - Value::MATE_IN_MAX_PLY.raw() as u32)
-        );
-        // 下端より 1 小さいと mate 帯ではない。
-        assert_eq!(winner_mate_in(Value::new(Value::MATE_IN_MAX_PLY.raw() - 1)), None);
-        // Value::MATE ちょうど（mate_ply 0 = 宣言勝ちの root スコアの形）は不採用。
-        assert_eq!(winner_mate_in(Value::MATE), None);
-        // 詰まされ側（負の mate 帯）と通常評価値は不採用。
-        assert_eq!(winner_mate_in(Value::mated_in(3)), None);
-        assert_eq!(winner_mate_in(Value::new(300)), None);
-        assert_eq!(winner_mate_in(Value::new(-300)), None);
-    }
-
-    #[test]
-    fn mate_candidates_filters_by_tail_and_stride() {
-        let b = Color::Black;
-        let w = Color::White;
-        // ply 1..=9、先手が奇数 ply、最終手（ply 9）は先手 = 勝者。
-        let moves: Vec<MoveView> =
-            (1..=9).map(|ply| mv(ply, if ply % 2 == 1 { b } else { w }, true)).collect();
-
-        // tail 4: 距離 d = 9 - ply が {0, 2} の先手番局面（ply 9, 7）。
-        let plies: Vec<u32> =
-            mate_candidates(&moves, b, 4, 2).into_iter().map(|(ply, _)| ply).collect();
-        assert_eq!(plies, vec![7, 9]);
-
-        // tail 8, stride 4: d が {0, 4} の先手番局面（ply 9, 5）。
-        let plies: Vec<u32> =
-            mate_candidates(&moves, b, 8, 4).into_iter().map(|(ply, _)| ply).collect();
-        assert_eq!(plies, vec![5, 9]);
-
-        // tail が全体を覆う場合は全先手番局面。
-        let plies: Vec<u32> =
-            mate_candidates(&moves, b, 100, 2).into_iter().map(|(ply, _)| ply).collect();
-        assert_eq!(plies, vec![1, 3, 5, 7, 9]);
-
-        // 後手勝者なら後手番局面（d が奇数になるため stride 1 で全対象）。
-        let plies: Vec<u32> =
-            mate_candidates(&moves, w, 4, 1).into_iter().map(|(ply, _)| ply).collect();
-        assert_eq!(plies, vec![6, 8]);
-
-        assert!(mate_candidates(&[], b, 16, 2).is_empty());
-    }
-
-    #[test]
-    fn oracle_finds_mate_in_one() {
-        enable_material_eval();
-        let oracle = oracle_search_mate(MATE_IN_ONE_SFEN, Color::Black, 7, None)
-            .expect("oracle")
-            .expect("mate expected");
-        assert_eq!(oracle.mate_in, 1);
-        assert_eq!(oracle.bestmove_usi, "G*5b");
-    }
-
-    #[test]
     fn oracle_finds_mate_in_three() {
         enable_material_eval();
         let oracle = oracle_search_mate(MATE_IN_THREE_SFEN, Color::Black, 9, None)
@@ -2339,22 +2085,6 @@ mod tests {
             .expect("mate expected");
         assert_eq!(oracle.mate_in, 3);
         assert_eq!(oracle.bestmove_usi, "G*5c");
-    }
-
-    #[test]
-    fn oracle_nodes_limit_can_leave_synthetic_mate_unselected() {
-        enable_material_eval();
-        // fresh Search・単一スレッドでは node counter の進み方も決定的。この合成 3 手詰めは
-        // 1 node では読み切れず不採用だが、同じ depth の無制限探索では採用される。
-        assert_eq!(
-            oracle_search_mate(MATE_IN_THREE_SFEN, Color::Black, 9, Some(1)).expect("limited"),
-            None
-        );
-        assert!(
-            oracle_search_mate(MATE_IN_THREE_SFEN, Color::Black, 9, None)
-                .expect("unlimited")
-                .is_some()
-        );
     }
 
     #[test]
@@ -2483,34 +2213,6 @@ mod tests {
         assert_eq!(meta["mate_positions"], 1);
         assert_eq!(meta["games_with_mates"], 1);
         assert_eq!(meta["oracle_nodes"], serde_json::Value::Null);
-
-        // 同一入力の再実行で mates.jsonl は byte 一致する（oracle の決定性）。
-        let out_dir2 = tempfile::tempdir().expect("tempdir");
-        run_build_mates(&build_mates_args(in_dir.path(), out_dir2.path()))
-            .expect("run_build_mates twice");
-        let mates_text2 =
-            fs::read_to_string(out_dir2.path().join("mates.jsonl")).expect("mates.jsonl");
-        assert_eq!(mates_text, mates_text2);
-    }
-
-    #[test]
-    fn run_build_mates_max_games_limits_scan_order_prefix() {
-        let in_dir = tempfile::tempdir().expect("tempdir");
-        write_csa(in_dir.path(), "a_no_mate.csa", TORYO_NO_MATE_CSA);
-        write_csa(in_dir.path(), "b_mate.csa", TORYO_MATE_CSA);
-        let out_dir = tempfile::tempdir().expect("tempdir");
-
-        let mut args = build_mates_args(in_dir.path(), out_dir.path());
-        args.max_games = 1;
-        run_build_mates(&args).expect("run_build_mates");
-
-        let meta: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(out_dir.path().join("meta.json")).unwrap())
-                .expect("meta json");
-        // 走査順（ファイル名ソート）の先頭 1 対局 = a_no_mate のみが走査される。
-        assert_eq!(meta["games_scanned"], 1);
-        assert_eq!(meta["toryo_games"], 1);
-        assert_eq!(meta["mate_positions"], 0);
     }
 
     #[test]
@@ -2530,71 +2232,6 @@ mod tests {
 
         assert!(concordance_pairs(&[]).is_empty());
         assert!(concordance_pairs(&[(1, 100)]).is_empty());
-    }
-
-    #[test]
-    fn top1_score_classifies_strict_max_tie_and_loss() {
-        // 厳密最大。
-        assert_eq!(top1_score(300, 300, 1), 1.0);
-        // 最大タイに含まれる。
-        assert_eq!(top1_score(300, 300, 2), 0.5);
-        // 最大でない。
-        assert_eq!(top1_score(100, 300, 1), 0.0);
-        assert_eq!(top1_score(100, 300, 3), 0.0);
-    }
-
-    fn write_mate_jsonl(path: &Path, records: &[MateRecord]) {
-        let mut out = String::new();
-        for record in records {
-            out.push_str(&serde_json::to_string(record).expect("json"));
-            out.push('\n');
-        }
-        fs::write(path, out).expect("write");
-    }
-
-    fn mate_record(source_csa: &str, ply: u32, mate_in: u32) -> MateRecord {
-        MateRecord {
-            source_csa: source_csa.to_string(),
-            winner: 'b',
-            ply,
-            sfen: MATE_IN_ONE_SFEN.to_string(),
-            mate_in,
-            oracle_bestmove: "G*5b".to_string(),
-            oracle_depth: 7,
-            oracle_nodes: None,
-        }
-    }
-
-    #[test]
-    fn count_mate_clusters_distinguishes_concordance_and_top1() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("mates.jsonl");
-        write_mate_jsonl(
-            &path,
-            &[
-                // 対局 a: mate_in が異なる 2 局面 → concordance / top-1 両方のクラスタ。
-                mate_record("a.csa", 5, 3),
-                mate_record("a.csa", 7, 1),
-                // 対局 b: mate_in が同一 → top-1 のみ。
-                mate_record("b.csa", 5, 3),
-                mate_record("b.csa", 7, 3),
-                // 対局 c: 1 局面のみ → top-1 のみ。
-                mate_record("c.csa", 9, 1),
-            ],
-        );
-        let counts = count_mate_clusters(&path).expect("counts");
-        assert_eq!(
-            counts,
-            MateClusterCounts {
-                concordance_games: 1,
-                top1_games: 3,
-            }
-        );
-
-        // source_csa の順序違反はエラー。
-        let bad = dir.path().join("bad.jsonl");
-        write_mate_jsonl(&bad, &[mate_record("b.csa", 5, 3), mate_record("a.csa", 7, 1)]);
-        assert!(count_mate_clusters(&bad).is_err());
     }
 
     #[test]

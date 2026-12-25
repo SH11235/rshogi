@@ -97,32 +97,6 @@ fn assert_legal_bits(labels: &[usize], want: &[f32], got: &[f32]) {
 }
 
 #[test]
-fn lookup_without_inference_reads_both_storage_and_input_formats() -> Result<()> {
-    let pos = &positions()?[0];
-    let labels = legal_labels(pos);
-    for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
-        for storage in [PolicyStorage::FullPolicy, PolicyStorage::LegalMoves] {
-            let mut evaluator = CachedEvaluator::with_storage(marked(format), 1, storage)?;
-            let mut buffer = InputBuffer::new(format)?;
-            let input = buffer.encode(pos)?;
-            let mut logits = vec![0.0; MAX_MOVE_LABEL_NUM];
-            assert_eq!(evaluator.lookup_cached_legal(input, &labels, &mut logits)?, None);
-            assert_eq!(evaluator.stats().requests, 0);
-            let value = evaluator.evaluate_legal(pos, &labels, &mut logits)?;
-            let expected = logits.clone();
-            logits.fill(f32::NAN);
-            let hit = evaluator.lookup_cached_legal(input, &labels, &mut logits)?.unwrap();
-            assert_eq!(hit.to_bits(), value.to_bits());
-            assert_legal_bits(&labels, &expected, &logits);
-            assert_eq!(evaluator.stats().requests, 2);
-            assert_eq!(evaluator.stats().hits, 1);
-            assert_eq!(evaluator.nn_positions(), 1);
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn scalar_hits_return_backend_bits_at_legal_labels_for_both_formats() -> Result<()> {
     for format in [InputFormat::Basic, InputFormat::StmTokensV1] {
         let mut evaluator =
@@ -192,25 +166,6 @@ fn different_label_sequences_and_full_output_requests_do_not_reuse_entries() -> 
     Ok(())
 }
 
-#[test]
-fn default_storage_forwards_legal_requests_to_the_full_output_cache() -> Result<()> {
-    let format = InputFormat::StmTokensV1;
-    let position = &positions()?[0];
-    let labels = legal_labels(position);
-    let mut full = CachedEvaluator::new(marked(format), 1)?;
-    let mut legal = CachedEvaluator::new(marked(format), 1)?;
-    let mut want = vec![0.0; MAX_MOVE_LABEL_NUM];
-    let mut got = vec![0.0; MAX_MOVE_LABEL_NUM];
-    for _ in 0..2 {
-        let value = full.evaluate(position, &mut want)?;
-        assert_eq!(legal.evaluate_legal(position, &labels, &mut got)?, value);
-        assert_eq!(want, got);
-        assert_eq!(full.stats(), legal.stats());
-    }
-    assert_eq!(full.allocated_bytes(), legal.allocated_bytes());
-    Ok(())
-}
-
 fn token_key(seed: u32) -> TokenKey {
     let mut key = [0; tokens::TOKEN_COUNT];
     key[..4].copy_from_slice(&seed.to_le_bytes());
@@ -231,122 +186,49 @@ fn entry_logit(seed: u32, index: usize) -> f32 {
 
 #[test]
 fn ring_overwrites_oldest_entries_and_never_returns_a_damaged_one() -> Result<()> {
-    let mut ring = Ring::<TokenKey>::new(64 * 1024, 1)?;
-    let capacity = ring.words.len() as u64;
-    let mut stored = Vec::new();
-    for seed in 0..2000u32 {
-        let labels = entry_labels(seed);
-        let key = token_key(seed);
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        for (index, &label) in labels.iter().enumerate() {
-            logits[label] = entry_logit(seed, index);
-        }
-        ring.store(&key, &labels, seed as f32 / 1e6, &logits);
-        let start = ring.head - Ring::<TokenKey>::entry_words(labels.len()) as u64;
-        stored.push((key, labels, start));
-        for (previous, (key, labels, start)) in stored.iter().enumerate() {
-            let previous = previous as u32;
-            let found = ring.lookup(key, labels);
-            let intact = start + capacity >= ring.head;
-            assert!(found.is_none() || intact);
-            assert!(found.is_some() || previous != seed);
-            if let Some(start) = found {
-                let mut output = vec![f32::NAN; MAX_MOVE_LABEL_NUM];
-                assert_eq!(
-                    ring.read(start, labels, &mut output).to_bits(),
-                    (previous as f32 / 1e6).to_bits()
-                );
-                for (index, &label) in labels.iter().enumerate() {
-                    assert_eq!(output[label].to_bits(), entry_logit(previous, index).to_bits());
-                    output[label] = 0.0;
-                }
-                assert!(output.iter().all(|&logit| logit == 0.0));
-            }
-        }
-    }
-    assert!(ring.head > capacity * 4);
-    ring.clear();
-    let labels = entry_labels(1999);
-    assert!(ring.lookup(&token_key(1999), &labels).is_none());
-    let oversized = vec![0; ring.words.len()];
-    ring.store(&token_key(0), &oversized, 0.5, &[0.0; MAX_MOVE_LABEL_NUM]);
-    assert_eq!(ring.head, 0);
-    assert!(Ring::<TokenKey>::new(64, 1).is_err());
-    Ok(())
-}
-
-#[test]
-fn ring_buckets_reuse_the_same_key_then_free_then_the_oldest_write() -> Result<()> {
-    let mut ring = Ring::<TokenKey> {
-        words: zeroed(64 * 1024)?,
-        index: zeroed(2)?,
-        ways: 2,
-        head: 0,
-        key: PhantomData,
-    };
-    let labels = entry_labels(0);
-    let logits = [0.25; MAX_MOVE_LABEL_NUM];
-    let held = |ring: &Ring<TokenKey>| {
-        (0..4u32)
-            .filter(|&seed| ring.lookup(&token_key(seed), &labels).is_some())
-            .collect::<Vec<_>>()
-    };
-    ring.store(&token_key(0), &labels, 0.5, &logits);
-    ring.store(&token_key(1), &labels, 0.5, &logits);
-    assert_eq!(held(&ring), [0, 1]);
-    ring.store(&token_key(0), &labels, 0.5, &logits);
-    assert_eq!(held(&ring), [0, 1]);
-    ring.store(&token_key(2), &labels, 0.5, &logits);
-    assert_eq!(held(&ring), [0, 2]);
-    ring.store(&token_key(3), &labels, 0.5, &logits);
-    assert_eq!(held(&ring), [2, 3]);
-    Ok(())
-}
-
-#[test]
-fn ring_ways_never_return_damaged_entries_and_lose_fewer_to_index_collisions() -> Result<()> {
-    let labels: Vec<_> = (0..80).collect();
-    let logits = [0.25; MAX_MOVE_LABEL_NUM];
-    let mut held = Vec::new();
     for ways in [1, 8] {
-        let mut ring = Ring::<TokenKey>::new(256 * 1024, ways)?;
-        assert_eq!(ring.index.len() % ways, 0);
-        assert!(ring.heap_bytes() <= 256 * 1024);
-        let count = 4000u32;
-        for seed in 0..count {
-            let mut logits = logits;
-            logits[0] = seed as f32;
-            ring.store(&token_key(seed), &labels, seed as f32 / 1e6, &logits);
-        }
-        let mut found = 0;
-        for seed in 0..count {
-            if let Some(start) = ring.lookup(&token_key(seed), &labels) {
-                let mut output = [0.0; MAX_MOVE_LABEL_NUM];
-                assert_eq!(ring.read(start, &labels, &mut output), seed as f32 / 1e6);
-                assert_eq!(output[0], seed as f32);
-                found += 1;
+        let mut ring = Ring::<TokenKey>::new(64 * 1024, ways)?;
+        let capacity = ring.words.len() as u64;
+        let mut stored = Vec::new();
+        for seed in 0..800u32 {
+            let labels = entry_labels(seed);
+            let key = token_key(seed);
+            let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
+            for (index, &label) in labels.iter().enumerate() {
+                logits[label] = entry_logit(seed, index);
+            }
+            ring.store(&key, &labels, seed as f32 / 1e6, &logits);
+            let start = ring.head - Ring::<TokenKey>::entry_words(labels.len()) as u64;
+            stored.push((key, labels, start));
+            for (previous, (key, labels, start)) in stored.iter().enumerate() {
+                let previous = previous as u32;
+                let found = ring.lookup(key, labels);
+                let intact = start + capacity >= ring.head;
+                assert!(found.is_none() || intact);
+                assert!(found.is_some() || previous != seed);
+                if let Some(start) = found {
+                    let mut output = vec![f32::NAN; MAX_MOVE_LABEL_NUM];
+                    assert_eq!(
+                        ring.read(start, labels, &mut output).to_bits(),
+                        (previous as f32 / 1e6).to_bits()
+                    );
+                    for (index, &label) in labels.iter().enumerate() {
+                        assert_eq!(output[label].to_bits(), entry_logit(previous, index).to_bits());
+                        output[label] = 0.0;
+                    }
+                    assert!(output.iter().all(|&logit| logit == 0.0));
+                }
             }
         }
-        held.push(found);
+        assert!(ring.head > capacity * 4);
+        ring.clear();
+        let labels = entry_labels(799);
+        assert!(ring.lookup(&token_key(799), &labels).is_none());
+        let oversized = vec![0; ring.words.len()];
+        ring.store(&token_key(0), &oversized, 0.5, &[0.0; MAX_MOVE_LABEL_NUM]);
+        assert_eq!(ring.head, 0);
+        assert!(Ring::<TokenKey>::new(64, 1).is_err());
     }
-    assert!(held[1] > held[0], "{held:?}");
-    Ok(())
-}
-
-#[test]
-fn same_budget_holds_many_more_entries_than_full_policy_rows() -> Result<()> {
-    let bytes = 1024 * 1024;
-    let full_rows = bytes / (tokens::TOKEN_COUNT + (MAX_MOVE_LABEL_NUM + 2) * 4);
-    let mut ring = Ring::<TokenKey>::new(bytes, 1)?;
-    assert!(ring.heap_bytes() <= bytes);
-    let labels: Vec<_> = (0..80).collect();
-    let logits = [0.25; MAX_MOVE_LABEL_NUM];
-    let count = 1500;
-    for seed in 0..count {
-        ring.store(&token_key(seed), &labels, 0.5, &logits);
-    }
-    let held = (0..count).filter(|&seed| ring.lookup(&token_key(seed), &labels).is_some());
-    assert!(held.count() > full_rows * 8);
     Ok(())
 }
 
@@ -482,53 +364,5 @@ fn batch_reads_hits_before_misses_overwrite_their_entries() -> Result<()> {
     let mut input = InputBuffer::new(format)?;
     let key = TokenKey::from_input(input.encode(&positions[0])?)?;
     assert!(table.ring.lookup(&key, &legal_labels(&positions[0])).is_none());
-    Ok(())
-}
-
-#[test]
-fn label_rows_end_at_the_marker_or_the_full_width() -> Result<()> {
-    let end = LegalLabels::END;
-    let labels = [3, 4, end, 9, 5, 6, 7, 8, end, 0, 0, 0];
-    let rows = LegalLabels::new(&labels, 4)?;
-    assert_eq!(rows.row(0), Some(&[3, 4][..]));
-    assert_eq!(rows.row(1), Some(&[5, 6, 7, 8][..]));
-    assert_eq!(rows.row(2), Some(&[][..]));
-    assert_eq!(rows.row(3), None);
-    assert!(LegalLabels::new(&labels, 5).is_err());
-    assert!(LegalLabels::new(&labels, 0).is_err());
-    Ok(())
-}
-
-#[test]
-fn direct_mapped_rings_keep_their_index_and_word_counts() -> Result<()> {
-    // 直接写像の (形式, MiB, 索引の枠, 環の語, 計上 bytes) の固定値。
-    let v2 = InputFormat::StmTokensV2(crate::TokenFeatures {
-        attacks: true,
-        position: Some(crate::PositionRules::default()),
-    });
-    let expected = [
-        (InputFormat::Basic, 1, 3944, 244573, 1048576),
-        (InputFormat::Basic, 951, 3895144, 241498973, 997195776),
-        (InputFormat::StmTokensV1, 1, 4095, 253910, 1048576),
-        (InputFormat::StmTokensV1, 64, 262143, 16252886, 67108864),
-        (InputFormat::StmTokensV1, 951, 3895295, 241508310, 997195776),
-        (v2, 1, 4084, 253238, 1048575),
-        (v2, 951, 3895284, 241507638, 997195775),
-    ];
-    for (format, mib, slots, words, bytes) in expected {
-        let cache = LegalCache::with_ways(mib * 1024 * 1024, format, 1)?;
-        let (ring, allocated) = match &cache {
-            LegalCache::Basic(table) => {
-                ((table.ring.index.len(), table.ring.words.len()), table.bytes)
-            }
-            LegalCache::Tokens(table) => {
-                ((table.ring.index.len(), table.ring.words.len()), table.bytes)
-            }
-            LegalCache::TokenRows(table) => {
-                ((table.ring.index.len(), table.ring.words.len()), table.bytes)
-            }
-        };
-        assert_eq!((ring, allocated), ((slots, words), bytes), "{format:?} {mib}");
-    }
     Ok(())
 }

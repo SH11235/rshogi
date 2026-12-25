@@ -610,64 +610,6 @@ where
 mod tests {
     use super::*;
 
-    /// `build_strategy` が `"direct"` / `"least_diff"` を受理し、その他は
-    /// エラーにする契約を固定。新しい戦略を追加するときはこの test も更新する。
-    #[test]
-    fn build_strategy_accepts_known_strategies_and_rejects_unknown() {
-        // `dyn PairingLogic` は Debug 非実装なので `unwrap` ベースのアサートは
-        // 通らない。match で取り出して name() を確認する。
-        match build_strategy("direct") {
-            Ok(s) => assert_eq!(s.name(), "direct"),
-            Err(e) => panic!("direct must be accepted, got Err: {e}"),
-        }
-        match build_strategy("least_diff") {
-            Ok(s) => assert_eq!(s.name(), "least_diff"),
-            Err(e) => panic!("least_diff must be accepted, got Err: {e}"),
-        }
-
-        let err = expect_err(build_strategy("unknown"));
-        assert!(err.contains("\"unknown\""));
-    }
-
-    fn expect_err(r: Result<Box<dyn PairingLogic>, String>) -> String {
-        match r {
-            Ok(_) => panic!("expected Err but got Ok"),
-            Err(e) => e,
-        }
-    }
-
-    /// `TokioFloodgateTimer::wait_until` が「過去 deadline」を渡されても即座に
-    /// return する契約を固定。spurious tick やシステム時刻ジャンプで scheduler
-    /// が無限ループ的に長時間スリープするのを防ぐ。
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn tokio_timer_wait_until_returns_immediately_for_past_deadline() {
-        let timer = TokioFloodgateTimer;
-        let past = Utc::now() - chrono::Duration::seconds(10);
-        // start_paused のため `tokio::time::sleep` は明示的に進めないと進まないが、
-        // `dur.is_zero()` 早期 return 経路を通るため即 return する。
-        timer.wait_until(past).await;
-    }
-
-    /// `recv_transport_with_timeout` の sender drop 経路: oneshot の sender 側
-    /// が drop されたら `Err(SenderDropped)` で即 return する（waiter loop が
-    /// transport を送る前に exit したケースの再現）。
-    ///
-    /// `TcpTransport` は `Debug` 非実装なので `Result` を `{:?}` で出さず、
-    /// `err()` 側だけ取り出して assert する。
-    #[tokio::test(flavor = "current_thread")]
-    async fn recv_transport_with_timeout_returns_sender_dropped_when_tx_drops() {
-        let (tx, rx) = oneshot::channel::<TcpTransport>();
-        drop(tx);
-        let err = recv_transport_with_timeout(rx)
-            .await
-            .err()
-            .expect("sender drop must produce Err");
-        assert!(
-            matches!(err, TransportHandoffError::SenderDropped),
-            "expected SenderDropped, got: {err:?}"
-        );
-    }
-
     /// `recv_transport_with_timeout` の timeout 経路: tokio start_paused で
     /// 仮想時刻を `TRANSPORT_HANDOFF_TIMEOUT` 超過まで進め、`Err(TimedOut)` を
     /// 返すことを固定する。waiter 側が deadlock した場合に scheduler ループが

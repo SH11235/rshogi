@@ -2551,165 +2551,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_matches_specs() {
-        let defaults = SearchTuneParams::default();
-        for spec in SearchTuneParams::option_specs() {
-            let mut params = defaults;
-            let res = params
-                .set_from_usi_name(spec.usi_name, spec.default)
-                .expect("spec must be mappable");
-            assert_eq!(res.applied, spec.default);
-            assert_eq!(params, defaults, "{} changed actual defaults", spec.usi_name);
-        }
-    }
-
-    #[test]
-    fn clamp_is_reported() {
-        let mut params = SearchTuneParams::default();
-        let res = params.set_from_usi_name("SPSA_NMP_REDUCTION_DEPTH_DIV", 0).expect("known name");
-        assert!(res.clamped);
-        assert_eq!(res.applied, 1);
-        assert_eq!(params.nmp_reduction_depth_div, 1);
-    }
-
-    #[test]
-    fn sf_gap_params_round_trip() {
-        let mut params = SearchTuneParams::default();
-
-        params.set_from_usi_name("SPSA_STAT_BONUS_PARENT_STAT_NUM", 274).unwrap();
-        params.set_from_usi_name("SPSA_UPDATE_ALL_SEARCHED_COUNT_NUM", 1025).unwrap();
-        params.set_from_usi_name("SPSA_UPDATE_ALL_QUIET_MALUS_DECAY_NUM", 955).unwrap();
-        params.set_from_usi_name("SPSA_LMR_ALL_NODE_SCALE_NUM", 273).unwrap();
-        params.set_from_usi_name("SPSA_LMR_ALL_NODE_SCALE_OFFSET", 286).unwrap();
-
-        assert_eq!(params.stat_bonus_parent_stat_num, 274);
-        assert_eq!(params.update_all_stats_searched_count_num, 1025);
-        assert_eq!(params.update_all_stats_quiet_malus_decay_num, 955);
-        assert_eq!(params.lmr_all_node_scale_num, 273);
-        assert_eq!(params.lmr_all_node_scale_offset, 286);
-    }
-
-    #[test]
-    fn depth_liveness_params_default_and_disable_round_trip() {
-        let mut params = SearchTuneParams::default();
-        assert_eq!(params.depth_liveness_node_threshold, 500_000);
-        assert_eq!(params.depth_liveness_run_threshold, 8);
-
-        params.set_from_usi_name("SPSA_DEPTH_LIVENESS_NODES", 0).unwrap();
-        params.set_from_usi_name("SPSA_DEPTH_LIVENESS_RUN", 0).unwrap();
-        assert_eq!(params.depth_liveness_node_threshold, 0);
-        assert_eq!(params.depth_liveness_run_threshold, 0);
-    }
-
-    #[test]
-    fn seek_mate_threshold_base_default_and_set() {
-        let mut params = SearchTuneParams::default();
-        assert_eq!(params.seek_mate_threshold_base, 32000);
-
-        params.set_from_usi_name("SPSA_SEEK_MATE_THRESHOLD_BASE", 750).unwrap();
-        let expected = SearchTuneParams {
-            seek_mate_threshold_base: 750,
-            ..SearchTuneParams::default()
-        };
-        assert_eq!(params, expected);
-    }
-
-    #[test]
-    fn singular_max_extension_default_and_set() {
-        let mut params = SearchTuneParams::default();
-        assert_eq!(params.singular_max_extension, 3);
-
-        params.set_from_usi_name("SPSA_SINGULAR_MAX_EXTENSION", 2).unwrap();
-        let expected = SearchTuneParams {
-            singular_max_extension: 2,
-            ..SearchTuneParams::default()
-        };
-        assert_eq!(params, expected);
-    }
-
-    #[test]
-    fn nmp_terms_are_disabled_by_default_and_set_their_own_fields() {
-        let defaults = SearchTuneParams::default();
-        assert_eq!(defaults.nmp_near_miss_margin, 0);
-        assert_eq!(defaults.nmp_prior_fail_high_bonus, 0);
-        assert_eq!(defaults.nmp_eval_reduction_div, 0);
-        assert_eq!(defaults.nmp_tt_bound, 0);
-
-        let mut params = defaults;
-        params.set_from_usi_name("SPSA_NMP_NEAR_MISS_MARGIN", 57).unwrap();
-        params.set_from_usi_name("SPSA_NMP_PRIOR_FH_BONUS", 50).unwrap();
-        params.set_from_usi_name("SPSA_NMP_EVAL_DIV", 256).unwrap();
-        params.set_from_usi_name("SPSA_NMP_TT_BOUND", 1).unwrap();
-        let expected = SearchTuneParams {
-            nmp_near_miss_margin: 57,
-            nmp_prior_fail_high_bonus: 50,
-            nmp_eval_reduction_div: 256,
-            nmp_tt_bound: 1,
-            ..defaults
-        };
-        assert_eq!(params, expected);
-    }
-
-    #[test]
-    fn small_search_terms_keep_current_behavior_by_default_and_set_their_own_fields() {
-        let defaults = SearchTuneParams::default();
-        assert_eq!(defaults.qs_see_margin, 78);
-        for value in [
-            defaults.hist_surprise_depth_add,
-            defaults.lmr_laterality_base,
-            defaults.lmr_laterality_mult,
-            defaults.lmr_chain_mult,
-            defaults.lmr_chain_cap,
-            defaults.qs_see_hist_div,
-            defaults.asp_stability_sub,
-            defaults.asp_stability_cap,
-        ] {
-            assert_eq!(value, 0);
-        }
-
-        let mut params = defaults;
-        params.set_from_usi_name("SPSA_HIST_SURPRISE_DEPTH_ADD", 1).unwrap();
-        params.set_from_usi_name("SPSA_LMR_LATERALITY_BASE", 96).unwrap();
-        params.set_from_usi_name("SPSA_LMR_LATERALITY_MULT", 32).unwrap();
-        params.set_from_usi_name("SPSA_LMR_CHAIN_MULT", 128).unwrap();
-        params.set_from_usi_name("SPSA_LMR_CHAIN_CAP", 8).unwrap();
-        params.set_from_usi_name("SPSA_QS_SEE_MARGIN", 70).unwrap();
-        params.set_from_usi_name("SPSA_QS_SEE_HIST_DIV", 48).unwrap();
-        params.set_from_usi_name("SPSA_ASP_STABILITY_SUB", 1).unwrap();
-        params.set_from_usi_name("SPSA_ASP_STABILITY_CAP", 7).unwrap();
-        params.set_from_usi_name("SPSA_ASP_STABILITY_EVAL_MARGIN", 20).unwrap();
-        let expected = SearchTuneParams {
-            hist_surprise_depth_add: 1,
-            lmr_laterality_base: 96,
-            lmr_laterality_mult: 32,
-            lmr_chain_mult: 128,
-            lmr_chain_cap: 8,
-            qs_see_margin: 70,
-            qs_see_hist_div: 48,
-            asp_stability_sub: 1,
-            asp_stability_cap: 7,
-            asp_stability_eval_margin: 20,
-            ..defaults
-        };
-        assert_eq!(params, expected);
-    }
-
-    #[test]
-    fn lmp_and_main_history_decay_options_set_their_own_fields() {
-        let mut params = SearchTuneParams::default();
-        params.set_from_usi_name("SPSA_LMP_BASE", 5).unwrap();
-        params.set_from_usi_name("SPSA_LMP_DEPTH_SQ_NUM", 900).unwrap();
-        params.set_from_usi_name("SPSA_MAIN_HIST_SEARCH_DECAY", 720).unwrap();
-        let expected = SearchTuneParams {
-            lmp_base: 5,
-            lmp_depth_sq_num: 900,
-            main_history_search_decay_num: 720,
-            ..SearchTuneParams::default()
-        };
-        assert_eq!(params, expected);
-    }
-
-    #[test]
     fn shogi_correction_weights_are_disabled_by_default_and_set_their_own_fields() {
         let names = [
             "KGS",
@@ -2757,6 +2598,30 @@ mod tests {
             ..defaults
         };
         assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn each_spec_writes_its_own_field_and_restores_default() {
+        let defaults = SearchTuneParams::default();
+        let mut params = defaults;
+        for spec in SearchTuneParams::option_specs() {
+            let changed = if spec.default == spec.min {
+                spec.max
+            } else {
+                spec.min
+            };
+            params.set_from_usi_name(spec.usi_name, changed).expect("spec must be mappable");
+        }
+        // 書き込み先が重なると、後から戻す側は既に既定値なので変化しない。
+        for spec in SearchTuneParams::option_specs() {
+            let before = params;
+            let restored = params
+                .set_from_usi_name(spec.usi_name, spec.default)
+                .expect("spec must be mappable");
+            assert_eq!(restored.applied, spec.default);
+            assert_ne!(params, before, "{} has no field of its own", spec.usi_name);
+        }
+        assert_eq!(params, defaults);
     }
 
     #[test]

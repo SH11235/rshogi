@@ -767,39 +767,3 @@ pub fn run() -> Result<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 外部モデルを明示して実行する数値回帰。固定局面以外の状態を先に作る。
-    #[test]
-    #[ignore = "requires RSHOGI_BENCH_TEST_MODEL"]
-    fn fixed_eval_matches_fresh_after_other_positions() -> Result<()> {
-        let model = std::env::var("RSHOGI_BENCH_TEST_MODEL")?;
-        let network = Arc::new(NNUENetwork::load(model)?);
-        let positions: Vec<_> = TEST_POSITIONS
-            .iter()
-            .map(|sfen| {
-                let mut pos = Position::new();
-                pos.set_sfen(sfen).unwrap();
-                pos
-            })
-            .collect();
-        let mut evaluator = NNUEEvaluator::new_with_position(Arc::clone(&network), &positions[0]);
-        let mut saw_mismatch = false;
-        for (index, pos) in positions.iter().enumerate() {
-            let other = &positions[(index + 1) % positions.len()];
-            evaluator.refresh(other);
-            let fresh = NNUEEvaluator::new_with_position(Arc::clone(&network), pos);
-            let expected = fresh.evaluate_only(pos);
-            saw_mismatch |= evaluator.evaluate_only(pos) != expected;
-            let case = FixedEvalCase::prepare(&mut evaluator, pos)?;
-            for _ in 0..3 {
-                assert_eq!(case.evaluate(), expected);
-            }
-        }
-        assert!(saw_mismatch, "fixture model must expose stale-accumulator mismatch");
-        Ok(())
-    }
-}

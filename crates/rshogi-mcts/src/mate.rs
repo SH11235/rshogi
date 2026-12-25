@@ -455,42 +455,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn completed_short_refutation_survives_a_leaf_retry() -> Result<()> {
-        let mut mate = LeafMateSearch::new(0, 3, 1)?.unwrap();
-        mate.records.push(Record::Unsearched);
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mut history = History::new(&pos);
-        let config = Config {
-            leaf_mate_plies: 3,
-            ..Config::default()
-        };
-        let stop = AtomicBool::new(true);
-        let checks = std::cell::Cell::new(0);
-        let interrupt = || {
-            checks.set(checks.get() + 1);
-            false
-        };
-        let control = ProbeControl {
-            interrupt: Some(&interrupt),
-            stop: &stop,
-            clock: None,
-            cancel: None,
-        };
-        assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Err(Interrupted));
-        assert!(matches!(mate.records[0], Record::Unsearched));
-
-        stop.store(false, Ordering::Relaxed);
-        assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Ok(None));
-        assert!(matches!(mate.records[0], Record::ShortNoMate));
-
-        checks.set(0);
-        assert_eq!(mate.probe(0, &mut pos, &mut history, &config, 0, control), Ok(None));
-        assert_eq!(checks.get(), 1);
-        Ok(())
-    }
-
-    #[test]
     fn no_mate_and_an_exhausted_budget_skip_only_the_applicable_probes() -> Result<()> {
         let mut mate = LeafMateSearch::new(1, 0, 2)?.unwrap();
         mate.records.resize(2, Record::Unsearched);

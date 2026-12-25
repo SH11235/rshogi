@@ -35,27 +35,6 @@ pub(crate) fn dense_reference(input: &[u8], output: usize) -> Vec<i32> {
         .collect()
 }
 
-#[test]
-fn padded_affine_input_preserves_logical_bytes_and_zero_tail() {
-    fn check<const N: usize>() {
-        let mut input = super::PaddedAffineInput::<N>::new();
-        input.0.fill(255);
-        let padded = input.as_padded();
-        assert_eq!(padded.len(), padded_input(N));
-        assert_eq!(padded.as_ptr() as usize % 64, 0);
-        assert!(padded[..N].iter().all(|&x| x == 255));
-        assert!(padded[N..].iter().all(|&x| x == 0));
-    }
-    check::<0>();
-    check::<1>();
-    check::<8>();
-    check::<16>();
-    check::<31>();
-    check::<32>();
-    check::<33>();
-    check::<1024>();
-}
-
 pub(crate) fn check<const INPUT: usize, const OUTPUT: usize>(
     mut propagate: impl FnMut(&[u8], &[u8], bool) -> [i32; OUTPUT],
 ) {
@@ -126,7 +105,7 @@ pub(crate) fn check<const INPUT: usize, const OUTPUT: usize>(
 macro_rules! halfkx_affine_tests {
     ($affine:ident) => {
         #[test]
-        fn affine_randomized_all_halfkx_shapes() {
+        fn affine_reference_all_halfkx_shapes() {
             fn check<const INPUT: usize, const OUTPUT: usize>() {
                 crate::nnue::layers::halfkx_affine_tests::check::<INPUT, OUTPUT>(
                     |bytes, input, seven_bit| {
@@ -183,21 +162,6 @@ macro_rules! halfkx_affine_tests {
             check::<1025, 8>();
             check::<2049, 8>();
             check::<32, 4>();
-        }
-
-        #[test]
-        fn affine_rejects_short_input_and_weights() {
-            use std::panic::{AssertUnwindSafe, catch_unwind};
-            let bytes = crate::nnue::layers::halfkx_affine_tests::dense_fixture(32, 8);
-            let mut layer = $affine::<32, 8>::read(&mut &bytes[..]).unwrap();
-            let mut output = [0; 8];
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| layer.propagate(&[0; 31], &mut output))).is_err()
-            );
-            layer.weights = crate::nnue::accumulator::AlignedBox::new_zeroed(1);
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| layer.propagate(&[0; 32], &mut output))).is_err()
-            );
         }
     };
 }

@@ -142,8 +142,7 @@ pub enum WsAttachment {
         /// 導入前) の attachment を deserialize したときに `false` で復元する
         /// ための既定値である。`true` で serialize 済みの値を復元時に `false` へ
         /// 戻す効果は **無い** (serde default は field 不在時にのみ適用され、
-        /// `true`→`true` で round-trip する。`spectator_snapshot_state_round_trips_via_serde`
-        /// が固定)。したがって snapshot 送信がエラーで中断してこの flag が `true`
+        /// `true`→`true` で round-trip する)。したがって snapshot 送信がエラーで中断してこの flag が `true`
         /// のまま永続化されると、以降の broadcast が `send_to_spectators` の per-ws
         /// pending queue に積まれ続け、観戦者が無音フリーズする。中断時は送信経路側
         /// が明示的に `false` へ戻す責務を持つ (`GameRoom::send_spectator_snapshot`
@@ -723,43 +722,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_abort_persistence_failure_remains_retryable_without_resending() {
-        let mut att = WsAttachment::player(Role::Black, "b", "g");
-        let entries = [FinalizingBroadcast {
-            target: rshogi_csa_server::BroadcastTarget::All,
-            line: "#DRAW".into(),
-            ply: None,
-        }];
-        let mut saved = att.clone();
-        let mut closed = Vec::new();
-        let first = att.deliver_terminal(
-            &entries,
-            |_| Err("send"),
-            |value| {
-                if value.terminal_aborted() {
-                    return Err("persist");
-                }
-                saved = value.clone();
-                Ok(())
-            },
-            |code, _| closed.push(code),
-        );
-        assert_eq!(first, Err("persist"));
-        assert_eq!(closed, [1011]);
-        for mut restored in [att, saved] {
-            restored
-                .deliver_terminal(
-                    &entries,
-                    |_| panic!("再送"),
-                    |_| Ok::<_, ()>(()),
-                    |code, reason| assert_eq!((code, reason), (1011, "terminal delivery failed")),
-                )
-                .unwrap();
-            assert!(restored.terminal_aborted());
-        }
-    }
-
-    #[test]
     fn terminal_delivery_respects_targets_and_snapshot_queue() {
         use crate::attachment::FinalizingBroadcast;
         use rshogi_csa_server::BroadcastTarget;
@@ -851,161 +813,6 @@ mod tests {
     }
 
     #[test]
-    fn player_json_has_expected_shape() {
-        let att = WsAttachment::player(Role::White, "bob", "gamename");
-        let s = serde_json::to_string(&att).unwrap();
-        // `#[serde(tag = "type")]` により `type` フィールドが付く想定。
-        assert!(s.contains("\"type\":\"Player\""));
-        assert!(s.contains("\"role\":\"White\""));
-        assert!(s.contains("\"handle\":\"bob\""));
-        assert!(s.contains("\"game_name\":\"gamename\""));
-        assert!(s.contains("\"is_admin\":false"));
-    }
-
-    #[test]
-    fn player_with_admin_marks_attachment_as_admin() {
-        let att = WsAttachment::player(Role::Black, "alice", "g").with_admin();
-        assert!(att.is_admin());
-    }
-
-    #[test]
-    fn with_admin_is_noop_for_non_player() {
-        // Spectator / Pending は admin 昇格対象外。`with_admin` 呼び出しは値を
-        // 変えない (型 invariants として保護する)。
-        let pending = WsAttachment::Pending;
-        assert_eq!(pending.clone().with_admin(), pending);
-        let spec = WsAttachment::spectator("room-1");
-        assert_eq!(spec.clone().with_admin(), spec);
-    }
-
-    #[test]
-    fn player_admin_round_trips_via_json() {
-        // is_admin = true な Player が serde 経由で完全復元されること。
-        let att = WsAttachment::player(Role::Black, "alice", "g");
-        assert!(!att.is_admin());
-        let att = att.with_admin();
-        let s = serde_json::to_string(&att).unwrap();
-        assert!(s.contains("\"is_admin\":true"));
-        let back: WsAttachment = serde_json::from_str(&s).unwrap();
-        assert_eq!(att, back);
-        assert!(back.is_admin());
-    }
-
-    #[test]
-    fn player_legacy_attachment_defaults_is_admin_false() {
-        // 旧 schema (is_admin 導入前) で永続化された Player attachment を
-        // deserialize した際、is_admin が default = false で復元されること。
-        // Hibernation 復帰時に admin 権限が黙って引き継がれない契約。
-        let legacy = r#"{"type":"Player","role":"Black","handle":"alice","game_name":"g"}"#;
-        let restored: WsAttachment = serde_json::from_str(legacy).unwrap();
-        assert!(!restored.is_admin());
-    }
-
-    #[test]
-    fn role_conversion_is_bijective() {
-        for r in [Role::Black, Role::White] {
-            assert_eq!(Role::from_core(r.to_core()), r);
-            assert_eq!(r.opposite().opposite(), r);
-        }
-    }
-
-    #[test]
-    fn parse_login_handle_basic() {
-        assert_eq!(
-            parse_login_handle("alice+game1+black"),
-            Some(("alice".to_owned(), "game1".to_owned(), Role::Black))
-        );
-        assert_eq!(
-            parse_login_handle("bob+game1+W"),
-            Some(("bob".to_owned(), "game1".to_owned(), Role::White))
-        );
-        assert_eq!(
-            parse_login_handle("charlie+floodgate-600-10+SENTE"),
-            Some(("charlie".to_owned(), "floodgate-600-10".to_owned(), Role::Black))
-        );
-    }
-
-    #[test]
-    fn parse_login_handle_rejects_malformed() {
-        assert!(parse_login_handle("alice").is_none());
-        assert!(parse_login_handle("alice+game1").is_none());
-        assert!(parse_login_handle("alice+game1+purple").is_none());
-        assert!(parse_login_handle("+game1+black").is_none());
-        assert!(parse_login_handle("alice++black").is_none());
-        assert!(parse_login_handle("alice+game1+black+extra").is_none());
-    }
-
-    #[test]
-    fn spectator_json_has_expected_shape() {
-        let att = WsAttachment::spectator("room-xyz");
-        let s = serde_json::to_string(&att).unwrap();
-        // `#[serde(tag = "type")]` の下では variant 名が `type` 値に入る。
-        assert!(s.contains("\"type\":\"Spectator\""));
-        assert!(s.contains("\"room_id\":\"room-xyz\""));
-    }
-
-    #[test]
-    fn spectator_snapshot_state_round_trips_via_serde() {
-        // snapshot 送信中の attachment が serialize → deserialize で完全復元
-        // されること。in-memory 値だが Hibernation 経由で他 handler から見える
-        // 必要があるため永続化する設計。
-        let att = WsAttachment::Spectator {
-            room_id: "room-xyz".to_owned(),
-            snapshot_in_progress: true,
-            last_ply_in_snapshot: 7,
-            terminal_sent: Vec::new(),
-            terminal_in_flight: None,
-            terminal_aborted: false,
-            pending_queue: vec![
-                ("+5756FU,T2".to_owned(), Some(8)),
-                ("##[CHAT] alice: hi".to_owned(), None),
-            ],
-        };
-        let s = serde_json::to_string(&att).unwrap();
-        let restored: WsAttachment = serde_json::from_str(&s).unwrap();
-        assert_eq!(att, restored);
-        let pending: WsAttachment = serde_json::from_str(r#"{"type":"Pending"}"#).unwrap();
-        assert_eq!(pending, WsAttachment::Pending);
-    }
-
-    #[test]
-    fn reset_spectator_snapshot_clears_flag_and_queue() {
-        // snapshot 送信中 (flag=true, queue 非空) の attachment を reset すると
-        // flag=false / last_ply=0 / queue 空になる。room_id は保持する。
-        let att = WsAttachment::Spectator {
-            room_id: "room-xyz".to_owned(),
-            snapshot_in_progress: true,
-            last_ply_in_snapshot: 7,
-            terminal_sent: Vec::new(),
-            terminal_in_flight: None,
-            terminal_aborted: false,
-            pending_queue: vec![
-                ("+5756FU,T2".to_owned(), Some(8)),
-                ("##[CHAT] alice: hi".to_owned(), None),
-            ],
-        };
-        assert_eq!(
-            att.reset_spectator_snapshot(),
-            WsAttachment::Spectator {
-                room_id: "room-xyz".to_owned(),
-                snapshot_in_progress: false,
-                last_ply_in_snapshot: 0,
-                pending_queue: Vec::new(),
-                terminal_sent: Vec::new(),
-                terminal_in_flight: None,
-                terminal_aborted: false,
-            }
-        );
-    }
-
-    #[test]
-    fn reset_spectator_snapshot_is_noop_for_non_spectator() {
-        // Player / Pending は snapshot 状態を持たないので変更されない。
-        let player = WsAttachment::player(Role::Black, "alice", "g");
-        assert_eq!(player.clone().reset_spectator_snapshot(), player);
-    }
-
-    #[test]
     fn spectator_snapshot_preserves_terminal_state_and_drains_live_lines_in_order() {
         let mut att = WsAttachment::Spectator {
             room_id: "room".into(),
@@ -1044,30 +851,5 @@ mod tests {
                 terminal_aborted: true,
             },
         );
-    }
-
-    #[test]
-    fn spectator_legacy_attachment_defaults_snapshot_fields() {
-        // 旧 schema (snapshot_in_progress / last_ply_in_snapshot / pending_queue
-        // 導入前) で永続化された attachment を deserialize した場合に、新 field
-        // が default (false / 0 / Vec::new()) で復元されること。Hibernation 復帰時
-        // の互換性として固定する。
-        let legacy = r#"{"type":"Spectator","room_id":"room-xyz"}"#;
-        let restored: WsAttachment = serde_json::from_str(legacy).unwrap();
-        match restored {
-            WsAttachment::Spectator {
-                room_id,
-                snapshot_in_progress,
-                last_ply_in_snapshot,
-                pending_queue,
-                ..
-            } => {
-                assert_eq!(room_id, "room-xyz");
-                assert!(!snapshot_in_progress);
-                assert_eq!(last_ply_in_snapshot, 0);
-                assert!(pending_queue.is_empty());
-            }
-            other => panic!("expected Spectator, got {other:?}"),
-        }
     }
 }

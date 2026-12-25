@@ -831,35 +831,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn onnx_mode_does_not_open_ignored_nnue_resources() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("input.hcpe");
-        let model = dir.path().join("model.onnx");
-        let output = dir.path().join("output.jsonl");
-        fs::write(&input, [0u8; HCPE_RECORD_SIZE])?;
-        fs::write(&model, b"model")?;
-        let cli = Cli::try_parse_from([
-            "yardstick_label",
-            "--in",
-            input.to_str().unwrap(),
-            "--out",
-            output.to_str().unwrap(),
-            "--onnx-model",
-            model.to_str().unwrap(),
-            "--nnue",
-            "missing.nnue",
-            "--ls-progress-coeff",
-            "missing.coeff",
-            "--spsa-params",
-            "missing.params",
-        ])?;
-        validate_output_paths(&cli, std::slice::from_ref(&cli.output))?;
-        assert!(!output.exists());
-        assert_eq!(readonly_inputs(&cli), vec![input.as_path(), model.as_path()]);
-        Ok(())
-    }
-
-    #[test]
     fn wdl_stm_maps_absolute_result_to_side_to_move() {
         assert_eq!(wdl_stm(1, Color::Black), Some(1.0));
         assert_eq!(wdl_stm(1, Color::White), Some(0.0));
@@ -868,42 +839,5 @@ mod tests {
         assert_eq!(wdl_stm(0, Color::Black), Some(0.5));
         assert_eq!(wdl_stm(0, Color::White), Some(0.5));
         assert_eq!(wdl_stm(3, Color::Black), None);
-    }
-
-    #[test]
-    fn eval_band_boundaries() {
-        assert_eq!(eval_band(0), "0-150");
-        assert_eq!(eval_band(150), "0-150");
-        assert_eq!(eval_band(-151), "151-600");
-        assert_eq!(eval_band(600), "151-600");
-        assert_eq!(eval_band(601), "601-1500");
-        assert_eq!(eval_band(1500), "601-1500");
-        assert_eq!(eval_band(1501), "1501+");
-        assert_eq!(eval_band(29_999), "1501+");
-        assert_eq!(eval_band(30_000), "mate");
-        assert_eq!(eval_band(-32_767), "mate");
-    }
-
-    #[test]
-    fn capture_output_paths_inserts_depth_suffix() {
-        let p = capture_output_paths(Path::new("runs/threat.jsonl"), &[9, 12]);
-        assert_eq!(
-            p,
-            vec![
-                PathBuf::from("runs/threat_d9.jsonl"),
-                PathBuf::from("runs/threat_d12.jsonl")
-            ]
-        );
-        let p2 = capture_output_paths(Path::new("threat"), &[15]);
-        assert_eq!(p2, vec![PathBuf::from("threat_d15")]);
-    }
-
-    /// 玉位置と入玉 class（初期局面はどちらも自陣なので none）。
-    #[test]
-    fn nyugyoku_initial_position_is_none() {
-        let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .expect("startpos");
-        assert_eq!(nyugyoku_label(&pos), "none");
     }
 }

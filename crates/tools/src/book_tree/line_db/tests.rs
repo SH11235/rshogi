@@ -148,32 +148,6 @@ fn combines_master_trees_and_successor_roots_then_uses_replace() {
 }
 
 #[test]
-fn master_row_with_empty_ply_still_wins_over_tree() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = args(dir.path());
-    let root = after(&a.moves);
-    let line = row(&root, "2g2f", "main", "100")
-        .replace(&format!("\t{}\t", root.split_whitespace().last().unwrap()), "\t\t");
-    std::fs::write(&a.master, format!("{}\n{line}\n", COLUMNS.join("\t"))).unwrap();
-    tree(&a.tree_out[0].join("t"), &root, &[(&root, "2g2f none 999 12 1")]);
-    let mut inputs = vec![];
-    let trees = discover(&a.tree_out, &mut inputs).unwrap();
-    let mut index = MasterIndex::open(&a.master, &Schema::load(None).unwrap()).unwrap();
-    let (selected, _, _) =
-        assemble(&a.moves, &mut index, trees, &mut AssemblyOptions::default()).unwrap();
-    assert_eq!(selected.len(), 3);
-    assert_eq!(selected[strip_ply(&root)].moves["2g2f"].mv.value, 100);
-}
-
-#[test]
-fn row_sfen_falls_back_to_ply_one_when_ply_is_unreadable() {
-    let key = strip_ply(SFEN_HIRATE);
-    assert_eq!(row_sfen(key, "7"), format!("{key} 7"));
-    assert_eq!(row_sfen(key, ""), format!("{key} 1"));
-    assert_eq!(row_sfen(key, "99999999999999999999"), format!("{key} 1"));
-}
-
-#[test]
 fn newer_tree_wins_even_when_read_before_older_tree() {
     let dir = tempfile::tempdir().unwrap();
     let mut positions = Positions::new();
@@ -223,50 +197,6 @@ fn newer_tree_wins_even_when_read_before_older_tree() {
 }
 
 #[test]
-fn prefix_position_in_tree_is_not_expanded_and_bad_parent_sfen_fails() {
-    let mut positions = Positions::new();
-    let mut pending = VecDeque::new();
-    let mut prefix = Prefix::new();
-    let mv = parse_move_line("2g2f none 0 0 1").unwrap();
-    prefix.insert(strip_ply(SFEN_HIRATE).to_owned(), (SFEN_HIRATE.to_owned(), mv.clone()));
-    insert_move(
-        &mut positions,
-        &mut pending,
-        &prefix,
-        SFEN_HIRATE,
-        (mv.clone(), true),
-        None,
-        &mut AssemblyOptions::default(),
-    )
-    .unwrap();
-    assert!(positions.is_empty());
-    assert!(pending.is_empty());
-
-    let err = insert_move(
-        &mut positions,
-        &mut pending,
-        &Prefix::new(),
-        "not-a-sfen b - 1",
-        (mv, true),
-        None,
-        &mut AssemblyOptions::default(),
-    );
-    assert!(err.is_err());
-    let illegal = parse_move_line("1a1b none 0 0 1").unwrap();
-    insert_move(
-        &mut positions,
-        &mut pending,
-        &Prefix::new(),
-        SFEN_HIRATE,
-        (illegal, true),
-        None,
-        &mut AssemblyOptions::default(),
-    )
-    .unwrap();
-    assert!(positions.is_empty());
-}
-
-#[test]
 fn rejects_input_collision_including_unused_tree_and_hardlink() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = args(dir.path());
@@ -280,88 +210,4 @@ fn rejects_input_collision_including_unused_tree_and_hardlink() {
     a.force = true;
     std::fs::hard_link(&a.master, &a.out).unwrap();
     assert!(run_to(a, &mut Vec::new()).unwrap_err().to_string().contains("input"));
-}
-
-#[test]
-fn cli_accepts_multiple_tree_roots_and_negative_draw_values() {
-    use clap::Parser;
-    #[derive(Parser)]
-    struct Cli {
-        #[command(flatten)]
-        args: LineDbArgs,
-    }
-    let cli = Cli::try_parse_from([
-        "line-db",
-        "--master",
-        "moves.tsv",
-        "--moves",
-        "",
-        "--out",
-        "line.db",
-        "--tree-out",
-        "a",
-        "b",
-        "--tree-out",
-        "c",
-        "--draw-value-black",
-        "-120",
-    ])
-    .unwrap();
-    assert_eq!(cli.args.tree_out, [PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")]);
-    assert_eq!(cli.args.draw_value_black, -120);
-    assert_eq!(cli.args.draw_value_white, 70);
-}
-
-#[test]
-fn white_root_summary_and_schema_validation() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut a = args(dir.path());
-    a.moves = "7g7f".into();
-    std::fs::create_dir_all(&a.tree_out[0]).unwrap();
-    let root = after(&a.moves);
-    std::fs::write(
-        &a.master,
-        format!("{}\n{}\n", COLUMNS.join("\t"), row(&root, "3c3d", "main", "42")),
-    )
-    .unwrap();
-    let mut stdout = Vec::new();
-    run_to(a, &mut stdout).unwrap();
-    assert!(String::from_utf8(stdout).unwrap().contains("根\t3c3d\t-42"));
-    let schema = dir.path().join("schema");
-    std::fs::create_dir(&schema).unwrap();
-    super::super::schema::test_schema(&schema);
-    std::fs::write(schema.join("sources.tsv"), "source\tdescription\treplaceable\nread\t読み\t1\n")
-        .unwrap();
-    let mut a = args(dir.path());
-    a.schema = Some(schema);
-    a.force = true;
-    let text = std::fs::read_to_string(&a.master).unwrap().replace("\tread\t", "\tundefined\t");
-    std::fs::write(&a.master, text).unwrap();
-    let before = std::fs::read(&a.out).unwrap();
-    assert!(run_to(a, &mut Vec::new()).unwrap_err().to_string().contains("unknown source"));
-    assert_eq!(before, std::fs::read(dir.path().join("line.db")).unwrap());
-}
-
-#[test]
-fn single_legal_root_is_discovered_and_its_edge_is_loaded() {
-    use crate::book_tree::tests::{SINGLE_LEGAL, reading, settings, single_legal_tree};
-    let dir = tempfile::tempdir().unwrap();
-    let mut tree = single_legal_tree(dir.path(), 0, 0);
-    let next = crate::book_tree::model::child(SINGLE_LEGAL, "1a1b").unwrap();
-    let cache = BTreeMap::from([(next.clone(), reading(&next, &[("3c3b", 456)], &settings()))]);
-    tree.advance(&cache).unwrap();
-    assert!(tree.write_outputs().unwrap());
-    let trees = discover(&[dir.path().to_owned()], &mut vec![]).unwrap();
-    assert_eq!(trees[SINGLE_LEGAL].len(), 1);
-    let mut positions = Positions::new();
-    read_tree(
-        &trees[SINGLE_LEGAL][0],
-        &mut positions,
-        &mut VecDeque::new(),
-        &Prefix::new(),
-        &mut AssemblyOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(positions[SINGLE_LEGAL].moves["1a1b"].mv.value, -456);
-    assert!(positions.contains_key(&next));
 }

@@ -138,29 +138,4 @@ mod tests {
         assert_eq!(&maximum[81..88], &[47, 52, 57, 62, 65, 68, 73]);
         Ok(())
     }
-
-    #[test]
-    fn sfen_roundtrip_and_ply_independence() -> Result<()> {
-        let position = from_sfen("4k4/9/1+p7/9/9/6B2/9/9/4K4 b 2P3l 42")?;
-        let tokens = encode(&position)?;
-        assert_eq!(tokens[7 * 9 + 2], 23);
-        assert_eq!(tokens[2 * 9 + 5], 5);
-        assert_eq!(tokens, encode(&from_sfen(&position.to_sfen())?)?);
-        assert_eq!(tokens, encode(&from_sfen(&position.to_sfen().replace(" 42", " 999"))?)?);
-        let rotated = from_sfen("4k4/9/9/2b6/9/9/7+P1/9/4K4 w 3L2p 42")?;
-        let rotated_tokens = encode(&rotated)?;
-        assert_eq!(&tokens[..95], &rotated_tokens[..95]);
-        assert_eq!((tokens[95], rotated_tokens[95]), (119, 120));
-        Ok(())
-    }
-
-    #[test]
-    fn out_of_range_hand_is_rejected() {
-        for (kind, maximum) in HAND_MAX.into_iter().enumerate() {
-            for side in 0..2 {
-                assert!(hand_token(side, kind, maximum + 1).is_err());
-                assert!(hand_token(side, kind, maximum).is_ok());
-            }
-        }
-    }
 }

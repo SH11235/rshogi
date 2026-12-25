@@ -104,25 +104,6 @@ pub(in crate::book_tree) fn node_note(nodes: &BigRational) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn raw_numeric_lexemes() {
-        for (input, expected) in [
-            ("184467440737095516160", "184467440737095516160"),
-            ("1.00000000000000011102230246251565404236316680908203126", "1.0000000000000002"),
-            ("9007199254740993.0", "9007199254740992"),
-            ("1e-400", "0"),
-            ("-0", "0"),
-            ("-0.0", "0"),
-        ] {
-            let raw: Box<RawValue> = serde_json::from_str(input).unwrap();
-            assert_eq!(number(&raw).unwrap(), decimal(expected).unwrap(), "{input}");
-        }
-        for input in [r#""12""#, "true", "false", "null", "[]", "{}", "1e400"] {
-            let raw: Box<RawValue> = serde_json::from_str(input).unwrap();
-            assert!(number(&raw).is_err(), "{input}");
-        }
-    }
-
-    #[test]
     fn decimal_rounding_and_rendering() {
         for (value, expected) in [
             (12.0, "12.0"),

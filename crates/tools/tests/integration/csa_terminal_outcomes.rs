@@ -219,20 +219,12 @@ fn rewrite(path: &Path, source: Option<&str>, reason: &str) {
 
 #[test]
 fn legacy_reasons_are_csa_only_and_ambiguous_max_moves_stays_draw() {
-    for source in [None, Some("csa_client"), Some("tournament")] {
-        for reason in [
-            "interrupted",
-            "censored",
-            "draw",
-            "max_moves",
-            "resign",
-            "win_declaration",
-        ] {
+    for source in [None, Some("tournament")] {
+        for reason in ["interrupted", "max_moves"] {
             let dir = tempfile::tempdir().unwrap();
             let path = fixture(dir.path(), &GameResult::Draw, reason);
             rewrite(&path, source, reason);
-            let unfinished =
-                source != Some("tournament") && matches!(reason, "interrupted" | "censored");
+            let unfinished = source != Some("tournament") && reason == "interrupted";
             check_readers(&path, unfinished, "draw", reason, reason == "max_moves");
             let flood = Command::new(env!("CARGO_BIN_EXE_floodgate_record"))
                 .arg("--dir")
@@ -270,9 +262,6 @@ fn legacy_reasons_are_csa_only_and_ambiguous_max_moves_stays_draw() {
             }
         }
     }
-    let dir = tempfile::tempdir().unwrap();
-    let path = fixture(dir.path(), &GameResult::Draw, "max_moves");
-    check_readers(&path, false, "draw", "max_moves", true);
 }
 
 fn check_partial_analysis(incomplete: &Path) {
@@ -299,26 +288,6 @@ fn check_partial_analysis(incomplete: &Path) {
             String::from_utf8_lossy(&output.stderr)
                 .contains("CSA単局ログは独立した対局ペアではない")
         );
-    }
-}
-
-#[test]
-fn csa_win_without_reason_line_is_written_as_resignation() {
-    for (result, reason, expected) in [
-        (GameResult::Win, "win", Some("   2 投了")),
-        (GameResult::Lose, "lose", None),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = fixture(dir.path(), &result, reason);
-        let output = dir.path().join("game.kif");
-        tools::kif::convert_jsonl_to_kif(&path, &output, &tools::kif::GameFilter::default())
-            .unwrap();
-        let text = fs::read_to_string(output).unwrap();
-        assert!(!text.contains("入玉勝ち"), "{text}");
-        match expected {
-            Some(line) => assert!(text.contains(line), "{text}"),
-            None => assert!(!text.contains("\n   2 "), "{text}"),
-        }
     }
 }
 

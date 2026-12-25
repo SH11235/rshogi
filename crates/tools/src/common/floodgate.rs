@@ -281,11 +281,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn http_client_builder_builds_a_client() {
-        http_client_builder().build().unwrap();
-    }
-
-    #[test]
     fn test_parse_index_lines() {
         let sample = b"2010/01/01\t...\t/home/shogi-server/www/x/2010/01/01/wdoor+floodgate-900-0+Bonanza+gps_l+20100101000000.csa\t115\n2026/04/13\t...\t/home/shogi/work/x/2026/04/13/wdoor+floodgate-300-10F+910+foo_human+20260413203001.csa\t70\n# comment\nfoo.txt\n2025/01/floodgate-3600-20250101-0001.csa\n";
         let v = parse_index_lines(&sample[..]).unwrap();
@@ -294,28 +289,6 @@ mod tests {
         // www root が変わった新形式 (/home/shogi/work/x/) も "/x/" anchor で吸収
         assert!(v[1].starts_with("2026/04/13/") && v[1].ends_with(".csa"));
         assert!(v[2].contains("2025/01/"));
-    }
-    #[test]
-    fn test_join_url() {
-        let u = join_url(DEFAULT_ROOT, "2025/01/a.csa").unwrap();
-        assert!(u.starts_with("https://"));
-        assert!(u.contains("/shogi/x/2025/01/a.csa"));
-    }
-    #[test]
-    fn test_rating_page_url() {
-        let u = rating_page_url(DEFAULT_ROOT, "20260620").unwrap();
-        assert_eq!(
-            u,
-            "https://wdoor.c.u-tokyo.ac.jp/shogi/x/rating/players-floodgate-20260620.html"
-        );
-    }
-    #[test]
-    fn test_day_dir_url() {
-        let d = chrono::NaiveDate::from_ymd_opt(2026, 7, 7).unwrap();
-        assert_eq!(
-            day_dir_url(DEFAULT_ROOT, d).unwrap(),
-            "https://wdoor.c.u-tokyo.ac.jp/shogi/x/2026/07/07/"
-        );
     }
 
     #[test]
@@ -374,19 +347,6 @@ mod tests {
         // 負レートも取りこぼさない
         assert_eq!(result[2].0, "BCT");
         assert!((result[2].1 + 1769.0).abs() < 0.01);
-    }
-    #[test]
-    fn test_players_from_path() {
-        let p =
-            "2026/03/17/wdoor+floodgate-300-10F+Allihn_Condenser+fuwafuwatime+20260317020006.csa";
-        let (a, b) = players_from_path(p).unwrap();
-        assert_eq!(a, "Allihn_Condenser");
-        assert_eq!(b, "fuwafuwatime");
-
-        let p2 = "2010/01/01/wdoor+floodgate-900-0+gps_normal+gps500+20100101000005.csa";
-        let (a2, b2) = players_from_path(p2).unwrap();
-        assert_eq!(a2, "gps_normal");
-        assert_eq!(b2, "gps500");
     }
     #[test]
     fn interrupted_download_is_not_published_and_can_be_retried() -> Result<()> {

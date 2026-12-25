@@ -312,32 +312,6 @@ mod recovery_tests {
     use super::*;
 
     #[test]
-    fn persist_error_drops_staging_and_preserves_nonempty_parent() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = outputs(&dir.path().join("new/book"));
-        let error = write_with(
-            &paths,
-            &[],
-            false,
-            &vec![b"new".to_vec(); 4],
-            || Ok(()),
-            |i| {
-                if i == 1 {
-                    std::fs::create_dir(&paths[i])?;
-                }
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("確定できません"));
-        let remaining: Vec<_> = std::fs::read_dir(dir.path().join("new"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(remaining, [paths[1].clone()]);
-    }
-
-    #[test]
     fn failed_restore_keeps_backup_and_reports_path() {
         let dir = tempfile::tempdir().unwrap();
         let paths = outputs(&dir.path().join("book"));

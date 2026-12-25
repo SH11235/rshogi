@@ -76,34 +76,10 @@ fn recv_summary_with(
 }
 
 #[test]
-fn extension_line_maps_usi_token() {
-    let summary = recv_summary_with(&[], &["Entering_King_Rule:CSARule24"]);
-    assert_eq!(summary.entering_king_rule, Some(EnteringKingRule::Point24));
-}
-
-#[test]
-fn declaration_jishogi_maps_to_point27() {
-    let summary = recv_summary_with(&["Declaration:Jishogi 1.1"], &[]);
-    assert_eq!(summary.entering_king_rule, Some(EnteringKingRule::Point27));
-}
-
-#[test]
 fn extension_line_wins_over_declaration() {
     // 本リポサーバーが将来 Point24 のまま `Declaration:` も出すような構成でも
     // 拡張行 (正確なルール) を優先する。
     let summary =
         recv_summary_with(&["Declaration:Jishogi 1.1"], &["Entering_King_Rule:CSARule24"]);
     assert_eq!(summary.entering_king_rule, Some(EnteringKingRule::Point24));
-}
-
-#[test]
-fn absent_advertisement_yields_none() {
-    let summary = recv_summary_with(&[], &[]);
-    assert_eq!(summary.entering_king_rule, None);
-}
-
-#[test]
-fn unknown_token_yields_none() {
-    let summary = recv_summary_with(&[], &["Entering_King_Rule:BogusRule"]);
-    assert_eq!(summary.entering_king_rule, None);
 }

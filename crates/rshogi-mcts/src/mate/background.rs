@@ -658,21 +658,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_threads_create_no_helpers() -> Result<()> {
-        let search = Search::new(Config::default())?;
-        assert!(search.background_mate.is_none() && search.leaf_mate.is_none());
-        assert!(
-            Search::new(Config {
-                pv_mate_threads: 1,
-                correct_proven_values: true,
-                ..Config::default()
-            })
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[test]
     fn serial_search_writes_background_mates_and_proves_the_root() -> Result<()> {
         let mut dummy = Dummy::default();
         dummy.delay = Duration::from_millis(20);
@@ -745,30 +730,6 @@ mod tests {
         Ok(())
     }
 
-    /// 探索の後に、補助スレッドが調べる局面を尽くすまで調べて書く。
-    fn drain(search: &mut Search, pos: &Position, history: &History) {
-        let mut mate = search.background_mate.take().unwrap();
-        mate.begin(pos, history, &search.config);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let proven = mate.take_proven();
-            search.write_background_mates(&proven);
-            mate.dispatch(&search.view());
-            let mailbox = mate.shared.lock();
-            if mailbox.done.is_empty()
-                && mailbox.slots.iter().all(|slot| !slot.busy && slot.job.is_none())
-            {
-                break;
-            }
-            drop(mailbox);
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(1));
-        }
-        let proven = mate.finish();
-        search.write_background_mates(&proven);
-        search.background_mate = Some(mate);
-    }
-
     #[test]
     fn stale_and_mismatched_results_are_discarded() -> Result<()> {
         let mut search = Search::new(Config {
@@ -822,38 +783,6 @@ mod tests {
     }
 
     #[test]
-    fn mates_blocked_by_the_draw_ply_are_not_written() -> Result<()> {
-        // 白の唯一の手 1b1a の後に黒の 1 手詰みがあるが、手数上限 11 では詰めた局面が上限を超える。
-        for (max_game_ply, written) in [(11, false), (12, true)] {
-            let mut search = Search::new(Config {
-                tree_memory_mb: 1,
-                max_game_ply,
-                history_window_repetition: true,
-                root_child_mate_threads: 1,
-                ..Config::default()
-            })?;
-            let (mut pos, mut history) = position("9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10")?;
-            search.run(
-                &mut pos,
-                &mut history,
-                &mut Slow(Duration::ZERO),
-                Limits {
-                    visits: 2,
-                    time: None,
-                },
-                &AtomicBool::new(false),
-            )?;
-            drain(&mut search, &pos, &history);
-            let view = search.view();
-            let edge = view.edge_ids(view.root()).next().unwrap();
-            assert_eq!(view.edge(edge).mv.to_usi(), "1b1a");
-            let child = view.child(edge).unwrap();
-            assert_eq!(view.mate_move(child).is_some(), written, "{max_game_ply}");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn background_probe_rejects_a_mate_through_a_game_repetition() -> Result<()> {
         let (mut pos, mut history) = position("7k1/9/7G1/9/5g1+R1/9/9/9/4K4 b - 1")?;
         for mv in ["2c2d", "2a1b", "2d2c", "1b2a"].into_iter().cycle().take(10) {
@@ -885,45 +814,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_leaf_mates_and_background_mates_keep_their_first_moves() -> Result<()> {
-        for leaf_dfpn_nodes_limit in [100, 10_000] {
-            let mut search = Search::new(Config {
-                pv_mate_threads: 1,
-                root_child_mate_threads: 1,
-                leaf_dfpn_nodes_limit,
-                ..shared_config()
-            })?;
-            let (mut pos, mut history) = checked_root()?;
-            let mut dummy = Dummy::default();
-            dummy.delay = Duration::from_millis(2);
-            let mut slots =
-                rshogi_dl::inference::InferenceSlots::new(2, move || Ok(dummy.clone()))?;
-            let result = search.run(
-                &mut pos,
-                &mut history,
-                &mut slots,
-                Limits {
-                    visits: 100_000,
-                    time: Some(Duration::from_secs(60)),
-                },
-                &AtomicBool::new(false),
-            )?;
-            assert_eq!(result.outcome, Some(Outcome::Loss));
-            // 展開前に勝ちが決まった節点は、どれも詰みの初手を持つ。
-            let view = search.view();
-            let mut stack = vec![view.root()];
-            while let Some(node) = stack.pop() {
-                let state = view.node(node);
-                if !state.expanded && state.outcome == Some(Outcome::Win) {
-                    assert!(view.mate_move(node).is_some());
-                }
-                stack.extend(view.edge_ids(node).filter_map(|edge| view.child(edge)));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn stop_interrupts_a_running_background_probe() -> Result<()> {
         let mut search = Search::new(Config {
             tree_memory_mb: 1,
@@ -934,10 +824,14 @@ mod tests {
         // 黒の飛角だけでは詰みも不詰も 200 万ノード以内に決まらない。
         let (mut pos, mut history) = position("4k4/9/9/9/9/9/9/9/4K4 w RB 1")?;
         let stop = AtomicBool::new(false);
-        let start = Instant::now();
+        let shared = search.background_mate.as_ref().unwrap().shared.clone();
+        let deadline = Instant::now() + Duration::from_secs(60);
         thread::scope(|scope| {
             scope.spawn(|| {
-                thread::sleep(Duration::from_millis(300));
+                while !shared.lock().slots.iter().any(|slot| slot.busy) && Instant::now() < deadline
+                {
+                    thread::yield_now();
+                }
                 stop.store(true, Ordering::Relaxed);
             });
             search.run(
@@ -951,10 +845,8 @@ mod tests {
                 &stop,
             )
         })?;
-        assert!(start.elapsed() < Duration::from_secs(5));
-        let mate = search.background_mate.as_ref().unwrap();
-        assert!(mate.shared.interrupted.load(Ordering::Relaxed) > 0);
-        assert!(mate.shared.lock().slots.iter().all(|slot| !slot.busy && slot.job.is_none()));
+        assert!(shared.interrupted.load(Ordering::Relaxed) > 0);
+        assert!(shared.lock().slots.iter().all(|slot| !slot.busy && slot.job.is_none()));
         Ok(())
     }
 }

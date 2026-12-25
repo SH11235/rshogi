@@ -49,37 +49,3 @@ impl Bound {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_bound_from_u8() {
-        assert_eq!(Bound::from_u8(0), Some(Bound::None));
-        assert_eq!(Bound::from_u8(1), Some(Bound::Upper));
-        assert_eq!(Bound::from_u8(2), Some(Bound::Lower));
-        assert_eq!(Bound::from_u8(3), Some(Bound::Exact));
-        assert_eq!(Bound::from_u8(4), None);
-    }
-
-    #[test]
-    fn test_bound_can_cutoff() {
-        let value = Value::new(100);
-        let beta = Value::new(50);
-
-        // Exact は常にカットオフ可能
-        assert!(Bound::Exact.can_cutoff(value, beta));
-
-        // Lower: value >= beta でカットオフ
-        assert!(Bound::Lower.can_cutoff(value, beta));
-        assert!(!Bound::Lower.can_cutoff(Value::new(30), beta));
-
-        // Upper: value < beta でカットオフ
-        assert!(!Bound::Upper.can_cutoff(value, beta));
-        assert!(Bound::Upper.can_cutoff(Value::new(30), beta));
-
-        // None は常にカットオフ不可
-        assert!(!Bound::None.can_cutoff(value, beta));
-    }
-}

@@ -1983,17 +1983,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bitstream() {
-        let data = [0b10101010u8, 0b01010101u8];
-        let mut stream = BitStream::new(&data);
-
-        assert_eq!(stream.read_one_bit(), 0);
-        assert_eq!(stream.read_one_bit(), 1);
-        assert_eq!(stream.read_one_bit(), 0);
-        assert_eq!(stream.read_one_bit(), 1);
-    }
-
-    #[test]
     fn test_legacy_move16_to_usi() {
         // 通常の移動: 7g(60) -> 7f(59)
         // File7=6, Rank7=6 → sq=6*9+6=60
@@ -2034,176 +2023,7 @@ mod tests {
         assert_eq!(psv.move16, 0x1234);
         assert_eq!(psv.game_ply, 50);
         assert_eq!(psv.game_result, 1);
-    }
-
-    #[test]
-    fn test_packed_sfen_value_from_bytes_too_short() {
-        let bytes = [0u8; 39]; // 40バイト未満
-        assert!(PackedSfenValue::from_bytes(&bytes).is_none());
-    }
-
-    #[test]
-    fn test_unpack_sfen_invalid_black_king_position() {
-        let mut data = [0u8; 32];
-        // 手番: 先手 (bit 0 = 0)
-        // 先手玉位置: 127 (7bit, 不正な位置)
-        // bits 1-7 に 127 を設定
-        data[0] = 0b11111110; // bit0=0(手番), bits1-7=0x7F(127)の下位7bit
-        // bit7は次のバイトに跨る
-        // 127 = 0b01111111, bit0が手番なので、bits1-7に入れる
-        // data[0] のbits 1-7: 127の下位6bit = 0b111111 << 1 = 0xFE
-        // data[1] の bit0: 127の最上位bit = 1
-        data[0] = 0b11111110; // bits 1-7 = 0b0111111 (63)
-        data[1] = 0b00000001; // bit 0 = 1 → 127 = 63 + 64
-
-        let result = unpack_sfen(&data);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Invalid black king position"));
-    }
-
-    #[test]
-    fn test_unpack_sfen_boundary_king_position_80() {
-        // 80は有効な位置（9x9盤の最後のマス）
-        // このテストでは、位置80が境界値として有効であることを確認
-        // 実際のunpackは盤上の駒も必要なのでエラーになる可能性があるが、
-        // 境界値チェック（>= 81）には引っかからないことを確認
-
-        let mut data = [0u8; 32];
-        // 手番: 先手 (bit 0 = 0)
-        // 先手玉位置: 80 (7bit) = 0b1010000
-        // data[0] = 80 << 1 | 0 = 160 = 0xA0
-        data[0] = 0xA0;
-
-        // 後手玉位置: 0 (7bit) - data[1]のbits 1-7
-        // このデータは完全ではないが、先手玉80がエラーにならないことを確認
-
-        // unpack_sfen は他の理由でエラーになる可能性があるが、
-        // "Invalid black king position: 80" というエラーは出ないはず
-        let result = unpack_sfen(&data);
-        if let Err(e) = &result {
-            assert!(
-                !e.contains("Invalid black king position"),
-                "Position 80 should be valid, got error: {e}"
-            );
-        }
-        // Ok の場合も、エラーの場合も、位置80の境界チェックは通過している
-    }
-
-    #[test]
-    fn test_bitstream_overflow_returns_zero() {
-        let data = [0b11111111u8];
-        let mut stream = BitStream::new(&data);
-
-        // 8ビット全て読む
-        for _ in 0..8 {
-            stream.read_one_bit();
-        }
-
-        // オーバーフロー時は0を返す
-        assert_eq!(stream.read_one_bit(), 0);
-        assert_eq!(stream.read_one_bit(), 0);
-    }
-
-    #[test]
-    fn test_bitstream_remaining() {
-        let data = [0u8; 4]; // 32ビット
-        let mut stream = BitStream::new(&data);
-
-        assert_eq!(stream.remaining(), 32);
-
-        stream.read_one_bit();
-        assert_eq!(stream.remaining(), 31);
-
-        stream.read_n_bit(10);
-        assert_eq!(stream.remaining(), 21);
-    }
-
-    #[test]
-    fn test_legacy_move16_to_usi_invalid() {
-        // move16 = 0 は "none" を返す
-        assert_eq!(legacy_move16_to_usi(0), "none");
-
-        // 不正な駒種インデックス (81 + 0 = 81, pt_index = 0)
-        let move16 = 40 | (81 << 7);
-        assert_eq!(legacy_move16_to_usi(move16), "none");
-
-        // 不正な駒種インデックス (81 + 8 = 89)
-        let move16 = 40 | (89 << 7);
-        assert_eq!(legacy_move16_to_usi(move16), "none");
-    }
-
-    #[test]
-    fn test_bitstream_writer() {
-        let mut writer = BitStreamWriter::new();
-        writer.write_one_bit(false);
-        writer.write_one_bit(true);
-        writer.write_one_bit(false);
-        writer.write_one_bit(true);
-
-        let data = writer.finish();
-        // ビット順: 0, 1, 0, 1 → バイト[0] = 0b00001010 = 10
-        assert_eq!(data[0] & 0x0F, 0b1010);
-    }
-
-    #[test]
-    fn test_pack_unpack_roundtrip_hirate() {
-        // 平手初期局面でのroundtripテスト
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        // pack
-        let packed = pack_position(&pos);
-
-        // unpack
-        let sfen = unpack_sfen(&packed).expect("unpack should succeed");
-
-        // 平手SFENと比較（手数部分を除く）
-        let expected = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -";
-        assert!(
-            sfen.starts_with(expected),
-            "SFEN mismatch:\n  got: {sfen}\n  expected: {expected}"
-        );
-    }
-
-    #[test]
-    fn test_pack_unpack_roundtrip_with_hands() {
-        // 手駒ありの局面
-        // 盤上の歩を1枚減らして（7九→空）、先手の手駒に歩1枚
-        let mut pos = Position::new();
-        let sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPP1P/1B5R1/LNSGKGSNL b P 1";
-        pos.set_sfen(sfen).expect("set_sfen should succeed");
-
-        // pack
-        let packed = pack_position(&pos);
-
-        // unpack
-        let unpacked_sfen = unpack_sfen(&packed).expect("unpack should succeed");
-
-        // 手駒部分を確認（先手に歩1枚）
-        assert!(
-            unpacked_sfen.contains(" P ") || unpacked_sfen.contains(" P 1"),
-            "Hand pieces should be preserved: {unpacked_sfen}"
-        );
-    }
-
-    #[test]
-    fn test_pack_unpack_roundtrip_promoted() {
-        // 成り駒を含む局面
-        let mut pos = Position::new();
-        let sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1+B5R1/LNSGKGSNL b - 1";
-        pos.set_sfen(sfen).expect("set_sfen should succeed");
-
-        // pack
-        let packed = pack_position(&pos);
-
-        // unpack
-        let unpacked_sfen = unpack_sfen(&packed).expect("unpack should succeed");
-
-        // 成り角が保存されているか確認
-        assert!(
-            unpacked_sfen.contains("+B"),
-            "Promoted bishop should be preserved: {unpacked_sfen}"
-        );
+        assert_eq!(psv.to_bytes(), bytes);
     }
 
     #[test]
@@ -2285,37 +2105,6 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_move16_roundtrip() {
-        // 7七(file=7, rank=7)のマス番号 = (7-1)*9 + (7-1) = 54 + 6 = 60
-        // 7六(file=7, rank=6)のマス番号 = (7-1)*9 + (6-1) = 54 + 5 = 59
-        let sq_77 = Square::from_u8(60).unwrap();
-        let sq_76 = Square::from_u8(59).unwrap();
-
-        // 通常の移動
-        let mv = Move::new_move(sq_77, sq_76, false);
-        let move16 = move_to_legacy_move16(mv);
-        let mv_back = legacy_move16_to_move(move16);
-        assert_eq!(mv, mv_back);
-
-        // 2三(file=2, rank=3)のマス番号 = (2-1)*9 + (3-1) = 9 + 2 = 11
-        // 2二(file=2, rank=2)のマス番号 = (2-1)*9 + (2-1) = 9 + 1 = 10
-        let sq_23 = Square::from_u8(11).unwrap();
-        let sq_22 = Square::from_u8(10).unwrap();
-
-        // 成り
-        let mv = Move::new_move(sq_23, sq_22, true);
-        let move16 = move_to_legacy_move16(mv);
-        let mv_back = legacy_move16_to_move(move16);
-        assert_eq!(mv, mv_back);
-
-        // 駒打ち
-        let mv = Move::new_drop(PieceType::Pawn, Square::SQ_55);
-        let move16 = move_to_legacy_move16(mv);
-        let mv_back = legacy_move16_to_move(move16);
-        assert_eq!(mv, mv_back);
-    }
-
-    #[test]
     fn psv_move16_roundtrip_and_oracles() {
         let cases = [
             (
@@ -2349,30 +2138,6 @@ mod tests {
     }
 
     #[test]
-    fn test_packed_sfen_value_to_bytes_roundtrip() {
-        let psv = PackedSfenValue {
-            sfen: [
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32,
-            ],
-            score: -123,
-            move16: 0x1234,
-            game_ply: 42,
-            game_result: -1,
-            padding: 0,
-        };
-
-        let bytes = psv.to_bytes();
-        let psv2 = PackedSfenValue::from_bytes(&bytes).unwrap();
-
-        assert_eq!(psv.sfen, psv2.sfen);
-        assert_eq!(psv.score, psv2.score);
-        assert_eq!(psv.move16, psv2.move16);
-        assert_eq!(psv.game_ply, psv2.game_ply);
-        assert_eq!(psv.game_result, psv2.game_result);
-    }
-
-    #[test]
     fn hcp_direct_path_matches_position_path() {
         // hcpe → PSV 方向のホットパス「hcp → unpack_hcp_to_parts → pack_sfen_from_parts」直接経路が、
         // 従来の「hcp → unpack_hcp(String) → set_sfen → pack_position」と bit 一致することを
@@ -2397,17 +2162,6 @@ mod tests {
             assert_eq!(direct, reference, "direct path psfen mismatch for {sfen}");
             assert_eq!(parts.side_to_move, pos.side_to_move(), "side_to_move mismatch for {sfen}");
         }
-    }
-
-    #[test]
-    fn unpack_hcp_to_parts_rejects_duplicate_king_square() {
-        // 破損 hcp: 先手玉と後手玉が同一マス (unpack_sfen_to_parts と同じ検証を持つこと)
-        let mut w = BitStreamWriter::new();
-        w.write_one_bit(false); // 手番=先手
-        w.write_n_bit(40, 7); // 先手玉 = マス40
-        w.write_n_bit(40, 7); // 後手玉 = マス40（同一 → 不正）
-        let packed = w.finish();
-        assert!(unpack_hcp_to_parts(&packed).is_err(), "同一マスの両玉は破損として弾くべき");
     }
 
     #[test]

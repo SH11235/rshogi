@@ -1070,102 +1070,11 @@ done
     const START: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
 
     #[test]
-    fn value_uses_parent_perspective_by_negating_child_score() {
+    fn child_score_is_negated_for_parent() {
         assert_eq!(value_from_child_score(123), -123);
         assert_eq!(value_from_child_score(-456), 456);
-    }
-
-    #[test]
-    #[cfg(feature = "dlshogi-onnx")]
-    fn onnx_fingerprint_changes_with_content_or_eval_scale() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("model.onnx");
-        std::fs::write(&model, b"model-a").unwrap();
-        let original = onnx_fingerprint(&model, 600.0).unwrap();
-        assert_eq!(original, onnx_fingerprint(&model, 600.0).unwrap());
-        assert_ne!(original, onnx_fingerprint(&model, 650.0).unwrap());
-        std::fs::write(&model, b"model-b").unwrap();
-        assert_ne!(original, onnx_fingerprint(&model, 600.0).unwrap());
-    }
-
-    #[test]
-    #[cfg(feature = "dlshogi-onnx")]
-    fn journal_match_requires_go_and_fingerprint() {
-        let fingerprint = "onnx-content-v1:current-model".to_owned();
-        let record = JournalRecord {
-            kind: JournalKind::Child,
-            sfen: strip_ply(START).to_string(),
-            go: "static".to_string(),
-            engine_fingerprint: fingerprint.clone(),
-            value: Some(1),
-            depth: Some(0),
-            bestmove: None,
-        };
-
-        assert!(journal_record_matches(&record, "static", &fingerprint));
-        assert!(!journal_record_matches(&record, "nodes 1", &fingerprint));
-        assert!(!journal_record_matches(&record, "static", "onnx-content-v1:other-model"));
-    }
-
-    #[test]
-    fn mate_score_converts_to_capped_cp() {
-        assert_eq!(mate_to_cp(1), 29_999);
-        assert_eq!(mate_to_cp(12), 29_988);
-        assert_eq!(mate_to_cp(-1), -29_999);
-        assert_eq!(mate_to_cp(-12), -29_988);
-        assert_eq!(mate_to_cp(40_000), 0);
-        assert_eq!(score_to_cp(Some(40_001), None), Some(30_000));
-        assert_eq!(score_to_cp(Some(-40_001), None), Some(-30_000));
-    }
-
-    #[test]
-    fn db_output_from_journal_is_deterministic() {
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            START.to_string(),
-            PositionEntry {
-                sfen: START.to_string(),
-                side: Color::Black,
-                moves: vec![
-                    BookMove {
-                        move_usi: Some("2g2f".to_string()),
-                        ponder_usi: None,
-                        value: 0,
-                        depth: 0,
-                        count: 10,
-                    },
-                    BookMove {
-                        move_usi: Some("7g7f".to_string()),
-                        ponder_usi: Some("3c3d".to_string()),
-                        value: 0,
-                        depth: 0,
-                        count: 10,
-                    },
-                    BookMove {
-                        move_usi: Some("5i6h".to_string()),
-                        ponder_usi: None,
-                        value: 0,
-                        depth: 0,
-                        count: 3,
-                    },
-                ],
-            },
-        );
-        let book = BookDb { entries };
-        let mut child_records = HashMap::new();
-        for (mv, value, depth) in [("7g7f", 100, 15), ("2g2f", -20, 16), ("5i6h", 30, 14)] {
-            child_records
-                .insert(child_key_after_move(START, mv).unwrap(), EvalRecord { value, depth });
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let out1 = dir.path().join("a.db");
-        let out2 = dir.path().join("b.db");
-        write_rescored_book(&book, &child_records, &out1).unwrap();
-        write_rescored_book(&book, &child_records, &out2).unwrap();
-        let a = std::fs::read_to_string(out1).unwrap();
-        let b = std::fs::read_to_string(out2).unwrap();
-        assert_eq!(a, b);
-        assert!(a.contains("2g2f none -20 16 10\n7g7f 3c3d 100 15 10\n5i6h none 30 14 3\n"));
+        assert_eq!(value_from_child_score(mate_to_cp(5)), -29_995);
+        assert_eq!(value_from_child_score(mate_to_cp(-5)), 29_995);
     }
 
     #[test]

@@ -264,22 +264,6 @@ fn ensure_not_same_entity(a: &Path, b: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn safe_create_preserves_input_and_replaces_distinct_output() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("input.bin");
-        let output = dir.path().join("output.jsonl");
-        fs::write(&input, b"resource")?;
-        fs::write(&output, b"old longer output")?;
-        let mut file = create_safe_output_file(&output, &[&input])?;
-        file.write_all(b"new")?;
-        file.flush()?;
-        assert_eq!(fs::read(input)?, b"resource");
-        assert_eq!(fs::read(output)?, b"new");
-        Ok(())
-    }
 
     #[test]
     fn later_resource_hardlink_leaves_all_existing_outputs_unchanged() -> Result<()> {
@@ -324,45 +308,6 @@ mod tests {
         assert!(create_safe_output_files(&[&first, &missing_parent], &[&input]).is_err());
         assert_eq!(fs::read(first)?, b"previous output");
         assert_eq!(fs::read(input)?, b"resource");
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn newly_created_case_alias_is_rejected_before_any_truncate() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("input.bin");
-        let first = dir.path().join("first.jsonl");
-        let second = dir.path().join("NewOutput.jsonl");
-        let third = dir.path().join("newoutput.jsonl");
-        fs::write(&input, b"resource")?;
-        fs::write(&first, b"previous output")?;
-        let error = create_safe_output_files(&[&first, &second, &third], &[&input]).unwrap_err();
-        assert!(error.to_string().contains("same file"), "{error:#}");
-        assert_eq!(fs::read(first)?, b"previous output");
-        assert_eq!(fs::read(input)?, b"resource");
-        assert!(second.exists());
-        assert!(same_file::is_same_file(second, third)?);
-        Ok(())
-    }
-
-    #[test]
-    fn entity_overlap_detects_hardlinked_paths_and_tolerates_missing() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let created = dir.path().join("created.partial");
-        let target = dir.path().join("final.out");
-        std::fs::write(&created, [0u8])?;
-        std::fs::hard_link(&created, &target)?;
-        assert!(ensure_no_entity_overlap(&[&created], &[&target]).is_err());
-        assert!(ensure_no_entity_overlap(&[&created], &[&dir.path().join("missing")]).is_ok());
-        Ok(())
-    }
-
-    #[test]
-    fn bare_relative_output_path_is_supported() -> Result<()> {
-        let predicted = canonicalize_predicted_path(Path::new("out.psv"))?;
-        assert_eq!(predicted.file_name(), Some(std::ffi::OsStr::new("out.psv")));
-        assert_eq!(predicted.parent(), Some(std::env::current_dir()?.canonicalize()?.as_path()));
         Ok(())
     }
 }

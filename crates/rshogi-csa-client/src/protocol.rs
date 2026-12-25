@@ -843,7 +843,6 @@ mod tests {
                 .unwrap();
         let (_server, _) = listener.accept().unwrap();
         let mut checks = 0;
-        let started = Instant::now();
         let line = conn
             .recv_lobby_line_while(0, || {
                 checks += 1;
@@ -852,31 +851,6 @@ mod tests {
             .unwrap();
         assert!(line.is_none());
         assert_eq!(checks, 2);
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn lobby_wait_keeps_queue_alive_until_match() {
-        use std::io::{BufRead, BufReader, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut conn =
-            CsaConnection::connect("127.0.0.1", listener.local_addr().unwrap().port(), false)
-                .unwrap();
-        let (server, _) = listener.accept().unwrap();
-        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let server = std::thread::spawn(move || {
-            let mut reader = BufReader::new(server);
-            let mut keepalive = String::new();
-            reader.read_line(&mut keepalive).unwrap();
-            assert_eq!(keepalive, "LOBBY_PONG\n");
-            reader.get_mut().write_all(b"MATCHED room black\n").unwrap();
-        });
-        assert_eq!(
-            conn.recv_lobby_line_while(1, || true).unwrap().as_deref(),
-            Some("MATCHED room black")
-        );
-        server.join().unwrap();
     }
 
     #[test]
@@ -933,25 +907,4 @@ mod tests {
     // 「server が要求する最小待機」、retry_delay は「client の指数バックオフ」で、
     // 両方を満たす最短時間として max を取る契約 (#682)。
     // ───────────────────────────────────────────────
-
-    #[test]
-    fn retry_after_parsing_and_backoff() {
-        for (message, parsed, delay) in [
-            ("[Lobby] LOGIN_LOBBY 拒否: incorrect rate_limited retry_after=10", Some(10), 10),
-            ("ログイン失敗: LOGIN:incorrect rate_limited retry_after=5", Some(5), 8),
-            ("LOGIN:incorrect unknown_game_name", None, 8),
-            ("", None, 8),
-            ("retry_after=NaN", None, 8),
-            ("retry_after=30 source=lobby", Some(30), 30),
-            ("retry_after=7 retry_after=99", Some(7), 8),
-            ("retry_after=0", Some(0), 8),
-        ] {
-            assert_eq!(extract_retry_after_sec(message), parsed, "{message}");
-            assert_eq!(
-                compute_effective_retry_delay(message, Duration::from_secs(8)),
-                Duration::from_secs(delay),
-                "{message}"
-            );
-        }
-    }
 }

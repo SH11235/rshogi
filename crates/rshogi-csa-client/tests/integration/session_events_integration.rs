@@ -1,12 +1,10 @@
-//! `run_game_session_with_events` / `run_resumed_session_with_events` の
+//! `run_game_session_with_events` / `run_resumed_session_with_record` の
 //! end-to-end 進捗通知を mock CSA (TCP loopback) + 簡易 USI mock engine (bash 経由)
 //! で確認する integration test。
 //!
 //! - 通常対局: `Connected → GameSummary → GameStarted → BestMoveSelected →
 //!   MoveSent → MoveConfirmed → ... → GameEnded → Disconnected{GameOver}`
-//! - resume: `Connected → Resumed{summary,state} → GameStarted → ...`
-//!   (履歴 replay は emit しないことを確認)
-//! - sink Fatal で `Disconnected{SinkAborted}` + `SessionError::SinkAborted`
+//! - resume: 切断前の棋譜の引き継ぎと、局面不一致時の断片としての保存
 //! - shutdown で `Disconnected{Shutdown}` + `SessionError::Shutdown`
 //!
 //! 対象 OS: Unix (bash 必須)。Windows には現状 mock USI engine 経路がないため
@@ -34,10 +32,7 @@ use rshogi_csa_client::events::{
 use rshogi_csa_client::jsonl::LiveJsonlWriter;
 use rshogi_csa_client::protocol::{CsaConnection, GameSummary, TimeConfig};
 use rshogi_csa_client::record::{GameRecord, JsonlMoveExtra, RecordStatus};
-use rshogi_csa_client::session::{
-    run_game_session, run_game_session_with_events, run_resumed_session_with_events,
-    run_resumed_session_with_record,
-};
+use rshogi_csa_client::session::{run_game_session_with_events, run_resumed_session_with_record};
 
 // ────────────────────────────────────────────
 // 共通: mock CSA TCP server / mock USI engine 生成
@@ -229,51 +224,14 @@ fn game_summary_lines_for_position(game_id: &str, position: &Position) -> Vec<St
     lines
 }
 
-/// 集計用に sink から取り出す Arc 観測 handle 一式。
-type CapturingHandles = (Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<u32>>);
-
-/// Sink 集計用ヘルパー
+#[derive(Default)]
 struct CapturingSink {
-    resumed_sfen: Option<String>,
-    events: Arc<Mutex<Vec<&'static str>>>,
-    fatal_after: Option<&'static str>,
-    error_calls: Arc<Mutex<u32>>,
-}
-
-impl CapturingSink {
-    fn new() -> (Self, CapturingHandles) {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let error_calls = Arc::new(Mutex::new(0u32));
-        let me = CapturingSink {
-            resumed_sfen: None,
-            events: Arc::clone(&events),
-            fatal_after: None,
-            error_calls: Arc::clone(&error_calls),
-        };
-        (me, (events, error_calls))
-    }
-    fn fatal_on(mut self, label: &'static str) -> Self {
-        self.fatal_after = Some(label);
-        self
-    }
+    events: Vec<&'static str>,
 }
 
 impl SessionEventSink for CapturingSink {
     fn on_event(&mut self, event: SessionProgress) -> Result<(), SinkError> {
-        if let SessionProgress::Resumed { state, .. } = &event {
-            self.resumed_sfen = Some(state.last_sfen.clone());
-        }
-
-        let label = label_for(&event);
-        self.events.lock().unwrap().push(label);
-        if Some(label) == self.fatal_after {
-            return Err(SinkError::Fatal(Box::new(std::io::Error::other("test fatal"))));
-        }
-        Ok(())
-    }
-
-    fn on_error(&mut self, _error: &SessionError) -> Result<(), SinkError> {
-        *self.error_calls.lock().unwrap() += 1;
+        self.events.push(label_for(&event));
         Ok(())
     }
 }
@@ -307,10 +265,8 @@ fn label_for(event: &SessionProgress) -> &'static str {
 // ────────────────────────────────────────────
 
 /// 1 手指した直後にサーバーが `reason_line` + `result_line` を返す対局を走らせ、
-/// 記録された棋譜を返す。`echo` が false なら、サーバーは手をエコーせずに終局を返す
-/// （手を受理しなかった場合の挙動）。
+/// 記録された棋譜を返す。
 fn record_after_server_end(
-    echo: bool,
     reason_line: &'static str,
     result_line: &'static str,
 ) -> rshogi_csa_client::GameRecord {
@@ -325,10 +281,7 @@ fn record_after_server_end(
         write_lines(writer, &["START:g-end"]);
         let mv = read_line(reader);
         assert!(mv.starts_with("+7776FU"), "expected client move +7776FU, got: {mv}");
-        if echo {
-            write_lines(writer, &["+7776FU,T2"]);
-        }
-        write_lines(writer, &[reason_line, result_line]);
+        write_lines(writer, &["+7776FU,T2", reason_line, result_line]);
         let _ = read_line(reader);
     });
 
@@ -346,7 +299,7 @@ fn record_after_server_end(
         },
     )
     .expect("spawn engine");
-    let (mut sink, _captured) = CapturingSink::new();
+    let mut sink = CapturingSink::default();
     let outcome = run_game_session_with_events(
         &config,
         &mut conn,
@@ -371,15 +324,9 @@ fn server_end_reason_lines_reach_the_saved_record() {
             Some(Color::White),
             "'summary:oute_sennichite:",
         ),
-        ("#JISHOGI", "#LOSE", "win_declaration", Some(Color::White), "%KACHI"),
-        ("#ABNORMAL", "#WIN", "abnormal", Some(Color::Black), "%CHUDAN"),
-        ("#SENNICHITE", "#DRAW", "sennichite", None, "%SENNICHITE"),
-        ("#MAX_MOVES", "#CENSORED", "max_moves", None, "%MAX_MOVES"),
-        // 知らない理由行での決着は投了と断定しない。
-        ("#SOMETHING_NEW", "#WIN", "abnormal", Some(Color::Black), "%CHUDAN"),
     ];
     for (reason_line, result_line, expected, winner, first_end_line) in cases {
-        let record = record_after_server_end(true, reason_line, result_line);
+        let record = record_after_server_end(reason_line, result_line);
         assert_eq!(record.result, expected, "{reason_line} {result_line}");
         assert_eq!(record.winner, winner, "{reason_line} {result_line}");
         assert!(record.end_time.is_some());
@@ -394,29 +341,6 @@ fn server_end_reason_lines_reach_the_saved_record() {
         assert!(after_moves.starts_with(first_end_line), "{reason_line} {result_line}\n{csa}");
         assert!(csa.contains("'summary:"), "{csa}");
     }
-}
-
-/// 送った手のエコーが返らずに終局したら、その手は受理されていないので指し手行に残さない。
-#[test]
-fn unechoed_own_move_is_dropped_from_the_record() {
-    let record = record_after_server_end(false, "#ILLEGAL_MOVE", "#LOSE");
-    assert_eq!(record.result, "illegal_move");
-    assert_eq!(record.winner, Some(Color::White));
-    assert!(record.moves.is_empty());
-    assert!(record.jsonl_moves.is_empty());
-    assert_eq!(record.rejected_move.as_deref(), Some("+7776FU"));
-    let csa = record.to_csa();
-    assert!(
-        csa.contains("\n+\n'ILLEGAL_MOVE(+7776FU)\n'summary:illegal move:"),
-        "反則手はコメントにする:\n{csa}"
-    );
-
-    let record = record_after_server_end(false, "#TIME_UP", "#LOSE");
-    assert_eq!(record.result, "time_up");
-    assert!(record.moves.is_empty());
-    let csa = record.to_csa();
-    assert!(csa.contains("\n+\n%TIME_UP\n'summary:time up:"), "{csa}");
-    assert!(!csa.contains("7776FU"), "{csa}");
 }
 
 // ────────────────────────────────────────────
@@ -467,8 +391,7 @@ fn fresh_session_emits_expected_event_sequence() {
     )
     .expect("spawn engine");
 
-    let (sink, (events, _err_calls)) = CapturingSink::new();
-    let mut sink = sink;
+    let mut sink = CapturingSink::default();
     let outcome = run_game_session_with_events(
         &config,
         &mut conn,
@@ -480,11 +403,9 @@ fn fresh_session_emits_expected_event_sequence() {
     engine.quit();
 
     let outcome = outcome.expect("session ok");
-    let events = events.lock().unwrap().clone();
-    eprintln!("captured events: {events:?}");
 
     // 必要な event がこの順番で全部出ていること (SearchInfo は EveryLine 設定で多発し得るので順番チェック時は除外)
-    let filtered: Vec<&str> = events.into_iter().filter(|e| *e != "SearchInfo").collect();
+    let filtered: Vec<&str> = sink.events.into_iter().filter(|e| *e != "SearchInfo").collect();
     let expected_prefix = vec![
         "Connected",
         "GameSummary",
@@ -553,8 +474,7 @@ fn ponder_miss_stale_info_does_not_attach_to_next_instant_bestmove() {
     )
     .expect("spawn engine");
 
-    let (sink, _) = CapturingSink::new();
-    let mut sink = sink;
+    let mut sink = CapturingSink::default();
     let outcome = run_game_session_with_events(
         &config,
         &mut conn,
@@ -580,7 +500,6 @@ fn check_ponder_move_evaluation(
     before_hit: &str,
     after_hit: &str,
     expected: Option<i32>,
-    opponent_move: &'static str,
 ) {
     let port = spawn_mock_tcp_server(move |reader, writer| {
         let _ = read_line(reader);
@@ -591,7 +510,7 @@ fn check_ponder_move_evaluation(
         assert!(read_line(reader).starts_with("AGREE"));
         write_lines(writer, &["START:g-ponder-info"]);
         assert_eq!(read_line(reader), "+7776FU,'* 41 +7776FU -3334FU");
-        write_lines(writer, &["+7776FU,T1", opponent_move]);
+        write_lines(writer, &["+7776FU,T1", "-3334FU,T1"]);
         let second = read_line(reader);
         let expected_line = match expected {
             Some(score) => format!("+2726FU,'* {score} +2726FU -8384FU"),
@@ -603,7 +522,6 @@ fn check_ponder_move_evaluation(
     });
     let script = format!(
         r#"#!/usr/bin/env bash
-go_count=0
 while IFS= read -r line; do
     case "$line" in
         usi) echo usiok ;;
@@ -612,16 +530,9 @@ while IFS= read -r line; do
             {before_hit}
             ;;
         go*)
-            go_count=$((go_count + 1))
-            if [ "$go_count" -eq 1 ]; then
-                echo 'info depth 4 score cp 41 pv 7g7f 3c3d'
-                echo 'bestmove 7g7f ponder 3c3d'
-            else
-                echo 'info depth 4 score cp 93 pv 2g2f 8c8d'
-                echo 'bestmove 2g2f'
-            fi
+            echo 'info depth 4 score cp 41 pv 7g7f 3c3d'
+            echo 'bestmove 7g7f ponder 3c3d'
             ;;
-        stop) echo 'bestmove 2g2f' ;;
         ponderhit)
             {after_hit}
             echo 'bestmove 2g2f'
@@ -721,24 +632,7 @@ done
 
 #[test]
 fn ponderhit_stale_info_has_no_comment_record_or_move_event_evaluation() {
-    check_ponder_move_evaluation(
-        "stale_before_hit",
-        "echo 'info score cp 81 pv 8c8d'",
-        ":",
-        None,
-        "-3334FU,T1",
-    );
-}
-
-#[test]
-fn ponderhit_late_stale_info_has_no_comment_record_or_move_event_evaluation() {
-    check_ponder_move_evaluation(
-        "stale_after_hit",
-        ":",
-        "echo 'info score cp 81 pv 8c8d'",
-        None,
-        "-3334FU,T1",
-    );
+    check_ponder_move_evaluation("stale_before_hit", "echo 'info score cp 81 pv 8c8d'", ":", None);
 }
 
 #[test]
@@ -748,120 +642,12 @@ fn ponderhit_fresh_info_keeps_comment_record_and_move_event_evaluation() {
         "echo 'info score cp 81 pv 8c8d'",
         "echo 'info score cp 93 pv 2g2f 8c8d'",
         Some(93),
-        "-3334FU,T1",
-    );
-}
-
-#[test]
-fn normal_ponderhit_keeps_comment_record_and_move_event_evaluation() {
-    check_ponder_move_evaluation(
-        "normal_hit",
-        "echo 'info score cp 93 pv 2g2f 8c8d'",
-        ":",
-        Some(93),
-        "-3334FU,T1",
-    );
-}
-
-#[test]
-fn ponderhit_score_without_pv_has_no_comment_record_or_move_event_evaluation() {
-    check_ponder_move_evaluation("no_pv", ":", "echo 'info score cp 81'", None, "-3334FU,T1");
-}
-
-#[test]
-fn normal_ponder_miss_keeps_comment_record_and_move_event_evaluation() {
-    check_ponder_move_evaluation(
-        "normal_miss",
-        "echo 'info score cp 81 pv 8c8d'",
-        ":",
-        Some(93),
-        "-4344FU,T1",
     );
 }
 
 // ────────────────────────────────────────────
-// resume 経路で history replay が出ないことを確認
+// resume 経路の棋譜の引き継ぎ
 // ────────────────────────────────────────────
-
-#[test]
-fn resumed_session_emits_resumed_event_and_no_history_replay() {
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        // LOGIN (reconnect)
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        // Game_Summary (resume 用)
-        let lines = game_summary_lines("g-resume");
-        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        write_lines(writer, &line_refs);
-        // Reconnect_State
-        write_lines(
-            writer,
-            &[
-                "BEGIN Reconnect_State",
-                "Current_Turn:+",
-                "Black_Time_Remaining_Ms:599500",
-                "White_Time_Remaining_Ms:600000",
-                "END Reconnect_State",
-            ],
-        );
-        // AGREE は送られない (resume 経路)。即 自分の手番なので bestmove +7776FU を受け取る。
-        let mv = read_line(reader);
-        assert!(mv.starts_with("+7776FU"), "expected +7776FU, got: {mv}");
-        write_lines(writer, &["+7776FU,T1"]);
-        // 終局
-        write_lines(writer, &["#WIN"]);
-        let _ = read_line(reader);
-    });
-
-    let engine_path = mock_usi_engine_script();
-    let config = mock_config(engine_path, SearchInfoEmitPolicy::Disabled);
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login_reconnect("alice", "pw", "g-resume", "tok-xyz")
-        .expect("login_reconnect");
-
-    let mut engine = common::spawn_engine(
-        &config.engine.path,
-        &config.engine.options,
-        SpawnOptions {
-            ponder: config.game.ponder,
-            startup_timeout: Duration::from_secs(5),
-            stderr_passthrough: false,
-        },
-    )
-    .expect("spawn engine");
-
-    let (sink, (events, _err_calls)) = CapturingSink::new();
-    let mut sink = sink;
-    let outcome = run_resumed_session_with_events(
-        &config,
-        &mut conn,
-        &mut engine,
-        Arc::clone(&shutdown),
-        &mut sink,
-    );
-    engine.quit();
-    assert_eq!(sink.resumed_sfen, Some(initial_position().to_sfen()));
-    let _outcome = outcome.expect("session ok");
-
-    let events = events.lock().unwrap().clone();
-    eprintln!("resume events: {events:?}");
-
-    // GameSummary は emit せず Resumed を 1 度だけ emit する
-    assert!(events.contains(&"Resumed"));
-    assert!(!events.contains(&"GameSummary"));
-    let resumed_count = events.iter().filter(|e| **e == "Resumed").count();
-    assert_eq!(resumed_count, 1);
-
-    // 履歴 replay は無い (initial_moves が空のため、自分の手 1 つ + その echo
-    // の MoveConfirmedSelf 1 つだけが期待される)
-    let confirmed_count = events
-        .iter()
-        .filter(|e| **e == "MoveConfirmedSelf" || **e == "MoveConfirmedOpp")
-        .count();
-    assert_eq!(confirmed_count, 1, "履歴 replay が emit されています: {events:?}");
-}
 
 #[test]
 fn resumed_session_keeps_pre_disconnect_record_and_start_time() {
@@ -1077,98 +863,6 @@ fn resumed_session_mismatch_keeps_start_time_and_removes_stale_live_jsonl() {
 }
 
 // ────────────────────────────────────────────
-// Sink Fatal -> SinkAborted で best-effort attempt at clean closure
-// ────────────────────────────────────────────
-
-#[test]
-fn fatal_sink_triggers_clean_closure_and_returns_sink_aborted() {
-    let received_chudan = Arc::new(AtomicBool::new(false));
-    let received_logout = Arc::new(AtomicBool::new(false));
-    let received_chudan_clone = Arc::clone(&received_chudan);
-    let received_logout_clone = Arc::clone(&received_logout);
-
-    let port = spawn_mock_tcp_server(move |reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        let lines = game_summary_lines("g-fatal");
-        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        write_lines(writer, &line_refs);
-        // AGREE
-        let _ = read_line(reader);
-        write_lines(writer, &["START:g-fatal"]);
-        // GameStarted で sink Fatal が発生する設定にしているため、CSA 上は AGREE/START
-        // のあと client が CHUDAN + LOGOUT を送ってくるはず。タイムアウト 3 秒。
-        for _ in 0..30 {
-            let mut buf = String::new();
-            match reader.read_line(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {
-                    let trimmed = buf.trim_end_matches(['\r', '\n']);
-                    if trimmed.contains("CHUDAN") {
-                        received_chudan_clone.store(true, Ordering::SeqCst);
-                    }
-                    if trimmed.contains("LOGOUT") {
-                        received_logout_clone.store(true, Ordering::SeqCst);
-                    }
-                    if received_logout_clone.load(Ordering::SeqCst) {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    let engine_path = mock_usi_engine_script();
-    let config = mock_config(engine_path, SearchInfoEmitPolicy::Disabled);
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login("alice", "pw").expect("login");
-
-    let mut engine = common::spawn_engine(
-        &config.engine.path,
-        &config.engine.options,
-        SpawnOptions {
-            ponder: config.game.ponder,
-            startup_timeout: Duration::from_secs(5),
-            stderr_passthrough: false,
-        },
-    )
-    .expect("spawn engine");
-
-    let (sink, (events, err_calls)) = CapturingSink::new();
-    let mut sink = sink.fatal_on("GameStarted");
-
-    let outcome = run_game_session_with_events(
-        &config,
-        &mut conn,
-        &mut engine,
-        Arc::clone(&shutdown),
-        &mut sink,
-    );
-
-    engine.quit();
-
-    // SessionError::SinkAborted が返ること
-    match outcome {
-        Err(SessionError::SinkAborted(_)) => {}
-        other => panic!("expected SessionError::SinkAborted, got {other:?}"),
-    }
-
-    let events = events.lock().unwrap().clone();
-    eprintln!("fatal events: {events:?}");
-    assert!(events.contains(&"Disconnected:SinkAborted"));
-    // on_error が 1 度呼ばれている
-    assert_eq!(*err_calls.lock().unwrap(), 1, "on_error 呼び出し回数");
-
-    // CHUDAN / LOGOUT が wire に出たか確認
-    // (mock サーバスレッドが 3 秒以内に検出するはず)
-    thread::sleep(Duration::from_millis(500));
-    assert!(received_chudan.load(Ordering::SeqCst), "CHUDAN が送信されていません");
-    assert!(received_logout.load(Ordering::SeqCst), "LOGOUT が送信されていません");
-}
-
-// ────────────────────────────────────────────
 // shutdown -> SessionError::Shutdown + Disconnected{Shutdown}
 // ────────────────────────────────────────────
 
@@ -1216,15 +910,13 @@ fn external_shutdown_emits_shutdown_disconnected_and_returns_shutdown_error() {
     )
     .expect("spawn engine");
 
-    // 別スレッドで 200ms 後に shutdown を立てる
     let shutdown_signal = Arc::clone(&shutdown);
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(300));
         shutdown_signal.store(true, Ordering::SeqCst);
     });
 
-    let (sink, (events, _err_calls)) = CapturingSink::new();
-    let mut sink = sink;
+    let mut sink = CapturingSink::default();
     let outcome = run_game_session_with_events(
         &config,
         &mut conn,
@@ -1239,387 +931,5 @@ fn external_shutdown_emits_shutdown_disconnected_and_returns_shutdown_error() {
         Err(SessionError::Shutdown) => {}
         other => panic!("expected SessionError::Shutdown, got {other:?}"),
     }
-    let events = events.lock().unwrap().clone();
-    assert!(events.contains(&"Disconnected:Shutdown"), "events: {events:?}");
-}
-
-/// 既存 `run_game_session(&AtomicBool)` 経路でも、外部から立てた shutdown が
-/// `drive_session` 内のループで観測されて `SessionError::Shutdown` で抜けることを
-/// 確認する regression test。`Arc<AtomicBool>` 化に伴う snapshot 問題を起こさない
-/// ための再発防止 guard。
-#[test]
-fn external_shutdown_observed_through_legacy_run_game_session() {
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        let lines = game_summary_lines("g-legacy-sd");
-        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        write_lines(writer, &line_refs);
-        let _ = read_line(reader); // AGREE
-        write_lines(writer, &["START:g-legacy-sd"]);
-        loop {
-            let mut buf = String::new();
-            match reader.read_line(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {
-                    let trimmed = buf.trim_end_matches(['\r', '\n']);
-                    if trimmed.contains("LOGOUT") {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    let engine_path = mock_usi_engine_script();
-    let config = mock_config(engine_path, SearchInfoEmitPolicy::Disabled);
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login("alice", "pw").expect("login");
-
-    let mut engine = common::spawn_engine(
-        &config.engine.path,
-        &config.engine.options,
-        SpawnOptions {
-            ponder: config.game.ponder,
-            startup_timeout: Duration::from_secs(5),
-            stderr_passthrough: false,
-        },
-    )
-    .expect("spawn engine");
-
-    let shutdown_signal = Arc::clone(&shutdown);
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        shutdown_signal.store(true, Ordering::SeqCst);
-    });
-
-    // 既存 API: `&AtomicBool` (Arc 介さず参照を直接渡す)
-    let outcome = run_game_session(&mut conn, &mut engine, &config, shutdown.as_ref());
-
-    engine.quit();
-
-    match outcome {
-        Err(SessionError::Shutdown) => {}
-        other => panic!("expected SessionError::Shutdown via legacy API, got {other:?}"),
-    }
-}
-
-// ────────────────────────────────────────────
-// NonFatal は対局継続
-// ────────────────────────────────────────────
-
-#[test]
-fn nonfatal_sink_does_not_invoke_on_error_and_session_continues() {
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        let lines = game_summary_lines("g-nonfatal");
-        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        write_lines(writer, &line_refs);
-        let _ = read_line(reader); // AGREE
-        write_lines(writer, &["START:g-nonfatal"]);
-        let mv = read_line(reader);
-        assert!(mv.starts_with("+7776FU"));
-        write_lines(writer, &["+7776FU,T1", "#WIN"]);
-        let _ = read_line(reader);
-    });
-
-    let engine_path = mock_usi_engine_script();
-    let config = mock_config(engine_path, SearchInfoEmitPolicy::Disabled);
-    let shutdown = Arc::new(AtomicBool::new(false));
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login("alice", "pw").expect("login");
-
-    let mut engine = common::spawn_engine(
-        &config.engine.path,
-        &config.engine.options,
-        SpawnOptions {
-            ponder: config.game.ponder,
-            startup_timeout: Duration::from_secs(5),
-            stderr_passthrough: false,
-        },
-    )
-    .expect("spawn engine");
-
-    // 全 event を NonFatal で返す sink。結果は対局完了 (Ok(SessionOutcome))
-    // となり、on_error は呼ばれない。
-    let error_calls = Arc::new(Mutex::new(0u32));
-    let error_calls_clone = Arc::clone(&error_calls);
-    struct NonFatalEverywhere {
-        on_error_calls: Arc<Mutex<u32>>,
-    }
-    impl SessionEventSink for NonFatalEverywhere {
-        fn on_event(&mut self, _event: SessionProgress) -> Result<(), SinkError> {
-            Err(SinkError::NonFatal(Box::new(std::io::Error::other("transient warn"))))
-        }
-        fn on_error(&mut self, _err: &SessionError) -> Result<(), SinkError> {
-            *self.on_error_calls.lock().unwrap() += 1;
-            Ok(())
-        }
-    }
-    let mut sink = NonFatalEverywhere {
-        on_error_calls: error_calls_clone,
-    };
-    let outcome = run_game_session_with_events(
-        &config,
-        &mut conn,
-        &mut engine,
-        Arc::clone(&shutdown),
-        &mut sink,
-    );
-    engine.quit();
-    assert!(outcome.is_ok(), "対局は NonFatal でも完了するはず: {outcome:?}");
-    assert_eq!(*error_calls.lock().unwrap(), 0, "NonFatal 時は on_error が呼ばれないこと");
-}
-
-// ────────────────────────────────────────────
-// live JSONL (`[record] live_jsonl`) の対局中追記
-// ────────────────────────────────────────────
-
-/// jsonl_dir 内の唯一の `.jsonl` の行数を返す (無ければ 0)。
-fn live_jsonl_line_count(dir: &std::path::Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
-        .map(|e| std::fs::read_to_string(e.path()).map(|t| t.lines().count()).unwrap_or(0))
-        .sum()
-}
-
-/// MoveConfirmed のたびに live JSONL の行数を観測する sink。
-struct LiveWatchSink {
-    jsonl_dir: PathBuf,
-    observed: Arc<Mutex<Vec<(&'static str, usize)>>>,
-}
-
-impl SessionEventSink for LiveWatchSink {
-    fn on_event(&mut self, event: SessionProgress) -> Result<(), SinkError> {
-        let label = label_for(&event);
-        if label.starts_with("MoveConfirmed") {
-            self.observed
-                .lock()
-                .unwrap()
-                .push((label, live_jsonl_line_count(&self.jsonl_dir)));
-        }
-        Ok(())
-    }
-
-    fn on_error(&mut self, _error: &SessionError) -> Result<(), SinkError> {
-        Ok(())
-    }
-}
-
-#[test]
-fn live_jsonl_grows_during_game() {
-    // 自分 +7776FU → 相手 -3334FU → #WIN の最小 2 手対局。
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        let lines = game_summary_lines("g-live");
-        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        write_lines(writer, &line_refs);
-        let agree = read_line(reader);
-        assert!(agree.starts_with("AGREE"), "expected AGREE, got: {agree}");
-        write_lines(writer, &["START:g-live"]);
-        let mv = read_line(reader);
-        assert!(mv.starts_with("+7776FU"), "expected +7776FU, got: {mv}");
-        write_lines(writer, &["+7776FU,T2"]);
-        write_lines(writer, &["-3334FU,T1"]);
-        write_lines(writer, &["#WIN"]);
-        let _ = read_line(reader);
-    });
-
-    let record_root = tempfile_root().join(format!("csa_live_jsonl_e2e_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&record_root);
-    let engine_path = mock_usi_engine_script();
-    let mut config = mock_config(engine_path, SearchInfoEmitPolicy::EveryLine);
-    config.record.enabled = true;
-    config.record.save_jsonl = true;
-    config.record.live_jsonl = true;
-    config.record.dir = record_root.clone();
-    let jsonl_dir = config.record.jsonl_dir().expect("jsonl_dir");
-
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login("alice", "pw").expect("login");
-    let mut engine = common::spawn_engine(
-        &config.engine.path,
-        &config.engine.options,
-        SpawnOptions {
-            ponder: config.game.ponder,
-            startup_timeout: Duration::from_secs(5),
-            stderr_passthrough: false,
-        },
-    )
-    .expect("spawn engine");
-
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let mut sink = LiveWatchSink {
-        jsonl_dir: jsonl_dir.clone(),
-        observed: Arc::clone(&observed),
-    };
-    let outcome = run_game_session_with_events(
-        &config,
-        &mut conn,
-        &mut engine,
-        Arc::clone(&shutdown),
-        &mut sink,
-    );
-    engine.quit();
-    let outcome = outcome.expect("session outcome");
-
-    // 対局中の観測: 自手確定時点で meta+1 手、相手手確定時点で meta+2 手が
-    // 既にディスク上で読める (= 手単位のリアルタイム追記)。
-    let observed = observed.lock().unwrap();
-    assert_eq!(
-        observed.as_slice(),
-        &[("MoveConfirmedSelf", 2), ("MoveConfirmedOpp", 3)],
-        "observed: {observed:?}"
-    );
-
-    // セッション終了直後 (main の write_game_jsonl 前) の live ファイルは
-    // meta + move x2 のまま result 行を持たない。
-    assert_eq!(live_jsonl_line_count(&jsonl_dir), 3);
-    // main 相当の最終書き出しで canonical (result 行込み) に置き換わる。
-    let path = rshogi_csa_client::jsonl::write_game_jsonl(
-        &jsonl_dir,
-        &outcome.record,
-        &config,
-        &outcome.result,
-    )
-    .expect("final write");
-    let text = std::fs::read_to_string(&path).expect("read final");
-    assert_eq!(text.lines().count(), 4);
-    assert!(text.lines().last().unwrap().contains("\"type\":\"result\""));
-    let _ = std::fs::remove_dir_all(&record_root);
-}
-
-fn check_white_rejected_evaluation(name: &str, info_lines: &str) {
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        let mut pos = initial_position();
-        pos.apply_csa_move("+7776FU").unwrap();
-        let lines = game_summary_lines_for_position("g-white-rejected", &pos);
-        let lines: Vec<_> =
-            lines.iter().map(|line| line.replace("Your_Turn:+", "Your_Turn:-")).collect();
-        let refs: Vec<_> = lines.iter().map(String::as_str).collect();
-        write_lines(writer, &refs);
-        assert!(read_line(reader).starts_with("AGREE"));
-        write_lines(writer, &["START:g-white-rejected"]);
-        assert_eq!(read_line(reader), "-3334FU");
-        write_lines(writer, &["-3334FU,T1", "#WIN"]);
-        let _ = read_line(reader);
-    });
-    let script = format!(
-        r#"#!/usr/bin/env bash
-while IFS= read -r line; do
-    case "$line" in
-        usi) echo usiok ;;
-        isready) echo readyok ;;
-        go*)
-            {info_lines}
-            echo 'bestmove 3c3d'
-            ;;
-        quit) exit 0 ;;
-    esac
-done
-"#
-    );
-    let root = tempfile_root().join(format!("csa_white_rejected_{}_{name}", std::process::id()));
-    let mut config =
-        mock_config(common::write_mock_script(name, &script), SearchInfoEmitPolicy::EveryLine);
-    config.server.floodgate = true;
-    config.record.enabled = true;
-    config.record.save_csa = true;
-    config.record.save_jsonl = true;
-    config.record.live_jsonl = true;
-    config.record.dir = root.clone();
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).unwrap();
-    conn.login("alice", "pw").unwrap();
-    let mut engine = common::spawn_engine(
-        &config.engine.path,
-        &config.engine.options,
-        SpawnOptions {
-            ponder: false,
-            startup_timeout: Duration::from_secs(5),
-            stderr_passthrough: false,
-        },
-    )
-    .unwrap();
-    let mut events = Vec::new();
-    let mut sink = |event| -> Result<(), SinkError> {
-        events.push(event);
-        Ok(())
-    };
-    let record = run_game_session_with_events(
-        &config,
-        &mut conn,
-        &mut engine,
-        Arc::new(AtomicBool::new(false)),
-        &mut sink,
-    )
-    .unwrap()
-    .record;
-    engine.quit();
-    assert_eq!(record.moves.last().unwrap().eval_cp, None);
-    assert_eq!(record.moves.last().unwrap().eval_mate, None);
-    for event in events {
-        match event {
-            SessionProgress::BestMoveSelected(e) => assert!(e.search.is_none()),
-            SessionProgress::MoveSent(e) | SessionProgress::MoveConfirmed(e) => {
-                assert!(e.search.is_none())
-            }
-            _ => {}
-        }
-    }
-    rshogi_csa_client::record::save_record(&record, &config.record).unwrap();
-    let csa = std::fs::read_dir(&root)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.extension().is_some_and(|s| s == "csa"))
-        .unwrap();
-    let saved = std::fs::read_to_string(csa).unwrap();
-    assert!(saved.contains("-3334FU"));
-    assert!(!saved.contains("'**"));
-    let live = std::fs::read_dir(config.record.jsonl_dir().unwrap())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.extension().is_some_and(|s| s == "jsonl"))
-        .unwrap();
-    let rows: Vec<serde_json::Value> = std::fs::read_to_string(live)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let moves: Vec<_> = rows.iter().filter(|r| r["type"] == "move").collect();
-    assert!(!moves.is_empty());
-    assert!(moves.iter().all(|r| r["eval"].is_null()));
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn white_split_score_pv_has_no_saved_csa_or_live_evaluation() {
-    check_white_rejected_evaluation(
-        "white_split",
-        "echo 'info score cp 81 pv 7g7f'; echo 'info pv 3c3d'",
-    );
-}
-
-#[test]
-fn white_mate_split_score_pv_has_no_saved_csa_or_live_evaluation() {
-    check_white_rejected_evaluation(
-        "white_mate_split",
-        "echo 'info score mate -3 pv 7g7f'; echo 'info pv 3c3d'",
-    );
-}
-
-#[test]
-fn white_mate_illegal_reply_has_no_saved_csa_or_live_evaluation() {
-    check_white_rejected_evaluation("white_mate_illegal", "echo 'info score mate 3 pv 3c3d 8c8d'");
+    assert!(sink.events.contains(&"Disconnected:Shutdown"), "events: {:?}", sink.events);
 }

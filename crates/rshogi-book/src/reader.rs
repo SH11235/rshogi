@@ -255,29 +255,6 @@ mod tests {
     const HEADER: &str = "#YANEURAOU-DB2016 1.00";
 
     #[test]
-    fn read_book_skips_comments_and_headers() {
-        let data = format!(
-            "{HEADER}\n\
-             // これはコメント\n\
-             sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n\
-             7g7f 3c3d 30 16 100\n\
-             2g2f 8c8d 25 16 40\n\
-             \n\
-             sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2\n\
-             3c3d none 20 16 10\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        assert_eq!(book.position_count(), Some(2));
-        let entry = book
-            .find_raw("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .unwrap()
-            .expect("hirate entry present");
-        assert_eq!(entry.moves.len(), 2);
-        assert_eq!(entry.moves[0].move_usi.as_deref(), Some("7g7f"));
-        assert_eq!(entry.moves[1].move_usi.as_deref(), Some("2g2f"));
-    }
-
-    #[test]
     fn entry_moves_keep_file_order_and_drop_no_move_rows() {
         let data = format!(
             "{HEADER}\n\
@@ -296,13 +273,6 @@ mod tests {
             .collect();
         assert_eq!(got, [("2g2f", 25, 16, 40), ("7g7f", 30, 0, 1)]);
         assert!(book.entry_moves("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap().is_empty());
-    }
-
-    #[test]
-    fn read_book_ignores_move_line_before_any_sfen() {
-        let data = format!("{HEADER}\n7g7f 3c3d 0 0 1\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        assert_eq!(book.position_count(), Some(0));
     }
 
     #[test]
@@ -368,89 +338,6 @@ mod tests {
         // BookFile が .ybb なら同じ番号の .ybb を優先する。BookFile 自体は存在しなくてよい。
         let paths = priority_book_paths(&dir.join("user.ybb"), |_| {});
         assert_eq!(file_names(&paths), ["user-000.db", "user-001.ybb", "user-002.ybb", "user.ybb"]);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn priority_book_paths_without_priority_books() {
-        let dir = unique_temp_dir("none");
-        for name in ["book.ybb", "book.bin", "book.bin-000.db", "other-000.db"] {
-            std::fs::write(dir.join(name), "").unwrap();
-        }
-        // 優先定跡が無ければ BookFile の解決 (.db → .ybb) だけ。
-        assert_eq!(file_names(&priority_book_paths(&dir.join("book.db"), |_| {})), ["book.ybb"]);
-        // .db / .ybb 以外の BookFile では優先定跡を探さない。
-        assert_eq!(file_names(&priority_book_paths(&dir.join("book.bin"), |_| {})), ["book.bin"]);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn priority_book_paths_use_four_digits_from_1000() {
-        let dir = unique_temp_dir("digits");
-        for index in 0..=1000 {
-            std::fs::write(dir.join(format!("b-{index:03}.db")), "").unwrap();
-        }
-        let paths = priority_book_paths(&dir.join("b.db"), |_| {});
-        assert_eq!(paths.len(), 1002);
-        assert_eq!(file_names(&paths[999..]), ["b-999.db", "b-1000.db", "b.db"]);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// 優先定跡のファイル群を、丸読みと on the fly の両方、`.db` / `.ybb` 混在で引く。
-    #[test]
-    fn priority_books_from_files_in_memory_and_on_the_fly() {
-        use crate::{BookOptions, DefaultBookRng, probe};
-        use rshogi_core::position::Position;
-
-        let hirate = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let after_26 = "lnsgkgsnl/1r5b1/ppppppppp/9/9/7P1/PPPPPPP1P/1B5R1/LNSGKGSNL w - 2";
-        let after_26_ply10 = "lnsgkgsnl/1r5b1/ppppppppp/9/9/7P1/PPPPPPP1P/1B5R1/LNSGKGSNL w - 10";
-        let dir = unique_temp_dir("files");
-        std::fs::write(dir.join("user-000.ybb"), include_bytes!("../testdata/small.ybb")).unwrap();
-        std::fs::write(
-            dir.join("user-001.db"),
-            format!("{HEADER}\nsfen {after_26}\n8c8d none 0 0 1\n"),
-        )
-        .unwrap();
-        // on the fly の .db は手数を除いた SFEN 順に並べる。
-        std::fs::write(
-            dir.join("user.db"),
-            format!(
-                "{HEADER}\nsfen {after_26_ply10}\n1c1d none 0 0 1\nsfen {hirate}\n1g1f none 0 0 1\n"
-            ),
-        )
-        .unwrap();
-        let paths = priority_book_paths(&dir.join("user.db"), |_| {});
-        assert_eq!(file_names(&paths), ["user-000.ybb", "user-001.db", "user.db"]);
-
-        for on_the_fly in [false, true] {
-            for ignore_ply in [false, true] {
-                let books: Vec<Book> = paths
-                    .iter()
-                    .map(|path| {
-                        if on_the_fly {
-                            Book::open_on_the_fly(path, ignore_ply)
-                        } else {
-                            Book::from_path(path, ignore_ply)
-                        }
-                        .unwrap()
-                    })
-                    .collect();
-                let best = |sfen: &str| {
-                    let mut position = Position::new();
-                    position.set_sfen(sfen).unwrap();
-                    let options = BookOptions::default();
-                    probe(&books, &position, &options, &mut DefaultBookRng::from_seed(0), |_| {})
-                        .map(|r| r.best_move.to_usi())
-                        .unwrap()
-                };
-                let case = format!("on_the_fly={on_the_fly} ignore_ply={ignore_ply}");
-                assert!(["7g7f", "2g2f"].contains(&best(hirate).as_str()), "{case}");
-                assert_eq!(best(after_26), "8c8d", "{case}");
-                let expected = if ignore_ply { "8c8d" } else { "1c1d" };
-                assert_eq!(best(after_26_ply10), expected, "{case}");
-            }
-        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

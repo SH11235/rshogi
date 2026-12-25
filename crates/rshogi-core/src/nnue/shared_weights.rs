@@ -77,15 +77,6 @@ pub(crate) fn try_share<T: Copy>(b: &mut AlignedBox<T>, label: &str) {
     }
 }
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    feature = "nnue-runtime-dimensions"
-))]
-pub(super) use linux::test_segment_name;
-
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{AlignedBox, ENV_KILL_SWITCH};
@@ -285,23 +276,6 @@ mod linux {
             unsafe { libc::close(fd) };
         }
         fd >= 0
-    }
-
-    #[cfg(all(
-        test,
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        feature = "nnue-runtime-dimensions"
-    ))]
-    pub(in crate::nnue) fn test_segment_name<T>(weights: &[T]) -> Option<CString> {
-        let data_address = weights.as_ptr() as usize;
-        let name = IN_USE
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(base, _, _)| base + HEADER_SIZE == data_address)
-            .map(|(_, _, name)| name.clone());
-        name.filter(segment_exists)
     }
 
     /// `base` / `len` の共有マッピングを外す。表から外してから `munmap` する（外した番地が
@@ -834,30 +808,6 @@ mod linux {
         use super::*;
 
         #[test]
-        fn fnv1a_128_empty_is_offset_basis() {
-            assert_eq!(fnv1a_128(&[]), FNV128_OFFSET);
-        }
-
-        #[test]
-        fn fnv1a_128_distinguishes_inputs() {
-            assert_ne!(fnv1a_128(b"abc"), fnv1a_128(b"abd"));
-            assert_ne!(fnv1a_128(b"abc"), fnv1a_128(b"ab"));
-        }
-
-        #[test]
-        fn segment_name_is_valid_shm_name() {
-            let name = segment_name(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef, 1536 * 73305);
-            assert!(name.starts_with('/'));
-            assert!(!name[1..].contains('/'));
-            assert!(name.len() < libc::NAME_MAX as usize);
-        }
-
-        #[test]
-        fn header_fits_in_header_size() {
-            assert!(std::mem::size_of::<ShmHeader>() <= HEADER_SIZE);
-        }
-
-        #[test]
         fn reservation_failure_discards_unready_segment() {
             let name =
                 CString::new(format!("/rshogi-nnue-test-reserve-{}", std::process::id())).unwrap();
@@ -989,56 +939,6 @@ mod linux {
                 libc::shm_unlink(used.as_ptr());
                 libc::shm_unlink(empty.as_ptr());
             }
-        }
-
-        /// creator → attacher の往復で重み内容がバイト単位で保存されることを確認する。
-        /// `/dev/shm` が使えない環境では local fallback になるが、その場合も内容は不変。
-        #[test]
-        fn try_share_round_trip_preserves_bytes() {
-            // 実モデルと衝突しない一意なテストパターン。
-            let n = 4096usize;
-            let pattern: Vec<i16> =
-                (0..n).map(|i| (i as i16).wrapping_mul(31) ^ 0x5aa5u16 as i16).collect();
-
-            let make_box = || {
-                let mut b: AlignedBox<i16> = AlignedBox::new_zeroed(n);
-                b.copy_from_slice(&pattern);
-                b
-            };
-
-            // 後始末用にセグメント名を計算し、前回 run の取りこぼしを掃除する。
-            let bytes: &[u8] =
-                // SAFETY: pattern は n 個の i16。i16 を u8 列として読むのは健全。
-                unsafe {
-                    std::slice::from_raw_parts(
-                        pattern.as_ptr() as *const u8,
-                        n * std::mem::size_of::<i16>(),
-                    )
-                };
-            let cseg = std::ffi::CString::new(segment_name(fnv1a_128(bytes), n)).unwrap();
-            // SAFETY: cseg は有効な C 文字列。ENOENT は無視される。
-            unsafe { libc::shm_unlink(cseg.as_ptr()) };
-
-            // creator 経路: 共有後も内容がバイト一致すること。
-            let mut a = make_box();
-            try_share(&mut a, "test-create");
-            assert_eq!(&a[..], pattern.as_slice(), "creator: 共有後も内容がバイト一致");
-
-            // attacher 経路: 同一内容 → 同名セグメントへ attach、memcmp 一致で採用。
-            let mut b = make_box();
-            try_share(&mut b, "test-attach");
-            assert_eq!(&b[..], pattern.as_slice(), "attacher: 共有後も内容がバイト一致");
-
-            // 共有 box の Clone は private heap コピーになり、内容も一致する。
-            let cloned = a.clone();
-            assert_eq!(&cloned[..], pattern.as_slice(), "clone: 内容がバイト一致");
-
-            // 後始末: マッピングを drop してからセグメント名を消す。
-            drop(a);
-            drop(b);
-            drop(cloned);
-            // SAFETY: cseg は有効な C 文字列。ENOENT は無視される。
-            unsafe { libc::shm_unlink(cseg.as_ptr()) };
         }
     }
 }

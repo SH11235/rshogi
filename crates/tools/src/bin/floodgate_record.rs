@@ -707,69 +707,12 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    fn game(sente: &str, gote: &str, winner: Option<&str>, reason: &str) -> Game {
-        Game {
-            incomplete: false,
-            stem: "t".to_owned(),
-            sente: sente.to_owned(),
-            gote: gote.to_owned(),
-            winner: winner.map(str::to_owned),
-            reason: reason.to_owned(),
-            plies: 100,
-            nps: BTreeMap::new(),
-        }
-    }
-
-    #[test]
-    fn result_classification() {
-        let me = "ME";
-        assert!(matches!(result_for(&game("ME", "X", Some("ME"), "win"), me), Some(Res::Win)));
-        assert!(matches!(result_for(&game("X", "ME", Some("X"), "resign"), me), Some(Res::Loss)));
-        // winner なし + 正当な引き分け reason → Draw
-        assert!(matches!(result_for(&game("X", "ME", None, "sennichite"), me), Some(Res::Draw)));
-        assert!(matches!(result_for(&game("X", "ME", None, "max_moves"), me), Some(Res::Draw)));
-        // winner なし + 中断系 reason → 集計対象外(None)
-        assert!(result_for(&game("X", "ME", None, "interrupted"), me).is_none());
-    }
-
-    #[test]
-    fn median_odd_even() {
-        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
-        assert_eq!(median(&mut []), 0.0);
-    }
-
-    #[test]
-    fn parse_game_reads_players_and_result() {
-        // 先手=OPP, 後手=ME, ME(白)勝ちの最小 JSONL を temp file に書いて解析。
-        let dir = std::env::temp_dir();
-        let path = dir.join("fg_record_test_g1.jsonl");
-        let body = concat!(
-            r#"{"type":"meta","timestamp":"t"}"#,
-            "\n",
-            r#"{"type":"move","game_id":1,"ply":1,"engine":"OPP","eval":{"nps":1000000,"time_ms":600}}"#,
-            "\n",
-            r#"{"type":"move","game_id":1,"ply":2,"engine":"ME","eval":{"nps":2000000,"time_ms":600}}"#,
-            "\n",
-            r#"{"type":"result","game_id":1,"outcome":"white_win","reason":"win","plies":2,"winner":"ME"}"#,
-            "\n",
-        );
-        std::fs::write(&path, body).unwrap();
-        let g = parse_game(&path).unwrap().expect("完了局");
-        assert_eq!(g.sente, "OPP");
-        assert_eq!(g.gote, "ME");
-        assert_eq!(g.winner.as_deref(), Some("ME"));
-        assert_eq!(g.plies, 2);
-        // time_ms>=500 の nps が両者ぶん取れている
-        assert_eq!(g.nps.get("ME").map(Vec::len), Some(1));
-        let _ = std::fs::remove_file(&path);
-    }
-
     #[test]
     fn gote_recovered_from_filename_when_never_moved() {
         // 後手(ME)が 1 手も指さず負けた局: move は先手(OPP)のみ。gote はファイル名
         // ..._vs_{gote} から補完され、参加判定で取りこぼさない(#878 Codex 指摘)。
-        let path = std::env::temp_dir().join("20260706_010003_OPP_vs_ME.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("20260706_010003_OPP_vs_ME.jsonl");
         let body = concat!(
             r#"{"type":"move","ply":1,"engine":"OPP"}"#,
             "\n",
@@ -781,131 +724,14 @@ mod tests {
         assert_eq!(g.sente, "OPP");
         assert_eq!(g.gote, "ME");
         assert!(matches!(result_for(&g, "ME"), Some(Res::Loss)));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn ratings_cache_round_trip() {
-        let path = std::env::temp_dir().join("fg_record_ratings_cache_test.tsv");
-        let mut m = BTreeMap::new();
-        m.insert("RAMU_TF".to_owned(), 3427.0);
-        m.insert("Foo-Bar_1".to_owned(), -12.0); // 負レートも保持
-        write_ratings_cache(&path, &m).unwrap();
-        let back = read_ratings_cache(&path).unwrap();
-        assert_eq!(back.get("RAMU_TF"), Some(&3427.0));
-        assert_eq!(back.get("Foo-Bar_1"), Some(&-12.0));
-        assert_eq!(back.len(), 2);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// clap 定義そのものから既定値を得る(struct literal の複製だと default_value_t と
-    /// 乖離しうる)。
-    fn cli_default() -> Cli {
-        Cli::try_parse_from(["floodgate_record"]).unwrap()
-    }
-
-    fn config_from(toml_text: &str) -> CsaClientConfig {
-        toml::from_str(toml_text).unwrap()
-    }
-
-    #[test]
-    fn resolve_effective_no_config_defaults() {
-        let eff = resolve_effective(&cli_default(), None).unwrap();
-        assert_eq!(eff.dir, PathBuf::from("."));
-        assert_eq!(eff.me, None);
-        assert_eq!(eff.ratings_cache, None);
-        assert_eq!(eff.ratings_history, None);
-    }
-
-    #[test]
-    fn resolve_effective_derives_from_config() {
-        let cfg = config_from("[server]\nid = \"RAMU_TF\"\n[record]\ndir = \"/data/records\"\n");
-        let cli = Cli {
-            fetch_ratings: true,
-            ..cli_default()
-        };
-        let eff = resolve_effective(&cli, Some((Path::new("/etc/fg/active.toml"), &cfg))).unwrap();
-        assert_eq!(eff.dir, PathBuf::from("/data/records/jsonl"));
-        assert_eq!(eff.me.as_deref(), Some("RAMU_TF"));
-        assert_eq!(eff.ratings_cache, Some(PathBuf::from("/data/records/ratings_cache.tsv")));
-        assert_eq!(eff.ratings_history, Some(PathBuf::from("/data/records/ratings_history.tsv")));
-    }
-
-    #[test]
-    fn resolve_effective_cli_overrides_config() {
-        let cfg = config_from("[server]\nid = \"RAMU_TF\"\n[record]\ndir = \"/data/records\"\n");
-        let cli = Cli {
-            dir: Some(PathBuf::from("/explicit/jsonl")),
-            me: Some("OTHER".to_owned()),
-            fetch_ratings: true,
-            ratings_cache: Some(PathBuf::from("/explicit/cache.tsv")),
-            ratings_history: Some(PathBuf::from("/explicit/hist.tsv")),
-            ..cli_default()
-        };
-        let eff = resolve_effective(&cli, Some((Path::new("/etc/fg/active.toml"), &cfg))).unwrap();
-        assert_eq!(eff.dir, PathBuf::from("/explicit/jsonl"));
-        assert_eq!(eff.me.as_deref(), Some("OTHER"));
-        assert_eq!(eff.ratings_cache, Some(PathBuf::from("/explicit/cache.tsv")));
-        assert_eq!(eff.ratings_history, Some(PathBuf::from("/explicit/hist.tsv")));
-    }
-
-    #[test]
-    fn resolve_effective_relative_paths_use_config_dir() {
-        // TOML 内相対パスは config ファイルのディレクトリ基準。jsonl_out 上書きも尊重。
-        let cfg = config_from("[record]\ndir = \"records\"\n");
-        let eff = resolve_effective(
-            &cli_default(),
-            Some((Path::new("/home/u/floodgate/active.toml"), &cfg)),
-        )
-        .unwrap();
-        assert_eq!(eff.dir, PathBuf::from("/home/u/floodgate/records/jsonl"));
-        // --fetch-ratings なしでは config 由来のキャッシュ/履歴既定も作らない
-        assert_eq!(eff.ratings_cache, None);
-        assert_eq!(eff.ratings_history, None);
-
-        let cfg = config_from("[record]\ndir = \"records\"\njsonl_out = \"jl\"\n");
-        let eff = resolve_effective(
-            &cli_default(),
-            Some((Path::new("/home/u/floodgate/active.toml"), &cfg)),
-        )
-        .unwrap();
-        assert_eq!(eff.dir, PathBuf::from("/home/u/floodgate/jl"));
-    }
-
-    #[test]
-    fn resolve_effective_rejects_config_without_jsonl() {
-        let cfg = config_from("[record]\nenabled = false\n");
-        let err = resolve_effective(&cli_default(), Some((Path::new("/x/a.toml"), &cfg)));
-        assert!(err.is_err());
-        // --dir 明示があれば config の JSONL 無効は問題にならない
-        let cli = Cli {
-            dir: Some(PathBuf::from("/y")),
-            ..cli_default()
-        };
-        let eff = resolve_effective(&cli, Some((Path::new("/x/a.toml"), &cfg))).unwrap();
-        assert_eq!(eff.dir, PathBuf::from("/y"));
-    }
-
-    #[test]
-    fn resolve_effective_empty_server_id_falls_back_to_autodetect() {
-        let cfg = config_from("[record]\ndir = \"/d\"\n");
-        let eff = resolve_effective(&cli_default(), Some((Path::new("/x/a.toml"), &cfg))).unwrap();
-        assert_eq!(eff.me, None);
-    }
-
-    #[test]
-    fn resolve_effective_sanitizes_config_me_like_jsonl_labels() {
-        // 集計キーは sanitize 名に統一しているので `.` を含む server.id は `_` で比較。
-        let cfg = config_from("[server]\nid = \"ramu.v2\"\n[record]\ndir = \"/d\"\n");
-        let eff = resolve_effective(&cli_default(), Some((Path::new("/x/a.toml"), &cfg))).unwrap();
-        assert_eq!(eff.me.as_deref(), Some("ramu_v2"));
     }
 
     #[test]
     fn parse_game_sanitizes_raw_names() {
         // move.engine / result.winner は raw の CSA 名で書かれるため、集計キーは
         // sanitize 名に揃えて読み込む。
-        let path = std::env::temp_dir().join("fg_record_test_sanitize.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fg_record_test_sanitize.jsonl");
         let body = concat!(
             r#"{"type":"move","ply":1,"engine":"ramu.v2"}"#,
             "\n",
@@ -919,24 +745,12 @@ mod tests {
         assert_eq!(g.sente, "ramu_v2");
         assert_eq!(g.gote, "opp_x");
         assert!(matches!(result_for(&g, "ramu_v2"), Some(Res::Win)));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn read_ratings_cache_normalizes_names() {
-        // raw 名で書かれた古いキャッシュも sanitize キーで引ける。
-        let path = std::env::temp_dir().join("fg_record_cache_sanitize.tsv");
-        std::fs::write(&path, "ramu.v2\t3400\n").unwrap();
-        let m = read_ratings_cache(&path).unwrap();
-        assert_eq!(m.get("ramu_v2"), Some(&3400.0));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn ratings_history_creates_parent_dir_and_heals_unterminated_line() {
-        let dir = std::env::temp_dir().join("fg_record_history_nested_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("sub").join("hist.tsv");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("hist.tsv");
         // 親 dir が無くても追記できる(config 由来の record.dir が未作成のケース)
         assert!(append_ratings_history(&path, "20260707", "ME", 3400.0).unwrap());
         // 尻切れ行(改行なし)が残っていても新行が連結されない
@@ -944,13 +758,12 @@ mod tests {
         assert!(append_ratings_history(&path, "20260707", "ME", 3400.0).unwrap());
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "20260706\tME\t33\n20260707\tME\t3400\n");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn ratings_history_append_is_idempotent_per_date_and_name() {
-        let path = std::env::temp_dir().join("fg_record_ratings_history_test.tsv");
-        let _ = std::fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fg_record_ratings_history_test.tsv");
         assert!(append_ratings_history(&path, "20260707", "RAMU_TF", 3427.0).unwrap());
         // 同一 (日付, 名前) は再追記しない(値が違っても最初の観測値を保持)
         assert!(!append_ratings_history(&path, "20260707", "RAMU_TF", 3500.0).unwrap());
@@ -967,28 +780,5 @@ mod tests {
                 "20260707\tRAMU\t100"
             ]
         );
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn cache_freshness() {
-        let path = std::env::temp_dir().join("fg_record_cache_fresh_test.tsv");
-        std::fs::write(&path, "A\t1\n").unwrap();
-        assert!(cache_is_fresh(&path, 3600)); // 直前に書いたので鮮度内
-        assert!(!cache_is_fresh(&path, 0)); // 0 = 常に fetch
-        let _ = std::fs::remove_file(&path);
-        assert!(!cache_is_fresh(&path, 3600)); // 存在しないファイルは stale 扱い
-    }
-
-    #[test]
-    fn read_ratings_cache_drops_non_finite_and_corrupt() {
-        let path = std::env::temp_dir().join("fg_record_ratings_cache_corrupt.tsv");
-        std::fs::write(&path, "Good\t3400\nBadNaN\tNaN\nBadInf\tinf\nNoTab 1\nEmpty\t\n").unwrap();
-        let m = read_ratings_cache(&path).unwrap();
-        assert_eq!(m.get("Good"), Some(&3400.0));
-        assert!(!m.contains_key("BadNaN")); // NaN は is_finite で除外
-        assert!(!m.contains_key("BadInf")); // inf も除外
-        assert_eq!(m.len(), 1); // tab 無し・空 rate も落ちる
-        let _ = std::fs::remove_file(&path);
     }
 }

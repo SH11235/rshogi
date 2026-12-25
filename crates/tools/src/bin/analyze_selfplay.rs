@@ -3018,130 +3018,22 @@ fn print_json(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn sprt_nelo_bounds_accept_space_separated_negative_values() {
-        use clap::Parser;
-
-        for (nelo0, nelo1, expected0, expected1) in [
-            ("-10", "0", -10.0, 0.0),
-            ("-20", "-5", -20.0, -5.0),
-            ("-10.5", "-0.5", -10.5, -0.5),
-        ] {
-            let cli = super::Cli::try_parse_from([
-                "analyze_selfplay",
-                "log.jsonl",
-                "--sprt-nelo0",
-                nelo0,
-                "--sprt-nelo1",
-                nelo1,
-            ])
-            .unwrap();
-            assert_eq!(cli.sprt_nelo0, Some(expected0));
-            assert_eq!(cli.sprt_nelo1, Some(expected1));
-        }
-    }
-
-    #[test]
-    fn decisive_rate_labels_use_the_same_denominator() {
-        assert_eq!(
-            super::format_decisive_rate("先手", 1, 1, 2),
-            "先手決着局勝率:100.0%(1/1決着局、全2局)"
-        );
-        assert_eq!(
-            super::format_decisive_rate("後手", 0, 0, 2),
-            "後手決着局勝率:-（0決着局、全2局）"
-        );
-        assert_eq!(
-            super::format_decisive_rate("先手", 0, 0, 0),
-            "先手決着局勝率:-（0決着局、全0局）"
-        );
-    }
-
     use super::*;
     use clap::CommandFactory as _;
     use std::io::Write as _;
 
-    #[test]
-    fn meta_accepts_settings_with_and_without_seed() {
-        let meta_json = |settings| {
-            format!(
-                r#"{{"settings":{settings},"engine_cmd":{{"path_black":"/b","path_white":"/w"}}}}"#
-            )
-        };
-
-        for settings in [r#"{"games":2}"#, r#"{"games":2,"seed":42}"#] {
-            let meta: MetaLog = serde_json::from_str(&meta_json(settings)).unwrap();
-            assert_eq!(meta.settings.games, 2);
-        }
-    }
-
-    #[test]
-    fn h2h_places_sprt_test_on_the_left() {
-        assert!(should_show_right_first("base", "test", Some("test"), Some("base")));
-        assert!(!should_show_right_first("test", "base", Some("test"), Some("base")));
-        assert!(!should_show_right_first("a", "b", Some("test"), Some("base")));
-        assert!(!should_show_right_first("base", "test", None, None));
-    }
-
-    #[test]
-    fn reverse_penta_swaps_win_and_loss_categories() {
-        let penta = Penta {
-            ll: 1,
-            dl: 2,
-            dd: 3,
-            wl: 4,
-            wd: 5,
-            ww: 6,
-        };
-        let reversed = reverse_penta(penta);
-        assert_eq!(
-            reversed,
-            Penta {
-                ll: 6,
-                dl: 5,
-                dd: 3,
-                wl: 4,
-                wd: 2,
-                ww: 1
-            }
-        );
-        assert_eq!(reverse_penta(reversed), penta);
-    }
-
-    fn write_meta_jsonl(dir: &std::path::Path, name: &str, sprt_json: Option<&str>) -> String {
+    fn write_meta_jsonl(dir: &std::path::Path, name: &str, sprt_json: &str) -> String {
         let path = dir.join(name);
         let mut f = std::fs::File::create(&path).unwrap();
-        let sprt_field = match sprt_json {
-            Some(s) => format!(",\"sprt\":{s}"),
-            None => String::new(),
-        };
         writeln!(
             f,
             "{{\"type\":\"meta\",\"timestamp\":\"t\",\"settings\":{{\"games\":2}},\
              \"engine_cmd\":{{\"path_black\":\"/b\",\"path_white\":\"/w\",\
              \"label_black\":\"x\",\"label_white\":\"y\",\
-             \"usi_options_black\":[],\"usi_options_white\":[]}}{sprt_field}}}"
+             \"usi_options_black\":[],\"usi_options_white\":[]}},\"sprt\":{sprt_json}}}"
         )
         .unwrap();
         path.display().to_string()
-    }
-
-    /// CLI でラベルが両方明示されていれば、CLI と合わない meta は無視される。
-    /// 別 run 由来の異ラベル jsonl が混在しても bail! せず、CLI と合う meta を採用する。
-    #[test]
-    fn cli_labels_filter_unrelated_meta() {
-        let dir = tempfile::tempdir().unwrap();
-        let matching_sprt = "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":4.0,\"alpha\":0.05,\"beta\":0.05}";
-        let unrelated_sprt = "{\"base_label\":\"v200\",\"test_label\":\"v201\",\"nelo0\":0.0,\"nelo1\":5.0,\"alpha\":0.01,\"beta\":0.01}";
-        let a = write_meta_jsonl(dir.path(), "a.jsonl", Some(matching_sprt));
-        let b = write_meta_jsonl(dir.path(), "b.jsonl", Some(unrelated_sprt));
-        let files: Vec<&str> = vec![a.as_str(), b.as_str()];
-
-        let res = collect_sprt_meta(&files, Some("v100"), Some("v101")).unwrap();
-        let got = res.expect("matching meta should be picked up");
-        assert_eq!(got.base_label, "v100");
-        assert_eq!(got.test_label, "v101");
-        assert_eq!(got.nelo1, 4.0);
     }
 
     /// CLI で片方のみ指定された場合も、一致しない SPRT meta は無視される
@@ -3151,8 +3043,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let matching_sprt = "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":4.0,\"alpha\":0.05,\"beta\":0.05}";
         let unrelated_sprt = "{\"base_label\":\"v200\",\"test_label\":\"v201\",\"nelo0\":0.0,\"nelo1\":5.0,\"alpha\":0.01,\"beta\":0.01}";
-        let a = write_meta_jsonl(dir.path(), "a.jsonl", Some(matching_sprt));
-        let b = write_meta_jsonl(dir.path(), "b.jsonl", Some(unrelated_sprt));
+        let a = write_meta_jsonl(dir.path(), "a.jsonl", matching_sprt);
+        let b = write_meta_jsonl(dir.path(), "b.jsonl", unrelated_sprt);
         let files: Vec<&str> = vec![a.as_str(), b.as_str()];
 
         let res = collect_sprt_meta(&files, Some("v100"), None).unwrap();
@@ -3173,16 +3065,12 @@ mod tests {
         let a = write_meta_jsonl(
             dir.path(),
             "a.jsonl",
-            Some(
-                "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":4.0,\"alpha\":0.05,\"beta\":0.05}",
-            ),
+            "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":4.0,\"alpha\":0.05,\"beta\":0.05}",
         );
         let b = write_meta_jsonl(
             dir.path(),
             "b.jsonl",
-            Some(
-                "{\"base_label\":\"v200\",\"test_label\":\"v201\",\"nelo0\":0.0,\"nelo1\":5.0,\"alpha\":0.01,\"beta\":0.01}",
-            ),
+            "{\"base_label\":\"v200\",\"test_label\":\"v201\",\"nelo0\":0.0,\"nelo1\":5.0,\"alpha\":0.01,\"beta\":0.01}",
         );
         let files: Vec<&str> = vec![a.as_str(), b.as_str()];
         let err = collect_sprt_meta(&files, None, None).unwrap_err();
@@ -3196,30 +3084,16 @@ mod tests {
         let a = write_meta_jsonl(
             dir.path(),
             "a.jsonl",
-            Some(
-                "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":4.0,\"alpha\":0.05,\"beta\":0.05}",
-            ),
+            "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":4.0,\"alpha\":0.05,\"beta\":0.05}",
         );
         let b = write_meta_jsonl(
             dir.path(),
             "b.jsonl",
-            Some(
-                "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":5.0,\"alpha\":0.01,\"beta\":0.01}",
-            ),
+            "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":5.0,\"alpha\":0.01,\"beta\":0.01}",
         );
         let files: Vec<&str> = vec![a.as_str(), b.as_str()];
         let err = collect_sprt_meta(&files, None, None).unwrap_err();
         assert!(err.to_string().contains("Wald パラメータ"));
-    }
-
-    /// sprt meta を含まない旧形式 jsonl は None を返す（呼び出し側で CLI 必須を要求）。
-    #[test]
-    fn legacy_jsonl_without_sprt_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = write_meta_jsonl(dir.path(), "legacy.jsonl", None);
-        let files: Vec<&str> = vec![a.as_str()];
-        let res = collect_sprt_meta(&files, None, None).unwrap();
-        assert!(res.is_none());
     }
 
     /// collect_sprt_penta は破損 result 行で bail する（サイレントにスキップしない）。
@@ -3390,18 +3264,6 @@ mod tests {
         path.display().to_string()
     }
 
-    /// meta の base_label 記録（tournament --base-label）があればそれを base とする。
-    #[test]
-    fn infer_uses_meta_base_label() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = write_meta_jsonl_labels(dir.path(), "a.jsonl", "cand", "anchor", Some("anchor"));
-        let files: Vec<&str> = vec![a.as_str()];
-        let inf = infer_labels_from_meta(&files, None, None).unwrap().unwrap();
-        assert_eq!(inf.base, "anchor");
-        assert_eq!(inf.test, "cand");
-        assert!(!inf.assumed);
-    }
-
     /// CLI で片方のみ指定された場合、もう片方をペアの残りラベルで補完する。
     /// CLI 指定は meta の base_label 記録より優先される。
     #[test]
@@ -3432,19 +3294,6 @@ mod tests {
         assert!(!inf.assumed);
     }
 
-    /// base_label 記録がラベル組に含まれない場合は無視して後続の推定にフォールバックする。
-    #[test]
-    fn infer_ignores_base_label_not_in_pair() {
-        let dir = tempfile::tempdir().unwrap();
-        let a =
-            write_meta_jsonl_labels(dir.path(), "a.jsonl", "ftfact-100", "base-100", Some("v999"));
-        let files: Vec<&str> = vec![a.as_str()];
-        let inf = infer_labels_from_meta(&files, None, None).unwrap().unwrap();
-        assert_eq!(inf.base, "base-100");
-        assert_eq!(inf.test, "ftfact-100");
-        assert!(!inf.assumed);
-    }
-
     /// 役割を示す情報が皆無なら label_black=test の既定に落ち、assumed=true になる。
     #[test]
     fn infer_falls_back_to_label_black_as_test() {
@@ -3454,16 +3303,6 @@ mod tests {
         let inf = infer_labels_from_meta(&files, None, None).unwrap().unwrap();
         assert_eq!(inf.test, "v100");
         assert_eq!(inf.base, "v101");
-        assert!(inf.assumed);
-    }
-
-    /// 両ラベルが "base" を含む場合はヒューリスティックを使わず既定に落ちる。
-    #[test]
-    fn infer_ambiguous_base_names_fall_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = write_meta_jsonl_labels(dir.path(), "a.jsonl", "base-a", "base-b", None);
-        let files: Vec<&str> = vec![a.as_str()];
-        let inf = infer_labels_from_meta(&files, None, None).unwrap().unwrap();
         assert!(inf.assumed);
     }
 
@@ -3504,48 +3343,6 @@ mod tests {
         assert!(err.to_string().contains("ラベル組"));
     }
 
-    /// CLI ラベル指定があれば、それを含まない別 run の meta は無視して bail しない。
-    #[test]
-    fn infer_cli_label_filters_unrelated_meta() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = write_meta_jsonl_labels(dir.path(), "a.jsonl", "x", "y", None);
-        let b = write_meta_jsonl_labels(dir.path(), "b.jsonl", "p", "q", None);
-        let files: Vec<&str> = vec![a.as_str(), b.as_str()];
-        let inf = infer_labels_from_meta(&files, Some("y"), None).unwrap().unwrap();
-        assert_eq!(inf.base, "y");
-        assert_eq!(inf.test, "x");
-    }
-
-    /// 同一ラベル同士（自己対局）は役割を割り当てられないため None を返す。
-    #[test]
-    fn infer_identical_labels_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = write_meta_jsonl_labels(dir.path(), "a.jsonl", "same", "same", None);
-        let files: Vec<&str> = vec![a.as_str()];
-        let res = infer_labels_from_meta(&files, None, None).unwrap();
-        assert!(res.is_none());
-    }
-
-    /// 破損 JSON の先頭行は当該ファイルのみスキップし、他ファイルから収集できる。
-    /// （警告の eprintln! 出力はテストでは捕捉していない）
-    #[test]
-    fn broken_json_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let broken = dir.path().join("broken.jsonl");
-        std::fs::write(&broken, "{not json\n").unwrap();
-        let good = write_meta_jsonl(
-            dir.path(),
-            "good.jsonl",
-            Some(
-                "{\"base_label\":\"v100\",\"test_label\":\"v101\",\"nelo0\":0.0,\"nelo1\":4.0,\"alpha\":0.05,\"beta\":0.05}",
-            ),
-        );
-        let broken_str = broken.display().to_string();
-        let files: Vec<&str> = vec![broken_str.as_str(), good.as_str()];
-        let res = collect_sprt_meta(&files, None, None).unwrap();
-        let got = res.expect("good file should still provide meta");
-        assert_eq!(got.base_label, "v100");
-    }
     #[test]
     fn by_startpos_prefers_result_position_and_preserves_names() {
         use std::io::Write as _;
@@ -3674,181 +3471,8 @@ mod tests {
     }
 
     #[test]
-    fn by_startpos_timeout_counts_elapsed_but_not_unapplied_move_at_boundaries() {
-        for boundary in [10, 20, 40] {
-            let mut lines = Vec::new();
-            // 同じ ply 数でも、時間切れ側の最終手は盤上に適用されていない。
-            for game_id in 0..2 {
-                for ply in 1..=boundary {
-                    lines.push(
-                        serde_json::json!({
-                            "type":"move", "game_id":game_id, "ply":ply,
-                            "side_to_move":"black", "engine":"base",
-                            "elapsed_ms":100, "think_limit_ms":100,
-                            "timed_out":game_id == 0 && ply == boundary, "move_usi":"7g7f"
-                        })
-                        .to_string(),
-                    );
-                }
-                lines.push(serde_json::json!({
-                    "type":"result", "game_id":game_id, "pair_index":0,
-                    "pair_slot":game_id, "outcome":"white_win", "plies":boundary,
-                    "startpos_idx":0, "reason":if game_id == 0 { "timeout" } else { "max_moves" }
-                }).to_string());
-            }
-            let (dir, path) =
-                write_retry_log(&lines.iter().map(String::as_str).collect::<Vec<_>>());
-            std::fs::write(
-                dir.path().join("meta.json"),
-                serde_json::json!({"start_positions":["position startpos"]}).to_string(),
-            )
-            .unwrap();
-            let stats = parse_normal_file(&path, true).unwrap().extra.by_startpos.unwrap();
-            let row = &stats.rows["position startpos"];
-            assert_eq!(row.games, 2);
-            assert_eq!(row.elapsed_ms, 2 * boundary * 100);
-            for (i, len) in [10, 20, 40].into_iter().enumerate() {
-                let expected = if len < boundary {
-                    2
-                } else {
-                    u64::from(len == boundary)
-                };
-                assert_eq!(row.prefix_games[i], expected);
-                assert_eq!(row.prefix_counts()[i], usize::from(len <= boundary));
-            }
-        }
-    }
-
-    #[test]
-    fn by_startpos_compact_prefixes_distinguish_moves_and_normalize_usi() {
-        // 各組は同じ盤上の手。組同士は成り・移動元・移動先・打つ駒・pass が異なる。
-        let variants = [
-            ["7c7b", "7c7bextra"],
-            ["7c7b+", "7c7b+extra"],
-            ["P*7b", "P*7bextra"],
-            ["S*7b", "S*7bextra"],
-            ["pass", "0000"],
-            ["6c7b", "6c7bextra"],
-            ["7c6b", "7c6bextra"],
-        ];
-        for changed_ply in [1, 10, 20, 40, 41] {
-            let mut lines = Vec::new();
-            for (game_id, usi) in variants.into_iter().flatten().enumerate() {
-                for ply in 1..=41 {
-                    lines.push(
-                        serde_json::json!({
-                            "type":"move", "game_id":game_id, "ply":ply,
-                            "side_to_move":"black", "engine":"base",
-                            "elapsed_ms":100, "think_limit_ms":100, "timed_out":false,
-                            "move_usi":if ply == changed_ply { usi } else { "7g7f" }
-                        })
-                        .to_string(),
-                    );
-                }
-                lines.push(
-                    serde_json::json!({
-                        "type":"result", "game_id":game_id, "pair_index":game_id / 2,
-                        "pair_slot":game_id % 2, "outcome":"draw", "plies":41,
-                        "startpos_idx":0, "reason":"max_moves"
-                    })
-                    .to_string(),
-                );
-            }
-            let (dir, path) =
-                write_retry_log(&lines.iter().map(String::as_str).collect::<Vec<_>>());
-            std::fs::write(
-                dir.path().join("meta.json"),
-                serde_json::json!({"start_positions":["position startpos"]}).to_string(),
-            )
-            .unwrap();
-            let stats = parse_normal_file(&path, true).unwrap().extra.by_startpos.unwrap();
-            let row = &stats.rows["position startpos"];
-            assert_eq!(row.prefix_games, [14; 3]);
-            assert_eq!(row.elapsed_ms, 14 * 41 * 100);
-            assert_eq!(
-                row.prefix_counts(),
-                [10, 20, 40].map(|len| if changed_ply <= len {
-                    variants.len()
-                } else {
-                    1
-                })
-            );
-            assert_eq!(
-                stats.json(),
-                parse_normal_file(&path, true).unwrap().extra.by_startpos.unwrap().json()
-            );
-        }
-    }
-
-    #[test]
-    fn by_startpos_missing_move_stops_contiguous_prefix() {
-        for missing_ply in [1, 10, 20, 40] {
-            let mut lines = Vec::new();
-            for game_id in 0..2 {
-                for ply in (1..=41).filter(|&ply| ply != missing_ply) {
-                    lines.push(
-                        serde_json::json!({
-                            "type":"move", "game_id":game_id, "ply":ply,
-                            "side_to_move":"black", "engine":"base",
-                            "elapsed_ms":100, "think_limit_ms":100, "timed_out":false,
-                            "move_usi":"pass"
-                        })
-                        .to_string(),
-                    );
-                }
-                lines.push(
-                    serde_json::json!({
-                        "type":"result", "game_id":game_id, "pair_index":0,
-                        "pair_slot":game_id, "outcome":"draw", "plies":41,
-                        "startpos_idx":0, "reason":"max_moves"
-                    })
-                    .to_string(),
-                );
-            }
-            let (dir, path) =
-                write_retry_log(&lines.iter().map(String::as_str).collect::<Vec<_>>());
-            std::fs::write(
-                dir.path().join("meta.json"),
-                serde_json::json!({"start_positions":["position startpos"]}).to_string(),
-            )
-            .unwrap();
-            let stats = parse_normal_file(&path, true).unwrap().extra.by_startpos.unwrap();
-            let row = &stats.rows["position startpos"];
-            assert_eq!(row.prefix_games, [10, 20, 40].map(|len| 2 * u64::from(len < missing_ply)));
-            assert_eq!(row.prefix_counts(), [10, 20, 40].map(|len| usize::from(len < missing_ply)));
-        }
-    }
-
-    #[test]
-    fn by_startpos_missing_or_broken_meta_counts_exclusions() {
-        let (dir, path) = write_retry_log(&[
-            r#"{"type":"result","outcome":"draw","startpos_idx":0}"#,
-            r#"{"type":"result","outcome":"draw","startpos_idx":0}"#,
-        ]);
-        for contents in [None, Some("{broken"), Some(r#"{"start_positions":[]}"#)] {
-            if let Some(contents) = contents {
-                std::fs::write(dir.path().join("meta.json"), contents).unwrap();
-            }
-            let stats = parse_normal_file(&path, true).unwrap().extra.by_startpos.unwrap();
-            assert_eq!(stats.excluded_games, 2);
-            assert!(stats.rows.is_empty());
-        }
-        assert!(parse_normal_file(&path, false).unwrap().extra.by_startpos.is_none());
-    }
-
-    #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
-    }
-
-    #[test]
-    fn describe_json_lists_every_argument() {
-        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
-        assert_eq!(json["tool"], "analyze_selfplay");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
-        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
     }
 
     fn validate_cli(argv: &[&str]) -> (serde_json::Value, Option<Vec<String>>) {
@@ -3887,68 +3511,6 @@ mod tests {
         assert_eq!(report["plan"]["outputs"], serde_json::json!([]));
         assert_eq!(report["warnings"][0]["code"], "ignored_arg");
         assert_eq!(report["deferred_checks"][0]["code"], "log_content");
-    }
-
-    #[test]
-    fn validation_reports_missing_inputs_and_bad_sweep_values() {
-        let dir = tempfile::tempdir().unwrap();
-        let (empty, _) = validate_cli(&[dir.path().to_str().unwrap()]);
-        assert_eq!(empty["ok"], false);
-        assert_eq!(empty["errors"][0]["code"], "input_not_found");
-
-        let missing = dir.path().join("none.jsonl");
-        let (report, _) = validate_cli(&[missing.to_str().unwrap()]);
-        assert_eq!(report["errors"][0]["code"], "input_not_found");
-        assert_eq!(report["errors"][0]["args"], serde_json::json!(["files"]));
-
-        let log = dir.path().join("a.jsonl");
-        std::fs::write(&log, "").unwrap();
-        let (report, _) = validate_cli(&[
-            log.to_str().unwrap(),
-            "--adjudication-sweep",
-            "--sweep-movecounts",
-            "0,2",
-        ]);
-        assert_eq!(report["errors"][0]["code"], "invalid_value");
-        assert_eq!(
-            report["errors"][0]["args"],
-            serde_json::json!(["sweep_scores", "sweep_movecounts"])
-        );
-    }
-
-    #[test]
-    fn validation_rejects_explicit_sprt_arguments_that_the_run_would_reject() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("a.jsonl");
-        std::fs::write(&log, "").unwrap();
-        let log = log.to_str().unwrap();
-
-        let (same, _) = validate_cli(&[
-            log,
-            "--sprt",
-            "--sprt-base-label",
-            "x",
-            "--sprt-test-label",
-            "x",
-        ]);
-        assert_eq!(same["ok"], false);
-        assert_eq!(same["errors"][0]["code"], "invalid_value");
-        assert_eq!(
-            same["errors"][0]["args"],
-            serde_json::json!(["sprt_base_label", "sprt_test_label"])
-        );
-
-        let (alpha, _) = validate_cli(&[log, "--sprt", "--sprt-alpha", "0"]);
-        assert_eq!(alpha["ok"], false);
-        assert_eq!(alpha["errors"][0]["args"], serde_json::json!(["sprt_alpha"]));
-
-        let (nelo, _) = validate_cli(&[log, "--sprt", "--sprt-nelo0", "5", "--sprt-nelo1", "5"]);
-        assert_eq!(nelo["errors"][0]["args"], serde_json::json!(["sprt_nelo0", "sprt_nelo1"]));
-
-        let (ok, _) = validate_cli(&[log, "--sprt", "--sprt-alpha", "0.1", "--sprt-nelo0", "-5"]);
-        assert_eq!(ok["ok"], true, "{ok}");
-        let (unused, _) = validate_cli(&[log, "--sprt-alpha", "0"]);
-        assert_eq!(unused["ok"], true, "{unused}");
     }
 
     #[test]

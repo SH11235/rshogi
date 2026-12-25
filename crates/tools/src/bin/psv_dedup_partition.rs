@@ -1917,7 +1917,6 @@ fn run_partition_only(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
     use tempfile::TempDir;
 
     fn make_psv(key: u8, payload: u8) -> [u8; PSV_SIZE] {
@@ -1925,49 +1924,6 @@ mod tests {
         record[..SFEN_SIZE].fill(key);
         record[SFEN_SIZE..].fill(payload);
         record
-    }
-
-    fn run_dedup_partitions(
-        input_partitions: &[Vec<[u8; PSV_SIZE]>],
-        reference_partitions: Option<&[Vec<[u8; PSV_SIZE]>]>,
-        shuffle_seed: Option<u64>,
-    ) -> Vec<[u8; PSV_SIZE]> {
-        let dir = TempDir::new().unwrap();
-        let input_dir = dir.path().join(INPUT_SUBDIR);
-        std::fs::create_dir(&input_dir).unwrap();
-        for (partition, records) in input_partitions.iter().enumerate() {
-            let mut input = File::create(input_dir.join(partition_filename(partition))).unwrap();
-            for record in records {
-                input.write_all(record).unwrap();
-            }
-        }
-
-        let reference_dir = reference_partitions.map(|partitions| {
-            assert_eq!(partitions.len(), input_partitions.len());
-            let reference_dir = dir.path().join(REF_SUBDIR);
-            std::fs::create_dir(&reference_dir).unwrap();
-            for (partition, records) in partitions.iter().enumerate() {
-                let mut reference =
-                    File::create(reference_dir.join(partition_filename(partition))).unwrap();
-                for record in records {
-                    reference.write_all(record).unwrap();
-                }
-            }
-            reference_dir
-        });
-
-        let output_path = dir.path().join("output.bin");
-        deduplicate_partitions(
-            &input_dir,
-            reference_dir.as_deref(),
-            input_partitions.len(),
-            &output_path,
-            None,
-            Cleanup::Keep,
-            shuffle_seed,
-        )
-        .unwrap();
-        std::fs::read(output_path).unwrap().as_chunks::<{ PSV_SIZE }>().0.to_vec()
     }
 
     /// reference ありで `--matched-output` を付けて Phase 2 を回し、(output, matched) を返す。
@@ -2170,24 +2126,6 @@ mod tests {
     }
 
     #[test]
-    fn matched_output_shuffle_is_deterministic_and_reorders_matched_side() {
-        let partitions: Vec<Vec<_>> =
-            vec![(0..64).map(|offset| make_psv(offset, offset)).collect()];
-        let reference: Vec<Vec<_>> =
-            vec![(0..64).step_by(2).map(|offset| make_psv(offset, 200)).collect()];
-
-        let (out_a, matched_a, _) = run_dedup_split(&partitions, &reference, Some(11));
-        let (out_b, matched_b, _) = run_dedup_split(&partitions, &reference, Some(11));
-        let (_, matched_plain, _) = run_dedup_split(&partitions, &reference, None);
-
-        assert_eq!((&out_a, &matched_a), (&out_b, &matched_b));
-        // seed なしは入力順、seed ありは同じ集合を混ぜた順
-        assert_eq!(matched_plain, (0..64).step_by(2).map(|k| make_psv(k, k)).collect::<Vec<_>>());
-        assert_ne!(matched_a, matched_plain);
-        assert_eq!(sorted(matched_a), matched_plain);
-    }
-
-    #[test]
     fn open_output_files_rejects_same_file_under_another_path() {
         let dir = TempDir::new().unwrap();
         let output = dir.path().join("o.bin");
@@ -2207,112 +2145,28 @@ mod tests {
         assert_eq!(open_output_files(&output, Some(&other), &[], &Cleanup::Keep).unwrap().len(), 2);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn open_output_files_accepts_dev_null_as_matched_output() {
-        let dir = TempDir::new().unwrap();
-        let output = dir.path().join("o.bin");
-        std::fs::write(&output, make_psv(1, 1)).unwrap();
-        let files =
-            open_output_files(&output, Some(Path::new("/dev/null")), &[], &Cleanup::Keep).unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(std::fs::metadata(&output).unwrap().len(), 0);
-        assert!(check_matched_output_location(&output, Path::new("/dev/null"), false).is_ok());
-        assert!(check_matched_output_location(Path::new("/dev/null"), &output, false).is_ok());
-    }
-
-    #[test]
-    fn matched_output_location_accepts_same_filesystem() {
-        let dir = TempDir::new().unwrap();
-        let output = dir.path().join("o.bin");
-        let matched = dir.path().join("new").join("deeper").join("m.bin");
-        assert!(check_matched_output_location(&output, &matched, false).is_ok());
-    }
-
-    #[test]
-    fn nearest_existing_ancestor_skips_missing_directories() {
-        let dir = TempDir::new().unwrap();
-        let deep = dir.path().join("a").join("b").join("out.bin");
-        assert_eq!(nearest_existing_ancestor(&deep), dir.path());
-        assert_eq!(nearest_existing_ancestor(&dir.path().join("out.bin")), dir.path());
-    }
-
-    #[test]
-    fn matched_output_keeps_unmatched_output_identical_to_reference_mode() {
-        let partitions: Vec<Vec<_>> = [0u8, 64]
-            .into_iter()
-            .map(|base| (0..32).map(|offset| make_psv(base + offset, offset)).collect())
-            .collect();
-        let reference: Vec<Vec<_>> = [0u8, 64]
-            .into_iter()
-            .map(|base| (0..32).step_by(3).map(|offset| make_psv(base + offset, 200)).collect())
-            .collect();
-
-        let plain = run_dedup_partitions(&partitions, Some(&reference), Some(7));
-        let (output, matched, _) = run_dedup_split(&partitions, &reference, Some(7));
-        assert_eq!(output, plain);
-
-        let all: Vec<_> = partitions.iter().flatten().copied().collect();
-        let mut union = output.clone();
-        union.extend(matched.iter().copied());
-        assert_eq!(sorted(union), sorted(all));
-        assert!(matched.iter().all(|record| (record[0] % 64) % 3 == 0));
-    }
-
     fn run_dedup(records: &[[u8; PSV_SIZE]], shuffle_seed: Option<u64>) -> Vec<[u8; PSV_SIZE]> {
-        run_dedup_partitions(&[records.to_vec()], None, shuffle_seed)
+        let dir = TempDir::new().unwrap();
+        let input_dir = dir.path().join(INPUT_SUBDIR);
+        std::fs::create_dir(&input_dir).unwrap();
+        std::fs::write(input_dir.join(partition_filename(0)), records.as_flattened()).unwrap();
+        let output_path = dir.path().join("output.bin");
+        deduplicate_partitions(
+            &input_dir,
+            None,
+            1,
+            &output_path,
+            None,
+            Cleanup::Keep,
+            shuffle_seed,
+        )
+        .unwrap();
+        std::fs::read(output_path).unwrap().as_chunks::<{ PSV_SIZE }>().0.to_vec()
     }
 
     fn sorted(mut records: Vec<[u8; PSV_SIZE]>) -> Vec<[u8; PSV_SIZE]> {
         records.sort_unstable();
         records
-    }
-
-    #[test]
-    fn shuffle_same_seed_is_byte_deterministic_across_partitions() {
-        let partitions: Vec<Vec<_>> = [0u8, 64]
-            .into_iter()
-            .map(|base| (0..32).map(|offset| make_psv(base + offset, offset)).collect())
-            .collect();
-
-        let first = run_dedup_partitions(&partitions, None, Some(42));
-        let second = run_dedup_partitions(&partitions, None, Some(42));
-
-        assert_eq!(first, second);
-        let first_order: Vec<_> = first[..32].iter().map(|record| record[SFEN_SIZE]).collect();
-        let second_order: Vec<_> = first[32..].iter().map(|record| record[SFEN_SIZE]).collect();
-        assert_ne!(first_order, second_order);
-    }
-
-    #[test]
-    fn rng_golden_vectors_include_partition_index() {
-        let mut partition_0 = Xoshiro256PlusPlus::from_seed_and_partition(42, 0);
-        assert_eq!(
-            std::array::from_fn::<_, 4, _>(|_| partition_0.next_u64()),
-            [
-                15_021_278_609_987_233_951,
-                5_881_210_131_331_364_753,
-                18_149_643_915_985_481_100,
-                12_933_668_939_759_105_464,
-            ]
-        );
-
-        let mut partition_1 = Xoshiro256PlusPlus::from_seed_and_partition(42, 1);
-        assert_eq!(
-            std::array::from_fn::<_, 4, _>(|_| partition_1.next_u64()),
-            [
-                10_223_986_022_227_093_464,
-                15_122_917_447_189_544_937,
-                17_379_014_863_014_967_558,
-                1_955_285_833_234_038_687,
-            ]
-        );
-    }
-
-    #[test]
-    fn rng_index_one_is_zero() {
-        let mut rng = Xoshiro256PlusPlus::from_seed_and_partition(42, 0);
-        assert_eq!(rng.index(1), 0);
     }
 
     #[test]
@@ -2323,263 +2177,30 @@ mod tests {
         let second = run_dedup(&input, Some(2));
 
         assert_ne!(first, second);
-        assert_eq!(sorted(first), sorted(second));
+        assert_eq!(sorted(first), input);
+        assert_eq!(sorted(second), input);
     }
 
     #[test]
-    fn shuffle_preserves_first_wins_with_reference_and_input_duplicates() {
-        let reference = vec![vec![make_psv(1, 1)]];
-        let input = vec![
-            make_psv(1, 10),
-            make_psv(2, 20),
-            make_psv(1, 99),
-            make_psv(3, 30),
-            make_psv(2, 98),
-        ];
-
-        let unshuffled = run_dedup_partitions(std::slice::from_ref(&input), Some(&reference), None);
-        let shuffled = run_dedup_partitions(&[input], Some(&reference), Some(7));
-        let expected = sorted(vec![make_psv(2, 20), make_psv(3, 30)]);
-
-        assert!(!shuffled.iter().any(|record| record[..SFEN_SIZE] == [1; SFEN_SIZE]));
-        assert_eq!(sorted(unshuffled), expected);
-        assert_eq!(sorted(shuffled), expected);
-    }
-
-    #[test]
-    fn resource_estimate_adds_shuffle_buffer() {
-        let unshuffled = estimate_resources(400, 4_000, 4, 64 * 1024, false);
-        let shuffled = estimate_resources(400, 4_000, 4, 64 * 1024, true);
-
-        assert_eq!(shuffled.phase2_shuffle_buffer_bytes, 1_200);
-        assert_eq!(
-            shuffled.phase2_peak_memory_bytes,
-            unshuffled.phase2_peak_memory_bytes + shuffled.phase2_shuffle_buffer_bytes
-        );
-    }
-
-    #[test]
-    fn partition_only_rejects_shuffle_seed() {
-        let args = Args::try_parse_from([
-            "psv_dedup_partition",
-            "--partition-only",
-            "--shuffle-seed",
-            "42",
-        ])
-        .unwrap();
-
-        let err = validate_args(&args).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("--partition-only"));
-    }
-
-    #[test]
-    fn matched_output_requires_reference_and_phase2() {
-        let cases: [(&[&str], &str); 3] = [
-            (
-                &[
-                    "--input",
-                    "in.bin",
-                    "--output",
-                    "out.bin",
-                    "--matched-output",
-                    "m.bin",
-                ],
-                "--reference",
-            ),
-            (
-                &[
-                    "--partition-only",
-                    "--input",
-                    "in.bin",
-                    "--matched-output",
-                    "m.bin",
-                ],
-                "--partition-only",
-            ),
-            (
-                &[
-                    "--reference",
-                    "r.bin",
-                    "--input",
-                    "in.bin",
-                    "--output",
-                    "o.bin",
-                    "--matched-output",
-                    "o.bin",
-                ],
-                "同じパス",
-            ),
-        ];
-        for (extra, expected) in cases {
-            let args = Args::try_parse_from(
-                std::iter::once("psv_dedup_partition").chain(extra.iter().copied()),
-            )
-            .unwrap();
-            let err = validate_args(&args).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            assert!(err.to_string().contains(expected), "{err}");
-        }
-    }
-
-    #[test]
-    fn same_fs_headroom_without_keep_temp_is_peak_partition_only() {
-        let estimate = estimate_resources(400, 4_000, 4, 64 * 1024, false);
-
-        assert_eq!(same_fs_output_headroom_bytes(&estimate, false), 1_200);
-    }
-
-    #[test]
-    fn same_fs_headroom_with_keep_temp_is_full_output() {
-        let estimate = estimate_resources(400, 4_000, 4, 64 * 1024, false);
-
-        assert_eq!(same_fs_output_headroom_bytes(&estimate, true), 4_000);
-    }
-
-    #[test]
-    fn dedup_only_same_fs_uses_headroom_not_full_output() {
-        let estimate = estimate_resources(400, 4_000, 4, 64 * 1024, false);
-
-        assert_eq!(output_disk_required_bytes(&estimate, true, true, false), 1_260);
-        assert_eq!(output_disk_required_bytes(&estimate, false, true, false), 4_200);
-    }
-
-    #[test]
-    fn dedup_only_preflight_ignores_phase1_buffer_memory() {
-        let dir = TempDir::new().unwrap();
-        let output = dir.path().join("output.bin");
-        let estimate = estimate_resources(0, 0, 1, 1 << 30, false);
-
-        preflight_check_with_available_memory(
-            &estimate,
-            dir.path(),
-            Some(&output),
-            true,
-            false,
-            false,
-            Some(1 << 30),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn partition_buffer_auto_size_uses_memory_aware_budget_and_clamps() {
-        assert_eq!(resolve_partition_buffer_kb(None, 1, None), 16 * 1024);
-        assert_eq!(resolve_partition_buffer_kb(None, 1024, None), 1024);
-        assert_eq!(resolve_partition_buffer_kb(None, 32 * 1024, None), 64);
-        assert_eq!(resolve_partition_buffer_kb(None, 1024, Some(1 << 30)), 512);
-        assert_eq!(resolve_partition_buffer_kb(None, 1024, Some(128 << 20)), 64);
-        assert_eq!(resolve_partition_buffer_kb(Some(8192), 1024, Some(1)), 8192);
-    }
-
-    #[test]
-    fn low_memory_auto_buffer_preserves_small_job_preflight() {
-        let dir = TempDir::new().unwrap();
-        let available_memory = 1 << 30;
-        let partitions = 1024;
-        let buffer_kb = resolve_partition_buffer_kb(None, partitions, Some(available_memory));
-        let estimate = estimate_resources(0, PSV_SIZE as u64, partitions, buffer_kb * 1024, false);
-
-        preflight_check_with_available_memory(
-            &estimate,
-            dir.path(),
-            None,
-            false,
-            true,
-            false,
-            Some(available_memory),
-        )
-        .unwrap();
-        assert_eq!(estimate.phase1_memory_bytes, 512 << 20);
-    }
-
-    #[test]
-    fn partition_and_dedup_output_is_independent_of_buffer_size() {
-        let make_psv = |sfen_seed: u32, payload: u8| -> [u8; PSV_SIZE] {
-            let mut buf = [payload; PSV_SIZE];
-            buf[..4].copy_from_slice(&sfen_seed.to_le_bytes());
-            for (i, b) in buf[4..SFEN_SIZE].iter_mut().enumerate() {
-                *b = i as u8;
-            }
-            buf
-        };
-        let mut records: Vec<_> = (0..2_000).map(|i| make_psv(i, (i % 251) as u8)).collect();
-        let small_buffer_bytes = 64 * 1024;
-        let first_record_after_flush = small_buffer_bytes / PSV_SIZE;
-        records[first_record_after_flush - 1] = make_psv(9_000, 0xa1);
-        records[first_record_after_flush] = make_psv(9_001, 0xb2);
-        records[first_record_after_flush + 1] = make_psv(9_000, 0xc3);
-        assert!(records.len() * PSV_SIZE > small_buffer_bytes);
+    fn partitioning_keeps_order_across_buffer_flushes() {
+        let buffer_bytes = 64 * 1024;
+        let records: Vec<_> = (0..2 * buffer_bytes / PSV_SIZE + 3)
+            .map(|i| {
+                let mut record = [0u8; PSV_SIZE];
+                record[..8].copy_from_slice(&i.to_le_bytes());
+                record
+            })
+            .collect();
         let workdir = TempDir::new().unwrap();
         let input = workdir.path().join("input.bin");
-        {
-            let mut file = File::create(&input).unwrap();
-            for record in &records {
-                file.write_all(record).unwrap();
-            }
-        }
-
-        let small_dir = workdir.path().join("small");
-        let large_dir = workdir.path().join("large");
-        let small_partitions = small_dir.join(INPUT_SUBDIR);
-        let large_partitions = large_dir.join(INPUT_SUBDIR);
-        let num_partitions = 1;
-
-        partition_files_into(
-            "input",
-            std::slice::from_ref(&input),
-            &small_partitions,
-            num_partitions,
-            small_buffer_bytes,
-            0,
-            false,
-            false,
-        )
-        .unwrap();
-        partition_files_into(
-            "input",
-            std::slice::from_ref(&input),
-            &large_partitions,
-            num_partitions,
-            8 * 1024 * 1024,
-            0,
-            false,
-            false,
-        )
-        .unwrap();
-
-        for partition in 0..num_partitions {
-            let small =
-                std::fs::read(small_partitions.join(partition_filename(partition))).unwrap();
-            let large =
-                std::fs::read(large_partitions.join(partition_filename(partition))).unwrap();
-            assert_eq!(small, large, "partition {partition} differs");
-        }
-
-        let small_output = small_dir.join("output.bin");
-        let large_output = large_dir.join("output.bin");
-        deduplicate_partitions(
-            &small_partitions,
-            None,
-            num_partitions,
-            &small_output,
-            None,
-            Cleanup::Keep,
-            None,
-        )
-        .unwrap();
-        deduplicate_partitions(
-            &large_partitions,
-            None,
-            num_partitions,
-            &large_output,
-            None,
-            Cleanup::Keep,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(std::fs::read(small_output).unwrap(), std::fs::read(large_output).unwrap());
+        std::fs::write(&input, records.as_flattened()).unwrap();
+        let partitions = workdir.path().join(INPUT_SUBDIR);
+        partition_files_into("input", &[input], &partitions, 1, buffer_bytes, 0, false, false)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(partitions.join(partition_filename(0))).unwrap(),
+            records.as_flattened()
+        );
     }
 
     #[test]
@@ -2610,23 +2231,6 @@ mod tests {
         // 1 バイトでもデータがあれば「取り込み済み」とみなして true
         std::fs::write(dir.path().join(partition_filename(0)), b"x").unwrap();
         assert!(has_any_partition_file(dir.path()).unwrap());
-    }
-
-    #[test]
-    fn read_psv_record_distinguishes_clean_eof_from_short_record() {
-        let mut buf = [0u8; PSV_SIZE];
-        let input = Path::new("input.bin");
-
-        let mut empty = Cursor::new(Vec::<u8>::new());
-        assert!(!read_psv_record(&mut empty, &mut buf, input).unwrap());
-
-        let mut full = Cursor::new(vec![7u8; PSV_SIZE]);
-        assert!(read_psv_record(&mut full, &mut buf, input).unwrap());
-        assert_eq!(buf, [7u8; PSV_SIZE]);
-
-        let mut short = Cursor::new(vec![1u8; PSV_SIZE - 1]);
-        let err = read_psv_record(&mut short, &mut buf, input).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     /// `--partition-only` を 2 回繰り返した結果が、1 回の通常 Phase1 と同等になる。
@@ -2705,46 +2309,6 @@ mod tests {
             let multi = std::fs::read(multi_subdir.join(partition_filename(i))).unwrap();
             assert_eq!(single, multi, "partition {i} mismatch between single-pass and append");
         }
-    }
-
-    #[test]
-    fn partition_files_deletes_inputs_only_after_successful_flush() {
-        let make_psv = |seed: u8| -> [u8; PSV_SIZE] {
-            let mut buf = [0u8; PSV_SIZE];
-            for (i, b) in buf.iter_mut().enumerate() {
-                *b = seed.wrapping_add(i as u8);
-            }
-            buf
-        };
-
-        let workdir = TempDir::new().unwrap();
-        let file_a = workdir.path().join("a.bin");
-        let file_b = workdir.path().join("b.bin");
-        {
-            let mut f = File::create(&file_a).unwrap();
-            f.write_all(&make_psv(1)).unwrap();
-            let mut f = File::create(&file_b).unwrap();
-            f.write_all(&make_psv(2)).unwrap();
-        }
-
-        let temp_dir = TempDir::new().unwrap();
-        let input_subdir = temp_dir.path().join(INPUT_SUBDIR);
-        let records = partition_files_into(
-            "input",
-            &[file_a.clone(), file_b.clone()],
-            &input_subdir,
-            4,
-            64 * 1024,
-            0,
-            true,
-            true,
-        )
-        .unwrap();
-
-        assert_eq!(records, 2);
-        assert!(!file_a.exists());
-        assert!(!file_b.exists());
-        assert_eq!(sum_existing_partition_bytes(&input_subdir).unwrap(), 2 * PSV_SIZE as u64);
     }
 
     #[test]

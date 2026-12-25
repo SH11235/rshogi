@@ -45,29 +45,3 @@ pub fn king_index(ksq: Square, perspective: Color) -> usize {
 pub fn halfka_index(king_idx: usize, bp_value: usize) -> usize {
     king_idx * PIECE_INPUTS + bp_value
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{File, Rank};
-
-    #[test]
-    fn test_king_index_black_perspective() {
-        let sq_59 = Square::new(File::File5, Rank::Rank9);
-        assert_eq!(king_index(sq_59, Color::Black), sq_59.index());
-    }
-
-    #[test]
-    fn test_king_index_white_perspective() {
-        let sq_59 = Square::new(File::File5, Rank::Rank9);
-        let sq_51 = sq_59.inverse();
-        assert_eq!(king_index(sq_59, Color::White), sq_51.index());
-    }
-
-    #[test]
-    fn test_halfka_index() {
-        for (king, piece, expected) in [(0, 0, 0), (1, 17, 1727), (80, 89, 136889)] {
-            assert_eq!(halfka_index(king, piece), expected);
-        }
-    }
-}

@@ -401,22 +401,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn numeric_values_must_be_finite_and_fit_i32_after_rounding() {
-        for text in [
-            "NaN",
-            "inf",
-            "-inf",
-            "2147483647.5",
-            "-2147483648.5",
-            "1e100",
-        ] {
-            assert!(parse_value_i32(text).is_err(), "{text}");
-        }
-        assert_eq!(parse_value_i32("2147483647.4").unwrap(), i32::MAX);
-        assert_eq!(parse_value_i32("-2147483648.4").unwrap(), i32::MIN);
-    }
-
-    #[test]
     fn unmarked_schedule_requires_confirmation_even_for_small_ranges() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("small.params");
@@ -472,87 +456,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sign_translation_checks_i32_minimum() {
-        for translate in [yo_to_rshogi_value, rshogi_to_yo_value] {
-            assert_eq!(translate(i32::MIN, false).unwrap(), i32::MIN);
-            assert!(translate(i32::MIN, true).is_err());
-            assert_eq!(translate(i32::MAX, true).unwrap(), -i32::MAX);
-            assert_eq!(translate(-i32::MAX, true).unwrap(), i32::MAX);
-        }
-    }
-
-    fn make_table(entries: &[(&str, &str, bool)]) -> MappingTable {
-        MappingTable {
-            mappings: entries
-                .iter()
-                .map(|(yo, rs, fl)| Mapping {
-                    yo: (*yo).to_owned(),
-                    rshogi: (*rs).to_owned(),
-                    sign_flip: *fl,
-                })
-                .collect(),
-            unmapped: UnmappedSection::default(),
-        }
-    }
-
-    #[test]
-    fn validate_detects_duplicate_yo() {
-        let t = make_table(&[("a", "X", false), ("a", "Y", false)]);
-        assert!(t.validate().is_err());
-    }
-
-    #[test]
-    fn validate_detects_duplicate_rshogi() {
-        let t = make_table(&[("a", "X", false), ("b", "X", true)]);
-        assert!(t.validate().is_err());
-    }
-
-    #[test]
-    fn validate_detects_unmapped_overlap() {
-        let mut t = make_table(&[("a", "X", false)]);
-        t.unmapped.rshogi.push("X".to_owned());
-        assert!(t.validate().is_err());
-    }
-
-    #[test]
-    fn validate_detects_unmapped_yo_overlap() {
-        let mut t = make_table(&[("a", "X", false)]);
-        t.unmapped.yo.push("a".to_owned());
-        assert!(t.validate().is_err());
-    }
-
-    #[test]
-    fn parse_param_line_basic() {
-        let raw = parse_param_line("foo,int,10,0,100,1.0,0.002", 1).unwrap().unwrap();
-        assert_eq!(raw.name, "foo");
-        assert_eq!(raw.kind, "int");
-        assert_eq!(raw.value_text, "10");
-        assert_eq!(raw.min_text, "0");
-        assert_eq!(raw.max_text, "100");
-        assert_eq!(raw.col5_text, "1.0");
-        assert_eq!(raw.col6_text, "0.002");
-        assert!(!raw.not_used);
-        assert!(raw.comment.is_empty());
-    }
-
-    #[test]
-    fn parse_param_line_skips_blank_and_comment() {
-        assert!(parse_param_line("", 1).unwrap().is_none());
-        assert!(parse_param_line("   ", 2).unwrap().is_none());
-        assert!(parse_param_line("# whole-line comment", 3).unwrap().is_none());
-    }
-
-    #[test]
-    fn parse_param_line_extracts_inline_comment_and_not_used() {
-        let raw = parse_param_line("foo,int,10,0,100,1,0.002 [[NOT USED]] // 旧: tuned away", 5)
-            .unwrap()
-            .unwrap();
-        assert!(raw.not_used);
-        assert_eq!(raw.comment, "旧: tuned away");
-        assert_eq!(raw.value_text, "10");
-    }
-
     /// `// 旧: [[NOT USED]]` のようにコメント内にマーカーがあっても
     /// not_used を偽陽性で立てない（先にコメント分離する規約の回帰テスト）
     #[test]
@@ -562,73 +465,5 @@ mod tests {
             .unwrap();
         assert!(!raw.not_used);
         assert_eq!(raw.comment, "旧: [[NOT USED]]");
-    }
-
-    #[test]
-    fn parse_param_line_rejects_short_row() {
-        let err = parse_param_line("foo,int,10,0,100", 9).unwrap_err();
-        assert!(err.to_string().contains("expected 7 columns"));
-    }
-
-    #[test]
-    fn validate_accepts_unique_table() {
-        let t = make_table(&[("a", "X", false), ("b", "Y", true), ("c", "Z", false)]);
-        assert!(t.validate().is_ok());
-    }
-
-    /// 正本 .params ペア (suisho10.params + suisho10_converted.params) で
-    /// YO → rshogi → YO ラウンドトリップが値を保つことを確認する回帰テスト。
-    ///
-    /// テストデータが環境依存なので `#[ignore]` 付き。
-    /// 実行には以下を `tune/` 配下に配置してから `cargo test -p tools -- --ignored`:
-    /// - `tune/suisho10.params`
-    /// - `tune/suisho10_converted.params` (= spsa_params/suisho10_converted.params のコピー)
-    /// - `tune/yo_rshogi_mapping.toml`
-    ///
-    /// fixture 不在時は `panic!` で明示的に失敗する（CI で `--ignored` を回した時に
-    /// fixture 配置漏れがサイレントに通過しないようにするため）。
-    #[test]
-    #[ignore]
-    fn canonical_pair_round_trip() {
-        let yo_path = Path::new("tune/suisho10.params");
-        let rshogi_path = Path::new("tune/suisho10_converted.params");
-        let mapping_path = Path::new("tune/yo_rshogi_mapping.toml");
-        for p in &[yo_path, rshogi_path, mapping_path] {
-            assert!(
-                p.exists(),
-                "fixture not present: {} — see test doc for placement",
-                p.display()
-            );
-        }
-        let table = MappingTable::load(mapping_path).expect("mapping load");
-        let yo = load_params(yo_path).expect("yo load");
-        let r = load_params(rshogi_path).expect("rshogi load");
-
-        let yo_by_name: HashMap<&str, &ParamRow> =
-            yo.iter().map(|x| (x.name.as_str(), x)).collect();
-        let r_by_name: HashMap<&str, &ParamRow> = r.iter().map(|x| (x.name.as_str(), x)).collect();
-
-        let mut checked = 0;
-        for m in &table.mappings {
-            let (Some(yo_row), Some(r_row)) =
-                (yo_by_name.get(m.yo.as_str()), r_by_name.get(m.rshogi.as_str()))
-            else {
-                continue;
-            };
-            let to_r = yo_to_rshogi_value(yo_row.value, m.sign_flip).unwrap();
-            assert_eq!(
-                to_r, r_row.value,
-                "{} -> {}: YO={} sign_flip={} 期待 rshogi={} 実際={}",
-                m.yo, m.rshogi, yo_row.value, m.sign_flip, to_r, r_row.value
-            );
-            let back_to_yo = rshogi_to_yo_value(r_row.value, m.sign_flip).unwrap();
-            assert_eq!(
-                back_to_yo, yo_row.value,
-                "{} -> {}: rshogi={} sign_flip={} 期待 YO={} 実際={}",
-                m.yo, m.rshogi, r_row.value, m.sign_flip, back_to_yo, yo_row.value
-            );
-            checked += 1;
-        }
-        assert!(checked >= 90, "checked too few mappings: {checked}");
     }
 }

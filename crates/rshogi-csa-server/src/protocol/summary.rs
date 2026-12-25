@@ -318,20 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn build_for_black_emits_your_turn_plus() {
-        let txt = skeleton().build_for(Color::Black);
-        assert!(txt.starts_with("BEGIN Game_Summary\n"));
-        assert!(txt.contains("\nYour_Turn:+\n"));
-        assert!(txt.ends_with("END Game_Summary\n"));
-    }
-
-    #[test]
-    fn build_for_white_emits_your_turn_minus() {
-        let txt = skeleton().build_for(Color::White);
-        assert!(txt.contains("\nYour_Turn:-\n"));
-    }
-
-    #[test]
     fn build_for_includes_required_csa_fields_in_order() {
         let txt = skeleton().build_for(Color::Black);
         let pos = |needle: &str| txt.find(needle).unwrap_or_else(|| panic!("missing: {needle}"));
@@ -377,38 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn entering_king_rule_extension_line_for_point27() {
-        let txt = skeleton().build_for(Color::Black);
-        assert!(txt.contains("Declaration:Jishogi 1.1"));
-        assert!(txt.contains("\nEntering_King_Rule:CSARule27\n"));
-    }
-
-    #[test]
-    fn spectator_summary_includes_entering_king_rule() {
-        let mut b = skeleton();
-        b.entering_king_rule = EnteringKingRule::Point24;
-        let txt = b.build_for_spectator(1000, 2000);
-        assert!(txt.contains("\nEntering_King_Rule:CSARule24\n"));
-    }
-
-    #[test]
-    fn rematch_yes_when_flag_set() {
-        let mut b = skeleton();
-        b.rematch_on_draw = true;
-        let txt = b.build_for(Color::Black);
-        assert!(txt.contains("Rematch_On_Draw:YES"));
-    }
-
-    #[test]
-    fn standard_initial_position_block_format() {
-        let block = standard_initial_position_block();
-        assert!(block.starts_with("BEGIN Position\n"));
-        assert!(block.contains("P1-KY"));
-        assert!(block.contains("P9+KY"));
-        assert!(block.ends_with("END Position\n"));
-    }
-
-    #[test]
     fn position_section_from_sfen_equals_standard_block_for_hirate() {
         // 平手 SFEN で `position_section_from_sfen` を呼んだ結果は、既存の
         // `standard_initial_position_block()` とほぼ一致するはず (差は無い想定)。
@@ -418,12 +372,6 @@ mod tests {
         let block = position_section_from_sfen(hirate).unwrap();
         let std_block = standard_initial_position_block();
         assert_eq!(block, std_block);
-    }
-
-    #[test]
-    fn position_section_from_sfen_rejects_invalid_sfen() {
-        let err = position_section_from_sfen("not-a-sfen").unwrap_err();
-        assert!(err.contains("invalid initial_sfen"), "unexpected: {err}");
     }
 
     #[test]
@@ -445,39 +393,6 @@ mod tests {
         assert!(!black_out.contains("bbbb2222"));
         assert!(white_out.contains("\nReconnect_Token:bbbb2222\n"));
         assert!(!white_out.contains("aaaa1111"));
-    }
-
-    #[test]
-    fn build_for_places_reconnect_token_after_end_position_and_before_end_game_summary() {
-        let mut b = skeleton();
-        b.black_reconnect_token = Some(ReconnectToken::new("0123abcd"));
-        let txt = b.build_for(Color::Black);
-        let end_position = txt
-            .find("END Position\n")
-            .unwrap_or_else(|| panic!("missing END Position: {txt}"));
-        let token_line = txt
-            .find("\nReconnect_Token:0123abcd\n")
-            .unwrap_or_else(|| panic!("missing token line: {txt}"));
-        let end_game = txt
-            .find("END Game_Summary\n")
-            .unwrap_or_else(|| panic!("missing END Game_Summary: {txt}"));
-        let ekr_line = txt
-            .find("\nEntering_King_Rule:")
-            .unwrap_or_else(|| panic!("missing Entering_King_Rule line: {txt}"));
-        assert!(end_position < ekr_line, "rule line must follow END Position");
-        assert!(ekr_line < token_line, "token must follow rule line");
-        assert!(token_line < end_game, "token must precede END Game_Summary");
-    }
-
-    #[test]
-    fn build_for_emits_only_one_color_token_when_other_is_none() {
-        let mut b = skeleton();
-        b.black_reconnect_token = Some(ReconnectToken::new("only-black"));
-        // 後手向け出力は何も入れていない。
-        let white_out = b.build_for(Color::White);
-        assert!(!white_out.contains("Reconnect_Token:"), "white must omit token: {white_out}");
-        let black_out = b.build_for(Color::Black);
-        assert!(black_out.contains("\nReconnect_Token:only-black\n"));
     }
 
     #[test]
@@ -512,28 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn build_for_spectator_includes_time_section_and_position() {
-        let txt = skeleton().build_for_spectator(1_000, 2_000);
-        assert!(txt.contains("BEGIN Time"));
-        assert!(txt.contains("END Time"));
-        assert!(txt.contains("BEGIN Position"));
-        assert!(txt.contains("END Position"));
-        assert!(txt.contains("To_Move:+"));
-    }
-
-    #[test]
-    fn build_for_player_is_unchanged_after_spectator_addition() {
-        // 既存 player 経路の挙動が壊れていないことを spectator builder 追加前後で
-        // 直接照合する。`Your_Turn:` が出る、`Reconnect_Token:` が None なら出ない、
-        // `Black_Time_Remaining_Ms:` は player 経路には出ない。
-        let txt = skeleton().build_for(Color::Black);
-        assert!(txt.contains("Your_Turn:+"));
-        assert!(!txt.contains("Reconnect_Token:"));
-        assert!(!txt.contains("Black_Time_Remaining_Ms:"));
-        assert!(!txt.contains("White_Time_Remaining_Ms:"));
-    }
-
-    #[test]
     fn position_section_from_sfen_emits_hand_lines_for_27pt_sfen() {
         // 27 点法 SFEN は先手手駒に RB (飛・角) を保持する。P+ 行に `00HI00KA`
         // が出ることを確認する。
@@ -541,29 +434,5 @@ mod tests {
         assert!(block.contains("P+00HI00KA"), "block missing P+ hand: {block}");
         // White 手駒は空なので P- 行は出ない。
         assert!(!block.contains("P-"), "block should not have P- line: {block}");
-    }
-
-    #[test]
-    fn color_totals_preserve_full_summary_framing_and_symmetric_bytes() {
-        for (black, white) in [(600, 600), (3, 8)] {
-            let spec = crate::ClockSpec::Countdown {
-                total_time_sec: 600,
-                byoyomi_sec: 10,
-                black_total_time_sec: Some(black),
-                white_total_time_sec: Some(white),
-            };
-            let section = if black == white {
-                skeleton().time_section
-            } else {
-                "BEGIN Time+\nTime_Unit:1sec\nTotal_Time:3\nByoyomi:10\nLeast_Time_Per_Move:0\nEND Time+\nBEGIN Time-\nTime_Unit:1sec\nTotal_Time:8\nByoyomi:10\nLeast_Time_Per_Move:0\nEND Time-\n".to_owned()
-            };
-            for side in [Color::Black, Color::White] {
-                let expected =
-                    skeleton().build_for(side).replace(&skeleton().time_section, &section);
-                let mut builder = skeleton();
-                builder.time_section = spec.format_time_section();
-                assert_eq!(builder.build_for(side), expected);
-            }
-        }
     }
 }

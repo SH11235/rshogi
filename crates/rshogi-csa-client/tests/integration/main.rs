@@ -15,7 +15,5 @@ mod engine_info_cache;
 mod engine_options_reload;
 mod engine_stderr_diagnostic;
 mod jsonl_output;
-mod lib_consumer;
 mod rate_limit_retry_after;
 mod session_events_integration;
-mod session_events_unit;

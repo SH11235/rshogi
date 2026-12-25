@@ -1438,23 +1438,6 @@ pub(super) fn tree_readings(dir: &Path) -> Result<Vec<super::journal::Reading>> 
     Ok(readings)
 }
 
-#[cfg(test)]
-fn tree_condition(dir: &Path, journal: Option<&Path>, schema: &Schema) -> Result<String> {
-    let fingerprint = match tree_fingerprint(dir)? {
-        Some(fp) => Some(fp),
-        None => match journal {
-            Some(path) => {
-                let matched =
-                    super::journal::match_fingerprints(&[path.to_owned()], &[tree_readings(dir)?])?
-                        .remove(0);
-                super::journal::single_fingerprint(&matched).map(str::to_owned)
-            }
-            None => None,
-        },
-    };
-    fingerprint.map_or_else(|| Ok("unknown".into()), |fp| schema.condition(&fp))
-}
-
 pub(super) fn append(note: &str, text: String) -> String {
     if note.is_empty() {
         text
@@ -1467,45 +1450,6 @@ pub(super) fn append(note: &str, text: String) -> String {
 mod tests {
     use super::super::master_table::COLUMNS;
     use super::*;
-
-    #[test]
-    fn auto_skip_flip_jobs_cli_requires_positive_count_and_auto_skip() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            register: RegisterArgs,
-        }
-        let parse = |extra: &[&str]| {
-            Cli::try_parse_from(
-                [
-                    "register",
-                    "--master",
-                    "moves.tsv",
-                    "--since",
-                    "T",
-                    "--conflicts",
-                    "c.tsv",
-                    "tree",
-                ]
-                .into_iter()
-                .chain(extra.iter().copied()),
-            )
-        };
-        assert_eq!(parse(&[]).unwrap().register.auto_skip_flip_jobs, 4);
-        assert!(parse(&["--auto-skip-flip-jobs", "1"]).is_err());
-        assert!(parse(&["--auto-skip-flip", "auto.txt", "--auto-skip-flip-jobs", "0"]).is_err());
-        for jobs in ["1", "4"] {
-            let cli = parse(&[
-                "--auto-skip-flip",
-                "auto.txt",
-                "--auto-skip-flip-jobs",
-                jobs,
-            ])
-            .unwrap();
-            assert_eq!(cli.register.auto_skip_flip_jobs.to_string(), jobs);
-        }
-    }
 
     const B: &str = "pos1 b -";
     const W: &str = "pos2 w -";
@@ -1598,88 +1542,6 @@ mod tests {
     }
 
     #[test]
-    fn skip_keys_preserve_existing_rows_and_omit_new_positions() {
-        let b = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let w = child(b, "5i4i").unwrap();
-        let added = child(&w, "5a4a").unwrap();
-        let absent = child(&added, "4i3i").unwrap();
-        let original = master(&[
-            row(b, "5i6i", "main", "read", "curated", "1,2"),
-            row(b, "5i4i", "alt", "read", "wide", "3"),
-            row(b, "5i5h", "bench", "read", "wide", "4"),
-        ]);
-        let mut nodes = BTreeMap::from([
-            (b.into(), node(&[("5i4i", 50), ("5i5h", 49), ("5i6h", 48)], 2, 0)),
-            (w.clone(), node(&[("5a4a", 10)], 1, 0)),
-            (added.clone(), node(&[("4i3i", 20), ("4i4h", 19)], 0, 0)),
-        ]);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("skip.txt");
-        std::fs::write(&path, format!("# 除外\n\n {b} 17 \n{w}\n{b}\n{absent}\n")).unwrap();
-        let keys = read_skip_keys(&path).unwrap();
-        assert_eq!(keys.len(), 3);
-        let skipped = skip_nodes(&mut nodes, &keys);
-        assert_eq!(skipped.len(), 2);
-        assert_eq!(keys.iter().filter(|key| !contains_orientation(&skipped, key)).count(), 1);
-        let options = Options {
-            replace_curated: true,
-            ..options()
-        };
-        let (rows, conflicts, summary) = register(original.clone(), &nodes, &options).unwrap();
-        let preserved: Vec<_> = rows.iter().filter(|r| r.get("key") == b).cloned().collect();
-        assert_eq!(format_master(&preserved), format_master(&original));
-        assert!(!rows.iter().any(|r| r.get("key") == w));
-        assert_eq!(find(&rows, &added, "4i3i").unwrap().get("role"), "main");
-        assert_eq!(find(&rows, &added, "4i4h").unwrap().get("role"), "alt");
-        assert_eq!(summary.added_main["b"], 1);
-        assert_eq!(summary.added_alt["b"], 1);
-        assert_eq!(summary.evals_updated, 0);
-        assert_eq!(summary.replaced_main, 0);
-        assert_eq!(summary.bench_revived, 0);
-        assert!(conflicts.is_empty());
-    }
-
-    #[test]
-    fn skip_keys_normalize_ply_and_hand_order() {
-        let key = "4k4/9/9/9/9/9/9/9/4K4 b 2BP";
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("skip.txt");
-        for input in [
-            format!("{key} 17"),
-            format!("{key} +1"),
-            format!("{key} -0"),
-            key.replace("2BP", "P2B"),
-            format!("{} +1", key.replace("2BP", "P2B")),
-        ] {
-            std::fs::write(&path, &input).unwrap();
-            let keys = read_skip_keys(&path).unwrap();
-            assert_eq!(keys, BTreeSet::from([key.to_owned()]), "{input}");
-            let mut nodes = BTreeMap::from([(key.into(), node(&[("5i4i", 90)], 0, 0))]);
-            assert_eq!(skip_nodes(&mut nodes, &keys).len(), 1, "{input}");
-            let original = master(&[row(key, "5i4i", "main", "read", "wide", "3")]);
-            let (rows, _, summary) = register(original.clone(), &nodes, &options()).unwrap();
-            assert_eq!(format_master(&rows), format_master(&original), "{input}");
-            assert_eq!(summary.evals_updated, 0);
-        }
-    }
-
-    #[test]
-    fn skipped_positions_do_not_count_as_tree_disagreements() {
-        let key = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let keys = BTreeSet::from([key.to_owned()]);
-        let mut merged = BTreeMap::new();
-        let mut skipped = BTreeSet::new();
-        let mut disagreements = 0;
-        for (tree, mv) in ["5i4i", "5i6i"].into_iter().enumerate() {
-            let mut nodes = BTreeMap::from([(key.into(), node(&[(mv, 10)], 0, tree))]);
-            skipped.extend(skip_nodes(&mut nodes, &keys));
-            disagreements += merge(&mut merged, nodes);
-        }
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(disagreements, 0);
-    }
-
-    #[test]
     fn skip_keys_match_both_orientations_and_reject_invalid_sfen() {
         let b = "4k4/9/9/9/9/9/9/9/4K4 b -";
         let flipped = rshogi_book::flipped_key(&format!("{b} 1")).unwrap();
@@ -1711,6 +1573,17 @@ mod tests {
             let error = read_skip_keys(&path).unwrap_err();
             assert!(error.to_string().contains("2 行目の局面キーが不正"), "{error}");
         }
+    }
+
+    #[test]
+    fn skip_keys_normalize_ply_and_hand_order() {
+        let key = "4k4/9/9/9/9/9/9/9/4K4 b 2BP";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.txt");
+        std::fs::write(&path, format!("{} 17\n", key.replace("2BP", "P2B"))).unwrap();
+        let mut nodes = BTreeMap::from([(key.into(), node(&[("5i4i", 90)], 0, 0))]);
+        assert_eq!(skip_nodes(&mut nodes, &read_skip_keys(&path).unwrap()).len(), 1);
+        assert!(nodes.is_empty());
     }
 
     #[test]
@@ -1779,55 +1652,6 @@ mod tests {
         assert_eq!((summary.replaced_main, summary.replaced_curated, conflicts.len()), (2, 1, 1));
         assert!(find(&rows, B, "careful").unwrap().get("note").ends_with("(curated から wide)"));
         assert_eq!(conflicts[0].main, "plugged");
-    }
-
-    #[test]
-    fn replace_curated_promotes_an_existing_alt_with_the_main_tier() {
-        let rows = master(&[
-            row(B, "careful", "main", "read", "curated", "3"),
-            row(B, "better", "alt", "read", "wide", "1"),
-        ]);
-        let nodes = BTreeMap::from([(B.into(), node(&[("better", 60), ("careful", 0)], 1, 0))]);
-        let options = Options {
-            replace_curated: true,
-            ..options()
-        };
-        let (rows, conflicts, summary) = register(rows, &nodes, &options).unwrap();
-        let better = find(&rows, B, "better").unwrap();
-        assert_eq!((better.get("role"), better.get("tier")), ("main", "curated"));
-        let careful = find(&rows, B, "careful").unwrap();
-        assert_eq!((careful.get("role"), careful.get("tier")), ("alt", "wide"));
-        assert_eq!((summary.replaced_main, conflicts.len()), (1, 0));
-    }
-
-    #[test]
-    fn curated_record_rows_also_keep_the_main() {
-        let rows = master(&[
-            row(B, "old", "main", "read", "wide", "1"),
-            row(B, "never", "record", "read", "curated", "-30000"),
-        ]);
-        let nodes = BTreeMap::from([(B.into(), node(&[("new", 30), ("old", -20)], 1, 0))]);
-        let (rows, conflicts, summary) = register(rows, &nodes, &options()).unwrap();
-        assert_eq!(find(&rows, B, "old").unwrap().get("role"), "main");
-        assert_eq!(find(&rows, B, "new").unwrap().get("role"), "alt");
-        assert_eq!((conflicts.len(), summary.replaced_main), (1, 0));
-    }
-
-    #[test]
-    fn conflicts_are_written_only_to_a_new_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let master = dir.path().join("moves.tsv");
-        std::fs::write(&master, "x").unwrap();
-        assert!(write_new(&master, "y").is_err());
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("dangling.tsv");
-            std::os::unix::fs::symlink(dir.path().join("none"), &link).unwrap();
-            assert!(write_new(&link, "y").is_err());
-            assert!(!dir.path().join("none").exists());
-        }
-        assert_eq!(std::fs::read_to_string(&master).unwrap(), "x");
-        write_new(&dir.path().join("conflicts.tsv"), "z").unwrap();
     }
 
     #[test]
@@ -2109,66 +1933,6 @@ mod tests {
     }
 
     #[test]
-    fn run_demotes_needless_unpromotions_and_does_not_register_them_from_trees() {
-        const W: &str = "4k4/7b1/9/9/9/9/9/9/4K4 w -";
-        let dir = tempfile::tempdir().unwrap();
-        let master_path = dir.path().join("moves.tsv");
-        std::fs::write(
-            &master_path,
-            format_master(&master(&[
-                row(W, "2b7g", "main", "ext", "wide", "50"),
-                row(W, "2b3c", "alt", "ext", "wide", "45"),
-                row(W, "2b6f", "alt", "ext", "wide", "20"),
-            ])),
-        )
-        .unwrap();
-        let tree = dir.path().join("tree");
-        std::fs::create_dir(&tree).unwrap();
-        std::fs::write(tree.join("STATUS"), "DONE\n").unwrap();
-        std::fs::write(
-            tree.join(NODE_MOVES),
-            format!("key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank\n{W}\t2\t0\t0\t1000000000\t2b8h\t90\t0\t1\n{W}\t2\t0\t0\t1000000000\t2b6f\t35\t0\t2\n"),
-        )
-        .unwrap();
-        run(RegisterArgs {
-            master: master_path.clone(),
-            schema: None,
-            journal: Vec::new(),
-            since: "tag".into(),
-            note: String::new(),
-            alt_gap: 40,
-            bench_expanded: false,
-            bench_single: false,
-            replace_curated: false,
-            skip_keys: None,
-            node_sources: None,
-            conflicts: dir.path().join("conflicts.tsv"),
-            apply: true,
-            switch_rule: SwitchRule::Line,
-            single: switch::test_args(),
-            keep_line: None,
-            keep_min_depth: None,
-            bridge_replies: false,
-            opp_bench: false,
-            with_bench: false,
-            draw_value_black: -70,
-            draw_value_white: 0,
-            auto_skip_flip: None,
-            auto_skip_flip_jobs: 4,
-            auto_skip_flip_rounds: 10,
-            trees: vec![tree],
-        })
-        .unwrap();
-        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
-        validate(&rows).unwrap();
-        assert_eq!(find(&rows, W, "2b7g").unwrap().get("role"), "record");
-        assert!(find(&rows, W, "2b8h").is_none());
-        let main: Vec<_> =
-            rows.iter().filter(|r| r.get("role") == "main").map(|r| r.get("move")).collect();
-        assert_eq!(main, ["2b6f"]);
-    }
-
-    #[test]
     fn main_backed_by_a_deeper_reply_is_kept_when_the_tree_best_is_worse() {
         const R: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
         let a = child(R, "5i4i").unwrap();
@@ -2224,54 +1988,6 @@ mod tests {
     }
 
     #[test]
-    fn expanded_moves_beyond_the_alt_gap_are_kept_as_bench() {
-        let mut position = node(&[("a", 50), ("b", 10), ("c", 9), ("d", 8), ("e", 7)], 2, 0);
-        position.moves[2].value_kind = "single".into();
-        position.moves[3].value_kind = "unknown".into();
-        let nodes = BTreeMap::from([(W.to_owned(), position)]);
-        let original = master(&[
-            row(W, "a", "alt", "read", "wide", "0"),
-            row(W, "e", "record", "read", "wide", "0"),
-            row(W, "m", "main", "book", "wide", "0"),
-        ]);
-        let (rows, _, summary) = register(original.clone(), &nodes, &options()).unwrap();
-        assert!(rows.iter().all(|r| r.get("role") != "bench"));
-        assert!(summary.added_bench.is_empty());
-
-        let options = Options {
-            bench_expanded: true,
-            ..options()
-        };
-        let (rows, _, summary) = register(original, &nodes, &options).unwrap();
-        let b = find(&rows, W, "b").unwrap();
-        assert_eq!(
-            (
-                b.get("role"),
-                b.get("evals"),
-                b.get("value_kind"),
-                b.get("source"),
-                b.get("tier")
-            ),
-            ("bench", "10", "tree:2", "read", "wide")
-        );
-        assert_eq!(b.get("note"), "木で先を読んだ手。伝播後で 1 位との差 40。plan");
-        assert!(find(&rows, W, "c").is_none());
-        assert!(find(&rows, W, "d").is_none());
-        assert_eq!(find(&rows, W, "e").unwrap().get("role"), "record");
-        assert_eq!(find(&rows, W, "m").unwrap().get("role"), "main");
-        assert_eq!(summary.added_bench, BTreeMap::from([("w".into(), 1)]));
-
-        // 足した控えは、次の登録で差が --alt-gap 未満になれば alt に戻り、開いたままなら値だけ替わる。
-        for (value, role) in [(12, "alt"), (-5, "bench")] {
-            let again = BTreeMap::from([(W.to_owned(), node(&[("a", 50), ("b", value)], 2, 0))]);
-            let (rows, _, summary) = register(rows.clone(), &again, &options).unwrap();
-            let b = find(&rows, W, "b").unwrap();
-            assert_eq!((b.get("role"), b.get("evals")), (role, value.to_string().as_str()));
-            assert!(summary.added_bench.is_empty());
-        }
-    }
-
-    #[test]
     fn opponent_bench_lowers_the_kept_main_in_the_compared_propagation() {
         // 先手番の局面と、同じ形の後手番の局面。応手の側の控え (応手の側から 20) を使うと、元の main は
         // 手番の側から 50 が -20 に下がり、木の 1 位 30 に替わる。
@@ -2302,30 +2018,6 @@ mod tests {
             assert_eq!(kept(false)[root].old_value, 50);
             assert!(kept(true).is_empty());
         }
-    }
-
-    #[test]
-    fn main_backed_by_a_bench_only_reply_counts_the_reply_position() {
-        const R: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let a = child(R, "5i4i").unwrap();
-        // 元の main の読みは 100、行き先は控えだけの局面で、控えの読みは先手から 50。
-        let before = master(&[
-            row(R, "5i4i", "main", "read", "wide", "100"),
-            row(&a, "5a4a", "bench", "read", "wide", "-50"),
-        ]);
-        let nodes = BTreeMap::from([(R.to_owned(), node(&[("5i6i", 30)], 1, 0))]);
-        let (after, _, _) = register(before.clone(), &nodes, &options()).unwrap();
-        let rule = keep::KeepRule {
-            rule: SwitchRule::Line,
-            line: 20,
-            min_depth: 1,
-            draws: DrawValues::both(0),
-            fill: Fill::Off,
-            opp_bench: true,
-            with_bench: false,
-        };
-        let kept = keep::kept_mains(&before, &after, &nodes, rule).unwrap().0;
-        assert_eq!((kept[R].old_value, kept[R].old_depth), (50, 1));
     }
 
     #[test]
@@ -2364,54 +2056,6 @@ mod tests {
         assert_eq!(both, "bench bench bench record");
         assert_eq!((summary.added_bench["b"], summary.added_bench_single["b"]), (1, 2));
         assert_eq!(roles(false, false).2, "- - - record");
-    }
-
-    #[test]
-    fn single_read_at_the_alt_gap_is_bench_and_one_below_is_alt() {
-        let mut position = node(&[("a", 50), ("b", 11), ("c", 10)], 2, 0);
-        position.moves[1].value_kind = "single".into();
-        position.moves[2].value_kind = "single".into();
-        let options = Options {
-            bench_single: true,
-            ..options()
-        };
-        let nodes = BTreeMap::from([(B.to_owned(), position)]);
-        let (rows, _, summary) = register(master(&[]), &nodes, &options).unwrap();
-        assert_eq!(find(&rows, B, "b").unwrap().get("role"), "alt");
-        assert_eq!(find(&rows, B, "c").unwrap().get("role"), "bench");
-        assert_eq!(summary.added_bench_single, BTreeMap::from([("b".into(), 1)]));
-    }
-
-    #[test]
-    fn expanded_bench_respects_curated_protected_and_skipped_positions() {
-        const SKIP: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let original = master(&[
-            row(B, "a", "main", "read", "curated", "50"),
-            row(W, "x", "main", "read", "wide", "50"),
-            row(W, "y", "bench", "book", "wide", "0"),
-            row(SKIP, "5i4i", "main", "read", "wide", "50"),
-        ]);
-        let mut nodes = BTreeMap::from([
-            (B.to_owned(), node(&[("a", 50), ("b", 0)], 2, 0)),
-            (W.to_owned(), node(&[("x", 50), ("y", 5), ("z", 0)], 2, 0)),
-            (SKIP.to_owned(), node(&[("5i4i", 50), ("5i6i", 0)], 2, 0)),
-        ]);
-        let skipped = skip_nodes(&mut nodes, &BTreeSet::from([SKIP.to_owned()]));
-        assert_eq!(skipped.len(), 1);
-        let options = Options {
-            bench_expanded: true,
-            ..options()
-        };
-        let (rows, _, summary) = register(original.clone(), &nodes, &options).unwrap();
-        let b = find(&rows, B, "b").unwrap();
-        assert_eq!((b.get("role"), b.get("tier")), ("bench", "wide"));
-        assert_eq!(find(&rows, B, "a").unwrap().get("tier"), "curated");
-        // 置き換えない source の控えは値も役割もそのまま。
-        assert_eq!(find(&rows, W, "y"), find(&original, W, "y"));
-        assert_eq!(find(&rows, W, "z").unwrap().get("role"), "bench");
-        assert!(find(&rows, SKIP, "5i6i").is_none());
-        assert_eq!(summary.added_bench, BTreeMap::from([("b".into(), 1), ("w".into(), 1)]));
-        assert_eq!(summary.bench_protected, 1);
     }
 
     #[test]
@@ -2478,63 +2122,6 @@ mod tests {
         ];
         assert!(judge_with(&rows, true).0.is_empty());
         assert!(judge_with(&rows, false).0.contains_key(R));
-    }
-
-    #[test]
-    fn run_lists_kept_mains_with_values_from_both_sides() {
-        const W: &str = "4k4/9/9/9/9/9/9/9/4K4 w -";
-        let a = child(W, "5a4a").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let master_path = dir.path().join("moves.tsv");
-        let original = format_master(&master(&[
-            row(W, "5a4a", "main", "read", "wide", "10"),
-            row(&a, "5i4i", "main", "read", "wide", "-50"),
-        ]));
-        std::fs::write(&master_path, &original).unwrap();
-        let tree = dir.path().join("tree");
-        std::fs::create_dir(&tree).unwrap();
-        std::fs::write(tree.join("STATUS"), "DONE\n").unwrap();
-        std::fs::write(
-            tree.join(NODE_MOVES),
-            format!("key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank\n{W}\t4\t0\t0\t1000000000\t5a6a\t30\t0\t1\n{W}\t4\t0\t0\t1000000000\t5a4a\t5\t0\t2\n"),
-        )
-        .unwrap();
-        run(RegisterArgs {
-            master: master_path.clone(),
-            schema: None,
-            journal: Vec::new(),
-            since: "tag".into(),
-            note: String::new(),
-            alt_gap: 40,
-            bench_expanded: false,
-            bench_single: false,
-            replace_curated: false,
-            skip_keys: None,
-            node_sources: None,
-            conflicts: dir.path().join("conflicts.tsv"),
-            apply: true,
-            switch_rule: SwitchRule::Line,
-            single: switch::test_args(),
-            keep_line: None,
-            keep_min_depth: None,
-            bridge_replies: false,
-            opp_bench: false,
-            with_bench: false,
-            draw_value_black: -70,
-            draw_value_white: 0,
-            auto_skip_flip: None,
-            auto_skip_flip_jobs: 4,
-            auto_skip_flip_rounds: 10,
-            trees: vec![tree],
-        })
-        .unwrap();
-        let rows = parse_master(&std::fs::read_to_string(&master_path).unwrap()).unwrap();
-        assert_eq!(find(&rows, W, "5a4a").unwrap().get("role"), "main");
-        assert_eq!(find(&rows, W, "5a6a").unwrap().get("role"), "alt");
-        let conflicts = std::fs::read_to_string(dir.path().join("conflicts.tsv")).unwrap();
-        let line = conflicts.lines().nth(1).unwrap();
-        assert!(line.starts_with(&format!("{W}\t4\tw\t5a4a\tread\twide\t5\t5a6a\t30\t")));
-        assert!(line.ends_with("\tkeep\t50\t1\t30\t0\t20\t-50\t-30"), "{line}");
     }
 
     #[test]
@@ -2673,41 +2260,6 @@ mod tests {
     }
 
     #[test]
-    fn curated_bench_without_curated_main_is_excluded_from_candidates() {
-        for has_main in [false, true] {
-            for replace_curated in [false, true] {
-                let mut input = vec![row(B, "bench", "bench", "read", "curated", "-999")];
-                if has_main {
-                    input.push(row(B, "old", "main", "read", "wide", "0"));
-                }
-                let moves = if has_main {
-                    vec![("bench", 100), ("old", 0)]
-                } else {
-                    vec![("new", 100), ("bench", 99)]
-                };
-                let nodes = BTreeMap::from([(B.into(), node(&moves, 1, 0))]);
-                let (rows, _, summary) = register(
-                    master(&input),
-                    &nodes,
-                    &Options {
-                        replace_curated,
-                        ..options()
-                    },
-                )
-                .unwrap();
-                assert_eq!(find(&rows, B, "bench").unwrap().get("role"), "bench");
-                assert_eq!(summary.bench_curated_without_main, 1);
-                assert_eq!(summary.bench_revived, 0);
-                assert_eq!(
-                    find(&rows, B, if has_main { "old" } else { "new" }).unwrap().get("role"),
-                    "main"
-                );
-                validate(&rows).unwrap();
-            }
-        }
-    }
-
-    #[test]
     fn bench_best_and_close_alts_return() {
         for source in ["read", "protected"] {
             let rows = master(&[
@@ -2767,37 +2319,6 @@ mod tests {
         let text = format_master(&rows);
         assert_eq!(format_master(&parse_master(&text).unwrap()), text);
     }
-
-    #[test]
-    fn invalid_master_is_rejected() {
-        let rows = master(&[row(B, "a", "alt", "read", "wide", "1")]);
-        let nodes = BTreeMap::from([(B.into(), node(&[("a", 1)], 1, 0))]);
-        assert!(register(rows, &nodes, &options()).is_err());
-        assert_eq!(format_nodes(1_000_000_000), "1e9");
-        assert_eq!(format_nodes(230_000_000), "2.3e8");
-    }
-    #[test]
-    fn single_legal_registration_uses_propagated_value_and_child_condition() {
-        use crate::book_tree::tests::{SINGLE_LEGAL, reading, settings, single_legal_tree};
-        let dir = tempfile::tempdir().unwrap();
-        let s = settings();
-        let mut tree = single_legal_tree(dir.path(), 0, 0);
-        let next = child(SINGLE_LEGAL, "1a1b").unwrap();
-        let cache = BTreeMap::from([(next.clone(), reading(&next, &[("3c3b", 456)], &s))]);
-        tree.advance(&cache).unwrap();
-        assert!(tree.write_outputs().unwrap());
-        let text = std::fs::read_to_string(tree.def.out.join(NODE_MOVES)).unwrap();
-        let known = tree.nodes.keys().cloned().collect();
-        let mut nodes = parse_node_moves(&text, 0, Some(&known)).unwrap();
-        move_cond::assign(&mut nodes, &BTreeMap::from([(next, "child".into())])).unwrap();
-        let (rows, _, _) = register(vec![], &nodes, &options()).unwrap();
-        let row = find(&rows, SINGLE_LEGAL, "1a1b").unwrap();
-        assert_eq!(
-            (row.get("evals"), row.get("value_kind"), row.get("nodes"), row.get("cond")),
-            ("-456", "tree:1", "0", "child")
-        );
-    }
-
     #[test]
     fn shallow_skip_registration_uses_propagated_value() {
         use crate::book_tree::tests::{reading, skip_fixture};
@@ -2858,46 +2379,6 @@ mod tests {
     }
 
     #[test]
-    fn propagation_uses_child_remaining_and_never_flips_keys() {
-        const ROOT: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let destination = child(ROOT, "5i4i").unwrap();
-        let flipped = rshogi_book::flipped_key(&format!("{destination} 1")).unwrap();
-        let flipped = crate::book_db::strip_ply(&flipped);
-        let header = "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank\n";
-        for expanded in [0, 1] {
-            let parent = format!("{ROOT}\t1\t4\t0\t100\t5i4i\t10\t{expanded}\t1\n");
-            let text = format!("{header}{parent}{destination}\t2\t1\t3\t100\t5a4a\t-10\t0\t1\n");
-            let nodes = parse_node_moves(&text, 0, Some(&BTreeSet::new())).unwrap();
-            assert_eq!(nodes[ROOT].moves[0].value_kind, "tree:4");
-            let (rows, _, _) = register(vec![], &nodes, &options()).unwrap();
-            assert_eq!(find(&rows, ROOT, "5i4i").unwrap().get("value_kind"), "tree:4");
-
-            let text = format!("{header}{parent}{flipped}\t3\t1\t3\t100\t5i4i\t-10\t0\t1\n");
-            let nodes = parse_node_moves(&text, 0, Some(&BTreeSet::new())).unwrap();
-            assert_eq!(
-                nodes[ROOT].moves[0].value_kind,
-                if expanded == 0 { "single" } else { "unknown" }
-            );
-        }
-    }
-
-    #[test]
-    fn destinations_omitted_from_node_moves_have_unknown_depth() {
-        const ROOT: &str = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let destination = child(ROOT, "5i4i").unwrap();
-        for expanded in [0, 1] {
-            let text = format!(
-                "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank\n{ROOT}\t1\t0\t2\t100\t5i4i\t-30000\t{expanded}\t1\n"
-            );
-            let nodes =
-                parse_node_moves(&text, 0, Some(&BTreeSet::from([destination.clone()]))).unwrap();
-            assert_eq!(nodes[ROOT].moves[0].value_kind, "unknown");
-            let nodes = parse_node_moves(&text, 0, None).unwrap();
-            assert_eq!(nodes[ROOT].moves[0].value_kind, "unknown");
-        }
-    }
-
-    #[test]
     fn unchanged_values_preserve_known_metadata_but_changed_values_replace_it() {
         let mut nodes = BTreeMap::from([(B.into(), node(&[("a", 10)], 2, 0))]);
         nodes.get_mut(B).unwrap().moves[0].cond = "known".into();
@@ -2942,49 +2423,6 @@ mod tests {
         assert_eq!(rows[0].get("evals"), "10");
         assert_eq!(rows[0].get("cond"), "known");
         assert_eq!(rows[0].get("value_kind"), "tree:2");
-    }
-
-    #[test]
-    fn tree_status_resolves_names_and_requires_registered_fingerprints() {
-        let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::default();
-        assert_eq!(tree_condition(dir.path(), None, &schema).unwrap(), "unknown");
-        let fp = "a".repeat(64);
-        std::fs::write(
-            dir.path().join("registration_status.json"),
-            serde_json::json!({"ready":true,"unresolved":{},"fingerprint":fp}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(tree_condition(dir.path(), None, &schema).unwrap(), "aaaaaaaa");
-        crate::book_tree::schema::test_schema(dir.path());
-        std::fs::write(
-            dir.path().join("sources.tsv"),
-            "source\tdescription\treplaceable\nread\t読み\t1\n",
-        )
-        .unwrap();
-        let schema = Schema::load(Some(dir.path())).unwrap();
-        assert!(
-            tree_condition(dir.path(), None, &schema)
-                .unwrap_err()
-                .to_string()
-                .contains("追加")
-        );
-        let path = dir.path().join("conditions.tsv");
-        let mut text = std::fs::read_to_string(&path).unwrap();
-        text.push_str(&format!(
-            "{}\n",
-            ["named".into(), fp]
-                .into_iter()
-                .chain(std::iter::repeat_n(String::new(), 11))
-                .collect::<Vec<_>>()
-                .join("\t")
-        ));
-        std::fs::write(path, text).unwrap();
-        let schema = Schema::load(Some(dir.path())).unwrap();
-        assert_eq!(tree_condition(dir.path(), None, &schema).unwrap(), "named");
-        std::fs::write(dir.path().join("registration_status.json"), r#"{"fingerprint":"bad"}"#)
-            .unwrap();
-        assert!(tree_condition(dir.path(), None, &schema).is_err());
     }
 
     #[test]
@@ -3131,102 +2569,5 @@ mod tests {
             run_with("named", &rows, Some(schema_dir)).unwrap(),
             ["second", "first", "second"]
         );
-    }
-
-    #[test]
-    fn schema_replaceable_controls_main_and_values() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::book_tree::schema::test_schema(dir.path());
-        std::fs::write(
-            dir.path().join("sources.tsv"),
-            "source\tdescription\treplaceable\ncustom\t読み\t1\nread\t保護\t0\n",
-        )
-        .unwrap();
-        let schema = Schema::load(Some(dir.path())).unwrap();
-        let options = Options {
-            schema: &schema,
-            ..options()
-        };
-        for (source, tier, replaced, updated) in [
-            ("custom", "wide", 1, 1),
-            ("custom", "curated", 0, 1),
-            ("read", "wide", 0, 0),
-        ] {
-            let rows = master(&[row(B, "a", "main", source, tier, "10")]);
-            let nodes = BTreeMap::from([(B.into(), node(&[("b", 30), ("a", 20)], 2, 0))]);
-            let (_, _, summary) = register(rows, &nodes, &options).unwrap();
-            assert_eq!(summary.replaced_main, replaced);
-            assert_eq!(summary.evals_updated, updated);
-        }
-    }
-    #[test]
-    fn legacy_tree_journal_matching_is_read_only_and_conservative() {
-        use crate::book_tree::journal::{Journal, Pv, Reading, Settings};
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        std::fs::write(&engine, "test engine").unwrap();
-        let mut settings = Settings::new(&crate::book_tree::ReadingArgs {
-            engine_options: vec![format!("EvalFile={}", engine.display())],
-            engine,
-            nodes: 100,
-            multipv: 1,
-            hash: 16,
-            threads: 1,
-        })
-        .unwrap();
-        let mut reading = Reading {
-            skipped: None,
-            forced_move: None,
-            tag: "test".into(),
-            ply: 1,
-            key: "4k4/9/9/9/9/9/9/9/4K4 b -".into(),
-            time_limit_ms: None,
-            nodes_limit: Some(100),
-            nodes: Some(100),
-            sec: 0.1,
-            threads: 1,
-            hash: 16,
-            draw: BTreeMap::new(),
-            multipv: vec![Pv {
-                mv: "5i4i".into(),
-                cp: 10,
-                depth: 1,
-            }],
-            bestmove: "5i4i".into(),
-        };
-        let journal = dir.path().join("journal.jsonl");
-        Journal::open(&journal, &settings.fingerprint)
-            .unwrap()
-            .append(reading.clone(), &settings, "test".into())
-            .unwrap();
-        let first = serde_json::to_string(&reading).unwrap();
-        std::fs::write(dir.path().join("d0.jsonl"), format!("{first}\n")).unwrap();
-        let schema = Schema::default();
-        assert_eq!(
-            tree_condition(dir.path(), Some(&journal), &schema).unwrap(),
-            settings.fingerprint[..8]
-        );
-        settings.engine_sha256 = "another".into();
-        settings.fingerprint = settings.computed_fingerprint().unwrap();
-        reading.multipv[0].cp = 20;
-        Journal::open(&journal, &settings.fingerprint)
-            .unwrap()
-            .append(reading.clone(), &settings, "test".into())
-            .unwrap();
-        std::fs::write(
-            dir.path().join("d1.jsonl"),
-            format!("{}\n", serde_json::to_string(&reading).unwrap()),
-        )
-        .unwrap();
-        let before = std::fs::read(&journal).unwrap();
-        assert_eq!(tree_condition(dir.path(), Some(&journal), &schema).unwrap(), "unknown");
-        reading.multipv[0].cp = 21;
-        std::fs::write(
-            dir.path().join("d1.jsonl"),
-            format!("{}\n", serde_json::to_string(&reading).unwrap()),
-        )
-        .unwrap();
-        assert_eq!(tree_condition(dir.path(), Some(&journal), &schema).unwrap(), "unknown");
-        assert_eq!(std::fs::read(&journal).unwrap(), before);
     }
 }

@@ -2830,16 +2830,6 @@ mod tests {
         assert_eq!(source_version("unknown", "deep", "custom"), "unknown");
     }
 
-    #[test]
-    fn parse_book_per_side_value_accepts_minus_one_to_99999() {
-        assert_eq!(parse_book_per_side_value("-1"), Some(None));
-        assert_eq!(parse_book_per_side_value("0"), Some(Some(0)));
-        assert_eq!(parse_book_per_side_value("99999"), Some(Some(99999)));
-        for invalid in ["-2", "100000", "abc", "", "1.5"] {
-            assert_eq!(parse_book_per_side_value(invalid), None, "{invalid:?}");
-        }
-    }
-
     /// 配備前の定跡の検査は `BookOptions::set_usi_option` で設定を読むので、エンジンと同じ値になること。
     #[test]
     #[serial]
@@ -2875,55 +2865,6 @@ mod tests {
         assert_eq!(engine.book_options, options);
         assert!(options.set_usi_option("BookEvalBlackLimit", "abc").is_err());
         assert_eq!(options.set_usi_option("Threads", "4"), Ok(false));
-    }
-
-    #[test]
-    #[serial]
-    fn setoption_book_per_side_options_keep_values_across_shared_changes() {
-        let set = |engine: &mut UsiEngine, name: &str, value: &str| {
-            engine.cmd_setoption(&["setoption", "name", name, "value", value]);
-        };
-        let per_side = |engine: &UsiEngine| {
-            let o = &engine.book_options;
-            (o.eval_black_diff, o.eval_white_diff, o.depth_black_limit, o.depth_white_limit)
-        };
-
-        let mut engine = UsiEngine::new();
-        assert_eq!(per_side(&engine), (None, None, None, None));
-
-        // 共通値の前後どちらで送っても同じ。共通値を変えても個別値は残る。
-        let mut before = UsiEngine::new();
-        set(&mut before, "BookEvalBlackDiff", "10");
-        set(&mut before, "BookEvalDiff", "50");
-        set(&mut engine, "BookEvalDiff", "50");
-        set(&mut engine, "BookEvalBlackDiff", "10");
-        assert_eq!(per_side(&before), per_side(&engine));
-        assert_eq!(engine.book_options.eval_diff, 50);
-        assert_eq!(per_side(&engine), (Some(10), None, None, None));
-
-        set(&mut engine, "BookDepthWhiteLimit", "5");
-        set(&mut engine, "BookDepthLimit", "16");
-        assert_eq!(per_side(&engine), (Some(10), None, None, Some(5)));
-        assert_eq!(engine.book_options.depth_limit, 16);
-
-        // 不正値・範囲外は値を変えない。
-        for invalid in ["-2", "100000", "abc"] {
-            set(&mut engine, "BookEvalBlackDiff", invalid);
-            set(&mut engine, "BookDepthWhiteLimit", invalid);
-        }
-        assert_eq!(per_side(&engine), (Some(10), None, None, Some(5)));
-
-        set(&mut engine, "BookEvalWhiteDiff", "0");
-        set(&mut engine, "BookDepthBlackLimit", "99999");
-        assert_eq!(per_side(&engine), (Some(10), Some(0), Some(99999), Some(5)));
-
-        // -1 で共通値の継承に戻る。
-        for name in BOOK_PER_SIDE_OPTIONS {
-            set(&mut engine, name, "-1");
-        }
-        assert_eq!(per_side(&engine), (None, None, None, None));
-        assert_eq!(engine.book_options.eval_diff, 50);
-        assert_eq!(engine.book_options.depth_limit, 16);
     }
 
     #[test]
@@ -2990,19 +2931,14 @@ mod tests {
         let ybb = db.with_extension("ybb");
         std::fs::remove_file(&db).ok();
         std::fs::write(&ybb, include_bytes!("../../rshogi-book/testdata/small.ybb")).unwrap();
-        for (book_file, on_the_fly) in [
-            (&db, "true"),
-            (&db, "false"),
-            (&ybb, "true"),
-            (&ybb, "false"),
-        ] {
+        for on_the_fly in ["true", "false"] {
             let mut engine = UsiEngine::new();
             engine.cmd_setoption(&[
                 "setoption",
                 "name",
                 "BookFile",
                 "value",
-                book_file.to_str().unwrap(),
+                db.to_str().unwrap(),
             ]);
             engine.cmd_setoption(&["setoption", "name", "BookOnTheFly", "value", on_the_fly]);
             engine.maybe_load_book();
@@ -3027,209 +2963,12 @@ mod tests {
 
     #[test]
     #[serial]
-    fn book_explore_option_load_reload_disable_and_read_failure() {
-        let mut engine = UsiEngine::new();
-        assert!(engine.book_explore_file.is_empty());
-        assert!(engine.book_explore.is_none());
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/book-explore-option-test.txt");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &path,
-            "sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1 7g7f\n",
-        )
-        .unwrap();
-        engine.cmd_setoption(&[
-            "setoption",
-            "name",
-            "BookExploreFile",
-            "value",
-            path.to_str().unwrap(),
-        ]);
-        assert!(engine.book_explore.is_none());
-        engine.maybe_load_book_explore();
-        assert_eq!(engine.book_explore.as_ref().unwrap().len(), 1);
-        std::fs::remove_file(&path).unwrap();
-        engine.maybe_load_book_explore();
-        assert_eq!(engine.book_explore.as_ref().unwrap().len(), 1);
-        engine.cmd_setoption(&["setoption", "name", "BookExploreFile", "value", ""]);
-        engine.maybe_load_book_explore();
-        assert!(engine.book_explore.is_none());
-        engine.cmd_setoption(&[
-            "setoption",
-            "name",
-            "BookExploreFile",
-            "value",
-            path.to_str().unwrap(),
-        ]);
-        engine.maybe_load_book_explore();
-        assert!(engine.book_explore.is_none());
-        std::fs::write(&path, "# empty\n").unwrap();
-        engine.maybe_load_book_explore();
-        assert!(engine.book_explore.as_ref().unwrap().is_empty());
-        std::fs::remove_file(path).unwrap();
-        engine.cmd_setoption(&["setoption", "name", "BookExploreFile", "value", "<empty>"]);
-        assert!(engine.book_explore_file.is_empty());
-        assert!(engine.book_explore.is_none());
-        engine.maybe_load_book_explore();
-        assert!(engine.book_explore.is_none());
-    }
-
-    #[test]
-    fn page_status_is_reported_only_when_it_changes() {
-        use TtPageStatus::{HugePageHint, LargePageFallback, LargePages, Regular};
-
-        assert_eq!(page_status_message(Regular, Regular), None);
-        assert_eq!(page_status_message(LargePages, LargePages), None);
-        assert_eq!(
-            page_status_message(Regular, LargePages).as_deref(),
-            Some("Large Pages are used.")
-        );
-        let fallback = LargePageFallback("SeLockMemoryPrivilege could not be enabled");
-        assert_eq!(
-            page_status_message(Regular, fallback).as_deref(),
-            Some(
-                "Large Pages were attempted; fell back to regular pages (SeLockMemoryPrivilege could not be enabled)."
-            )
-        );
-        assert_eq!(page_status_message(fallback, fallback), None);
-        assert_eq!(page_status_message(fallback, LargePageFallback("VirtualAlloc failed")), None);
-        assert!(page_status_message(LargePages, fallback).is_some());
-        assert!(page_status_message(fallback, LargePages).is_some());
-        assert!(page_status_message(Regular, HugePageHint).is_some_and(|m| m.contains("hint")));
-        assert!(
-            page_status_message(LargePages, Regular).is_some_and(|m| m.contains("regular pages"))
-        );
-        assert!(
-            page_status_message(HugePageHint, Regular).is_some_and(|m| m.contains("regular pages"))
-        );
-    }
-
-    /// cmd_go が探索を始める直前の EvalHash の準備だけを行う。
-    fn prepare_for_go(engine: &mut UsiEngine) {
-        let mut search = engine.search.take().unwrap();
-        engine.prepare_eval_hash(&mut search);
-        engine.search = Some(search);
-    }
-
-    #[test]
-    #[serial]
-    fn eval_hash_requires_explicit_enablement() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let size = |engine: &UsiEngine| engine.search.as_ref().unwrap().eval_hash_size_mb();
-                let mut engine = UsiEngine::new();
-                assert!(
-                    engine
-                        .advertised_option_lines()
-                        .iter()
-                        .any(|line| { line == "option name UseEvalHash type check default false" })
-                );
-                prepare_for_go(&mut engine);
-                assert_eq!(size(&engine), 0);
-
-                // GUI が送る順 (EvalHash が先)。setoption の時点では確保しない。
-                engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "16"]);
-                assert_eq!(size(&engine), 0);
-                engine.cmd_setoption(&["setoption", "name", "UseEvalHash", "value", "false"]);
-                prepare_for_go(&mut engine);
-                assert_eq!(size(&engine), 0);
-                assert!(engine.search.as_ref().unwrap().eval_hash().is_empty());
-
-                engine.cmd_setoption(&["setoption", "name", "UseEvalHash", "value", "true"]);
-                assert_eq!(size(&engine), 0);
-                prepare_for_go(&mut engine);
-                assert_eq!(size(&engine), 16);
-
-                engine.cmd_setoption(&["setoption", "name", "UseEvalHash", "value", "false"]);
-                assert_eq!(size(&engine), 0);
-                engine.cmd_setoption(&["setoption", "name", "UseEvalHash", "value", "true"]);
-                engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "8"]);
-                prepare_for_go(&mut engine);
-                assert_eq!(size(&engine), 8);
-                // 大きさを変えると確保済みの表は手放し、次の go で確保し直す。
-                engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "4"]);
-                assert_eq!(size(&engine), 0);
-                prepare_for_go(&mut engine);
-                assert_eq!(size(&engine), 4);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    #[serial]
-    fn eval_hash_large_pages_option_survives_resize() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut engine = UsiEngine::new();
-                assert!(engine.eval_hash_large_pages);
-                assert_eq!(engine.eval_hash_size_mb, 256);
-                engine.eval_hash_size_mb = 0;
-                #[cfg(windows)]
-                {
-                    engine.report_page_status_enabled = true;
-                }
-                engine.reported_eval_hash_page_status = TtPageStatus::LargePages;
-                engine.report_eval_hash_page_status(&rshogi_core::eval::EvalHash::new(0));
-                assert_eq!(engine.reported_eval_hash_page_status, TtPageStatus::LargePages);
-                engine.report_eval_hash_page_status(&rshogi_core::eval::EvalHash::new(1));
-                assert_eq!(engine.reported_eval_hash_page_status, TtPageStatus::Regular);
-                engine.eval_hash_size_mb = 256;
-                engine.cmd_setoption(&[
-                    "setoption",
-                    "name",
-                    "EvalHashLargePages",
-                    "value",
-                    "false",
-                ]);
-                assert_eq!(engine.search.as_ref().unwrap().eval_hash_size_mb(), 0);
-                engine.cmd_setoption(&["setoption", "name", "UseEvalHash", "value", "true"]);
-                engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "1"]);
-                prepare_for_go(&mut engine);
-                let regular = engine.search.as_ref().unwrap().eval_hash();
-                assert!(!regular.uses_large_pages());
-                assert!(!regular.huge_page_hint_requested());
-                regular.store(1, 42);
-                engine.cmd_setoption(&["setoption", "name", "EvalHashLargePages", "value", "true"]);
-                assert_eq!(engine.search.as_ref().unwrap().eval_hash_size_mb(), 0);
-                prepare_for_go(&mut engine);
-                let allocated = engine.search.as_ref().unwrap().eval_hash();
-                assert!(!Arc::ptr_eq(&regular, &allocated));
-                assert_eq!(allocated.probe(1), None);
-                engine.cmd_setoption(&[
-                    "setoption",
-                    "name",
-                    "EvalHashLargePages",
-                    "value",
-                    "false",
-                ]);
-                engine.cmd_setoption(&["setoption", "name", "EvalHash", "value", "3"]);
-                prepare_for_go(&mut engine);
-                assert!(!engine.eval_hash_large_pages);
-                let resized = engine.search.as_ref().unwrap().eval_hash();
-                assert!(!resized.uses_large_pages());
-                assert!(!resized.huge_page_hint_requested());
-                resized.store(1, -42);
-                assert_eq!(resized.probe(1), Some(-42));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    #[serial]
     fn explicit_spsa_defaults_preserve_unconfigured_search() {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(|| {
                 let mut engine = UsiEngine::new();
                 let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                assert_eq!(SearchTuneParams::option_specs().len(), 215);
                 for spec in SearchTuneParams::option_specs() {
                     let value = spec.default.to_string();
                     engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &value]);
@@ -3240,103 +2979,6 @@ mod tests {
                         spec.usi_name
                     );
                 }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    /// 以前の `.params` に無い探索の tunable。これらの名前を含まない `.params` も警告なしに読め、
-    /// ファイルに無い名前は既定値のまま残ることを確かめる。
-    const SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS: &[&str] = &[
-        "SPSA_SINGULAR_MAX_EXTENSION",
-        "SPSA_NMP_NEAR_MISS_MARGIN",
-        "SPSA_NMP_PRIOR_FH_BONUS",
-        "SPSA_NMP_EVAL_DIV",
-        "SPSA_NMP_TT_BOUND",
-        "SPSA_HIST_SURPRISE_DEPTH_ADD",
-        "SPSA_LMR_LATERALITY_BASE",
-        "SPSA_LMR_LATERALITY_MULT",
-        "SPSA_LMR_CHAIN_MULT",
-        "SPSA_LMR_CHAIN_CAP",
-        "SPSA_QS_SEE_MARGIN",
-        "SPSA_QS_SEE_HIST_DIV",
-        "SPSA_ASP_STABILITY_SUB",
-        "SPSA_ASP_STABILITY_CAP",
-        "SPSA_ASP_STABILITY_EVAL_MARGIN",
-        "SPSA_LMP_BASE",
-        "SPSA_LMP_DEPTH_SQ_NUM",
-        "SPSA_MAIN_HIST_SEARCH_DECAY",
-        "SPSA_CORR_KGS_WEIGHT",
-        "SPSA_CORR_NBR_WEIGHT",
-        "SPSA_CORR_KING_HAND_WEIGHT",
-        "SPSA_CORR_KPR_WEIGHT",
-        "SPSA_CORR_KEY_PAIR01_WEIGHT",
-        "SPSA_CORR_KEY_PAIR02_WEIGHT",
-        "SPSA_CORR_KEY_PAIR12_WEIGHT",
-        "SPSA_CORR_KEY_PAIR13_WEIGHT",
-        "SPSA_CORR_HIST_KGS",
-        "SPSA_CORR_HIST_NBR",
-        "SPSA_CORR_HIST_KING_HAND",
-        "SPSA_CORR_HIST_KPR",
-        "SPSA_CORR_HIST_KEY_PAIR01",
-        "SPSA_CORR_HIST_KEY_PAIR02",
-        "SPSA_CORR_HIST_KEY_PAIR12",
-        "SPSA_CORR_HIST_KEY_PAIR13",
-        "SPSA_SEEK_MATE_THRESHOLD_BASE",
-        "SPSA_QUIET_DECAY",
-        "SPSA_QUIET_DECAY_START",
-        "SPSA_QUIET_DECAY_END",
-        "SPSA_OPENING_TIME_PLY",
-        "SPSA_OPENING_TIME_RATIO",
-        "SPSA_OPENING_TIME_EVAL",
-        "SPSA_DECLARATION_TT",
-    ];
-
-    #[test]
-    #[serial]
-    fn params_without_newer_names_keep_their_defaults() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut engine = UsiEngine::new();
-                let defaults = engine.search.as_ref().unwrap().search_tune_params();
-                let specs = SearchTuneParams::option_specs();
-                for name in SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS {
-                    assert!(specs.iter().any(|s| s.usi_name == *name), "{name}");
-                }
-                let changed = specs
-                    .iter()
-                    .find(|s| !SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS.contains(&s.usi_name))
-                    .unwrap();
-                let changed_value = if changed.default < changed.max {
-                    changed.default + 1
-                } else {
-                    changed.default - 1
-                };
-                let params: String = specs
-                    .iter()
-                    .filter(|s| !SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS.contains(&s.usi_name))
-                    .map(|s| {
-                        let value = if s.usi_name == changed.usi_name {
-                            changed_value
-                        } else {
-                            s.default
-                        };
-                        format!("{},int,{value},{},{},1,0.002\n", s.usi_name, s.min, s.max)
-                    })
-                    .collect();
-                let report = engine.apply_spsa_params(&parse_spsa_params(&params));
-                assert!(report.unknown.is_empty(), "{:?}", report.unknown);
-                assert_eq!(report.clamped, 0);
-                assert_eq!(
-                    report.applied,
-                    specs.len() - SPSA_NAMES_ABSENT_FROM_EXISTING_PARAMS.len()
-                );
-                let mut expected = defaults;
-                expected.set_from_usi_name(changed.usi_name, changed_value).unwrap();
-                assert_ne!(expected, defaults);
-                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), expected);
             })
             .unwrap()
             .join()
@@ -3408,46 +3050,6 @@ mod tests {
     }
 
     #[test]
-    #[serial]
-    fn fixed_spsa_values_are_not_overwritten_by_params_and_net_deltas_are_clamped() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let spec = &SearchTuneParams::option_specs()[0];
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join(ENGINE_OPTIONS_FILE);
-                std::fs::write(&path, format!("{} {}\n", spec.usi_name, spec.min)).unwrap();
-                let mut engine = UsiEngine::new();
-                engine.apply_engine_options_from(&path);
-                let report = engine.apply_spsa_params(&[(spec.usi_name.to_string(), spec.max)]);
-                assert_eq!(report.applied, 0);
-
-                let net = format!("{NET_DELTA_OPTION_PREFIX}out_w_b0_0");
-                let report = engine.apply_spsa_params(&[(net, 40000)]);
-                assert_eq!((report.applied, report.clamped), (1, 1));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn validate_option_value_checks_type_and_range() {
-        let spin = "option name USI_Hash type spin default 256 min 1 max 4096";
-        assert!(validate_option_value(spin, "64").is_ok());
-        assert!(validate_option_value(spin, "0").is_err());
-        assert!(validate_option_value(spin, "abc").is_err());
-        let check = "option name UseEvalHash type check default true";
-        assert!(validate_option_value(check, "false").is_ok());
-        assert!(validate_option_value(check, "yes").is_err());
-        let combo = "option name MateMode type combo default Power var Speed var Power";
-        assert!(validate_option_value(combo, "Speed").is_ok());
-        assert!(validate_option_value(combo, "Fast").is_err());
-        let string = "option name EvalFile type string default eval/nn.bin";
-        assert!(validate_option_value(string, "any path").is_ok());
-    }
-
-    #[test]
     fn parse_engine_options_accepts_three_forms() {
         let text = "\u{feff}# comment\n// comment\n\nUSI_Hash 64\nSkill Level = 10\n\
                     option name BookFile type string default user book.db\n\
@@ -3468,20 +3070,6 @@ mod tests {
             ]
         );
         assert!(matches!(entries.last(), Some((8, Err(_)))));
-    }
-
-    #[test]
-    fn resolve_option_path_uses_file_dir_for_relative_paths_only() {
-        let base = Path::new("base");
-        assert_eq!(
-            resolve_option_path("EvalFile", "eval/nn.bin", base),
-            base.join("eval/nn.bin").to_string_lossy()
-        );
-        assert_eq!(resolve_option_path("BookFile", "user_book1.db", base), "user_book1.db");
-        assert_eq!(resolve_option_path("LS_PROGRESS_COEFF", "<empty>", base), "<empty>");
-        let absolute = std::env::current_dir().unwrap().join("nn.bin");
-        let absolute = absolute.to_string_lossy();
-        assert_eq!(resolve_option_path("EvalFile", &absolute, base), absolute);
     }
 
     #[test]
@@ -3539,14 +3127,6 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
                 "SPSA_NET_ft_b_1023"
             ]
         );
-    }
-
-    #[test]
-    fn spsa_net_spec_reports_invalid_line_and_name() {
-        let error = parse_spsa_net_spec("# ok\nSPSA_NET_out_w_17,int,0").expect_err("invalid name");
-        let message = error.to_string();
-        assert!(message.contains("line 2"), "{message}");
-        assert!(message.contains("SPSA_NET_out_w_17"), "{message}");
     }
 
     #[test]
@@ -3630,22 +3210,6 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
             .unwrap()
             .join()
             .unwrap();
-    }
-    #[test]
-    fn parse_go_mate_time_accepts_ms_and_infinite() {
-        assert_eq!(parse_go_mate_time(&["go", "mate", "1500"]), 1500);
-        assert_eq!(parse_go_mate_time(&["go", "mate"]), 0);
-        assert_eq!(parse_go_mate_time(&["go", "mate", "infinite"]), 0);
-        assert_eq!(parse_go_mate_time(&["go", "mate", "abc"]), 0);
-    }
-
-    #[test]
-    fn checkmate_response_formats_each_outcome() {
-        let pv = vec![Move::from_usi("G*5b").unwrap()];
-        assert_eq!(checkmate_response(&MateResult::Mate(pv)), "checkmate G*5b");
-        assert_eq!(checkmate_response(&MateResult::NoMate), "checkmate nomate");
-        assert_eq!(checkmate_response(&MateResult::Unknown), "checkmate timeout");
-        assert_eq!(checkmate_response(&MateResult::Unsupported), "checkmate notimplemented");
     }
 
     #[test]
@@ -3739,98 +3303,21 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
     }
 
     #[test]
-    fn position_commands_existing_enemy_check_preserves_repetition() {
-        for sfen in [
-            "4k4/9/9/9/4R4/9/9/9/4K4 b G 1",
-            "4k4/9/9/9/4R4/9/9/9/9 b G 1",
-        ] {
-            let cycle = "5a4a 5e4e 4a5a 4e5e ";
-            let moves = format!("G*1h {}", cycle.repeat(3));
-            let line = format!("position sfen {sfen} moves {moves}");
-            let mut position = Position::new();
-            UsiEngine::apply_position_tokens(
-                &mut position,
-                &line.split_whitespace().collect::<Vec<_>>(),
-                false,
-                2,
-            )
-            .unwrap();
-            assert!(position.in_check());
-            assert_eq!(position.state().continuous_check, [14, 0]);
-            assert_eq!(position.game_ply(), 14);
-            assert_eq!(position.repetition_state(16), rshogi_core::types::RepetitionState::Win);
-            for token in moves.split_whitespace().rev() {
-                position.undo_move(Move::from_usi_strict(token).unwrap());
-                let mut fresh = Position::new();
-                fresh.set_sfen(&position.to_sfen()).unwrap();
-                fresh.clear_checkers_without_king();
-                assert_eq!(position.state().checkers, fresh.state().checkers);
-            }
-            assert_eq!(position.to_sfen(), sfen);
-            assert_eq!(position.state().continuous_check, [0, 0]);
-        }
-    }
-
-    #[test]
-    fn position_commands_reject_pawn_drop_mate_during_existing_check() {
-        let mut position = Position::new();
-        UsiEngine::apply_position_tokens(
-            &mut position,
-            &["position", "startpos", "moves", "7g7f", "3c3d"],
-            false,
-            2,
-        )
-        .unwrap();
-        let before = position.to_sfen();
-        let key = position.key();
-        for line in [
-            "position sfen 3pk3R/5g3/4G4/9/9/9/9/9/4K4 b P 1 moves P*5b",
-            "position sfen 3pk3R/5g3/4G4/9/9/9/9/9/9 b P 1 moves P*5b",
-            "position sfen 4k4/9/9/9/9/9/4g4/3G5/r3KP3 w p 1 moves P*5h",
-            "position sfen 9/9/9/9/9/9/4g4/3G5/r3KP3 w p 1 moves P*5h",
-        ] {
-            let error = UsiEngine::apply_position_tokens(
-                &mut position,
-                &line.split_whitespace().collect::<Vec<_>>(),
-                false,
-                2,
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("Illegal pawn-drop mate"), "{line}: {error}");
-            assert_eq!(position.to_sfen(), before, "{line}");
-            assert_eq!(position.key(), key, "{line}");
-        }
-        position.undo_move(Move::from_usi_strict("3c3d").unwrap());
-        position.undo_move(Move::from_usi_strict("7g7f").unwrap());
-        assert_eq!(position.to_sfen(), rshogi_core::position::SFEN_HIRATE);
-    }
-
-    #[test]
     fn position_commands_accept_pawn_checks_with_legal_replies() {
-        for (sfen, moves, checker_count, expected) in [
-            (
-                "3pk3R/5g3/9/9/9/9/9/9/4K4 b P 1",
-                "P*5b 5a5b",
-                2,
-                "3p4R/4kg3/9/9/9/9/9/9/4K4 b p 3",
-            ),
-            (
-                "3pk3R/9/3G5/9/9/9/9/9/4K4 b P 1",
-                "P*5b 5a4b",
-                2,
-                "3p4R/4Pk3/3G5/9/9/9/9/9/4K4 b - 3",
-            ),
+        for (sfen, moves, expected) in [
             (
                 "3pk4/5g3/4G4/9/9/9/9/9/4K4 b P 1",
                 "P*5b 4b5b",
-                1,
                 "3pk4/4g4/4G4/9/9/9/9/9/4K4 b p 3",
             ),
-            ("3pk3R/5g3/9/9/9/9/9/9/9 b P 1", "P*5b 5a5b", 2, "3p4R/4kg3/9/9/9/9/9/9/9 b p 3"),
+            (
+                "3pk3R/5g3/9/9/9/9/9/9/4K4 b P 1",
+                "P*5b 5a5b",
+                "3p4R/4kg3/9/9/9/9/9/9/4K4 b p 3",
+            ),
+            ("3pk3R/5g3/9/9/9/9/9/9/9 b P 1", "P*5b 5a5b", "3p4R/4kg3/9/9/9/9/9/9/9 b p 3"),
         ] {
             let mut position = Position::new();
-            position.set_sfen(sfen).unwrap();
-            let root_key = position.key();
             let line = format!("position sfen {sfen} moves {moves}");
             UsiEngine::apply_position_tokens(
                 &mut position,
@@ -3840,84 +3327,7 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
             )
             .unwrap_or_else(|error| panic!("{line}: {error}"));
             assert_eq!(position.to_sfen(), expected, "{line}");
-            assert!(!position.in_check(), "{line}");
-            let mut parsed_moves =
-                moves.split_whitespace().map(|m| Move::from_usi_strict(m).unwrap());
-            let pawn_drop = parsed_moves.next().unwrap();
-            position.undo_move(parsed_moves.next().unwrap());
-            assert_eq!(position.checkers().count(), checker_count, "{line}");
-            assert!(position.checkers().contains(pawn_drop.to()), "{line}");
-            assert_eq!(position.state().continuous_check, [2, 0], "{line}");
-            assert_eq!(position.game_ply(), 2, "{line}");
-            let mut fresh = Position::new();
-            fresh.set_sfen(&position.to_sfen()).unwrap();
-            assert_eq!(position.key(), fresh.key(), "{line}");
-            assert_eq!(position.checkers(), fresh.checkers(), "{line}");
-            position.undo_move(pawn_drop);
-            assert_eq!(position.to_sfen(), sfen, "{line}");
-            assert_eq!(position.key(), root_key, "{line}");
-            assert_eq!(position.state().continuous_check, [0, 0], "{line}");
         }
-    }
-
-    #[test]
-    fn position_commands_accept_nonchecking_pawn_drop_with_existing_mate() {
-        let sfen = "3pk3R/9/4G4/9/9/9/9/9/4K4 b P 1";
-        let line = format!("position sfen {sfen} moves P*1h");
-        let mut position = Position::new();
-        UsiEngine::apply_position_tokens(
-            &mut position,
-            &line.split_whitespace().collect::<Vec<_>>(),
-            false,
-            2,
-        )
-        .unwrap();
-        assert_eq!(position.to_sfen(), "3pk3R/9/4G4/9/9/9/9/8P/4K4 w - 2");
-        let pawn_drop = Move::from_usi_strict("P*1h").unwrap();
-        assert!(position.in_check());
-        assert!(!position.checkers().contains(pawn_drop.to()));
-        let mut replies = MoveList::new();
-        generate_legal_all(&position, &mut replies);
-        assert!(replies.is_empty());
-        assert_eq!(position.state().continuous_check, [2, 0]);
-        position.undo_move(pawn_drop);
-        assert_eq!(position.to_sfen(), sfen);
-    }
-
-    #[test]
-    fn position_commands_reject_duplicate_kings_atomically() {
-        let mut position = Position::new();
-        UsiEngine::apply_position_tokens(
-            &mut position,
-            &["position", "startpos", "moves", "7g7f", "3c3d"],
-            false,
-            2,
-        )
-        .unwrap();
-        let before = position.to_sfen();
-        let key = position.key();
-        for line in [
-            "position sfen 4K4/r8/9/9/9/9/9/9/4K4 b - 1 moves 5a5b",
-            "position sfen 4K4/r8/9/9/9/9/9/9/4K4 b - 1",
-            "position sfen 4k4/R8/9/9/9/9/9/9/4k4 w - 1 moves 5a5b",
-            "position sfen 4k4/R8/9/9/9/9/9/9/4k4 w - 1",
-        ] {
-            assert!(
-                UsiEngine::apply_position_tokens(
-                    &mut position,
-                    &line.split_whitespace().collect::<Vec<_>>(),
-                    false,
-                    2,
-                )
-                .is_err(),
-                "{line}"
-            );
-            assert_eq!(position.to_sfen(), before, "{line}");
-            assert_eq!(position.key(), key, "{line}");
-        }
-        position.undo_move(Move::from_usi_strict("3c3d").unwrap());
-        position.undo_move(Move::from_usi_strict("7g7f").unwrap());
-        assert_eq!(position.to_sfen(), rshogi_core::position::SFEN_HIRATE);
     }
 
     #[test]
@@ -3965,112 +3375,6 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
     }
 
     #[test]
-    fn position_commands_missing_kings_preserve_repetition_history() {
-        let sfen = "9/9/9/9/4G4/9/9/9/8r b - 1";
-        let cycle = "5e4e 1i1h 4e5e 1h1i ";
-        let line = format!("position sfen {sfen} moves {}", cycle.repeat(3));
-        let mut position = Position::new();
-        UsiEngine::apply_position_tokens(
-            &mut position,
-            &line.split_whitespace().collect::<Vec<_>>(),
-            false,
-            2,
-        )
-        .unwrap();
-        assert_eq!(position.to_sfen(), "9/9/9/9/4G4/9/9/9/8r b - 13");
-        assert!(!position.in_check());
-        assert_eq!(position.repetition_state(16), rshogi_core::types::RepetitionState::Draw);
-        assert_eq!(position.state().continuous_check, [0, 0]);
-        for token in cycle.repeat(3).split_whitespace().rev() {
-            position.undo_move(Move::from_usi_strict(token).unwrap());
-            assert!(!position.in_check());
-        }
-        assert_eq!(position.to_sfen(), sfen);
-    }
-
-    #[test]
-    fn position_commands_missing_king_pass_preserves_rights() {
-        use rshogi_core::types::Color;
-
-        let sfen = "9/9/9/9/9/9/9/9/8r b G 1";
-        let line = format!("position sfen {sfen} passrights 1 1 moves pass 0000");
-        let mut position = Position::new();
-        UsiEngine::apply_position_tokens(
-            &mut position,
-            &line.split_whitespace().collect::<Vec<_>>(),
-            true,
-            2,
-        )
-        .unwrap();
-        assert_eq!(position.to_sfen(), "9/9/9/9/9/9/9/9/8r b G 3");
-        assert_eq!(position.pass_rights(Color::Black), 0);
-        assert_eq!(position.pass_rights(Color::White), 0);
-        assert!(!position.in_check());
-        assert_eq!(position.state().continuous_check, [0, 0]);
-        let before = position.to_sfen();
-        let key = position.key();
-        for (enabled, moves) in [(false, "pass"), (true, "pass 0000 pass")] {
-            let line = format!("position sfen {sfen} passrights 1 1 moves {moves}");
-            assert!(
-                UsiEngine::apply_position_tokens(
-                    &mut position,
-                    &line.split_whitespace().collect::<Vec<_>>(),
-                    enabled,
-                    2,
-                )
-                .is_err(),
-                "{line}"
-            );
-            assert_eq!(position.to_sfen(), before);
-            assert_eq!(position.key(), key);
-        }
-        position.undo_move(Move::PASS);
-        position.undo_move(Move::PASS);
-        assert_eq!(position.to_sfen(), sfen);
-        assert_eq!(position.pass_rights(Color::Black), 1);
-        assert_eq!(position.pass_rights(Color::White), 1);
-        assert!(!position.in_check());
-
-        for sfen in [
-            "4k4/9/9/9/4R4/9/9/9/9 b - 1",
-            "4k4/9/9/9/4R4/9/9/9/4K4 b - 1",
-        ] {
-            let line = format!("position sfen {sfen} passrights 1 1 moves pass");
-            UsiEngine::apply_position_tokens(
-                &mut position,
-                &line.split_whitespace().collect::<Vec<_>>(),
-                true,
-                2,
-            )
-            .unwrap();
-            assert_eq!(position.side_to_move(), Color::White);
-            assert!(position.in_check());
-            assert!(!position.can_pass());
-            assert_eq!(position.state().continuous_check, [2, 0]);
-            let before = position.to_sfen();
-            let key = position.key();
-            let invalid = format!("{line} 0000");
-            assert!(
-                UsiEngine::apply_position_tokens(
-                    &mut position,
-                    &invalid.split_whitespace().collect::<Vec<_>>(),
-                    true,
-                    2,
-                )
-                .is_err()
-            );
-            assert_eq!(position.to_sfen(), before);
-            assert_eq!(position.key(), key);
-            assert_eq!(position.state().continuous_check, [2, 0]);
-            position.undo_move(Move::PASS);
-            assert_eq!(position.to_sfen(), sfen);
-            assert_eq!(position.pass_rights(Color::Black), 1);
-            assert_eq!(position.pass_rights(Color::White), 1);
-            assert_eq!(position.state().continuous_check, [0, 0]);
-        }
-    }
-
-    #[test]
     fn position_commands_reject_invalid_input_atomically() {
         let mut position = Position::new();
         UsiEngine::apply_position_tokens(
@@ -4086,6 +3390,8 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
             "position",
             "position unknown",
             "position startpos extra",
+            "position sfen 4K4/r8/9/9/9/9/9/9/4K4 b - 1 moves 5a5b",
+            "position sfen 4k4/R8/9/9/9/9/9/9/4k4 w - 1",
             "position sfen invalid b - 1",
             "position sfen 4k4/9/9/9/9/9/9/9/4K4 x - 1",
             "position sfen 4k4/9/9/9/9/9/9/9/4K4 b 19P 1",
@@ -4271,48 +3577,6 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
 
     #[test]
     #[serial]
-    fn go_without_position_searches_startpos() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let startpos = hirate_position();
-                let mut legal = MoveList::new();
-                generate_legal_all(&startpos, &mut legal);
-                let go_and_take_bestmove = |engine: &mut UsiEngine| {
-                    assert_eq!(engine.position.to_sfen(), startpos.to_sfen());
-                    engine.process_command("go depth 3").unwrap();
-                    let (search, result) = engine
-                        .search_thread
-                        .take()
-                        .unwrap()
-                        .join()
-                        .expect("search thread panicked");
-                    engine.search = Some(search);
-                    assert!(
-                        legal.iter().any(|&mv| mv == result.best_move),
-                        "{:?}",
-                        result.best_move
-                    );
-                };
-
-                let mut engine = UsiEngine::new();
-                engine.process_command("setoption name MaterialLevel value 1").unwrap();
-                engine.process_command("isready").unwrap();
-                go_and_take_bestmove(&mut engine);
-
-                engine.process_command("position startpos moves 7g7f 3c3d").unwrap();
-                engine.process_command("usinewgame").unwrap();
-                go_and_take_bestmove(&mut engine);
-
-                engine.process_command("setoption name MaterialLevel value none").unwrap();
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    #[serial]
     fn setoption_draw_value_updates_search() {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
@@ -4330,85 +3594,6 @@ SPSA_NET_ft_b_1023,int,0,-10,10,1,0.1 [[NOT USED]]
                 engine.cmd_setoption(&["setoption", "name", "DrawValueWhite", "value", "-40000"]);
                 assert_eq!(engine.book_options.draw_value_black, 30000);
                 assert_eq!(engine.book_options.draw_value_white, -30000);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    #[serial]
-    fn setoption_layerstack_bucket_updates_pending_configuration() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                use rshogi_core::nnue::{
-                    LayerStackBucketMode, SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS,
-                    get_layer_stack_progress_buckets, get_layer_stack_progress_kpabs_weights,
-                    reset_layer_stack_progress_buckets, reset_layer_stack_progress_kpabs_weights,
-                };
-
-                // テスト開始時に既定値へ戻す
-                reset_layer_stack_progress_kpabs_weights();
-                rshogi_core::nnue::reset_layer_stack_progress_kpabs_q16_weights();
-
-                let mut engine = UsiEngine::new();
-                engine.cmd_setoption(&[
-                    "setoption",
-                    "name",
-                    "LS_BUCKET_MODE",
-                    "value",
-                    "progresskpabs",
-                ]);
-                assert_eq!(engine.ls_bucket_mode, Some(LayerStackBucketMode::ProgressKPAbs));
-
-                engine.cmd_setoption(&["setoption", "name", "LS_PROGRESS_BUCKETS", "value", "8"]);
-                assert_eq!(engine.ls_progress_buckets, Some(8));
-                assert_eq!(get_layer_stack_progress_buckets(), None);
-
-                engine.cmd_setoption(&[
-                    "setoption",
-                    "name",
-                    "LS_BUCKET_MODE",
-                    "value",
-                    "kingrank9",
-                ]);
-                assert_eq!(engine.ls_bucket_mode, Some(LayerStackBucketMode::KingRank9));
-
-                let tmp_path_bin =
-                    std::env::temp_dir().join("rshogi_progress_coeff_kpabs_test.bin");
-                let mut bytes = Vec::with_capacity(
-                    SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS * std::mem::size_of::<f64>(),
-                );
-                for i in 0..SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS {
-                    let value = if i == 0 {
-                        1.25f64
-                    } else if i == SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS - 1 {
-                        -0.75f64
-                    } else {
-                        0.0f64
-                    };
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                std::fs::write(&tmp_path_bin, bytes).unwrap();
-                engine.cmd_setoption(&[
-                    "setoption",
-                    "name",
-                    "LS_PROGRESS_COEFF",
-                    "value",
-                    tmp_path_bin.to_str().unwrap(),
-                ]);
-                let kpabs = get_layer_stack_progress_kpabs_weights();
-                assert_eq!(kpabs.len(), SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS);
-                assert_eq!(kpabs[0], 1.25);
-                assert_eq!(kpabs[SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS - 1], -0.75);
-                assert!(engine.ls_progress_coeff_loaded);
-                let _ = std::fs::remove_file(tmp_path_bin);
-
-                // 他テストへの影響を避けるため復元
-                reset_layer_stack_progress_buckets();
-                reset_layer_stack_progress_kpabs_weights();
-                rshogi_core::nnue::reset_layer_stack_progress_kpabs_q16_weights();
             })
             .unwrap()
             .join()

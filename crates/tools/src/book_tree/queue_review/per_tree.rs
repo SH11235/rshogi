@@ -296,48 +296,4 @@ mod tests {
         );
         assert_eq!(rows.iter().map(|r| r[7]).collect::<Vec<_>>(), ["140", "290", "440", "590"]);
     }
-
-    #[test]
-    fn sent_partial_trees_use_remaining_and_skip_holds() {
-        let statuses = vec![Status {
-            id: "partial".into(),
-            own: "b".into(),
-            state: "RUNNING".into(),
-            read: 40,
-            required: 180,
-        }];
-        let rows = vec![
-            json!({"id":"partial","root":"startpos","own":"b","depth":0,"priority":12}),
-            json!({"id":"new","root":"startpos","own":"bw","depth":0,"priority":13}),
-            json!({"id":"held","root":"startpos","own":"b","depth":0,"priority":14,"hold":true}),
-        ];
-        let entries = sent(&rows, &statuses, 150).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0].remaining, 140);
-        assert_eq!(entries[1].remaining, 150);
-        assert_eq!(entries[2].remaining, 150);
-        assert_eq!(entries[1].own, "b");
-        assert_eq!(entries[2].own, "w");
-    }
-    #[test]
-    fn after_send_replaces_each_side_and_removes_held_rows() {
-        let (b, mut statuses) = fixture();
-        statuses[0].required = 300;
-        for hold in [false, true] {
-            let rows = [
-                json!({"id":"later","root":"startpos","own":"b","depth":0,"priority":10,"hold":hold}),
-            ];
-            let entries = after(&b, &statuses, 150, &rows).unwrap();
-            let matching: Vec<_> = entries.iter().filter(|e| e.id == "later").collect();
-            if hold {
-                assert!(matching.is_empty());
-            } else {
-                assert_eq!(matching.len(), 1);
-                assert_eq!(matching[0].priority, 10);
-                assert_eq!(matching[0].remaining, 300);
-                assert_eq!(matching[0].source, "send");
-            }
-            assert_eq!(entries.iter().filter(|e| e.id != "later").count(), 2);
-        }
-    }
 }

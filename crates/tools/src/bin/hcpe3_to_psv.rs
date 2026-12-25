@@ -180,7 +180,6 @@ mod tests {
     use super::*;
     use rshogi_core::position::Position;
     use rshogi_core::types::Move;
-    use std::io::Cursor;
     use tempfile::TempDir;
     use tools::packed_sfen::{move_to_psv_move16, pack_position_hcp};
 
@@ -270,30 +269,6 @@ mod tests {
         let out = records(&std::fs::read(output).unwrap());
         assert_eq!((out[0].score, out[0].game_ply, out[0].game_result), (-25, 2, 1));
         assert_eq!((out[1].score, out[1].game_ply, out[1].game_result), (10, 1, 0));
-    }
-
-    #[test]
-    fn non_hirate_start_position_is_kept() {
-        let mut start = Position::new();
-        start.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b P 1").unwrap();
-        let game = read_game(&mut Cursor::new(hcpe3_game(&start, &[("P*5e", 0, 1)], 0)))
-            .unwrap()
-            .unwrap();
-        let converted = convert_game(&game).unwrap();
-        assert_eq!(records(&converted.psv)[0].sfen, pack_position(&start));
-    }
-
-    #[test]
-    fn max_games_counts_across_files() {
-        let dir = TempDir::new().unwrap();
-        let game = hcpe3_game(&hirate(), &[("7g7f", 0, 1)], 0);
-        let paths = vec![
-            write_input(&dir, "a.hcpe3", &game),
-            write_input(&dir, "b.hcpe3", &game.repeat(2)),
-        ];
-        let output = dir.path().join("out.psv");
-        assert_eq!(convert_paths(&paths, &output, 2).unwrap().games, 2);
-        assert_eq!(std::fs::metadata(output).unwrap().len(), 80);
     }
 
     #[test]

@@ -143,7 +143,7 @@ mod tests {
                     .all(|(got, want)| Some(u64::from(*got)) == want.as_u64())
             );
             let mut shorts =
-                remaining.chunks_exact(2).map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+                remaining.as_chunks::<2>().0.iter().map(|bytes| u16::from_le_bytes(*bytes));
             assert_eq!(usize::from(shorts.next().unwrap()), labels.len());
             assert_eq!(usize::from(shorts.next().unwrap()), requests.len());
             for label in labels {

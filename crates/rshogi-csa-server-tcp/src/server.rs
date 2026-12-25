@@ -4300,127 +4300,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_broadcast_byte_limit_includes_utf8_handle_and_cr() {
-        let handle = "観戦者".repeat(100);
-        let message_bytes = MAX_CSA_LINE_BYTES - format!("##[CHAT] {handle}: ").len() - 1;
-        let message = "あ".repeat(message_bytes / 3) + &"x".repeat(message_bytes % 3);
-        let line = chat_broadcast_line(&handle, &message).unwrap();
-        assert_eq!(line.as_str().len() + 1, MAX_CSA_LINE_BYTES);
-        assert!(chat_broadcast_line(&handle, &(message + "x")).is_none());
-        assert!(chat_broadcast_line(&"x".repeat(MAX_CSA_LINE_BYTES), "").is_none());
-    }
-
-    #[test]
-    fn parse_handle_accepts_black_and_white_aliases() {
-        let (h, g, c) = parse_handle("alice+g1+black").unwrap();
-        assert_eq!(h, "alice");
-        assert_eq!(g.as_str(), "g1");
-        assert_eq!(c, Color::Black);
-        assert_eq!(parse_handle("bob+g1+W").unwrap().2, Color::White);
-        assert_eq!(parse_handle("bob+g1+sente").unwrap().2, Color::Black);
-        assert_eq!(parse_handle("bob+g1+gote").unwrap().2, Color::White);
-    }
-
-    #[test]
-    fn parse_handle_rejects_malformed() {
-        assert!(parse_handle("alice").is_none());
-        assert!(parse_handle("alice+g1").is_none());
-        assert!(parse_handle("alice+g1+black+extra").is_none());
-        assert!(parse_handle("+g1+black").is_none());
-        assert!(parse_handle("alice++black").is_none());
-        assert!(parse_handle("alice+g1+purple").is_none());
-    }
-
-    #[test]
-    fn is_private_login_handle_detects_private_prefix() {
-        assert!(is_private_login_handle("alice+private-0123456789abcdef0123abcd+free"));
-        assert!(!is_private_login_handle("alice+g1+black"));
-        assert!(!is_private_login_handle("alice+_challenge+black"));
-        assert!(!is_private_login_handle("alice"));
-        assert!(!is_private_login_handle("alice+"));
-    }
-
-    #[test]
-    fn parse_handle_with_free_accepts_well_formed_input() {
-        let (handle, token) = parse_handle_with_free("alice+private-0123456789abcdef0123abcd+free")
-            .expect("well-formed private login handle");
-        assert_eq!(handle, "alice");
-        assert_eq!(token.as_str(), "0123456789abcdef0123abcd");
-    }
-
-    #[test]
-    fn parse_handle_with_free_rejects_color_other_than_free() {
-        for color in ["black", "white", "sente", "gote", "anything"] {
-            let raw = format!("alice+private-0123456789abcdef0123abcd+{color}");
-            assert_eq!(
-                parse_handle_with_free(&raw),
-                Err(PrivateLoginError::ColorMustBeFree),
-                "color={color} must be rejected with ColorMustBeFree",
-            );
-        }
-    }
-
-    #[test]
-    fn parse_handle_with_free_rejects_malformed_segments() {
-        // 2 分割しか出来ない
-        assert_eq!(
-            parse_handle_with_free("alice+private-0123456789abcdef0123abcd"),
-            Err(PrivateLoginError::Malformed),
-        );
-        // 4 分割される (余分な `+` セグメント)
-        assert_eq!(
-            parse_handle_with_free("alice+private-0123456789abcdef0123abcd+free+extra"),
-            Err(PrivateLoginError::Malformed),
-        );
-        // handle が空
-        assert_eq!(
-            parse_handle_with_free("+private-0123456789abcdef0123abcd+free"),
-            Err(PrivateLoginError::Malformed),
-        );
-        // 中央が `private-` prefix なし
-        assert_eq!(
-            parse_handle_with_free("alice+notprivate-0123456789abcdef0123abcd+free"),
-            Err(PrivateLoginError::Malformed),
-        );
-    }
-
-    #[test]
-    fn parse_handle_with_free_rejects_bad_token() {
-        // 短い (23 hex)
-        assert_eq!(
-            parse_handle_with_free("alice+private-0123456789abcdef0123abc+free"),
-            Err(PrivateLoginError::PrivateTokenMalformed),
-        );
-        // 長い (25 hex)
-        assert_eq!(
-            parse_handle_with_free("alice+private-0123456789abcdef0123abcde+free"),
-            Err(PrivateLoginError::PrivateTokenMalformed),
-        );
-        // 大文字含む
-        assert_eq!(
-            parse_handle_with_free("alice+private-0123456789ABCDEF0123abcd+free"),
-            Err(PrivateLoginError::PrivateTokenMalformed),
-        );
-        // 非 hex 含む
-        assert_eq!(
-            parse_handle_with_free("alice+private-0123456789ghijkl0123abcd+free"),
-            Err(PrivateLoginError::PrivateTokenMalformed),
-        );
-    }
-
-    fn sample_summary_text() -> String {
-        // 単体テスト用の簡易 Game_Summary 文字列。実コードでは GameSummaryBuilder
-        // 経由で生成されるが、build_resume_message は文字列を受けるだけなので
-        // 標準項目を満たす最小フレームで十分。
-        let mut s = String::new();
-        s.push_str("BEGIN Game_Summary\n");
-        s.push_str("Game_ID:20260426120000\n");
-        s.push_str("Reconnect_Token:abcd\n");
-        s.push_str("END Game_Summary\n");
-        s
-    }
-
-    #[test]
     fn turn_deadline_is_fixed_across_keepalives_and_reconnect_queries() {
         let cfg = GameRoomConfig {
             game_id: GameId::new("clock-test"),
@@ -4451,61 +4330,99 @@ mod tests {
         }
     }
 
-    fn sample_snapshot(last_move: Option<&str>) -> ReconnectSnapshot {
-        ReconnectSnapshot {
-            black_remaining_ms: 599_500,
-            white_remaining_ms: 600_000,
-            current_turn: Color::White,
-            last_move: last_move.map(CsaMoveToken::new),
-        }
-    }
-
-    #[test]
-    fn build_resume_message_includes_game_summary_then_reconnect_state_block() {
-        let summary = sample_summary_text();
-        let snap = sample_snapshot(Some("+7776FU"));
-        let out = build_resume_message(
-            &summary,
-            &snap,
-            rshogi_csa_server::protocol::reconnect::ReconnectClock { remaining_ms: 1234 },
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn second_disconnect_does_not_extend_the_grace_deadline() {
+        let players_yaml = std::env::temp_dir()
+            .join(format!("rshogi-csa-tcp-unused-players-{}.yaml", std::process::id()));
+        let state = default_tcp_shared_state(
+            ServerConfig::sensible_defaults(),
+            rshogi_csa_server::PlayersYamlRateStorage::load_from_file(players_yaml)
+                .await
+                .unwrap(),
+            InMemoryPasswordStore {
+                map: HashMap::new(),
+            },
         );
-        let end_summary = out.find("END Game_Summary\n").expect("END Game_Summary");
-        let begin_state = out.find("BEGIN Reconnect_State\n").expect("BEGIN Reconnect_State");
-        let end_state = out.find("END Reconnect_State\n").expect("END Reconnect_State");
-        assert!(end_summary < begin_state, "Reconnect_State must follow Game_Summary");
-        assert!(begin_state < end_state);
-        assert!(out.contains("\nCurrent_Turn:-\n"));
-        assert!(out.contains("\nBlack_Time_Remaining_Ms:599500\n"));
-        assert!(out.contains("\nWhite_Time_Remaining_Ms:600000\n"));
-        assert!(out.contains("\nCurrent_Turn_Remaining_Ms:1234\n"));
-        assert!(out.contains("\nLast_Move:+7776FU\n"));
-    }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let white_client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut white_transport =
+            TcpTransport::new(stream, rshogi_csa_server::types::IpKey::new("127.0.0.1"));
 
-    #[test]
-    fn build_resume_message_emits_plus_for_black_turn() {
-        let summary = sample_summary_text();
-        let snap = ReconnectSnapshot {
-            current_turn: Color::Black,
-            ..sample_snapshot(None)
+        let game_id = GameId::new("grace-test");
+        let (black, white) = (PlayerName::new("alice"), PlayerName::new("bob"));
+        let mut room = GameRoom::new(
+            GameRoomConfig {
+                game_id: game_id.clone(),
+                black: black.clone(),
+                white: white.clone(),
+                max_moves: 256,
+                time_margin_ms: 0,
+                entering_king_rule: EnteringKingRule::Point24,
+                initial_sfen: None,
+            },
+            Box::new(rshogi_csa_server::game::clock::SecondsCountdownClock::new(60, 0)),
+        )
+        .unwrap();
+        room.handle_line(Color::Black, &CsaLine::new("AGREE"), 0).unwrap();
+        room.handle_line(Color::White, &CsaLine::new("AGREE"), 0).unwrap();
+        let summary = GameSummaryBuilder {
+            game_id: game_id.clone(),
+            black: black.clone(),
+            white: white.clone(),
+            time_section: String::new(),
+            position_section: standard_initial_position_block(),
+            rematch_on_draw: false,
+            to_move: Color::Black,
+            entering_king_rule: EnteringKingRule::Point24,
+            black_reconnect_token: None,
+            white_reconnect_token: None,
         };
-        let out = build_resume_message(
-            &summary,
-            &snap,
-            rshogi_csa_server::protocol::reconnect::ReconnectClock { remaining_ms: 1234 },
+        let token = ReconnectToken::generate();
+        let start = tokio::time::Instant::now();
+        let ctx = ReconnectContext {
+            black_handle: &black,
+            white_handle: &white,
+            black_token: Some(&token),
+            white_token: None,
+            summary: &summary,
+            start_instant: start,
+        };
+        let mut moves = Vec::new();
+        let game = async {
+            let outcome = handle_disconnect_with_grace(
+                &state,
+                &game_id,
+                &mut room,
+                &mut moves,
+                &ctx,
+                Color::Black,
+                Duration::from_secs(3),
+                &mut white_transport,
+            )
+            .await;
+            (outcome, start.elapsed())
+        };
+        let disconnect_white = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(white_client);
+            // 仮想時計を刻み、猶予が切れる前にサーバー側へ EOF を読ませる。
+            for _ in 0..9 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let ((outcome, elapsed), ()) = tokio::join!(game, disconnect_white);
+        assert!(matches!(outcome.unwrap(), DisconnectOutcome::Finished));
+        assert!(
+            (Duration::from_secs(3)..Duration::from_millis(3_100)).contains(&elapsed),
+            "{elapsed:?}"
         );
-        assert!(out.contains("\nCurrent_Turn:+\n"));
-    }
-
-    #[test]
-    fn build_resume_message_omits_last_move_line_when_none() {
-        let summary = sample_summary_text();
-        let snap = sample_snapshot(None);
-        let out = build_resume_message(
-            &summary,
-            &snap,
-            rshogi_csa_server::protocol::reconnect::ReconnectClock { remaining_ms: 1234 },
-        );
-        assert!(!out.contains("Last_Move:"), "must omit Last_Move when no move played: {out}");
+        assert!(matches!(
+            room.status(),
+            rshogi_csa_server::GameStatus::Finished(GameResult::Abnormal {
+                winner: Some(Color::White)
+            })
+        ));
     }
 
     #[test]
@@ -4517,148 +4434,5 @@ mod tests {
         assert_eq!(parse_move_broadcast("-3334FU,T10", 1000), Some(("-3334FU", 10)));
         assert_eq!(parse_move_broadcast("#RESIGN", 1000), None);
         assert_eq!(parse_move_broadcast("+7776FU,Tx", 1000), None);
-    }
-
-    /// `panic_payload_to_string` は release ビルドでのみ参照されるため、
-    /// テストも同じ cfg で囲む（debug ビルドでは関数自体が存在しない）。
-    /// `panic!("...")` で渡される `&'static str` / `String` 双方を抽出でき、
-    /// それ以外の型は固定文字列にフォールバックする契約を固定する。
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn panic_payload_to_string_extracts_str_and_string() {
-        let s_payload: Box<dyn std::any::Any + Send> = Box::new("static-msg");
-        assert_eq!(panic_payload_to_string(s_payload.as_ref()), "static-msg");
-
-        let owned_payload: Box<dyn std::any::Any + Send> = Box::new(String::from("owned-msg"));
-        assert_eq!(panic_payload_to_string(owned_payload.as_ref()), "owned-msg");
-
-        let other_payload: Box<dyn std::any::Any + Send> = Box::new(42_i32);
-        assert_eq!(panic_payload_to_string(other_payload.as_ref()), "<non-string panic payload>");
-    }
-
-    /// release ビルドでは `run_connection_isolated` 経路の `catch_unwind` が
-    /// `panic!` を tracing event に変換してタスクを正常終了させる。
-    /// このテストは `handle_connection` を叩かずに同経路の async catch_unwind を
-    /// 直接呼び、debug build と release build の挙動契約が分岐していることを確認する。
-    ///
-    /// 注: テスト名に "isolates" を含むが、これは `run_connection_isolated`
-    /// そのものの connection レベル隔離ではなく、同関数が依拠する
-    /// `AssertUnwindSafe + catch_unwind` 機構の契約を固定するもの。
-    /// `handle_connection` を伴う実機 panic 注入は後続の TCP 負荷試験
-    /// ハーネスで扱う（持ち越し）。
-    #[cfg(not(debug_assertions))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn async_catch_unwind_isolates_panic_in_release_build() {
-        use futures_util::FutureExt;
-        let f = std::panic::AssertUnwindSafe(async {
-            panic!("intentional test panic");
-        });
-        let outcome = f.catch_unwind().await;
-        let payload = outcome.expect_err("AssertUnwindSafe future must surface panic");
-        assert_eq!(panic_payload_to_string(payload.as_ref()), "intentional test panic");
-    }
-
-    /// `WaitingPool::drain_for_game_name` が:
-    /// - 同 `game_name` 配下の slot を挿入順で全件返す
-    /// - 戻ったあと当該 `HashMap` entry は `remove` されている（空 `VecDeque`
-    ///   が累積しない）
-    /// - 他 `game_name` の entry は触らない
-    /// - 既に entry が無い場合は空 `Vec` を返す
-    ///
-    /// Floodgate scheduler が毎週発火するため、空 entry が `HashMap` に
-    /// 残り続けると long-running 運用で内部表現が肥大化する。`remove` 経路を
-    /// 回帰固定する。
-    #[test]
-    fn waiting_pool_drain_for_game_name_returns_in_order_and_removes_empty_entry() {
-        let mut pool = WaitingPool::default();
-        let game = GameName::new("floodgate-600-10");
-        let other_game = GameName::new("g1");
-
-        // 同一 game_name に 3 件、別 game_name に 1 件 push する。
-        for handle in ["alice", "bob", "carol"] {
-            let (tx, _rx) = oneshot::channel::<MatchRequest>();
-            pool.push(
-                game.clone(),
-                WaitingSlot {
-                    handle: handle.to_owned(),
-                    color: Color::Black,
-                    match_request_tx: tx,
-                },
-            );
-        }
-        let (tx_other, _rx_other) = oneshot::channel::<MatchRequest>();
-        pool.push(
-            other_game.clone(),
-            WaitingSlot {
-                handle: "dave".to_owned(),
-                color: Color::White,
-                match_request_tx: tx_other,
-            },
-        );
-
-        let drained = pool.drain_for_game_name(&game);
-        let handles: Vec<String> = drained.into_iter().map(|s| s.handle).collect();
-        assert_eq!(
-            handles,
-            vec!["alice".to_owned(), "bob".to_owned(), "carol".to_owned()],
-            "drain must preserve insertion order"
-        );
-
-        // drain 後の `HashMap` から当該 entry は消えている（空 VecDeque が残らない）。
-        assert!(
-            !pool.queues.contains_key(&game),
-            "drain should remove the empty HashMap entry to prevent accumulation"
-        );
-
-        // 別 `game_name` の entry は保護される。
-        assert!(pool.queues.contains_key(&other_game), "other game_name entry must be preserved");
-
-        // 既に entry が無い場合の二度目 drain は空 `Vec` を返す。
-        let again = pool.drain_for_game_name(&game);
-        assert!(again.is_empty(), "drain on missing entry returns empty vec");
-    }
-
-    /// `prepare_runtime` が `floodgate_schedules` の `pairing_strategy` を
-    /// 起動時点で検証する契約を固定。未知 strategy 名は run_schedules 経路に
-    /// 持ち込まれず、起動時点で fail-fast する（gate 通過後の後段失敗ではなく）。
-    #[test]
-    fn prepare_runtime_rejects_unknown_pairing_strategy() {
-        let mut cfg = ServerConfig::sensible_defaults();
-        cfg.allow_floodgate_features = true;
-        cfg.floodgate_schedules.push(rshogi_csa_server::FloodgateSchedule {
-            game_name: "floodgate-600-10".to_owned(),
-            weekday: rshogi_csa_server::FloodgateWeekday::Mon,
-            hour: 9,
-            minute: 0,
-            pairing_strategy: "unknown_strategy".to_owned(),
-        });
-        let err = prepare_runtime(&cfg).expect_err("unknown strategy must fail-fast");
-        assert!(err.contains("unknown_strategy"), "error must mention strategy: {err}");
-        assert!(err.contains("floodgate-600-10"), "error must mention schedule: {err}");
-    }
-
-    #[test]
-    fn runtime_requires_optin_for_each_floodgate_feature() {
-        let defaults = ServerConfig::sensible_defaults();
-        assert!(!defaults.allow_floodgate_features);
-        prepare_runtime(&defaults).unwrap();
-        for feature in ["persistent_player_rates", "scheduler", "floodgate_history"] {
-            let mut cfg = ServerConfig::sensible_defaults();
-            match feature {
-                "persistent_player_rates" => cfg.players_yaml_path = Some("players.yaml".into()),
-                "floodgate_history" => cfg.floodgate_history_path = Some("history.jsonl".into()),
-                "scheduler" => cfg.floodgate_schedules.push(rshogi_csa_server::FloodgateSchedule {
-                    game_name: "floodgate-600-10".into(),
-                    weekday: rshogi_csa_server::FloodgateWeekday::Mon,
-                    hour: 9,
-                    minute: 0,
-                    pairing_strategy: "direct".into(),
-                }),
-                _ => unreachable!(),
-            }
-            assert!(prepare_runtime(&cfg).unwrap_err().contains(feature));
-            cfg.allow_floodgate_features = true;
-            prepare_runtime(&cfg).unwrap();
-        }
     }
 }

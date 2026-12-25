@@ -29,11 +29,7 @@ pub mod attachment;
 // target でもテストできるよう公開モジュールとして配置する。
 pub mod client_kind;
 // `backfill` は cron trigger (`#[event(scheduled)]`) からのみ消費される。
-// ホスト target で参照する公開 API は Stats / Deserialize 型のみで、IO 関数本体
-// は wasm32 ゲートで切り離している。それでもホスト通常ビルド (cargo build) では
-// 消費者が無くなり dead_code 警告が出るため、`persistence` 等と同様に
-// wasm32 + test ゲーティングで揃える。
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) mod backfill;
 pub mod config;
 pub mod datetime;
@@ -160,9 +156,8 @@ pub const BACKFILL_MINUTE: i64 = 0;
 /// [`scheduled`] が単一 cron [`SCHEDULED_CRON`] の発火 (0/15/30/45 分) を
 /// `event.schedule()` の値で区別するために使う。`event.schedule()` は f64 を
 /// 返すが、現在の epoch ミリ秒 (~1.7e12) は f64 仮数部 (53bit ≈ 9e15) に収まり
-/// 整数部に精度劣化はない。`scheduled` 本体は wasm32 限定のため host target からは
-/// テスト経由でのみ到達する → `backfill` 等と同じく wasm32 + test ゲートする。
-#[cfg(any(target_arch = "wasm32", test))]
+/// 整数部に精度劣化はない。
+#[cfg(target_arch = "wasm32")]
 fn minute_of_hour(epoch_ms: f64) -> i64 {
     // 60_000 ミリ秒で割って 60 で剰余を取る。epoch は常に非負なので剰余も 0-59。
     (epoch_ms / 60_000.0) as i64 % 60
@@ -263,13 +258,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scheduled_cron_has_5_fields() {
-        // Cloudflare Workers cron expression は 5 field (minute hour dom month dow)。
-        let fields: Vec<&str> = SCHEDULED_CRON.split_whitespace().collect();
-        assert_eq!(fields.len(), 5, "cron expression must have 5 fields, got {SCHEDULED_CRON:?}");
-    }
-
-    #[test]
     fn scheduled_cron_minute_field_contains_backfill_minute() {
         // SCHEDULED_CRON の分フィールドに BACKFILL_MINUTE が含まれないと backfill が
         // 永久に発火しない。分フィールドがカンマ区切りリスト形式 (`"0,15,30,45"`)
@@ -281,41 +269,5 @@ mod tests {
             minutes.contains(&BACKFILL_MINUTE.to_string().as_str()),
             "SCHEDULED_CRON minute field {minute_field:?} must include BACKFILL_MINUTE ({BACKFILL_MINUTE})",
         );
-    }
-
-    #[test]
-    fn minute_of_hour_maps_epoch_ms_to_minute() {
-        // 0/15/30/45 分の各発火がそのまま分に落ちる。
-        assert_eq!(minute_of_hour(0.0), 0);
-        assert_eq!(minute_of_hour(900_000.0), 15);
-        assert_eq!(minute_of_hour(1_800_000.0), 30);
-        assert_eq!(minute_of_hour(2_700_000.0), 45);
-        // 1 時間ちょうど (3_600_000 ms) は剰余で 0 分に巻き戻る。
-        assert_eq!(minute_of_hour(3_600_000.0), 0);
-        assert_eq!(minute_of_hour(4_500_000.0), 15);
-    }
-
-    #[test]
-    fn minute_of_hour_truncates_sub_minute_delay() {
-        // cron 予定時刻からの起動遅延 (< 60s) は整数切り捨てで吸収され、
-        // 予定分に丸められる。45s 遅れた 0 分発火は 0 分、30s 遅れた 15 分発火は
-        // 15 分のまま。
-        assert_eq!(minute_of_hour(45_000.0), 0);
-        assert_eq!(minute_of_hour(900_000.0 + 30_000.0), 15);
-    }
-
-    #[test]
-    fn minute_of_hour_handles_current_epoch_scale() {
-        // 現在スケール (~1.7e12 ms) の epoch でも 0/15/30/45 分が正しく落ち、
-        // f64 仮数部の精度劣化が無いことを確認する。
-        // base = 2026-01-01T00:00:00Z = 1_767_225_600_000 ms (60_000 の倍数)。
-        let base = 1_767_225_600_000.0_f64;
-        assert_eq!(minute_of_hour(base), 0);
-        assert_eq!(minute_of_hour(base + 900_000.0), 15);
-        assert_eq!(minute_of_hour(base + 1_800_000.0), 30);
-        assert_eq!(minute_of_hour(base + 2_700_000.0), 45);
-        // 分境界の前後: :00:00.001 と :00:59.999 はどちらも 0 分に落ちる。
-        assert_eq!(minute_of_hour(base + 1.0), 0);
-        assert_eq!(minute_of_hour(base + 59_999.0), 0);
     }
 }

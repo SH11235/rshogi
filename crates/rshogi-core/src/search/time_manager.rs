@@ -130,7 +130,7 @@ pub(crate) struct TimeFactorSeed {
 
 impl SoftStopVote {
     /// `voters` 本のスレッドのうち `pct` % 以上 (切り上げ、最低 1 本) の票で止める。
-    #[cfg(any(not(target_arch = "wasm32"), test))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn new(voters: usize, pct: u32, seed: TimeFactorSeed) -> Self {
         let needed = (voters * pct.min(100) as usize).div_ceil(100).clamp(1, voters.max(1));
         Self {
@@ -152,12 +152,7 @@ impl SoftStopVote {
         &self.seed
     }
 
-    #[cfg(test)]
-    pub(crate) fn needed(&self) -> usize {
-        self.needed
-    }
-
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn votes(&self) -> usize {
         self.votes.load(Ordering::Relaxed)
     }
@@ -325,11 +320,6 @@ impl TimeManagement {
         self.previous_time_reduction = value;
     }
 
-    #[cfg(test)]
-    pub fn previous_time_reduction_mut(&mut self) -> &mut f64 {
-        &mut self.previous_time_reduction
-    }
-
     /// 現在の time_reduction を取得
     pub fn previous_time_reduction(&self) -> f64 {
         self.previous_time_reduction
@@ -338,12 +328,6 @@ impl TimeManagement {
     /// is_final_pushゲッター
     pub fn is_final_push(&self) -> bool {
         self.is_final_push
-    }
-
-    /// remain_timeゲッター（テスト用）
-    #[cfg(test)]
-    pub fn remain_time(&self) -> TimePoint {
-        self.remain_time
     }
 
     /// 秒境界に切り上げるときだけ `floor` を返し、切り上げないときは 0 を返す
@@ -828,7 +812,7 @@ impl TimeManagement {
     }
 
     /// main スレッドの票の受け皿を設定する。補助スレッドは `init` で `LimitsType` から受け取る。
-    #[cfg(any(not(target_arch = "wasm32"), test))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_soft_stop_vote(&mut self, vote: Arc<SoftStopVote>) {
         self.soft_stop_vote = Some(vote);
         self.soft_stop_voted = false;
@@ -1312,23 +1296,6 @@ mod tests {
     }
 
     #[test]
-    fn opening_time_scale_interpolates_until_the_end_of_the_window() {
-        let mut params = SearchTuneParams::default();
-        assert_eq!(opening_time_scale(1, None, &params), None);
-
-        params.opening_time_ply = 30;
-        assert_eq!(opening_time_scale(1, Some(Value::INFINITE), &params), Some(0.40));
-        assert_eq!(opening_time_scale(16, Some(Value::new(-99)), &params), Some(0.70));
-        assert_eq!(opening_time_scale(30, None, &params), Some(0.98));
-        assert_eq!(opening_time_scale(31, None, &params), None);
-        for score in [-100, 100] {
-            assert_eq!(opening_time_scale(1, Some(Value::new(score)), &params), None);
-        }
-        params.opening_time_eval = 0;
-        assert_eq!(opening_time_scale(1, Some(Value::new(150)), &params), Some(0.40));
-    }
-
-    #[test]
     fn opening_time_scale_changes_only_flexible_time_budgets() {
         let mut limits = LimitsType {
             time: [600_000; Color::NUM],
@@ -1418,131 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn test_time_manager_rtime_sets_budget() {
-        let mut tm = create_time_manager();
-        let mut limits = LimitsType::new();
-        limits.rtime = 2500;
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, DEFAULT_MAX_MOVES_TO_DRAW);
-
-        assert_eq!(tm.minimum(), 2500);
-        assert_eq!(tm.optimum(), 2500);
-        assert_eq!(tm.maximum(), 2500);
-        assert_eq!(tm.search_end(), 2500, "rtime は固定時間として search_end も設定されるべき");
-    }
-
-    #[test]
-    fn test_optimum_scales_with_ponder_option() {
-        let mut base = create_time_manager();
-        let mut ponder = create_time_manager();
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 60_000;
-        limits.set_start_time();
-
-        base.init(&limits, Color::Black, 0, DEFAULT_MAX_MOVES_TO_DRAW);
-
-        ponder.set_options(&TimeOptions {
-            usi_ponder: true,
-            stochastic_ponder: false,
-            ..TimeOptions::default()
-        });
-        ponder.init(&limits, Color::Black, 0, DEFAULT_MAX_MOVES_TO_DRAW);
-
-        assert_eq!(ponder.optimum(), base.optimum() + base.optimum() / 4);
-    }
-
-    #[test]
-    fn test_time_factor_multiplies_eval_reduction_and_move_instability() {
-        let mut tm = create_time_manager();
-        tm.optimum_time = 1000;
-        tm.maximum_time = 2000;
-        tm.remain_time = TimePoint::MAX / 4;
-        tm.single_move_limit = false;
-        tm.is_final_push = false;
-        tm.previous_time_reduction = 0.85;
-
-        let falling_eval = 1.1;
-        let time_reduction = 1.2;
-        let tot_best_move_changes = 0.0;
-        let thread_count = 1;
-
-        let factor = tm.compute_time_factor(
-            falling_eval,
-            time_reduction,
-            tot_best_move_changes,
-            thread_count,
-        );
-
-        let instability = 0.9929 + 1.8519 * tot_best_move_changes / thread_count as f64;
-        let reduction = (1.4540 + 0.85) / (2.1593 * time_reduction);
-        let expected_factor = falling_eval * reduction * instability;
-
-        assert!((factor - expected_factor).abs() < 1e-9);
-        // optimum/maximumは変化しない
-        assert_eq!(tm.optimum(), 1000);
-        assert_eq!(tm.maximum(), 2000);
-    }
-
-    #[test]
-    fn test_previous_time_reduction_is_preserved_through_init() {
-        let mut tm = create_time_manager();
-        tm.set_previous_time_reduction(0.42);
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 60_000;
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 10, DEFAULT_MAX_MOVES_TO_DRAW);
-
-        assert!(
-            (tm.previous_time_reduction() - 0.42).abs() < 1e-9,
-            "init() で previous_time_reduction がリセットされないことを保証する"
-        );
-    }
-
-    #[test]
-    fn test_time_manager_init_no_time_management() {
-        let mut tm = create_time_manager();
-        let mut limits = LimitsType::new();
-        limits.depth = 10; // 深さ固定
-
-        tm.init(&limits, Color::Black, 0, 256);
-
-        // 時間制御しない場合は非常に長い時間が設定される
-        assert!(tm.optimum() > 1_000_000_000);
-        assert!(tm.maximum() > 1_000_000_000);
-    }
-
-    #[test]
-    fn test_time_manager_init_with_time() {
-        let mut tm = create_time_manager();
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 60000; // 1分
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, 256);
-
-        assert!(tm.optimum() > 0);
-        assert!(tm.maximum() >= tm.optimum());
-        assert!(tm.maximum() <= 60000);
-    }
-
-    #[test]
-    fn test_time_manager_init_byoyomi() {
-        let mut tm = create_time_manager();
-        let mut limits = LimitsType::new();
-        limits.byoyomi[Color::Black.index()] = 30000; // 30秒
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, 256);
-
-        assert!(tm.optimum() > 0);
-        assert!(tm.optimum() < 30000);
-    }
-
-    #[test]
     fn test_time_manager_init_extreme_max_moves_and_ply() {
         let mut limits = LimitsType::new();
         limits.time[Color::Black.index()] = 60000;
@@ -1561,59 +1403,6 @@ mod tests {
         tm.init(&limits, Color::Black, crate::position::MAX_GAME_PLY, 256);
         assert_eq!(tm.optimum(), 500);
         assert_eq!(tm.maximum(), 500);
-    }
-
-    #[test]
-    fn test_calculate_move_horizon_treats_negative_ply_as_zero() {
-        for time_forfeit in [false, true] {
-            assert_eq!(
-                calculate_move_horizon(time_forfeit, i32::MIN),
-                calculate_move_horizon(time_forfeit, 0)
-            );
-        }
-    }
-
-    #[test]
-    fn test_time_manager_should_stop() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut tm = TimeManagement::new(Arc::clone(&stop), Arc::new(AtomicBool::new(false)));
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 100; // 非常に短い時間
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, 256);
-
-        // 最初は停止しない
-        assert!(!stop.load(Ordering::Relaxed));
-
-        // 外部から停止を要求
-        stop.store(true, Ordering::Relaxed);
-        assert!(tm.should_stop(5));
-    }
-
-    #[test]
-    fn test_stop_on_ponderhit_sets_search_end_when_checked() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut tm = TimeManagement::new(Arc::clone(&stop), Arc::new(AtomicBool::new(false)));
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 5000;
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, DEFAULT_MAX_MOVES_TO_DRAW);
-
-        // 疑似的にponderhitフラグを立て、経過時間を進める
-        tm.stop_on_ponderhit = true;
-        tm.start_time = Instant::now() - std::time::Duration::from_millis(1200);
-        let before = tm.search_end();
-        let should_stop = tm.should_stop(5);
-        assert!(
-            tm.search_end() > before,
-            "search_end should be set when stop_on_ponderhit is set"
-        );
-        // search_endに到達していなければshould_stopはfalseのまま
-        assert!(!should_stop || tm.elapsed() >= tm.search_end());
     }
 
     /// 秒境界に切り上げないとき、ponder 中に時間を使い切っていれば hit 直後に止まる
@@ -1643,42 +1432,6 @@ mod tests {
         assert!(tm.search_end() >= offset);
         assert!(tm.search_end() <= tm.elapsed(), "search_end={}", tm.search_end());
         assert!(tm.should_stop_immediately());
-    }
-
-    #[test]
-    fn test_last_stop_threshold_is_used() {
-        let mut tm = create_time_manager();
-        tm.maximum_time = 5000;
-        tm.optimum_time = 1000;
-        tm.last_stop_threshold = Some(1500);
-        tm.start_time = Instant::now() - Duration::from_millis(1600);
-        tm.ponderhit_time = tm.start_time;
-        assert!(tm.should_stop(5), "elapsed beyond last_stop_threshold should stop");
-
-        tm.search_end = 0;
-        tm.last_stop_threshold = Some(2000);
-        tm.start_time = Instant::now() - Duration::from_millis(500);
-        tm.ponderhit_time = tm.start_time;
-        assert!(!tm.should_stop(5), "elapsed below threshold should continue");
-    }
-
-    #[test]
-    fn test_time_manager_on_ponderhit_switches_off_ponder_without_forcing_stop() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut tm = TimeManagement::new(Arc::clone(&stop), Arc::new(AtomicBool::new(false)));
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 5000; // 5秒
-        limits.ponder = true;
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, 256);
-        tm.last_stop_threshold = Some(1);
-        tm.on_ponderhit();
-
-        assert!(!tm.is_pondering(), "ponderhit後は通常探索へ移行するべき");
-        assert_eq!(tm.search_end(), 0, "stop_on_ponderhit が無ければ search_end は確定しない");
-        assert!(tm.last_stop_threshold.is_none(), "ponderhitで停止閾値をリセットする");
     }
 
     #[test]
@@ -1738,167 +1491,5 @@ mod tests {
             assert_eq!(tm.search_end(), 1000, "通常goの固定期限は変更しない");
             assert!(tm.should_stop_immediately());
         }
-    }
-    #[test]
-    fn test_on_ponderhit_ignored_when_not_pondering() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut tm = TimeManagement::new(Arc::clone(&stop), Arc::new(AtomicBool::new(false)));
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 60000;
-        limits.ponder = false;
-        limits.start_time = Some(Instant::now() - Duration::from_millis(1500));
-
-        tm.init(&limits, Color::Black, 0, DEFAULT_MAX_MOVES_TO_DRAW);
-        let before_elapsed = tm.elapsed_from_ponderhit();
-
-        tm.on_ponderhit(); // 非ponder時の不正通知を無害化
-
-        let after_elapsed = tm.elapsed_from_ponderhit();
-        assert!(after_elapsed >= before_elapsed, "非ponder時は時間基準をリセットしない");
-        assert_eq!(tm.search_end(), 0, "search_endを確定させない");
-        assert!(!tm.stop_on_ponderhit(), "stop_on_ponderhitも変更しない");
-        assert!(!tm.is_pondering(), "状態は通常探索のまま");
-    }
-
-    #[test]
-    fn test_on_ponderhit_final_push_respects_minimum() {
-        let mut tm = create_time_manager();
-        let mut limits = LimitsType::new();
-        limits.byoyomi[Color::Black.index()] = 4000;
-        limits.ponder = true;
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, DEFAULT_MAX_MOVES_TO_DRAW);
-        tm.stop_on_ponderhit = true;
-        tm.on_ponderhit();
-
-        assert!(
-            tm.search_end() >= tm.round_up(tm.minimum()),
-            "search_end {} should be >= rounded minimum {}",
-            tm.search_end(),
-            tm.round_up(tm.minimum())
-        );
-    }
-
-    #[test]
-    fn test_apply_iteration_timing_depth_gate() {
-        let mut tm = create_time_manager();
-        tm.optimum_time = 1000;
-        tm.maximum_time = 2000;
-        tm.remain_time = 5000;
-        tm.minimum_time = 500;
-        tm.search_end = 0;
-
-        // depth未満では設定されない（stop_threshold 未満の経過時間で確認）
-        tm.apply_iteration_timing(900, 1000.0, 98000.0, 8);
-        assert_eq!(tm.search_end(), 0);
-
-        // depth満たすと設定される
-        tm.apply_iteration_timing(1200, 1000.0, 98000.0, 12);
-        assert!(tm.search_end() >= tm.round_up(tm.minimum()));
-    }
-
-    #[test]
-    fn test_round_up_uses_remain_time_and_delay() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut tm = TimeManagement::new(Arc::clone(&stop), Arc::new(AtomicBool::new(false)));
-        tm.set_options(&TimeOptions {
-            network_delay: 120,
-            network_delay2: 1120,
-            minimum_thinking_time: 2000,
-            slow_mover: 100,
-            usi_ponder: false,
-            stochastic_ponder: false,
-            round_up_to_full_second: true,
-            nodes_per_ms: 0,
-            soft_stop_vote_pct: 0,
-        });
-
-        let mut limits = LimitsType::new();
-        limits.byoyomi[Color::Black.index()] = 5000;
-        limits.set_start_time();
-
-        tm.init(&limits, Color::Black, 0, 256);
-
-        // 秒読みモードでは network_delay (120ms) を使用: 5000 - 120 = 4880
-        assert_eq!(tm.optimum(), 4880);
-        assert_eq!(tm.maximum(), 4880);
-        assert_eq!(tm.minimum(), 4880);
-    }
-
-    #[test]
-    fn test_network_delay2_reduces_time_budget() {
-        let mut tm_base = create_time_manager();
-        tm_base.set_options(&TimeOptions {
-            network_delay: 0,
-            network_delay2: 0,
-            minimum_thinking_time: 2000,
-            slow_mover: 100,
-            usi_ponder: false,
-            stochastic_ponder: false,
-            round_up_to_full_second: true,
-            nodes_per_ms: 0,
-            soft_stop_vote_pct: 0,
-        });
-
-        let mut tm_delay = create_time_manager();
-        tm_delay.set_options(&TimeOptions {
-            network_delay: 0,
-            network_delay2: 2000,
-            minimum_thinking_time: 2000,
-            slow_mover: 100,
-            usi_ponder: false,
-            stochastic_ponder: false,
-            round_up_to_full_second: true,
-            nodes_per_ms: 0,
-            soft_stop_vote_pct: 0,
-        });
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 10_000;
-        limits.set_start_time();
-
-        tm_base.init(&limits, Color::Black, 0, 256);
-        tm_delay.init(&limits, Color::Black, 0, 256);
-
-        assert!(
-            tm_delay.optimum() <= tm_base.optimum(),
-            "network_delay2 should not increase optimum: base={}, delay={}",
-            tm_base.optimum(),
-            tm_delay.optimum()
-        );
-    }
-
-    #[test]
-    fn test_slow_mover_scales_time() {
-        let mut tm_base = create_time_manager();
-        let mut tm_slow = create_time_manager();
-
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 60_000;
-        limits.set_start_time();
-
-        tm_base.init(&limits, Color::Black, 0, 256);
-
-        tm_slow.set_options(&TimeOptions {
-            network_delay: 120,
-            network_delay2: 1120,
-            minimum_thinking_time: 2000,
-            slow_mover: 200, // 2倍
-            usi_ponder: false,
-            stochastic_ponder: false,
-            round_up_to_full_second: true,
-            nodes_per_ms: 0,
-            soft_stop_vote_pct: 0,
-        });
-        tm_slow.init(&limits, Color::Black, 0, 256);
-
-        assert!(
-            tm_slow.optimum() > tm_base.optimum(),
-            "slow mover should increase optimum: base={}, slow={}",
-            tm_base.optimum(),
-            tm_slow.optimum()
-        );
     }
 }

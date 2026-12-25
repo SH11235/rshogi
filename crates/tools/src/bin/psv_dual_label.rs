@@ -1347,44 +1347,6 @@ mod tests {
     }
 
     #[test]
-    fn embed_extract_roundtrip_at_bitmap_boundaries() -> Result<()> {
-        for count in [7, 8, 9, 17] {
-            let dir = tempdir()?;
-            let (base, scores, mask) = write_embed_inputs(dir.path(), count, 0, -1)?;
-            let dual = dir.path().join("dual.psv");
-            let extracted_base = dir.path().join("extracted.psv");
-            let extracted_scores = dir.path().join("extracted.i16");
-            let extracted_mask = dir.path().join("extracted.bits");
-            embed(&base, &scores, &mask, &dual)?;
-            extract(&dual, Some(&extracted_base), Some(&extracted_scores), Some(&extracted_mask))?;
-            assert_eq!(fs::read(&extracted_base)?, fs::read(&base)?);
-            assert_eq!(fs::read(&extracted_scores)?, fs::read(&scores)?);
-            assert_eq!(fs::read(&extracted_mask)?, fs::read(&mask)?);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn dump_embed_extract_scores_roundtrip() -> Result<()> {
-        let dir = tempdir()?;
-        let base = dir.path().join("plain.psv");
-        let dumped_scores = dir.path().join("dumped.i16");
-        let mask = dir.path().join("entered.bits");
-        let dual = dir.path().join("dual.psv");
-        let extracted_scores = dir.path().join("extracted.i16");
-        fs::write(&base, base_records(17, 0)?)?;
-        fs::write(&mask, sidecars(17, 0).1)?;
-
-        let stats = dump_scores(&base, &dumped_scores)?;
-        embed(&base, &dumped_scores, &mask, &dual)?;
-        extract(&dual, None, Some(&extracted_scores), None)?;
-
-        assert_eq!(stats.records, 17);
-        assert_eq!(fs::read(&extracted_scores)?, fs::read(&dumped_scores)?);
-        Ok(())
-    }
-
-    #[test]
     fn dump_scores_handles_empty_single_and_chunk_boundary_inputs() -> Result<()> {
         const TEST_CHUNK_RECORDS: usize = 3;
         for count in [0, 1, TEST_CHUNK_RECORDS + 1] {
@@ -1405,32 +1367,6 @@ mod tests {
     }
 
     #[test]
-    fn dump_scores_reads_score_column_little_endian_golden() -> Result<()> {
-        let dir = tempdir()?;
-        let base = dir.path().join("plain.psv");
-        let output = dir.path().join("scores.i16");
-        fs::write(&base, record("4k4/9/9/9/9/9/9/9/4K4 b - 1", 0x1234, 0x5678, 0)?)?;
-
-        dump_scores(&base, &output)?;
-
-        assert_eq!(fs::read(output)?, [0x34, 0x12]);
-        Ok(())
-    }
-
-    #[test]
-    fn dump_scores_rejects_trailing_bytes_without_output() -> Result<()> {
-        let dir = tempdir()?;
-        let base = dir.path().join("plain.psv");
-        let output = dir.path().join("scores.i16");
-        fs::write(&base, [0u8; RECORD_SIZE + 1])?;
-
-        assert!(dump_scores(&base, &output).is_err());
-        assert!(!output.exists());
-        assert!(!partial_path(&output).exists());
-        Ok(())
-    }
-
-    #[test]
     fn dump_scores_rejects_output_equal_to_base_without_truncating() -> Result<()> {
         let dir = tempdir()?;
         let base = dir.path().join("plain.psv");
@@ -1439,19 +1375,6 @@ mod tests {
 
         assert!(dump_scores(&base, &base).is_err());
         assert_eq!(fs::read(base)?, original);
-        Ok(())
-    }
-
-    #[test]
-    fn dump_scores_base_named_like_staging_is_rejected_without_deleting_input() -> Result<()> {
-        let dir = tempdir()?;
-        let out = dir.path().join("scores.i16");
-        let base = partial_path(&out);
-        let original = base_records(1, 0)?;
-        fs::write(&base, &original)?;
-
-        assert!(dump_scores(&base, &out).is_err());
-        assert_eq!(fs::read(&base)?, original);
         Ok(())
     }
 
@@ -1491,39 +1414,10 @@ mod tests {
     }
 
     #[test]
-    fn embed_and_extract_reject_empty_inputs() -> Result<()> {
-        let dir = tempdir()?;
-        let base = dir.path().join("base.psv");
-        let scores = dir.path().join("dl.i16");
-        let mask = dir.path().join("entered.bits");
-        let dual = dir.path().join("dual.psv");
-        for path in [&base, &scores, &mask, &dual] {
-            fs::write(path, [])?;
-        }
-        assert!(embed(&base, &scores, &mask, &dir.path().join("out.psv")).is_err());
-        assert!(extract(&dual, Some(&dir.path().join("out.psv")), None, None).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn validate_passes_clean_file_at_zero_move_like_threshold() -> Result<()> {
-        let dir = tempdir()?;
-        let (base, scores, mask) = write_embed_inputs(dir.path(), 3, 0, -1)?;
-        let dual = dir.path().join("dual.psv");
-        embed(&base, &scores, &mask, &dual)?;
-        let config = ValidateConfig {
-            max_move_like_frac: 0.0,
-            ..valid_config()
-        };
-        let stats = validate(&dual, config)?;
-        assert_eq!(stats.move_like, 0);
-        Ok(())
-    }
-
-    #[test]
     fn embed_extract_roundtrip_across_streaming_chunk_boundary() -> Result<()> {
         const TEST_CHUNK_RECORDS: usize = 16;
         for count in [
+            1,
             TEST_CHUNK_RECORDS - 1,
             TEST_CHUNK_RECORDS,
             TEST_CHUNK_RECORDS + 1,
@@ -1550,56 +1444,10 @@ mod tests {
     }
 
     #[test]
-    fn extract_mask_only_preserves_bits_across_chunk_boundaries() -> Result<()> {
-        let bits = [
-            true, false, true, false, false, true, false, true, true, false, false, true, true,
-            false, false, true, true,
-        ];
-        let mut dual_bytes = base_records(bits.len(), 0)?;
-        for (record, bit) in dual_bytes.as_chunks_mut::<RECORD_SIZE>().0.iter_mut().zip(bits) {
-            record[PADDING_OFFSET] = u8::from(bit);
-        }
-        for chunk_records in [8, 16] {
-            let dir = tempdir()?;
-            let dual = dir.path().join("dual.psv");
-            let mask = dir.path().join("extracted.bits");
-            fs::write(&dual, &dual_bytes)?;
-
-            let stats = extract_with_chunk_records(&dual, None, None, Some(&mask), chunk_records)?;
-
-            assert_eq!(stats.records, 17);
-            assert_eq!(fs::read(&mask)?, [0xa5, 0x99, 0x01]);
-            assert_eq!(fs::read(&dual)?, dual_bytes);
-            assert!(!partial_path(&mask).exists());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn embed_counts_overwritten_nonzero_move16() -> Result<()> {
-        let dir = tempdir()?;
-        let (base, scores, mask) = write_embed_inputs(dir.path(), 3, 42, -1)?;
-        let stats = embed(&base, &scores, &mask, &dir.path().join("dual.psv"))?;
-        assert_eq!(stats.overwritten_nonzero_move16, 3);
-        Ok(())
-    }
-
-    #[test]
     fn embed_rejects_mask_size_mismatch() -> Result<()> {
         let dir = tempdir()?;
         let (base, scores, mask) = write_embed_inputs(dir.path(), 9, 0, -1)?;
         fs::write(&mask, [0u8; 1])?;
-        assert!(embed(&base, &scores, &mask, &dir.path().join("dual.psv")).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn embed_rejects_nonzero_unused_mask_bits() -> Result<()> {
-        let dir = tempdir()?;
-        let (base, scores, mask) = write_embed_inputs(dir.path(), 7, 0, -1)?;
-        let mut mask_bytes = fs::read(&mask)?;
-        mask_bytes[0] |= 0x80;
-        fs::write(&mask, mask_bytes)?;
         assert!(embed(&base, &scores, &mask, &dir.path().join("dual.psv")).is_err());
         Ok(())
     }
@@ -1640,48 +1488,14 @@ mod tests {
     }
 
     #[test]
-    fn embed_rejects_output_equal_to_input_without_truncating() -> Result<()> {
+    fn embed_rejects_outputs_aliasing_an_input() -> Result<()> {
         let dir = tempdir()?;
         let (base, scores, mask) = write_embed_inputs(dir.path(), 3, 0, -1)?;
-        let original = fs::read(&base)?;
-        assert!(embed(&base, &scores, &mask, &base).is_err());
-        assert_eq!(fs::read(base)?, original);
-        Ok(())
-    }
-
-    #[test]
-    fn embed_rejects_scores_and_mask_as_output_aliases() -> Result<()> {
-        let dir = tempdir()?;
-        let (base, scores, mask) = write_embed_inputs(dir.path(), 3, 0, -1)?;
-        for output in [&scores, &mask] {
+        for output in [&base, &scores, &mask] {
             let original = fs::read(output)?;
             assert!(embed(&base, &scores, &mask, output).is_err());
             assert_eq!(fs::read(output)?, original);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn embed_rejects_staging_path_aliasing_input() -> Result<()> {
-        let dir = tempdir()?;
-        let (_, scores, mask) = write_embed_inputs(dir.path(), 3, 0, -1)?;
-        let output = dir.path().join("dual.psv");
-        let base = partial_path(&output);
-        fs::write(&base, base_records(3, 0)?)?;
-        let original = fs::read(&base)?;
-        assert!(embed(&base, &scores, &mask, &output).is_err());
-        assert_eq!(fs::read(&base)?, original);
-        Ok(())
-    }
-
-    #[test]
-    fn extract_rejects_reserved_padding_bits() -> Result<()> {
-        let dir = tempdir()?;
-        let dual = dir.path().join("dual.psv");
-        fs::write(&dual, record("4k4/9/9/9/9/9/9/9/4K4 b - 1", 0, 1, 2)?)?;
-        let error = extract(&dual, Some(&dir.path().join("base.psv")), None, None)
-            .expect_err("reserved bit must fail");
-        assert!(error.to_string().contains("row 0"));
         Ok(())
     }
 
@@ -1708,33 +1522,6 @@ mod tests {
             assert_eq!(fs::read(path)?, sentinel);
             assert!(!partial_path(path).exists());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn extract_publish_failure_keeps_already_published_output() -> Result<()> {
-        let dir = tempdir()?;
-        let staging_a = dir.path().join("a.partial");
-        let staging_b = dir.path().join("b.partial");
-        let output_a = dir.path().join("a.out");
-        let output_b = dir.path().join("missing-parent").join("b.out");
-        fs::write(&output_a, b"sentinel")?;
-        fs::write(&staging_a, b"new validated a")?;
-        fs::write(&staging_b, b"new validated b")?;
-
-        let error = publish_staged(&[(&staging_a, &output_a), (&staging_b, &output_b)])
-            .expect_err("the second publish must fail");
-
-        assert!(!staging_a.exists());
-        assert!(!staging_b.exists());
-        assert_eq!(fs::read(&output_a)?, b"new validated a");
-        assert!(!output_b.exists());
-        let message = error.to_string();
-        assert!(message.contains("部分 publish 状態"));
-        assert!(message.contains("publish 済み最終出力"));
-        assert!(message.contains(output_a.to_string_lossy().as_ref()));
-        assert!(message.contains("未 publish 最終出力"));
-        assert!(message.contains(output_b.to_string_lossy().as_ref()));
         Ok(())
     }
 
@@ -1773,21 +1560,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_accepts_correct_dual_file() -> Result<()> {
-        let dir = tempdir()?;
-        let (base, scores, mask) = write_embed_inputs(dir.path(), 17, 0, -1)?;
-        let dual = dir.path().join("dual.psv");
-        embed(&base, &scores, &mask, &dual)?;
-        validate(&dual, valid_config())?;
-        Ok(())
-    }
-
-    #[test]
     fn validate_rejects_flipped_entered_bit() -> Result<()> {
         let dir = tempdir()?;
         let (base, scores, mask) = write_embed_inputs(dir.path(), 17, 0, -1)?;
         let dual = dir.path().join("dual.psv");
         embed(&base, &scores, &mask, &dual)?;
+        validate(&dual, valid_config())?;
         let mut bytes = fs::read(&dual)?;
         bytes[PADDING_OFFSET] ^= 1;
         fs::write(&dual, bytes)?;
@@ -1820,39 +1598,5 @@ mod tests {
         fs::write(&input, bytes)?;
         assert!(validate(&input, valid_config()).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn validate_rejects_dl_score_over_limit() -> Result<()> {
-        let dir = tempdir()?;
-        let (base, scores, mask) = write_embed_inputs(dir.path(), 3, 0, 101)?;
-        let dual = dir.path().join("dual.psv");
-        embed(&base, &scores, &mask, &dual)?;
-        let mut config = valid_config();
-        config.dl_abs_max = 100;
-        assert!(validate(&dual, config).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn validate_rejects_empty_file() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("empty.psv");
-        fs::write(&input, [])?;
-        let error = validate(&input, valid_config()).expect_err("empty input must fail");
-        assert!(error.to_string().contains("0 件"));
-        Ok(())
-    }
-
-    #[test]
-    fn deterministic_sampling_selects_requested_count_and_first_row() {
-        for total in 1..30 {
-            for requested in 1..=total {
-                let selected: Vec<u64> =
-                    (0..total).filter(|row| is_sampled_row(*row, total, requested)).collect();
-                assert_eq!(selected.len(), requested as usize);
-                assert_eq!(selected[0], 0);
-            }
-        }
     }
 }

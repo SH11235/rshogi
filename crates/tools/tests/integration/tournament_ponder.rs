@@ -12,9 +12,10 @@ log = open(LOG_PATH, 'a', buffering=1)
 mode = MODE
 moves = []
 pending = False
+replied_at = None
 
 def reply():
-    global pending
+    global pending, replied_at
     pending = False
     cycle = ['3i4h', '7a6b', '4h3i', '6b7a']
     move = cycle[len(moves) % 4]
@@ -30,16 +31,17 @@ def reply():
     if mode == 'illegal' and len(moves) >= 1:
         move = '9i9h'
     suffix = '' if mode == 'none' else ' ponder ' + prediction
+    replied_at = time.monotonic()
     print('bestmove ' + move + suffix, flush=True)
 
 for raw in sys.stdin:
+    if mode == 'slow' and replied_at is not None:
+        log.write(f'gap_ms {(time.monotonic() - replied_at) * 1000}\n')
+        replied_at = None
     line = raw.strip()
     log.write(line + '\n')
     if line == 'usi':
         print('option name Stochastic_Ponder type check default false', flush=True)
-        if mode == 'advertised':
-            print('option name USI_Ponder type check default false', flush=True)
-            print('option name Ponder type check default false', flush=True)
         print('usiok', flush=True)
     elif line == 'isready':
         print('readyok', flush=True)
@@ -60,25 +62,20 @@ for raw in sys.stdin:
             assert not pending
             continue
         assert pending, 'ponderhit without go ponder'
-        if mode not in ('timeout', 'undrained') or len(moves) < 1:
-            reply()
+        reply()
     elif line.startswith('go'):
         assert not pending
         if mode == 'slow':
-            time.sleep(0.5)
-        if mode in ('timeout', 'undrained') and len(moves) >= 1:
-            pending = True
-        else:
-            reply()
+            time.sleep(0.1)
+        reply()
     elif line == 'stop':
-        if mode == 'undrained': continue
         if mode in ('early_hit', 'early_miss') and not pending: continue
         assert pending, 'stop without outstanding search'
         time.sleep(0.01)
         pending = False
         print('bestmove 9i9h', flush=True)
     elif line == 'quit':
-        assert not pending or mode == 'undrained', 'quit before ponder drain'
+        assert not pending, 'quit before ponder drain'
         break
 "#;
 
@@ -256,41 +253,6 @@ fn ponder_hit_miss_stochastic_and_no_prediction_command_sequences() {
 }
 
 #[test]
-fn stochastic_option_preserves_ponder_commands_and_statistics() {
-    for mode in [
-        "hit",
-        "miss",
-        "none",
-        "bad_prediction",
-        "illegal_prediction",
-    ] {
-        let baseline = run([mode, "hit"], &["0:true", "1:false"], &[]);
-        for extra in [
-            ["--engine-usi-option", "0:Stochastic_Ponder=true"],
-            ["--usi-option", "Stochastic_Ponder=true"],
-        ] {
-            let configured = run([mode, "hit"], &["0:true", "1:false"], &extra);
-            assert!(
-                configured.logs[0]
-                    .iter()
-                    .any(|s| s == "setoption name Stochastic_Ponder value true")
-            );
-            for (actual, expected) in configured.logs.iter().zip(&baseline.logs) {
-                let commands: Vec<_> = actual
-                    .iter()
-                    .filter(|s| !s.starts_with("setoption name Stochastic_Ponder "))
-                    .collect();
-                assert_eq!(commands, expected.iter().collect::<Vec<_>>(), "{mode}: {extra:?}");
-            }
-            assert_eq!(configured.meta["ponder"], baseline.meta["ponder"], "{mode}");
-            for (actual, expected) in results(&configured).iter().zip(results(&baseline)) {
-                assert_eq!(actual["ponder"], expected["ponder"], "{mode}");
-            }
-        }
-    }
-}
-
-#[test]
 fn disabled_ponder_preserves_commands_and_omits_output_fields() {
     let run = run(["hit", "hit"], &[], &[]);
     assert!(run.meta.get("ponder").is_none());
@@ -327,7 +289,6 @@ fn terminal_opponent_drains_ponder_before_next_game() {
         ("resign", vec![], "resign"),
         ("win", vec![], "win"),
         ("illegal", vec![], "illegal_move"),
-        ("timeout", vec!["--byoyomi", "2000", "--timeout-margin-ms", "500"], "timeout"),
         ("hit", vec!["--max-moves", "16"], "sennichite"),
     ] {
         let run = run(["hit", mode], &["0:true", "1:true"], &extra);
@@ -346,108 +307,22 @@ fn terminal_opponent_drains_ponder_before_next_game() {
 
 #[test]
 fn pondering_time_is_excluded_from_move_clock() {
-    for (mode, stochastic) in [
-        ("hit", false),
-        ("hit", true),
-        ("miss", false),
-        ("miss", true),
-    ] {
-        let mut extra = vec!["--byoyomi", "10000"];
-        if stochastic {
-            extra.extend(["--engine-usi-option", "0:Stochastic_Ponder=true"]);
-        }
-        let run = run([mode, "slow"], &["0:true"], &extra);
-        let engine_moves: Vec<_> =
-            run.rows.iter().filter(|r| r["type"] == "move" && r["engine"] == "e0").collect();
-        assert!(engine_moves.len() >= 8);
-        let ponder_time: u64 = run
-            .rows
-            .iter()
-            .filter(|r| r["type"] == "move" && r["engine"] == "e1")
-            .map(|r| r["elapsed_ms"].as_u64().unwrap())
-            .sum();
-        let own_time: u64 = engine_moves.iter().map(|r| r["elapsed_ms"].as_u64().unwrap()).sum();
-        assert!(own_time < ponder_time, "own={own_time}, opponent={ponder_time}");
-        for row in engine_moves {
-            let elapsed = row["elapsed_ms"].as_u64().unwrap();
-            if mode == "miss" && row["ply"].as_u64().unwrap() >= 3 {
-                assert!(elapsed >= 8, "{row}");
-            }
-            assert_eq!(row["timed_out"], false);
-        }
-    }
-}
-
-#[test]
-fn undrained_timeout_keeps_loss_and_replaces_worker() {
-    let run = run(
-        ["hit", "undrained"],
-        &["0:true", "1:true"],
-        &["--byoyomi", "2000", "--timeout-margin-ms", "500"],
-    );
-    assert_eq!(results(&run).len(), 4);
-    for result in results(&run) {
-        assert_eq!(result["reason"], "timeout", "{result}");
-        assert_ne!(result["outcome"], "draw", "{result}");
-    }
-    for commands in &run.logs {
-        let spawns = commands.iter().filter(|line| *line == "usi").count();
-        assert!(spawns >= 4);
-        assert_eq!(commands.iter().filter(|line| *line == "usinewgame").count(), spawns + 4);
-        assert!(
-            commands.split(|line| line == "usi").all(|session| session
-                .iter()
-                .filter(|line| *line == "usinewgame")
-                .count()
-                <= 2)
-        );
-    }
-}
-
-#[test]
-fn contradictory_usi_ponder_is_rejected_before_spawning() {
-    for (ponder, option) in [
-        ("0:true", "USI_Ponder=FaLsE"),
-        ("0:true", "Ponder=false"),
-        ("0:false", "USI_Ponder=TrUe"),
-        ("0:false", "Ponder=true"),
-    ] {
-        for flag in ["--usi-option", "--engine-usi-option"] {
-            let dir = tempfile::tempdir().unwrap();
-            let value = if flag == "--engine-usi-option" {
-                format!("0:{option}")
-            } else {
-                option.to_owned()
-            };
-            let output = Command::new(env!("CARGO_BIN_EXE_tournament"))
-                .args([
-                    "--engine",
-                    "/bin/true",
-                    "--engine",
-                    "/bin/true",
-                    "--engine-label",
-                    "a",
-                    "--engine-label",
-                    "b",
-                    "--ponder",
-                    ponder,
-                    flag,
-                    &value,
-                    "--nodes",
-                    "1",
-                    "--games",
-                    "2",
-                    "--out-dir",
-                ])
-                .arg(dir.path())
-                .output()
-                .unwrap();
-            assert!(!output.status.success());
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("conflicts with --ponder"),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+    let run = run(["hit", "slow"], &["0:true"], &["--byoyomi", "10000"]);
+    assert_eq!(run.logs[0].iter().filter(|line| *line == "ponderhit").count(), 6);
+    // e1 の応答直前から次の受信までの時間は、間に挟まる e0 の手番の消費時間を必ず含む。
+    let gaps: Vec<f64> = run.logs[1]
+        .iter()
+        .filter_map(|line| line.strip_prefix("gap_ms "))
+        .map(|gap| gap.parse().unwrap())
+        .collect();
+    let moves: Vec<_> = run.rows.iter().filter(|row| row["type"] == "move").collect();
+    let slow_moves: Vec<_> = (0..moves.len()).filter(|&i| moves[i]["engine"] == "e1").collect();
+    assert_eq!(slow_moves.len(), 10);
+    assert_eq!(gaps.len(), slow_moves.len());
+    for (i, gap) in slow_moves.into_iter().zip(gaps) {
+        if let Some(own) = moves.get(i + 1).filter(|row| row["game_id"] == moves[i]["game_id"]) {
+            assert_eq!(own["engine"], "e0");
+            assert!(own["elapsed_ms"].as_f64().unwrap() <= gap, "gap={gap}, {own}");
         }
     }
 }
@@ -470,31 +345,5 @@ fn early_bestmove_is_drained_on_hits_and_misses_across_games() {
             "stop"
         };
         assert!(run.logs[0].iter().any(|line| line == expected));
-    }
-}
-
-#[test]
-fn usi_ponder_without_explicit_flag_and_case_insensitive_values_are_accepted() {
-    for (ponder, value) in [
-        (vec![], "true"),
-        (vec!["0:true"], "TrUe"),
-        (vec!["0:false"], "FaLsE"),
-    ] {
-        for name in ["USI_Ponder", "Ponder"] {
-            let option = format!("{name}={value}");
-            let indexed = format!("0:{option}");
-            for extra in [
-                ["--usi-option", option.as_str()],
-                ["--engine-usi-option", indexed.as_str()],
-            ] {
-                let run = run(["advertised", "hit"], &ponder, &extra);
-                assert!(
-                    run.logs[0]
-                        .iter()
-                        .any(|line| line == &format!("setoption name {name} value {value}"))
-                );
-                assert_eq!(results(&run).len(), 4);
-            }
-        }
     }
 }

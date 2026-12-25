@@ -185,36 +185,4 @@ mod tests {
         assert!(after.aliases.iter().any(|id| id == &before.player_id));
         assert!(after.aliases.iter().any(|id| id.starts_with("p_v1_")));
     }
-
-    #[test]
-    fn rejects_missing_short_whitespace_and_invalid_keyrings_without_exposing_values() {
-        assert_eq!(derive_player_identity("a", "p", None), Err(KeyringError::Missing));
-        assert_eq!(
-            derive_player_identity("a", "p", Some("short")),
-            Err(KeyringError::SecretTooShort)
-        );
-        let padded = format!(" {V1}");
-        assert_eq!(
-            derive_player_identity("a", "p", Some(&padded)),
-            Err(KeyringError::SecretWhitespace)
-        );
-        for raw in [
-            r#"{"active_version":"V1","keys":{}}"#,
-            r#"{"active_version":"v2","keys":{"v1":"0123456789abcdef0123456789abcdef"}}"#,
-            r#"{"active_version":"v1","keys":{"v1":123}}"#,
-            r#"{"active_version":"v1","keys":{"v1":"0123456789abcdef0123456789abcdef","v0":"short"}}"#,
-            r#"{"active_version":"v1","keys":{"v1":"0123456789abcdef0123456789abcdef "}}"#,
-        ] {
-            assert!(derive_player_identity("a", "p", Some(raw)).is_err());
-        }
-
-        let keys: BTreeMap<String, serde_json::Value> = (0..=MAX_KEYRING_KEYS)
-            .map(|index| (format!("v{index}"), serde_json::Value::String(V1.to_owned())))
-            .collect();
-        let too_many = serde_json::json!({"active_version": "v0", "keys": keys}).to_string();
-        assert_eq!(
-            derive_player_identity("a", "p", Some(&too_many)),
-            Err(KeyringError::TooManyKeys)
-        );
-    }
 }

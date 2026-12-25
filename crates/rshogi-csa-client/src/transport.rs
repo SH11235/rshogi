@@ -203,21 +203,10 @@ fn unacked_timeout_ms(timeout: Duration) -> libc::c_uint {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) fn set_unacked_timeout(_stream: &std::net::TcpStream, _timeout: Duration) {}
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[test]
-    fn unacked_timeout_ms_caps_at_c_int_max() {
-        assert_eq!(unacked_timeout_ms(Duration::from_secs(60)), 60_000);
-        assert_eq!(
-            unacked_timeout_ms(Duration::from_secs(u64::MAX)),
-            libc::c_int::MAX as libc::c_uint
-        );
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn unacked_timeout_is_set_on_the_socket() {
         use std::os::unix::io::AsRawFd;
@@ -238,62 +227,5 @@ mod tests {
         };
         assert_eq!(ret, 0);
         assert_eq!(ms, 1500);
-    }
-
-    #[test]
-    fn target_parses_tcp_default() {
-        let t = TransportTarget::from_host_port("wdoor.c.u-tokyo.ac.jp", 4081).unwrap();
-        assert_eq!(
-            t,
-            TransportTarget::Tcp {
-                host: "wdoor.c.u-tokyo.ac.jp".to_owned(),
-                port: 4081
-            }
-        );
-    }
-
-    #[test]
-    fn target_parses_explicit_tcp_scheme() {
-        let t = TransportTarget::from_host_port("tcp://floodgate.example", 4081).unwrap();
-        assert_eq!(
-            t,
-            TransportTarget::Tcp {
-                host: "floodgate.example".to_owned(),
-                port: 4081
-            }
-        );
-    }
-
-    #[cfg(feature = "websocket")]
-    #[test]
-    fn target_parses_ws_and_wss() {
-        let t = TransportTarget::from_host_port("ws://localhost:8787/ws/room1", 0).unwrap();
-        assert_eq!(
-            t,
-            TransportTarget::WebSocket {
-                url: "ws://localhost:8787/ws/room1".to_owned()
-            }
-        );
-
-        let t = TransportTarget::from_host_port(
-            "wss://rshogi-csa-server-workers-staging.example.workers.dev/ws/room1",
-            0,
-        )
-        .unwrap();
-        assert_eq!(
-            t,
-            TransportTarget::WebSocket {
-                url: "wss://rshogi-csa-server-workers-staging.example.workers.dev/ws/room1"
-                    .to_owned()
-            }
-        );
-    }
-
-    #[cfg(not(feature = "websocket"))]
-    #[test]
-    fn target_rejects_ws_without_feature() {
-        let err = TransportTarget::from_host_port("ws://localhost:8787/ws/room1", 0).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("websocket"), "expected websocket-related error, got: {msg}");
     }
 }

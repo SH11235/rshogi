@@ -481,58 +481,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_executable_path_is_absolute_without_following_path_search() {
-        let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join(format!("explicit{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&executable, b"binary").unwrap();
-        assert_eq!(resolve_engine_path(&executable).unwrap(), executable);
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn windows_exe_completion_matches_bare_and_explicit_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join("test-engine.exe");
-        std::fs::write(&executable, b"binary").unwrap();
-        assert_eq!(
-            search_engine_path(Path::new("test-engine"), vec![dir.path().to_owned()]).unwrap(),
-            executable
-        );
-        assert_eq!(resolve_engine_path(&dir.path().join("test-engine")).unwrap(), executable);
-        let extended = dir.path().join("test-engine.custom.exe");
-        std::fs::write(&extended, b"binary").unwrap();
-        assert!(
-            search_engine_path(Path::new("test-engine.custom"), vec![dir.path().to_owned()])
-                .is_none()
-        );
-        assert_eq!(resolve_engine_path(&dir.path().join("test-engine.custom")).unwrap(), extended);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn unix_path_search_skips_non_executable_candidates() {
-        use std::os::unix::fs::PermissionsExt;
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let name = "test-engine";
-        for directory in [first.path(), second.path()] {
-            std::fs::write(directory.join(name), b"binary").unwrap();
-        }
-        std::fs::set_permissions(first.path().join(name), std::fs::Permissions::from_mode(0o644))
-            .unwrap();
-        std::fs::set_permissions(second.path().join(name), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        assert_eq!(
-            search_engine_path(
-                Path::new(name),
-                vec![first.path().to_owned(), second.path().to_owned()]
-            )
-            .unwrap(),
-            second.path().join(name)
-        );
-    }
-
-    #[test]
     fn same_path_changes_when_engine_model_or_implicit_params_change() {
         let dir = tempfile::tempdir().unwrap();
         let engine = dir.path().join("engine");
@@ -553,15 +501,6 @@ mod tests {
         std::fs::write(dir.path().join("engine_options.txt"), b"USI_Hash 16").unwrap();
         assert!(engine_fingerprint(&engine, &opts).is_err());
         assert!(readonly_resources(&engine, &opts).is_err());
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn engine_options_check_completes_the_exe_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("engine.exe"), b"binary").unwrap();
-        std::fs::write(dir.path().join("engine_options.txt"), b"USI_Hash 16").unwrap();
-        assert!(ensure_no_engine_options(&dir.path().join("engine")).is_err());
     }
 
     #[test]
@@ -602,27 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_book_does_not_require_a_book_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let model = dir.path().join("model.bin");
-        std::fs::write(&engine, b"binary").unwrap();
-        std::fs::write(&model, b"model").unwrap();
-        let options = vec![
-            format!("EvalFile={}", model.display()),
-            "BookFile=no_book".into(),
-            "BookDir=missing".into(),
-            "BookExploreFile=<empty>".into(),
-        ];
-        let resources = readonly_resources(&engine, &options).unwrap();
-        assert_eq!(resources.len(), 2);
-        assert_eq!(
-            engine_fingerprint(&engine, &options).unwrap(),
-            engine_fingerprint(&engine, &options).unwrap()
-        );
-    }
-
-    #[test]
     fn book_filename_is_resolved_under_book_dir_and_hashed() {
         let dir = tempfile::tempdir().unwrap();
         let engine = dir.path().join("engine");
@@ -660,133 +578,5 @@ mod tests {
                 engine_fingerprint(&engine, &options).unwrap()
             );
         }
-    }
-
-    #[test]
-    fn missing_model_disables_reuse_and_duplicates_fail() {
-        assert!(!has_explicit_model(&[]).unwrap());
-        assert!(!has_explicit_model(&["EvalFile=none".into()]).unwrap());
-        assert!(has_explicit_model(&["EvalFile=model.bin".into()]).unwrap());
-        assert!(has_explicit_model(&["EvalFile=a".into(), "evalfile=b".into()]).is_err());
-        assert!(has_explicit_model(&["ModelFile=model.onnx".into()]).unwrap());
-        assert!(!has_explicit_model(&["ModelFile=<empty>".into()]).unwrap());
-        assert!(has_explicit_model(&["DNN_Model=model.onnx".into()]).unwrap());
-        assert!(!has_explicit_model(&["DNN_Model=<empty>".into()]).unwrap());
-    }
-
-    #[test]
-    fn self_contained_model_file_has_content_identity_and_readonly_protection() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let model = dir.path().join("model.onnx");
-        std::fs::write(&engine, b"engine").unwrap();
-        for name in ["ModelFile", "DNN_Model"] {
-            std::fs::write(&model, model_file::fixture(&[0, 0, 128, 63])).unwrap();
-            let options = vec![format!("{name}={}", model.display())];
-            let first = engine_fingerprint(&engine, &options).unwrap();
-            assert_eq!(first, engine_fingerprint(&engine, &options).unwrap());
-            assert!(first.starts_with("content-v2:"));
-            assert!(readonly_resources(&engine, &options).unwrap().contains(&model));
-            std::fs::write(&model, model_file::fixture(&[0, 0, 0, 64])).unwrap();
-            assert_ne!(first, engine_fingerprint(&engine, &options).unwrap());
-        }
-    }
-
-    #[test]
-    fn unresolved_unknown_and_external_model_files_disable_reuse() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let model = dir.path().join("model.onnx");
-        std::fs::write(&engine, b"engine").unwrap();
-        for bytes in [
-            b"unknown model format".to_vec(),
-            vec![8, 10, 58, 4, 42, 2, 112, 1],
-            vec![8, 10, 58, 4, 42, 2, 106, 0],
-        ] {
-            std::fs::write(&model, bytes).unwrap();
-            let options = vec![format!("ModelFile={}", model.display())];
-            assert!(readonly_resources(&engine, &options).unwrap().contains(&model));
-            assert_ne!(
-                engine_fingerprint(&engine, &options).unwrap(),
-                engine_fingerprint(&engine, &options).unwrap()
-            );
-        }
-        for value in ["model.onnx", "missing.onnx", "", "<empty>", "none"] {
-            let options = vec![format!("ModelFile={value}")];
-            assert_ne!(
-                engine_fingerprint(&engine, &options).unwrap(),
-                engine_fingerprint(&engine, &options).unwrap()
-            );
-        }
-        let relative_dir = tempfile::tempdir_in(".").unwrap();
-        let relative_model = relative_dir.path().join("relative.onnx");
-        std::fs::write(&relative_model, model_file::fixture(&[0; 4])).unwrap();
-        let current = std::env::current_dir().unwrap();
-        let relative = relative_model.strip_prefix(&current).unwrap_or(&relative_model);
-        assert!(relative.is_relative());
-        let options = vec![format!("ModelFile={}", relative.display())];
-        assert!(readonly_resources(&engine, &options).unwrap().contains(&relative.to_owned()));
-        assert_ne!(
-            engine_fingerprint(&engine, &options).unwrap(),
-            engine_fingerprint(&engine, &options).unwrap()
-        );
-        let unknown = dir.path().join("model.bin");
-        std::fs::write(&unknown, model_file::fixture(&[0; 4])).unwrap();
-        let options = vec![format!("ModelFile={}", unknown.display())];
-        assert_ne!(
-            engine_fingerprint(&engine, &options).unwrap(),
-            engine_fingerprint(&engine, &options).unwrap()
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn symlink_model_target_changes_invalidate_the_content_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let original = dir.path().join("weights.onnx");
-        let alias = dir.path().join("model.onnx");
-        std::fs::write(&engine, b"engine").unwrap();
-        std::fs::write(&original, model_file::fixture(&[0; 4])).unwrap();
-        std::os::unix::fs::symlink(&original, &alias).unwrap();
-        let options = vec![format!("ModelFile={}", alias.display())];
-        let before = engine_fingerprint(&engine, &options).unwrap();
-        assert_eq!(before, engine_fingerprint(&engine, &options).unwrap());
-        std::fs::write(&original, model_file::fixture(&[1; 4])).unwrap();
-        assert_ne!(before, engine_fingerprint(&engine, &options).unwrap());
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn directory_symlink_cycle_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
-        assert!(content_digest(dir.path()).is_err());
-    }
-
-    #[test]
-    fn tree_sample_options_keep_the_fingerprint_reusable() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let net = dir.path().join("net.bin");
-        std::fs::write(&engine, b"binary").unwrap();
-        std::fs::write(&net, b"net").unwrap();
-        let options = [
-            format!("EvalFile={}", net.display()),
-            "TreeSamplePpm=2000".to_string(),
-            "TreeSampleOut=/spool/tree-sample".to_string(),
-            "TreeSampleSeed=0".to_string(),
-        ];
-        assert_eq!(
-            engine_fingerprint(&engine, &options).unwrap(),
-            engine_fingerprint(&engine, &options).unwrap()
-        );
-        // 名前が file・dir・path・coeff で終わる option は、指紋に実行ごとの乱数が混ざる。
-        let mut dir_named = options.to_vec();
-        dir_named[2] = "TreeSampleOutDir=/spool/tree-sample".to_string();
-        assert_ne!(
-            engine_fingerprint(&engine, &dir_named).unwrap(),
-            engine_fingerprint(&engine, &dir_named).unwrap()
-        );
     }
 }

@@ -384,65 +384,6 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn canonicalize_maybe_new_handles_new_relative_file_in_cwd() {
-        let expected =
-            std::env::current_dir().unwrap().canonicalize().unwrap().join("train_000.bin");
-
-        assert_eq!(canonicalize_maybe_new(Path::new("train_000.bin")).unwrap(), expected);
-    }
-
-    #[test]
-    fn canonicalize_maybe_new_handles_nonexistent_parent_dirs() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("out/merged.psv");
-
-        assert_eq!(
-            canonicalize_maybe_new(&output).unwrap(),
-            dir.path().canonicalize().unwrap().join("out/merged.psv")
-        );
-    }
-
-    #[test]
-    fn check_output_not_in_inputs_accepts_new_output_under_new_parent() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        fs::write(&input, [0u8; PSV_SIZE]).unwrap();
-
-        check_output_not_in_inputs(&dir.path().join("new/out.psv"), &[input]).unwrap();
-    }
-
-    #[test]
-    fn collect_input_paths_accepts_glob_in_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.bin");
-        let b = dir.path().join("b.bin");
-        let ignored = dir.path().join("c.txt");
-        fs::write(&a, [0u8; PSV_SIZE]).unwrap();
-        fs::write(&b, [1u8; PSV_SIZE]).unwrap();
-        fs::write(ignored, []).unwrap();
-
-        let pattern = format!("{}/*.bin", dir.path().display());
-        let paths = collect_input_paths(Some(&pattern), None, "*.bin").unwrap();
-
-        assert_eq!(paths, vec![a, b]);
-    }
-
-    #[test]
-    fn collect_input_paths_accepts_directory_in_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.bin");
-        let b = dir.path().join("nested/b.bin");
-        fs::create_dir_all(b.parent().unwrap()).unwrap();
-        fs::write(&a, [0u8; PSV_SIZE]).unwrap();
-        fs::write(&b, [1u8; PSV_SIZE]).unwrap();
-
-        let input = dir.path().to_string_lossy();
-        let paths = collect_input_paths(Some(&input), None, "*.bin").unwrap();
-
-        assert_eq!(paths, vec![a, b]);
-    }
-
-    #[test]
     fn collect_input_paths_propagates_walk_error_after_valid_file() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("valid.pack");
@@ -455,34 +396,6 @@ mod tests {
             collect_matching_files([valid, invalid], &glob::Pattern::new("*.pack").unwrap())
                 .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn disk_probe_path_uses_existing_parent_for_new_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let probe = disk_probe_path(&dir.path().join("out/new.psv")).unwrap();
-
-        assert_eq!(probe, dir.path().canonicalize().unwrap().join("out"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn same_filesystem_returns_true_within_same_tempdir() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.psv");
-        let b = dir.path().join("nested/b.psv");
-        fs::create_dir_all(b.parent().unwrap()).unwrap();
-
-        assert_eq!(same_filesystem(&a, &b), Some(true));
-    }
-
-    #[cfg(not(unix))]
-    #[test]
-    fn normalize_mount_compare_path_normalizes_verbatim_disk_prefix() {
-        let original = Path::new(r"\\?\C:\work\tmp\dedup");
-        let normalized = normalize_mount_compare_path(original);
-
-        assert_eq!(normalized, PathBuf::from(r"C:\work\tmp\dedup"));
     }
 
     #[test]

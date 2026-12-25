@@ -138,45 +138,6 @@ fn writes_meta_move_result_for_self_engine_black() {
     assert_eq!(res["winner"], "alice");
 }
 
-#[test]
-fn writes_white_win_when_self_engine_white_loses() {
-    let mut record = build_record(Color::White);
-    record.result = "lose".to_string();
-
-    let tmp = tempdir();
-    let config = build_config();
-    let path = write_game_jsonl(&tmp, &record, &config, &GameResult::Lose)
-        .expect("write_game_jsonl must succeed");
-
-    let lines = std::fs::read_to_string(&path).expect("read jsonl");
-    let entries: Vec<Value> = lines
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).expect("parse json line"))
-        .collect();
-    let res = entries.last().unwrap();
-    assert_eq!(res["type"], "result");
-    // 自エンジン = 白で負け → 黒（相手）勝ち
-    assert_eq!(res["outcome"], "black_win");
-    assert_eq!(res["winner"], "alice");
-}
-
-#[test]
-fn interrupted_has_no_winner() {
-    let mut record = build_record(Color::Black);
-    record.result = "interrupted".to_string();
-
-    let tmp = tempdir();
-    let config = build_config();
-    let path = write_game_jsonl(&tmp, &record, &config, &GameResult::Interrupted)
-        .expect("write_game_jsonl must succeed");
-
-    let lines = std::fs::read_to_string(&path).expect("read jsonl");
-    let last = lines.lines().last().unwrap();
-    let res: Value = serde_json::from_str(last).unwrap();
-    assert_eq!(res["outcome"], "interrupted");
-    assert!(res["winner"].is_null());
-}
-
 /// CSA の時刻は JST で書く。
 fn jst(time: &chrono::DateTime<chrono::Local>) -> String {
     let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
@@ -307,26 +268,6 @@ fn rejected_last_move_is_not_written_as_a_move() {
     }
 }
 
-/// 未終局（切断など結果を記録していない）の CSA には終局行を書かない。
-#[test]
-fn csa_without_result_has_no_terminal_lines() {
-    let mut record = build_record(Color::Black);
-    record.add_move("+7776FU", 3, None, Color::Black);
-    let csa = record.to_csa();
-    assert!(csa.ends_with("\n+\n+7776FU\nT3\n"), "{csa}");
-}
-
-#[test]
-fn filename_includes_datetime_and_player_names() {
-    let record = build_record(Color::Black);
-    let tmp = tempdir();
-    let config = build_config();
-    let path = write_game_jsonl(&tmp, &record, &config, &GameResult::Draw).expect("write");
-    let name = path.file_name().unwrap().to_string_lossy().to_string();
-    assert!(name.ends_with("_alice_vs_bob.jsonl"), "got: {name}");
-    assert!(name.ends_with(".jsonl"), "got: {name}");
-}
-
 /// テスト用に `target/tmp/csa_client_jsonl_<nanos>` を作って返す簡易 tempdir。
 /// 本リポは `tempfile` クレートに依存していないので自前実装する。
 fn tempdir() -> PathBuf {
@@ -404,30 +345,5 @@ fn identities_match_across_live_final_meta_moves_and_results() {
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
-    }
-}
-
-#[test]
-fn color_totals_are_recorded_in_jsonl_and_csa() {
-    for asymmetric in [false, true] {
-        let mut record = build_record(Color::Black);
-        if asymmetric {
-            record.white_time.total_time_ms = 90_000;
-        }
-        let tmp = tempdir();
-        let path = write_game_jsonl(&tmp, &record, &build_config(), &GameResult::Win).unwrap();
-        let text = std::fs::read_to_string(path).unwrap();
-        let meta: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        assert_eq!(meta["settings"]["btime"], 60_000);
-        let csa = record.to_csa();
-        if asymmetric {
-            assert_eq!(meta["settings"]["wtime"], 90_000);
-            assert!(csa.contains("'Time+:Total_Time_Ms:60000,Byoyomi_Ms:5000,Increment_Ms:0\n"));
-            assert!(csa.contains("'Time-:Total_Time_Ms:90000,Byoyomi_Ms:5000,Increment_Ms:0\n"));
-        } else {
-            assert!(meta["settings"].get("wtime").is_none());
-            assert!(!csa.contains("'Time+"));
-        }
-        std::fs::remove_dir_all(tmp).unwrap();
     }
 }

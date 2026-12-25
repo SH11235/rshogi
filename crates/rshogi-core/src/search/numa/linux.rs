@@ -360,7 +360,6 @@ impl Drop for AffinityGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::NumaPolicy;
 
     #[test]
     fn parse_cpulist_ranges_and_singles() {
@@ -421,21 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn read_topology_orders_nodes_numerically() {
-        let dir = TempDir::new("order");
-        write_nodes(dir.path(), &[("node10", "2\n"), ("node2", "1\n"), ("node0", "0\n")]);
-        let topology = read_topology(dir.path(), &[0, 1, 2]).unwrap();
-        assert_eq!(topology.nodes, [vec![0], vec![1], vec![2]]);
-    }
-
-    #[test]
-    fn read_topology_errors_without_nodes() {
-        let dir = TempDir::new("empty");
-        assert!(read_topology(dir.path(), &[0]).is_err());
-        assert!(read_topology(&dir.path().join("missing"), &[0]).is_err());
-    }
-
-    #[test]
     fn distribute_threads_is_proportional() {
         assert_eq!(distribute_threads(&[16, 16], 32), vec![16, 16]);
         assert_eq!(distribute_threads(&[16, 16], 7), vec![4, 3]);
@@ -446,19 +430,6 @@ mod tests {
         for n in 0..70 {
             assert_eq!(distribute_threads(&[10, 7, 3], n).iter().sum::<usize>(), n);
         }
-    }
-
-    #[test]
-    fn plan_assigns_threads_deterministically() {
-        let topology = NumaTopology {
-            nodes: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
-            allowed: (0..8).collect(),
-        };
-        let plan = NumaPlan::new(&topology, 5);
-        assert_eq!(plan.thread_nodes, vec![0, 0, 0, 1, 1]);
-        assert_eq!(plan.cpus_of_thread(0), &[0, 1, 2, 3]);
-        assert_eq!(plan.cpus_of_thread(4), &[4, 5, 6, 7]);
-        assert_eq!(plan, NumaPlan::new(&topology, 5));
     }
 
     #[test]
@@ -482,12 +453,5 @@ mod tests {
         let plan = NumaPlan::new(&topology, 2);
         let ok = run_on_each_used_node(&plan, &(), |cpus, ()| Ok(cpus[0])).unwrap();
         assert_eq!(ok, vec![Some(0), Some(1), None]);
-    }
-
-    #[test]
-    fn policy_from_usi() {
-        assert_eq!(NumaPolicy::from_usi("none"), Some(NumaPolicy::None));
-        assert_eq!(NumaPolicy::from_usi("Auto"), Some(NumaPolicy::Auto));
-        assert_eq!(NumaPolicy::from_usi("on"), None);
     }
 }

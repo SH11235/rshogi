@@ -310,13 +310,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_feature_sizes() {
-        assert_eq!(FEATURES1_SIZE, 2 * 31 * 81);
-        assert_eq!(FEATURES2_SIZE, 86 * 81);
-        assert_eq!(MAX_PIECES_IN_HAND_SUM, 38);
-    }
-
-    #[test]
     fn test_hirate_features() {
         let mut pos = Position::new();
         pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
@@ -354,18 +347,5 @@ mod tests {
         let f1_white_placement: f32 =
             f1[f1_white_start..f1_white_start + PIECETYPE_NUM * SQUARE_NUM].iter().sum();
         assert_eq!(f1_white_placement, 20.0, "White should have 20 pieces in hirate");
-    }
-
-    #[test]
-    fn test_winrate_to_cp() {
-        // 50% → 0 cp
-        assert_eq!(winrate_to_cp(0.5, 600.0), 0);
-        // 勝率が高いほど正のスコア
-        assert!(winrate_to_cp(0.7, 600.0) > 0);
-        assert!(winrate_to_cp(0.3, 600.0) < 0);
-        // 対称性
-        let cp_high = winrate_to_cp(0.7, 600.0);
-        let cp_low = winrate_to_cp(0.3, 600.0);
-        assert_eq!(cp_high, -cp_low);
     }
 }

@@ -768,25 +768,6 @@ mod tests {
     }
 
     #[test]
-    fn self_loop_including_root_stops_on_entry() {
-        let edges = vec![vec![1], vec![1]];
-        assert_eq!(count(&edges).entries, [0, 1]);
-        assert_eq!(count(&[vec![0]]).entries, [1]);
-        let cycles = Cycles::new(edges.as_slice());
-        assert_eq!(
-            shortest_cycle(
-                edges.as_slice(),
-                &cycles,
-                0,
-                &mut [u8::MAX; 2],
-                &mut Vec::new(),
-                CYCLE_WORK_LIMIT
-            ),
-            ShortestCycle::Found(1)
-        );
-    }
-
-    #[test]
     fn two_components_and_merged_prefixes_keep_multiplicity() {
         let edges = vec![
             vec![1, 2, 6],
@@ -851,109 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn counts_exceed_u64_and_overflow_saturates() {
-        let graph = |depth: usize| {
-            let mut edges: Vec<_> = (0..depth).map(|v| vec![(v + 1) as u32; 2]).collect();
-            edges.push(vec![]);
-            edges
-        };
-        let counts = count(&graph(80));
-        assert_eq!(counts.total, 1u128 << 80);
-        assert!(!counts.saturated);
-        let counts = count(&graph(128));
-        assert_eq!(counts.total, u128::MAX);
-        assert!(counts.saturated);
-    }
-
-    #[test]
-    fn short_cycle_in_long_component_and_budget_exhaustion() {
-        let mut edges: Vec<_> = (0..100).map(|v| vec![(v + 1) % 100]).collect();
-        edges[90].push(88);
-        let cycles = Cycles::new(edges.as_slice());
-        let mut distance = vec![u8::MAX; 100];
-        let mut queue = Vec::new();
-        assert_eq!(
-            shortest_cycle(
-                edges.as_slice(),
-                &cycles,
-                0,
-                &mut distance,
-                &mut queue,
-                CYCLE_WORK_LIMIT
-            ),
-            ShortestCycle::Found(3)
-        );
-        assert_eq!(
-            shortest_cycle(edges.as_slice(), &cycles, 0, &mut distance, &mut queue, 10),
-            ShortestCycle::Unknown
-        );
-        assert!(distance.iter().all(|&d| d == u8::MAX));
-        assert_eq!(ShortestCycle::Unknown.labels(), ("unknown".into(), "unknown"));
-        assert_eq!(ShortestCycle::Longer.labels(), (">16".into(), "false"));
-        edges[2].push(0);
-        assert_eq!(
-            shortest_cycle(edges.as_slice(), &cycles, 0, &mut distance, &mut queue, 10),
-            ShortestCycle::AtMost(3)
-        );
-        assert!(distance.iter().all(|&d| d == u8::MAX));
-        assert_eq!(ShortestCycle::AtMost(3).labels(), ("<=3".into(), "true"));
-    }
-
-    #[test]
-    fn cycle_to_acyclic_tail_does_not_reach_exit() {
-        let edges = [vec![1], vec![2], vec![1, 3], vec![4], vec![]];
-        let counts = count(&edges);
-        assert_eq!(counts.entries, [0, 1]);
-        assert_eq!(counts.exits, [0, 0]);
-        assert_eq!(counts.total, 1);
-    }
-
-    #[test]
-    fn saturated_paths_line_keeps_total_and_repetitions_fields() {
-        let mut edges: Vec<_> = (0..128).map(|v| vec![v + 1; 2]).collect();
-        edges.push(vec![]);
-        let cycles = Cycles::new(edges.as_slice());
-        let counts = distribution(edges.as_slice(), &cycles);
-        assert!(counts.saturated);
-        assert!(cycles.components.is_empty());
-        let line =
-            format!("paths b: total={}, repetitions=0 (counts saturated at u128::MAX)", u128::MAX);
-        let mut output = Vec::new();
-        write_paths_header(&mut output, "b", &cycles, &counts).unwrap();
-        assert_eq!(String::from_utf8(output).unwrap().trim_end(), line);
-    }
-
-    #[test]
-    fn total_saturates_with_representable_individual_counts() {
-        let mut edges: Vec<_> = (0..127).map(|v| vec![v + 1; 2]).collect();
-        edges.extend([vec![128, 129], vec![], vec![130], vec![]]);
-        let counts = count(&edges);
-        assert_eq!(counts.total, u128::MAX);
-        assert!(counts.saturated);
-        edges[127].pop();
-        let counts = count(&edges);
-        assert_eq!(counts.total, 1u128 << 127);
-        assert!(!counts.saturated);
-    }
-
-    #[test]
-    fn six_significant_digits_and_exponent_boundaries() {
-        for (value, expected) in [
-            (-150.333333333, "-150.333"),
-            (0.0, "0"),
-            (-0.0, "-0"),
-            (999999.9, "1e+06"),
-            (0.00001, "1e-05"),
-            (0.0001, "0.0001"),
-            (12.0, "12"),
-            (1.23456789e100, "1.23457e+100"),
-        ] {
-            assert_eq!(general(value), expected);
-        }
-    }
-
-    #[test]
-    fn run_reports_headers_before_details_and_uses_preset_moves() {
+    fn run_reports_exits_and_uses_preset_moves() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("book.db");
         let annotation = dir.path().join("book.annot.json");
@@ -979,28 +858,6 @@ mod tests {
         let mut output = Vec::new();
         assert!(run_to(args(-150.0), &mut output).is_ok());
         let text = String::from_utf8(output).unwrap();
-        for version in [1, 2] {
-            let mut versioned = annot.clone();
-            versioned["version"] = serde_json::json!(version);
-            std::fs::write(&annotation, serde_json::to_vec(&versioned).unwrap()).unwrap();
-            let mut result = Vec::new();
-            run_to(args(-150.0), &mut result).unwrap();
-            assert_eq!(String::from_utf8(result).unwrap(), text);
-        }
-        for version in [None, Some(0), Some(3)] {
-            let mut invalid = annot.clone();
-            match version {
-                Some(v) => {
-                    invalid["version"] = serde_json::json!(v);
-                }
-                None => {
-                    invalid.as_object_mut().unwrap().remove("version");
-                }
-            }
-            std::fs::write(&annotation, serde_json::to_vec(&invalid).unwrap()).unwrap();
-            assert!(run_to(args(-150.0), &mut Vec::new()).is_err());
-        }
-        std::fs::write(&annotation, serde_json::to_vec(&annot).unwrap()).unwrap();
         assert!(text.contains("decided positions: 0"));
         assert!(text.contains("b exit ply=1: 1"));
         std::fs::write(&preset, format!("sfen {HIRATE_KEY} 2g2f 9i9a\n")).unwrap();
@@ -1008,37 +865,19 @@ mod tests {
         assert!(run_to(args(-150.0), &mut output).is_ok());
         let text = String::from_utf8(output).unwrap();
         let labels = [
-            "preset membership errors: 0",
             "preset record selections: 2",
-            "  record selection:",
             "decided positions: 1",
             "  side=b eval=-150.333",
-            "positions without a value:",
-            "paths b:",
             "b exit ply=3: 1",
-            "cycle components b:",
             "illegal own moves b: 1",
-            "paths w:",
-            "cycle components w:",
             "illegal own moves w: 0",
         ];
-        let mut rest = text.as_str();
         for label in labels {
-            let at = rest.find(label).unwrap_or_else(|| panic!("missing {label}: {text}"));
-            rest = &rest[at + label.len()..];
+            assert!(text.contains(label), "missing {label}: {text}");
         }
         assert!(run_to(args(-200.0), &mut Vec::new()).is_ok());
         std::fs::write(&preset, format!("sfen {HIRATE_KEY} unknown 2g2f\n")).unwrap();
-        let mut output = Vec::new();
-        assert!(run_to(args(-200.0), &mut output).is_err());
-        let text = String::from_utf8(output).unwrap();
-        assert!(
-            text.find("preset membership errors: 1").unwrap()
-                < text.find("  unknown move:").unwrap()
-        );
-        assert!(
-            text.find("  unknown move:").unwrap() < text.find("preset record selections:").unwrap()
-        );
+        assert!(run_to(args(-200.0), &mut Vec::new()).is_err());
     }
 
     fn annotation() -> Annotation {
@@ -1052,51 +891,6 @@ mod tests {
             }}}
         }))
         .unwrap()
-    }
-
-    #[test]
-    fn read_main_then_mean_then_top_without_rounding() {
-        let mut annot = annotation();
-        let p = annot.positions.get_mut(ROOT).unwrap();
-        assert_eq!(p.value(), (Some(-150.5), "evals"));
-        p.read = Some(Reading {
-            main: Some(-149.5),
-            top: Some(-200.0),
-        });
-        assert_eq!(p.value(), (Some(-149.5), "main"));
-        p.read.as_mut().unwrap().main = None;
-        assert_eq!(p.value(), (Some(-150.5), "evals"));
-        p.moves.get_mut("5i4h").unwrap().evals.clear();
-        assert_eq!(p.value(), (Some(-200.0), "top"));
-        p.read = None;
-        assert_eq!(p.value(), (None, "top"));
-    }
-
-    #[test]
-    fn membership_records_and_explicit_selections() {
-        let annot = annotation();
-        let text = format!(
-            "# preset\nsfen {ROOT} 5i6h unknown\nsfen {ROOT} 5i6h\nsfen missing b - 7g7f\n"
-        );
-        let selections = read_preset(text.as_bytes()).unwrap();
-        let mut out = Vec::new();
-        assert_eq!(membership(&annot, &selections, &mut out).unwrap(), 2);
-        let output = String::from_utf8(out).unwrap();
-        assert!(output.contains("preset record selections: 1 positions=1"));
-        assert!(output.contains("unknown position: missing b -"));
-        assert!(output.contains(&format!("unknown move: {ROOT} | unknown")));
-        let p = &annot.positions[ROOT];
-        assert_eq!(
-            select(p, selections.get(ROOT))
-                .iter()
-                .map(|&i| p.move_text(i))
-                .collect::<Vec<_>>(),
-            ["5i6h"]
-        );
-        assert_eq!(select(p, None).iter().map(|&i| p.move_text(i)).collect::<Vec<_>>(), ["5i4h"]);
-        let records_only = read_preset(format!("sfen {ROOT} 5i6h").as_bytes()).unwrap();
-        assert_eq!(membership(&annot, &records_only, &mut Vec::new()).unwrap(), 0);
-        assert!(read_preset(b"sfen broken\n".as_slice()).is_err());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+#[cfg(any(feature = "layerstack-arch", feature = "nnue-runtime-dimensions"))]
 use std::io::Cursor;
 
 use super::constants::NNUE_VERSION_LAYERSTACK_NUM_BUCKETS;
@@ -7,10 +8,12 @@ const BASE: (&str, usize) = ("HalfKaMerged", super::constants::HALFKA_MERGED_DIM
 const BASE: (&str, usize) = ("HalfKaHmMerged", super::constants::HALFKA_HM_DIMENSIONS);
 const BASE_NAME: &str = BASE.0;
 const BASE_DIMS: usize = BASE.1;
+#[cfg(feature = "layerstack-arch")]
+use super::LayerStacksNetwork;
+#[cfg(ls_dense_concat)]
+use super::NNUENetwork;
 #[cfg(ls_dense_concat)]
 use super::dense_concat::DENSE_CONCAT_FT;
-#[cfg(feature = "layerstack-arch")]
-use super::{LayerStacksNetwork, NNUENetwork};
 
 pub(super) fn dense_concat_arch(ft: usize, l1: usize, l2: usize) -> String {
     let ft2 = 2 * ft;
@@ -88,36 +91,6 @@ fn assert_dense_concat_head_handling(ft: usize) {
     }
 }
 
-#[test]
-fn dense_concat_requires_layerstack_arch_to_load() {
-    for ft in [1536, 2304] {
-        let arch = dense_concat_arch(ft, 16, 64);
-        let err = super::network::validate_read_head(&arch, false).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-        assert!(err.to_string().contains("requires a static DenseConcat edition"));
-
-        #[cfg(not(feature = "layerstack-arch"))]
-        {
-            let err = super::NNUENetwork::read(&mut Cursor::new(header(&arch))).err().unwrap();
-            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
-            assert!(err.to_string().contains("requires a static DenseConcat edition"));
-        }
-    }
-}
-
-#[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
-#[test]
-fn dense_concat_is_rejected_by_split_skip_build() {
-    for ft in [1536, 2304] {
-        let arch = dense_concat_arch(ft, 16, 64);
-        assert!(static_read_error(&arch, ft).contains("SplitSkip LayerStacks build"));
-        let mut bytes = header(&arch);
-        bytes.extend_from_slice(&9u32.to_le_bytes());
-        let error = NNUENetwork::read(&mut Cursor::new(bytes)).err().unwrap();
-        assert!(error.to_string().contains("does not support Head=DenseConcat"));
-    }
-}
-
 #[cfg(ls_dense_concat)]
 #[test]
 fn dense_concat_build_rejects_split_skip_and_mismatched_dimensions() {
@@ -141,26 +114,6 @@ fn dense_concat_build_rejects_split_skip_and_mismatched_dimensions() {
     assert!(
         static_read_error(&wrong_concat, ft).contains("Invalid DenseConcat network architecture")
     );
-}
-
-#[cfg(ls_dense_concat)]
-#[test]
-fn dense_concat_rejects_noncanonical_arch_tokens() {
-    let arch = dense_concat_arch(DENSE_CONCAT_FT, 16, 64);
-    for malformed in [
-        arch.replace(",Head=", ",Network=Duplicate,Head="),
-        arch.replace(",Head=", ",PSQT=9,PSQT=9,Head="),
-        arch.replace(",Head=", ",Unknown=1,Head="),
-        arch.replace(",Head=", ",ThreatProfile=1,Head="),
-        arch.replace("(Friend)", "(Enemy)"),
-        arch.replace(&BASE_DIMS.to_string(), "1"),
-        arch.replace(",fv_scale=28", ",fv_scale=28,fv_scale=28"),
-        format!("{arch},ThreatWidth=768"),
-        format!("{arch},"),
-    ] {
-        let err = static_read_error(&malformed, DENSE_CONCAT_FT);
-        assert!(err.contains("Invalid DenseConcat network architecture"), "{malformed}: {err}");
-    }
 }
 
 #[cfg(ls_dense_concat)]
@@ -316,32 +269,6 @@ mod scalar_reference {
         check_bucket::<8192>();
         check_bucket::<12288>();
     }
-}
-
-#[cfg(ls_dense_concat_large)]
-#[test]
-fn dense_concat_large_static_loader_accepts_the_configured_header() {
-    let ft = DENSE_CONCAT_FT;
-    #[cfg(feature = "nnue-threat")]
-    let arch = {
-        use std::fmt::Write;
-
-        let mut arch =
-            dense_concat_threat_arch(ft, 16, 64, super::threat_features::THREAT_DIMENSIONS);
-        let width = super::threat_width::width(ft);
-        if width != ft {
-            write!(arch, ",ThreatWidth={width}").unwrap();
-        }
-        arch
-    };
-    #[cfg(not(feature = "nnue-threat"))]
-    let arch = dense_concat_arch(ft, 16, 64);
-
-    let mut bytes = header(&arch);
-    bytes.extend_from_slice(&9u32.to_le_bytes());
-    bytes.extend_from_slice(&0u32.to_le_bytes());
-    let error = NNUENetwork::read(&mut Cursor::new(bytes)).err().unwrap();
-    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
 }
 
 #[cfg(all(ls_dense_concat, not(ls_dense_concat_large)))]

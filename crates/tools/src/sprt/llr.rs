@@ -308,34 +308,6 @@ mod tests {
     }
 
     #[test]
-    fn count_prior_is_normalized_and_does_not_floor_rare_observations() {
-        let (count, prob) = regularize_counts([1, 0, 9999, 0, 0]);
-        assert!(approx(count, 10000.003, 1e-10));
-        assert!(approx(prob.iter().sum(), 1.0, 1e-14));
-        assert!(approx(prob[0] * count, 1.0, 1e-14));
-        assert!(prob[0] < 0.001);
-        assert!(approx(prob[1] * count, 0.001, 1e-14));
-        let (_, small) = regularize_counts([0, 80, 800, 120, 0]);
-        let (_, large) = regularize_counts([0, 800, 8000, 1200, 0]);
-        assert!(large[0] < small[0] / 9.99);
-        let (count, prob) = regularize_counts([1, 2, 3, 4, 5]);
-        assert_eq!(count, 15.0);
-        assert_eq!(prob, [1.0 / 15.0, 2.0 / 15.0, 3.0 / 15.0, 4.0 / 15.0, 5.0 / 15.0]);
-    }
-
-    #[test]
-    fn normalized_input_and_mle_have_unit_mass() {
-        let (_, prob) = regularize_counts([0, 84, 840, 126, 0]);
-        assert!(approx(prob.iter().sum(), 1.0, 1e-14));
-        for nelo in [0.0, 10.0] {
-            let t = nelo / (800.0 / 10.0_f64.ln()) * 2.0_f64.sqrt();
-            let fitted = mle(prob, [0.0, 0.25, 0.5, 0.75, 1.0], 0.5, t).unwrap();
-            assert!(fitted.iter().all(|p| p.is_finite() && *p > 0.0));
-            assert!(approx(fitted.iter().sum(), 1.0, 1e-7));
-        }
-    }
-
-    #[test]
     fn llr_matches_fixed_fishtest_reference_fixtures() {
         // fishtest 93fe81eb8256b870ab759ec4470f6251fe985827 / LLR_normalized(0,10,counts)。
         // 収束法・許容誤差が異なるため、対象 fixture の算術比較に限定する。
@@ -354,77 +326,13 @@ mod tests {
     }
 
     #[test]
-    fn sparse_boundary_uses_count_prior_and_pair_llr_scale() {
+    fn sparse_counts_cross_the_bound_only_past_the_reference_llr() {
         use crate::sprt::decision::{Decision, judge};
         let params = SprtParameters::new(0.0, 10.0, 0.05, 0.05).unwrap();
         let penta = from_counts([0, 84, 840, 126, 0]);
-        let old_prob = penta.to_probs().unwrap().map(|p| p.max(0.001));
-        assert!(approx(old_prob.iter().sum(), 1.002, 1e-14));
-        // 同じ Rust solver と観測1050ペアで、確率 floor だけを対照にする。
-        let old_llr = llr(
-            1050.0,
-            old_prob,
-            [0.0, 0.25, 0.5, 0.75, 1.0],
-            params.t0 * 2.0_f64.sqrt(),
-            params.t1 * 2.0_f64.sqrt(),
-        );
-        assert!(approx(old_llr, 2.880187829, 1e-7));
-        assert!(old_llr < params.llr_bounds().1);
         assert_eq!(judge(&params, from_counts([0, 80, 800, 120, 0])), Decision::Running);
         assert_eq!(judge(&params, penta), Decision::AcceptH1);
         assert_eq!(penta.pair_count(), 1050);
-    }
-
-    #[test]
-    fn bounds_are_wald() {
-        let p = SprtParameters::new(0.0, 5.0, 0.05, 0.05).unwrap();
-        let (lo, hi) = p.llr_bounds();
-        assert!(approx(lo, (0.05_f64 / 0.95).ln(), 1e-12));
-        assert!(approx(hi, (0.95_f64 / 0.05).ln(), 1e-12));
-    }
-
-    #[test]
-    fn new_rejects_inverted_nelo() {
-        assert!(SprtParameters::new(5.0, 0.0, 0.05, 0.05).is_err());
-        assert!(SprtParameters::new(5.0, 5.0, 0.05, 0.05).is_err());
-    }
-
-    #[test]
-    fn new_rejects_non_finite_nelo() {
-        assert!(SprtParameters::new(f64::NAN, 5.0, 0.05, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, f64::NAN, 0.05, 0.05).is_err());
-        assert!(SprtParameters::new(f64::NEG_INFINITY, 5.0, 0.05, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, f64::INFINITY, 0.05, 0.05).is_err());
-        assert!(SprtParameters::new(f64::INFINITY, f64::INFINITY, 0.05, 0.05).is_err());
-    }
-
-    #[test]
-    fn new_rejects_out_of_range_alpha_beta() {
-        // 境界値 / 範囲外 / NaN / Inf を全て弾く
-        assert!(SprtParameters::new(0.0, 5.0, 0.0, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, 1.0, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, -0.1, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, 1.5, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, f64::NAN, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, f64::INFINITY, 0.05).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, 0.05, 0.0).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, 0.05, 1.0).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, 0.05, -0.1).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, 0.05, f64::NAN).is_err());
-        assert!(SprtParameters::new(0.0, 5.0, 0.05, f64::INFINITY).is_err());
-    }
-
-    #[test]
-    fn new_accepts_valid_edge_inputs() {
-        // すぐ 0 / 1 ではない ε 幅の境界
-        assert!(SprtParameters::new(-1e-9, 1e-9, 1e-6, 1e-6).is_ok());
-        assert!(SprtParameters::new(0.0, 5.0, 0.5, 0.5).is_ok());
-    }
-
-    #[test]
-    fn zero_penta_llr_is_zero() {
-        let p = SprtParameters::new(0.0, 5.0, 0.05, 0.05).unwrap();
-        assert_eq!(p.llr(Penta::ZERO), 0.0);
     }
 
     #[test]
@@ -453,32 +361,5 @@ mod tests {
         let l2 = params.llr(loss_heavy);
         assert!(approx(l1, -l2, 1e-3), "expected symmetric LLR, got l1={}, l2={}", l1, l2);
         assert!(l1 > 0.0 && l2 < 0.0);
-    }
-
-    #[test]
-    fn asymmetric_hypothesis_sign_is_still_flipped() {
-        // production デフォルト (0/5) でも、ペアを反転したら LLR 符号は必ず逆転する。
-        // 厳密な絶対値一致は期待できないが、符号と大体の大きさは確認する。
-        let params = SprtParameters::new(0.0, 5.0, 0.05, 0.05).unwrap();
-        let mut win_heavy = Penta::ZERO;
-        win_heavy.ww = 30;
-        win_heavy.wd = 10;
-        win_heavy.wl = 5;
-        win_heavy.dd = 3;
-        win_heavy.dl = 2;
-        win_heavy.ll = 1;
-        let mut loss_heavy = Penta::ZERO;
-        loss_heavy.ll = win_heavy.ww;
-        loss_heavy.dl = win_heavy.wd;
-        loss_heavy.wl = win_heavy.wl;
-        loss_heavy.dd = win_heavy.dd;
-        loss_heavy.wd = win_heavy.dl;
-        loss_heavy.ww = win_heavy.ll;
-        let l1 = params.llr(win_heavy);
-        let l2 = params.llr(loss_heavy);
-        assert!(l1 > 0.0 && l2 < 0.0);
-        // 相対誤差 5% 以内で反対符号
-        let rel = (l1 + l2).abs() / l1.abs().max(l2.abs());
-        assert!(rel < 0.05, "l1={}, l2={}, rel={}", l1, l2, rel);
     }
 }

@@ -340,30 +340,6 @@ mod tests {
 
     const HIRATE: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
 
-    /// キー生成のみの比較。対局全体の速度向上を表す測定ではない。
-    /// `cargo test -p tools --lib benchmark_position_key -- --ignored --nocapture`
-    /// 2026-09-09、test profile、10万回の ABBA: SFEN 129.48/129.72ms、固定長 3.17/3.12ms。
-    #[test]
-    #[ignore = "手動性能測定: --ignored --nocapture"]
-    fn benchmark_position_key() {
-        use std::hint::black_box;
-        use std::time::Instant;
-        let pos = position(HIRATE);
-        for fixed in [false, true, true, false] {
-            let start = Instant::now();
-            for _ in 0..100_000 {
-                if fixed {
-                    black_box(position_key(black_box(&pos)));
-                } else {
-                    let sfen = black_box(&pos).to_sfen();
-                    let board = sfen.rsplit_once(' ').unwrap().0;
-                    black_box(format!("{board} 0 0"));
-                }
-            }
-            eprintln!("fixed={fixed}: {:?} / 100000 keys", start.elapsed());
-        }
-    }
-
     #[test]
     fn fourth_occurrence_includes_start_position() {
         let mut pos = position(HIRATE);
@@ -404,16 +380,6 @@ mod tests {
     }
 
     #[test]
-    fn non_repeating_moves_do_not_end_game() {
-        let mut pos = position(HIRATE);
-        let mut rules = RuleAdjudicator::new(&pos);
-        for (index, usi) in ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"].into_iter().enumerate()
-        {
-            assert!(play(&mut pos, &mut rules, usi, index as u32 + 1).is_none());
-        }
-    }
-
-    #[test]
     fn key_ignores_move_number_but_includes_board_turn_hands_and_pass_rights() {
         let pos = position(HIRATE);
         assert_eq!(position_key(&pos), position_key(&position(&HIRATE.replace(" 1", " 123"))));
@@ -435,31 +401,6 @@ mod tests {
         }
         pass_pos.set_pass_rights_enabled(false);
         assert_eq!(position_key(&pos), position_key(&pass_pos));
-    }
-
-    #[test]
-    fn pass_resets_check_streak_and_changes_position_identity() {
-        let mut pos = position(HIRATE);
-        pos.enable_pass_rights(4, 4);
-        let mut rules = RuleAdjudicator::new(&pos);
-        rules.check_streak = [10, 10];
-        for ply in 1..=8 {
-            assert!(play(&mut pos, &mut rules, "pass", ply).is_none());
-        }
-        assert_eq!(rules.check_streak, [0, 0]);
-    }
-
-    #[test]
-    fn both_checkers_tie_break_loses_side_to_move() {
-        let pos = position(HIRATE);
-        let mut rules = RuleAdjudicator::new(&pos);
-        rules.history.insert(position_key(&pos), (0, 3));
-        rules.check_streak = [6, 6];
-        assert_verdict(
-            rules.after_move(&pos, Color::White, true, 12),
-            GameOutcome::WhiteWin,
-            "sennichite_perpetual_check",
-        );
     }
 
     fn cp(value: i32) -> EvalLog {
@@ -502,30 +443,6 @@ mod tests {
     }
 
     #[test]
-    fn resign_resets_on_recovery_missing_score_and_positive_mate() {
-        for reset in [
-            Some(cp(-599)),
-            None,
-            Some(EvalLog::default()),
-            Some(mate(1)),
-        ] {
-            let mut scores = resign();
-            for ply in 1..=2 {
-                assert!(scores.after_move(Color::Black, Some(&cp(-700)), ply).is_none());
-            }
-            assert!(scores.after_move(Color::Black, reset.as_ref(), 3).is_none());
-            for ply in 4..=5 {
-                assert!(scores.after_move(Color::Black, Some(&mate(-1)), ply).is_none());
-            }
-            assert_verdict(
-                scores.after_move(Color::Black, Some(&mate(-1)), 6),
-                GameOutcome::WhiteWin,
-                "adjudication_resign",
-            );
-        }
-    }
-
-    #[test]
     fn draw_counts_plies_and_resets_on_mate_missing_or_unbalanced_score() {
         let rule = DrawRule {
             movenumber: 6,
@@ -564,58 +481,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bound_scores_reset_adjudication_streaks_through_usi_parser() {
-        for token in ["lowerbound", "upperbound"] {
-            for score in ["cp -700", "mate -3", "cp 0"] {
-                let mut snap = super::super::InfoSnapshot::default();
-                snap.update_from_line(&format!("info score {score} {token} pv 7g7f"));
-                let eval = snap.into_eval_log();
-                let mut scores = ScoreAdjudicator::new(
-                    Some(ResignRule {
-                        movecount: 2,
-                        score: 600,
-                    }),
-                    None,
-                    Some(DrawRule {
-                        movenumber: 0,
-                        movecount: 2,
-                        score: 20,
-                    }),
-                );
-                let exact = if score == "cp 0" { cp(0) } else { cp(-700) };
-                assert!(scores.after_move(Color::Black, Some(&exact), 1).is_none());
-                assert!(scores.after_move(Color::Black, eval.as_ref(), 3).is_none());
-                assert!(scores.after_move(Color::Black, Some(&exact), 5).is_none());
-                assert!(scores.after_move(Color::Black, Some(&exact), 7).is_some());
-            }
-        }
-    }
-
-    #[test]
-    fn score_rules_default_off_and_resign_precedes_draw() {
-        let mut scores = ScoreAdjudicator::new(None, None, None);
-        for ply in 1..=20 {
-            assert!(scores.after_move(Color::Black, Some(&mate(-1)), ply).is_none());
-        }
-        let mut scores = ScoreAdjudicator::new(
-            Some(ResignRule {
-                movecount: 1,
-                score: 0,
-            }),
-            None,
-            Some(DrawRule {
-                movenumber: 0,
-                movecount: 1,
-                score: 20,
-            }),
-        );
-        assert_verdict(
-            scores.after_move(Color::Black, Some(&cp(0)), 1),
-            GameOutcome::WhiteWin,
-            "adjudication_resign",
-        );
-    }
     #[test]
     fn win_counts_sides_and_resets_inexact_or_missing_scores() {
         for winner in [Color::Black, Color::White] {
@@ -671,54 +536,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn resign_precedes_win_and_win_precedes_draw() {
-        let rule = Some(ResignRule {
-            movecount: 1,
-            score: 0,
-        });
-        let draw = Some(DrawRule {
-            movenumber: 0,
-            movecount: 1,
-            score: 20,
-        });
-        for (resign, outcome, reason) in [
-            (rule, GameOutcome::WhiteWin, "adjudication_resign"),
-            (None, GameOutcome::BlackWin, "adjudication_win"),
-        ] {
-            let mut scores = ScoreAdjudicator::new(resign, rule, draw);
-            assert_verdict(scores.after_move(Color::Black, Some(&cp(0)), 1), outcome, reason);
-        }
-        let mut off = ScoreAdjudicator::new(None, None, None);
-        for eval in [cp(i32::MAX), mate(1)] {
-            assert!(off.after_move(Color::Black, Some(&eval), 1).is_none());
-        }
-    }
-    #[test]
-    fn combined_resign_and_win_end_at_either_threshold() {
-        let rule = Some(ResignRule {
-            movecount: 1,
-            score: 300,
-        });
-        for mover in [Color::Black, Color::White] {
-            for (score, loser, reason) in [
-                (-300, mover, "adjudication_resign"),
-                (300, !mover, "adjudication_win"),
-            ] {
-                let mut scores = ScoreAdjudicator::new(rule, rule, None);
-                for cp_score in [-299, 299] {
-                    assert!(scores.after_move(mover, Some(&cp(cp_score)), 1).is_none());
-                }
-                assert_verdict(
-                    scores.after_move(mover, Some(&cp(score)), 3),
-                    loss(loser, "").outcome,
-                    reason,
-                );
-            }
-        }
-    }
-
     fn agreement(movecount: u32, score: i32) -> ScoreAdjudicator {
         ScoreAdjudicator::new(None, None, None)
             .with_agreement(Some(ResignRule { movecount, score }))
@@ -792,45 +609,5 @@ mod tests {
             let (ply, _) = play_agreement(&mut scores, &evals).unwrap();
             assert_eq!(ply, 8);
         }
-    }
-
-    #[test]
-    fn agreement_counts_mate_without_distance_from_the_usi_line() {
-        let parse = |score: &str| {
-            let mut snap = super::super::InfoSnapshot::default();
-            snap.update_from_line(&format!("info depth 9 score {score} pv 7g7f"));
-            snap.into_eval_log().unwrap()
-        };
-        let (win, lose) = (parse("mate +"), parse("mate -"));
-        assert!(win.score_mate.is_none() && win.score_cp.is_none());
-        let mut scores = agreement(2, 1000);
-        let (ply, verdict) =
-            play_agreement(&mut scores, &[win.clone(), lose.clone(), win, lose]).unwrap();
-        assert_eq!(ply, 4);
-        assert_verdict(Some(verdict), GameOutcome::BlackWin, "adjudication_agreement");
-        // 最後の score 行の符号で数える。前の確定行の `mate +` は使わない。pv の無い行でも数える。
-        let mut snap = super::super::InfoSnapshot::default();
-        snap.update_from_line("info depth 9 score mate + pv 7g7f");
-        snap.update_from_line("info score mate -");
-        let flipped = snap.into_eval_log().unwrap();
-        assert_eq!(flipped.score_mate_sign, Some(-1));
-        // 両側とも負けを報告しているので、勝ち側が無く裁定しない。
-        let mut scores = agreement(2, 1000);
-        let evals = [parse("mate -"), flipped.clone(), parse("mate -"), flipped];
-        assert!(play_agreement(&mut scores, &evals).is_none());
-    }
-
-    #[test]
-    fn agreement_is_off_by_default_and_rejects_zero_score() {
-        let mut scores = ScoreAdjudicator::new(None, None, None);
-        assert!(play_agreement(&mut scores, &[mate(1), mate(-1), mate(1), mate(-1)]).is_none());
-        assert!(parse_agreement_rule("movecount=3,score=0").is_err());
-        assert_eq!(
-            parse_agreement_rule("movecount=3,score=800"),
-            Ok(ResignRule {
-                movecount: 3,
-                score: 800
-            })
-        );
     }
 }

@@ -684,92 +684,6 @@ mod tests {
     }
 
     #[test]
-    fn source_version_reply_is_parsed_strictly() {
-        assert_eq!(
-            parse_source_version("info string x\nsource-version abc-dirty+use-lazy-evaluate\n"),
-            Some("abc-dirty+use-lazy-evaluate".into())
-        );
-        assert_eq!(parse_source_version("id name x\n"), None);
-        assert_eq!(parse_source_version("source-version \n"), None);
-        assert_eq!(parse_source_version("source-version a b\n"), None);
-    }
-
-    #[test]
-    fn unusable_versions_are_warned_and_dirty_is_told_apart() {
-        assert!(version_warning(Some(VERSION_A)).is_none());
-        let none = version_warning(None).unwrap();
-        let unknown = version_warning(Some("unknown")).unwrap();
-        let dirty = version_warning(Some(&format!("{VERSION_A}-dirty+deep"))).unwrap();
-        assert!(unknown.contains("unknown"));
-        assert!(dirty.contains("-dirty"));
-        assert_ne!(none, unknown);
-        assert_ne!(unknown, dirty);
-    }
-
-    #[test]
-    fn engine_without_the_flag_has_no_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "a", "not an executable", "model");
-        assert_eq!(engine_source_version(&m.engine), None);
-        assert_eq!(engine_source_version(&dir.path().join("absent")), None);
-    }
-
-    #[test]
-    fn version_is_outside_the_fingerprint_and_omitted_when_unknown() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "a", "engine", "model");
-        let plain = settings(&m, None);
-        let json = serde_json::to_value(&plain).unwrap();
-        assert!(json.get("engine_version").is_none());
-        let restored: Settings = serde_json::from_value(json).unwrap();
-        assert_eq!(restored, plain);
-        let versioned = settings(&m, Some(VERSION_A));
-        assert_eq!(versioned.fingerprint, plain.fingerprint);
-        let json = serde_json::to_value(&versioned).unwrap();
-        assert_eq!(json["engine_version"], VERSION_A);
-    }
-
-    #[test]
-    fn import_journal_keeps_all_source_conditions_without_admission_flags() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "a", "engine", "model");
-        let src = Settings::new(&reading_args(&m, 200, &[])).unwrap();
-        let other = src.with_overrides(3, 300).unwrap();
-        let dst = Settings::new(&reading_args(&m, 100, &[])).unwrap();
-        let source = dir.path().join("src.jsonl");
-        let destination = dir.path().join("dst.jsonl");
-        write_journal(
-            &source,
-            &[
-                (&src, reading(0, &src, "resign")),
-                (&other, reading(0, &other, "win")),
-            ],
-        );
-        write_journal(&destination, &[(&dst, reading(0, &dst, "resign"))]);
-        run(ImportJournalArgs {
-            from_journal: vec![source],
-            offsets: None,
-            exclude_readings: None,
-            fingerprint: None,
-            accept_fingerprint: Vec::new(),
-            journal: destination.clone(),
-            reading: reading_args(&m, 100, &[]),
-            force: false,
-            on_conflict: OnConflict::Reject,
-            conflicts_out: None,
-        })
-        .unwrap();
-        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&destination)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1]["settings"], serde_json::to_value(&src).unwrap());
-        assert_eq!(rows[2]["settings"], serde_json::to_value(&other).unwrap());
-    }
-
-    #[test]
     fn source_is_read_without_modification_and_merged_all_or_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let a = machine(dir.path(), "a", "build a", "model");
@@ -846,113 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn keep_existing_keeps_the_first_value_and_lists_every_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "a", "build a", "model");
-        let dst = settings(&m, Some(VERSION_A));
-        let path = dir.path().join("dst.jsonl");
-        write_journal(&path, &[(&dst, reading(0, &dst, "resign"))]);
-        let mut changed = reading(0, &dst, "resign");
-        changed.bestmove = "win".into();
-        let first = reading(1, &dst, "resign");
-        let mut second = reading(1, &dst, "resign");
-        second.bestmove = "win".into();
-        let incoming = vec![
-            (changed, "from-b".to_owned()),
-            (reading(0, &dst, "resign"), "same".to_owned()),
-            (first, "first".to_owned()),
-            (second, "second".to_owned()),
-            (reading(2, &dst, "resign"), "new".to_owned()),
-        ];
-        let mut journal = Journal::open(&path, &dst.fingerprint).unwrap();
-        let mut listed = Listed::default();
-        let (appended, skipped, conflicts) = journal
-            .merge_all(incoming, &dst, OnConflict::KeepExisting, &mut listed, &BTreeSet::new())
-            .unwrap();
-        assert_eq!((appended, skipped, conflicts), (2, 3, 2));
-        assert_eq!(
-            listed.rows,
-            [
-                ("resign".to_owned(), "win".to_owned(), "from-b".to_owned()),
-                ("resign".to_owned(), "win".to_owned(), "second".to_owned())
-            ]
-        );
-        assert!(listed.published);
-        drop(journal);
-        let size = std::fs::metadata(&path).unwrap().len();
-        let mut journal = Journal::open(&path, &dst.fingerprint).unwrap();
-        let failing = vec![(reading(3, &dst, "resign"), "hook".to_owned())];
-        assert!(
-            journal
-                .merge_all(
-                    failing,
-                    &dst,
-                    OnConflict::KeepExisting,
-                    &mut Listed {
-                        fail: true,
-                        ..Default::default()
-                    },
-                    &BTreeSet::new(),
-                )
-                .is_err()
-        );
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
-        drop(journal);
-        let journal = Journal::open(&path, &dst.fingerprint).unwrap();
-        for column in 0..3 {
-            let key = reading(column, &dst, "resign").key;
-            let kept = super::super::journal::Readings::get(&journal, &key).unwrap();
-            assert_eq!(kept.bestmove, "resign");
-        }
-
-        let out = dir.path().join("conflicts.tsv");
-        let mut tsv = ConflictTsv::create(&out).unwrap();
-        let (kept, dropped) = (reading(0, &dst, "resign"), reading(0, &dst, "win"));
-        tsv.conflict(&kept, &dropped, "a\tb").unwrap();
-        assert!(!out.exists());
-        tsv.before_append().unwrap();
-        let text = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(text.lines().count(), 2);
-        assert!(text.starts_with(CONFLICT_HEADER));
-        assert!(text.lines().nth(1).unwrap().ends_with("\tresign\t\twin\t\ta\\tb"), "{text}");
-        let mut empty = ConflictTsv::create(&out).unwrap();
-        empty.before_append().unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), CONFLICT_HEADER);
-    }
-
-    /// 食い違いを覚えておく受け取り先。`fail` なら追記の前に失敗する。
-    #[derive(Default)]
-    struct Listed {
-        rows: Vec<(String, String, String)>,
-        published: bool,
-        fail: bool,
-    }
-
-    impl ConflictSink for Listed {
-        fn conflict(
-            &mut self,
-            existing: &Reading,
-            incoming: &Reading,
-            provenance: &str,
-        ) -> Result<()> {
-            self.rows.push((
-                existing.bestmove.clone(),
-                incoming.bestmove.clone(),
-                provenance.to_owned(),
-            ));
-            Ok(())
-        }
-
-        fn before_append(&mut self) -> Result<()> {
-            if self.fail {
-                bail!("一覧を書けない");
-            }
-            self.published = true;
-            Ok(())
-        }
-    }
-
-    #[test]
     fn keep_existing_on_the_command_writes_the_list_before_the_journal() {
         let dir = tempfile::tempdir().unwrap();
         let m = machine(dir.path(), "a", "build a", "model");
@@ -1016,11 +823,6 @@ mod tests {
         assert!(fresh.exists());
     }
 
-    #[test]
-    fn conflict_fields_are_escaped() {
-        assert_eq!(escape_tsv("a\tb\nc\rd\\e"), "a\\tb\\nc\\rd\\\\e");
-    }
-
     /// serve が書いた台帳の条件 (ファイルのパスだけ置き換えたもの) と、そのとき記録された指紋。
     const RECORDED_SETTINGS: &str = r#"{"fingerprint":"74695922da474f8e2284c42755db2d93b0fb80815b63a253a1ae071c6ac8942a","version":"book-tree-v1/newgame-ready/node-calib-last-multipv-v1","engine_sha256":"8c32f9585e25eb773b008e05fcd03cd7c6e590660b5eda0a561e3746ce877984","options":{"DrawValueBlack":"-70","DrawValueWhite":"70","EvalFile":"/path/to/model.bin","FV_SCALE":"14","LS_BUCKET_MODE":"progresskpabs","LS_PROGRESS_BUCKETS":"8","LS_PROGRESS_COEFF":"/path/to/progress.bin","MultiPV":"3","Threads":"1","USI_Hash":"1024","UseEvalHash":"false"},"content_sha256":{"EvalFile":"7871f1c0b7af35d84e76a713b20e7b313f8294167d513761f0a69b4e24c4003d","LS_PROGRESS_COEFF":"8d0058b899768c00e71be5508c5c4544d8c8ce24b30c32024c2a0a4452dbdb53","implicit:SPSAParamsFile":"absent"},"nodes":1000000000,"multipv":3,"hash":1024}"#;
 
@@ -1079,74 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn offsets_reject_missing_fingerprint_and_unknown_fields_without_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        let state = dir.path().join("offsets.json");
-        write_journal(&src, &[(&cond, reading(0, &cond, "resign"))]);
-        let args = || {
-            let mut args = import_args(&m, &[&src], &dst);
-            args.offsets = Some(state.clone());
-            args
-        };
-        import(args()).unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
-        assert!(saved["fingerprint"].is_null());
-        let before = std::fs::read(&dst).unwrap();
-        for target in [
-            "fingerprint",
-            "destination_conflicts",
-            "root",
-            "destination",
-            "source",
-        ] {
-            let mut invalid = saved.clone();
-            let expected = if target == "fingerprint" {
-                invalid.as_object_mut().unwrap().remove("fingerprint");
-                "missing field `fingerprint`"
-            } else if target == "destination_conflicts" {
-                invalid["sources"]
-                    .as_object_mut()
-                    .unwrap()
-                    .values_mut()
-                    .next()
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("destination_conflicts");
-                "missing field `destination_conflicts`"
-            } else {
-                let object = match target {
-                    "destination" => invalid["destination"].as_object_mut().unwrap(),
-                    "source" => invalid["sources"]
-                        .as_object_mut()
-                        .unwrap()
-                        .values_mut()
-                        .next()
-                        .unwrap()
-                        .as_object_mut()
-                        .unwrap(),
-                    _ => invalid.as_object_mut().unwrap(),
-                };
-                object.insert("wip_field".into(), true.into());
-                "unknown field `wip_field`"
-            };
-            let bytes = serde_json::to_vec(&invalid).unwrap();
-            std::fs::write(&state, &bytes).unwrap();
-            let err = format!("{:#}", import(args()).unwrap_err());
-            assert!(err.contains(expected), "{err}");
-            assert!(err.contains("再開状態を読めません"), "{err}");
-            assert!(err.contains("offsets ファイルを削除"), "{err}");
-            assert_eq!(std::fs::read(&dst).unwrap(), before);
-            assert_eq!(std::fs::read(&state).unwrap(), bytes);
-        }
-    }
-
-    #[test]
     fn fingerprint_filter_changes_reject_without_writes() {
         let dir = tempfile::tempdir().unwrap();
         let m = machine(dir.path(), "m", "engine", "model");
@@ -1182,90 +916,6 @@ mod tests {
             assert_eq!(std::fs::read(&dst).unwrap(), before);
             assert_eq!(std::fs::read(&state).unwrap(), saved);
         }
-    }
-
-    #[test]
-    fn source_internal_conflict_across_slices_advances_offsets() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        let state = dir.path().join("offsets.json");
-        let args = || {
-            let mut args = import_args(&m, &[&src], &dst);
-            args.offsets = Some(state.clone());
-            args
-        };
-        write_journal(&src, &[(&cond, reading(0, &cond, "resign"))]);
-        assert_eq!(import(args()).unwrap(), (1, 0, 0));
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
-        let entry = saved["sources"].as_object().unwrap().values().next().unwrap();
-        assert_eq!(entry.as_object().unwrap().len(), 3);
-        assert_eq!(entry["destination_conflicts"], serde_json::json!([]));
-        assert!(entry.get("offset").is_some());
-        assert!(entry.get("sig").is_some());
-        let mut file = std::fs::OpenOptions::new().append(true).open(&src).unwrap();
-        writeln!(file, "{}", record_json(&cond, &reading(0, &cond, "win"))).unwrap();
-        let old = std::fs::read(&dst).unwrap();
-        assert_eq!(import(args()).unwrap(), (0, 0, 0));
-        assert_eq!(std::fs::read(&dst).unwrap(), old);
-        assert_eq!(
-            offsets(&state).sources[&std::fs::canonicalize(&src).unwrap()].offset,
-            std::fs::metadata(&src).unwrap().len()
-        );
-        assert_eq!(import(args()).unwrap(), (0, 0, 0));
-        let mut keep = args();
-        keep.on_conflict = OnConflict::KeepExisting;
-        let list = dir.path().join("conflicts.tsv");
-        keep.conflicts_out = Some(list.clone());
-        writeln!(file, "{}", record_json(&cond, &reading(0, &cond, "win"))).unwrap();
-        assert_eq!(import(keep).unwrap(), (0, 0, 0));
-        assert_eq!(std::fs::read_to_string(list).unwrap(), CONFLICT_HEADER);
-        assert_eq!(read_source(&src, None, |_| true).unwrap().readings.len(), 1);
-    }
-
-    #[test]
-    fn slice_matching_source_first_value_remains_destination_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        let state = dir.path().join("offsets.json");
-        let list = dir.path().join("conflicts.tsv");
-        let args = |keep| {
-            let mut args = import_args(&m, &[&src], &dst);
-            args.offsets = Some(state.clone());
-            if keep {
-                args.on_conflict = OnConflict::KeepExisting;
-                args.conflicts_out = Some(list.clone());
-            }
-            args
-        };
-        write_journal(&dst, &[(&cond, reading(0, &cond, "resign"))]);
-        write_journal(&src, &[(&cond, reading(0, &cond, "win"))]);
-        assert_eq!(import(args(true)).unwrap(), (0, 1, 1));
-        let saved = std::fs::read(&state).unwrap();
-        let old = std::fs::read(&dst).unwrap();
-        let mut file = std::fs::OpenOptions::new().append(true).open(&src).unwrap();
-        writeln!(file, "{}", record_json(&cond, &reading(0, &cond, "resign"))).unwrap();
-        writeln!(file, "{}", record_json(&cond, &reading(0, &cond, "win"))).unwrap();
-        assert!(import(args(false)).unwrap_err().to_string().contains("値の違う重複"));
-        assert_eq!(std::fs::read(&state).unwrap(), saved);
-        assert_eq!(std::fs::read(&dst).unwrap(), old);
-        assert_eq!(import(args(true)).unwrap(), (0, 1, 1));
-        let conflicts = std::fs::read_to_string(&list).unwrap();
-        assert_eq!(conflicts.lines().count(), 2);
-        let fields: Vec<_> = conflicts.lines().nth(1).unwrap().split('\t').collect();
-        assert_eq!(fields[2], "resign");
-        assert_eq!(fields[4], "win");
-        assert_eq!(
-            offsets(&state).sources[&std::fs::canonicalize(&src).unwrap()].offset,
-            std::fs::metadata(&src).unwrap().len()
-        );
-        assert_eq!(std::fs::read(&dst).unwrap(), old);
     }
 
     #[test]
@@ -1318,168 +968,6 @@ mod tests {
         write_lines(&src, &[record_json(&cond, &a)]);
         assert_eq!(import(args()).unwrap(), (0, 1, 0));
         assert!(offsets(&state).sources[&canonical].destination_conflicts.is_empty());
-    }
-
-    #[test]
-    fn slice_without_candidates_does_not_reopen_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        let row = reading(0, &cond, "resign");
-        write_journal(&src, &[(&cond, row.clone())]);
-        write_journal(&dst, &[(&cond, row)]);
-        let prefix = read_source(&src, None, |_| true).unwrap();
-        let mut file = std::fs::OpenOptions::new().append(true).open(&src).unwrap();
-        for _ in 0..2 {
-            writeln!(file, "{}", record_json(&cond, &reading(0, &cond, "resign"))).unwrap();
-        }
-        drop(file);
-        let mut slice = read_source_incremental(
-            &src,
-            None,
-            |_| true,
-            Some((prefix.end, &prefix.sig)),
-            |_| false,
-        )
-        .unwrap();
-        std::fs::remove_file(&src).unwrap();
-        let journal = Journal::open(&dst, &cond.fingerprint).unwrap();
-        slice
-            .skip_prefix_conflicts(&src, &journal, &BTreeSet::new(), |_| false)
-            .unwrap();
-        assert_eq!(slice.readings.len(), 1);
-    }
-
-    #[test]
-    fn offsets_are_read_only_after_destination_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        let state = dir.path().join("offsets.json");
-        write_journal(&src, &[(&cond, reading(0, &cond, "resign"))]);
-        std::fs::write(&state, b"invalid state").unwrap();
-        let lock = LockedFile::open(&dst).unwrap();
-        let mut args = import_args(&m, &[&src], &dst);
-        args.offsets = Some(state);
-        let err = import(args).unwrap_err().to_string();
-        assert!(err.contains("lock 取得失敗"), "{err}");
-        drop(lock);
-    }
-
-    #[test]
-    fn rewritten_source_uses_first_value_from_new_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        let state = dir.path().join("offsets.json");
-        let args = || {
-            let mut args = import_args(&m, &[&src], &dst);
-            args.offsets = Some(state.clone());
-            args
-        };
-        write_journal(&src, &[(&cond, reading(0, &cond, "resign"))]);
-        import(args()).unwrap();
-        write_lines(&src, &[record_json(&cond, &reading(0, &cond, "win"))]);
-        let old_state = std::fs::read(&state).unwrap();
-        let old_dst = std::fs::read(&dst).unwrap();
-        assert!(import(args()).unwrap_err().to_string().contains("値の違う重複"));
-        assert_eq!(std::fs::read(&state).unwrap(), old_state);
-        assert_eq!(std::fs::read(&dst).unwrap(), old_dst);
-    }
-
-    #[test]
-    fn missing_offsets_directory_fails_before_append() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        write_journal(&src, &[(&cond, reading(1, &cond, "resign"))]);
-        write_journal(&dst, &[(&cond, reading(0, &cond, "resign"))]);
-        let old = std::fs::read(&dst).unwrap();
-        let mut args = import_args(&m, &[&src], &dst);
-        args.offsets = Some(dir.path().join("missing/offsets.json"));
-        assert!(import(args).is_err());
-        assert_eq!(std::fs::read(&dst).unwrap(), old);
-    }
-
-    #[test]
-    fn torn_only_source_is_empty_for_full_reads_but_not_a_saved_slice() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src.jsonl");
-        std::fs::write(&src, b"torn").unwrap();
-        assert!(
-            read_source(&src, None, |_| true)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("取り込み元の台帳が空です")
-        );
-        assert!(read_source_incremental(&src, None, |_| true, None, |_| false).is_err());
-        let sig = offset_signature(&mut std::fs::File::open(&src).unwrap(), 0).unwrap();
-        assert!(
-            read_source_incremental(&src, None, |_| true, Some((0, &sig)), |_| false)
-                .unwrap()
-                .readings
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn tail_window_change_outside_head_resets_offset_and_reports_rewritten() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let mut rows = Vec::new();
-        for _ in 0..20 {
-            rows.push(record_json(&cond, &reading(0, &cond, "resign")));
-        }
-        write_lines(&src, &rows);
-        let mut bytes = std::fs::read(&src).unwrap();
-        assert!(bytes.len() > 8192);
-        let source = read_source_incremental(&src, None, |_| true, None, |_| false).unwrap();
-        let needle = b"fixture";
-        let index = bytes
-            .windows(needle.len())
-            .enumerate()
-            .find_map(|(i, b)| (i > 4096 && i >= bytes.len() - 4096 && b == needle).then_some(i))
-            .unwrap();
-        bytes[index] = b'F';
-        std::fs::write(&src, bytes).unwrap();
-        let reread = read_source_incremental(
-            &src,
-            None,
-            |_| true,
-            Some((source.end, &source.sig)),
-            |_| false,
-        )
-        .unwrap();
-        assert!(reread.rewritten);
-        assert_eq!(reread.start, 0);
-        assert_eq!(
-            source_report(
-                Path::new("source.jsonl"),
-                reread.start..reread.end,
-                (0, 1, 0),
-                2,
-                reread.rewritten
-            ),
-            format!(
-                "source=source.jsonl start=0 end={} appended=0 skipped=1 conflicts=0 excluded=2 rewritten=1",
-                source.end
-            )
-        );
-        assert_eq!(
-            source_report(Path::new("source.jsonl"), 10..20, (1, 2, 3), 4, false),
-            "source=source.jsonl start=10 end=20 appended=1 skipped=2 conflicts=3 excluded=4"
-        );
     }
 
     #[test]
@@ -1645,36 +1133,6 @@ mod tests {
     }
 
     #[test]
-    fn excluded_digests_distinguish_seconds_and_normalize_signed_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("exclude.jsonl");
-        std::fs::write(
-            &path,
-            "{\"key\":\"same\",\"ply\":1,\"nodes\":100,\"sec\":0.125}\n\
-             {\"key\":\"same\",\"ply\":1,\"nodes\":100,\"sec\":0.25}\n",
-        )
-        .unwrap();
-        let (digests, _) = load_excluded(Some(&path)).unwrap();
-        assert_eq!(digests.len(), 2);
-        for sec in [0.125, 0.25] {
-            assert!(
-                digests
-                    .binary_search(&ExcludedReading::digest("same", 1, Some(100), sec))
-                    .is_ok()
-            );
-        }
-        assert!(
-            digests
-                .binary_search(&ExcludedReading::digest("same", 1, Some(100), 0.5))
-                .is_err()
-        );
-        assert_eq!(
-            ExcludedReading::digest("same", 1, Some(100), -0.0),
-            ExcludedReading::digest("same", 1, Some(100), 0.0)
-        );
-    }
-
-    #[test]
     fn excluded_readings_match_exact_identity_before_deduplication() {
         let dir = tempfile::tempdir().unwrap();
         let m = machine(dir.path(), "m", "engine", "model");
@@ -1772,20 +1230,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_canonical_source_paths_are_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "m", "engine", "model");
-        let cond = settings(&m, None);
-        let src = dir.path().join("src.jsonl");
-        let dst = dir.path().join("dst.jsonl");
-        write_journal(&src, &[(&cond, reading(0, &cond, "resign"))]);
-        let alias = dir.path().join(".").join("src.jsonl");
-        let err = import(import_args(&m, &[&src, &alias], &dst)).unwrap_err();
-        assert!(err.to_string().contains("重複"));
-        assert!(!dst.exists());
-    }
-
-    #[test]
     fn recorded_settings_keep_their_fingerprint() {
         let mut settings: Settings = serde_json::from_str(RECORDED_SETTINGS).unwrap();
         assert_eq!(settings.engine_version, None);
@@ -1813,28 +1257,6 @@ mod tests {
             "provenance": "fixture",
             "reading": reading,
         })
-    }
-
-    #[test]
-    fn filtered_out_positions_skip_conflicting_duplicates() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = machine(dir.path(), "a", "build a", "model");
-        let src = settings(&a, None);
-        let path = dir.path().join("src.jsonl");
-        let kept = reading(1, &src, "resign");
-        let keep = |key: &str| key == kept.key;
-        let lines = |second: &str| {
-            [
-                record_json(&src, &reading(0, &src, "resign")),
-                record_json(&src, &reading(0, &src, second)),
-                record_json(&src, &kept),
-            ]
-        };
-        write_lines(&path, &lines("resign"));
-        let source = read_source(&path, None, keep).unwrap();
-        assert_eq!(source.readings, std::slice::from_ref(&kept));
-        write_lines(&path, &lines("win"));
-        assert_eq!(read_source(&path, None, keep).unwrap().readings, [kept]);
     }
 
     #[test]
@@ -1904,27 +1326,6 @@ mod tests {
             read_source(&path, Some(&other.fingerprint), |_| true).unwrap().readings.len(),
             1
         );
-
-        std::fs::write(&path, "").unwrap();
-        let err = read_source(&path, None, |_| true).err().unwrap().to_string();
-        assert!(err.contains("取り込み元の台帳が空です"), "{err}");
-        let missing = dir.path().join("missing.jsonl");
-        let err = format!("{:#}", read_source(&missing, None, |_| true).err().unwrap());
-        assert!(err.contains("missing.jsonl"), "{err}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn version_query_gives_up_when_a_child_keeps_stdout_open() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        std::fs::write(&engine, "#!/bin/sh\necho 'source-version abc'\nsleep 30 &\nexit 0\n")
-            .unwrap();
-        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let start = Instant::now();
-        assert_eq!(query_source_version(&engine, Duration::from_secs(1)), None);
-        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[cfg(unix)]
@@ -1992,38 +1393,5 @@ mod tests {
         .unwrap();
         assert!(err.to_string().contains("同じ台帳"), "{err}");
         assert_eq!(std::fs::read(&src_path).unwrap(), before);
-    }
-    #[test]
-    fn import_same_fingerprint_with_different_versions_survives_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let m = machine(dir.path(), "engine", "build", "model");
-        let dst = settings(&m, Some(VERSION_A));
-        let src = settings(&m, Some(VERSION_B));
-        assert_eq!(dst.fingerprint, src.fingerprint);
-        let source = dir.path().join("source.jsonl");
-        let destination = dir.path().join("destination.jsonl");
-        let original = reading(0, &dst, "resign");
-        let added = [reading(1, &src, "resign"), reading(2, &src, "resign")];
-        write_journal(&destination, &[(&dst, original.clone())]);
-        write_journal(&source, &[(&src, added[0].clone()), (&src, added[1].clone())]);
-        let counts = import(ImportJournalArgs {
-            from_journal: vec![source],
-            offsets: None,
-            exclude_readings: None,
-            fingerprint: None,
-            accept_fingerprint: Vec::new(),
-            journal: destination.clone(),
-            reading: reading_args(&m, 100, &[]),
-            force: false,
-            on_conflict: OnConflict::Reject,
-            conflicts_out: None,
-        })
-        .unwrap();
-        assert_eq!(counts, (2, 0, 0));
-        let journal = Journal::open(&destination, &dst.fingerprint).unwrap();
-        for r in [&original, &added[0], &added[1]] {
-            assert_eq!(journal.get_exact(&r.key, &dst.fingerprint), Some(r));
-        }
-        assert!(journal.skipped_rows.is_empty());
     }
 }

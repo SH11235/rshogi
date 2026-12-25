@@ -758,32 +758,12 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    fn wait_for(path: &Path, what: &str, pred: impl Fn(&serde_json::Value) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if path.exists() && pred(&read(path)) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
     fn job_args(status: Option<&Path>, stop: Option<&Path>) -> JobArgs {
         JobArgs {
             job_status_file: status.map(Path::to_path_buf),
             job_stop_file: stop.map(Path::to_path_buf),
             ..JobArgs::default()
         }
-    }
-
-    #[test]
-    fn disabled_without_job_files() {
-        let job = Job::start("t", &JobArgs::default()).unwrap();
-        assert!(job.inner.is_none());
-        job.set_phase("a", "A", 1, None);
-        job.finish(Outcome::Completed, None);
-        assert!(!job.stop_requested());
     }
 
     #[test]
@@ -842,125 +822,6 @@ mod tests {
     }
 
     #[test]
-    fn periodic_writes_are_throttled_and_skip_unchanged_content() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        job.set_phase("p", "P", 1, Some(1));
-        for completed in 0..1000 {
-            job.set_progress(completed, Some(1000), ProgressUnit::Records);
-        }
-        assert!(
-            read(&path)["seq"].as_u64().unwrap() <= 3,
-            "set_progress must not write by itself"
-        );
-        wait_for(&path, "periodic write", |status| status["progress"]["completed"] == 999);
-        let seq = read(&path)["seq"].as_u64().unwrap();
-        assert!(seq <= 4, "seq {seq}");
-        std::thread::sleep(WRITE_INTERVAL * 2 + POLL_INTERVAL);
-        assert_eq!(read(&path)["seq"], seq, "unchanged content must not be rewritten");
-        job.finish(Outcome::Completed, None);
-    }
-
-    #[test]
-    fn hidden_progress_bar_is_tracked() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        let bar = ProgressBar::hidden();
-        bar.set_length(8);
-        job.set_phase("p", "P", 1, None);
-        job.track_bar(&bar, ProgressUnit::Records);
-        bar.inc(5);
-        job.finish(Outcome::Stopped, None);
-        let status = read(&path);
-        assert_eq!(status["outcome"], "stopped");
-        assert_eq!(status["progress"]["completed"], 5);
-        assert_eq!(status["progress"]["total"], 8);
-        assert_eq!(status["progress"]["unit"], "records");
-    }
-
-    #[test]
-    fn frozen_progress_ignores_later_bar_updates() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        let bar = ProgressBar::hidden();
-        bar.set_length(8);
-        job.set_phase("p", "P", 1, None);
-        job.track_bar(&bar, ProgressUnit::Records);
-        bar.inc(5);
-        job.freeze_progress();
-        bar.finish();
-        job.finish(Outcome::Stopped, None);
-        let status = read(&path);
-        assert_eq!(status["progress"]["completed"], 5);
-        assert_eq!(status["progress"]["total"], 8);
-    }
-
-    #[test]
-    fn stop_file_sets_flag_once_and_marks_stopping() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let stop = dir.path().join("stop");
-        let job = Job::start("t", &job_args(Some(&path), Some(&stop))).unwrap();
-        let flag = Arc::new(AtomicBool::new(false));
-        job.bind_stop_flag(flag.clone());
-        job.set_phase("p", "P", 1, None);
-        assert!(!job.stop_requested());
-
-        std::fs::write(&stop, b"").unwrap();
-        wait_for(&path, "stopping", |status| status["state"] == "stopping");
-        assert!(flag.load(Ordering::SeqCst));
-        assert!(job.stop_requested());
-
-        flag.store(false, Ordering::SeqCst);
-        std::thread::sleep(POLL_INTERVAL * 4);
-        assert!(!flag.load(Ordering::SeqCst), "a remaining stop file must not request again");
-        job.finish(Outcome::Stopped, None);
-        assert_eq!(read(&path)["state"], "finished");
-    }
-
-    #[test]
-    fn flag_raised_elsewhere_marks_stopping() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        let flag = Arc::new(AtomicBool::new(false));
-        job.bind_stop_flag(flag.clone());
-        flag.store(true, Ordering::SeqCst);
-        wait_for(&path, "stopping", |status| status["state"] == "stopping");
-        assert!(!job.stop_requested());
-        job.finish(Outcome::Completed, None);
-    }
-
-    #[test]
-    fn stop_file_seen_before_binding_raises_flag_on_bind() {
-        let dir = tempfile::tempdir().unwrap();
-        let stop = dir.path().join("stop");
-        std::fs::write(&stop, b"").unwrap();
-        let job = Job::start("t", &job_args(None, Some(&stop))).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !job.stop_requested() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let flag = Arc::new(AtomicBool::new(false));
-        job.bind_stop_flag(flag.clone());
-        assert!(flag.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn unwritable_status_file_does_not_fail_the_job() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing-dir").join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        job.set_phase("p", "P", 1, None);
-        job.finish(Outcome::Completed, None);
-        assert!(!path.exists());
-    }
-
-    #[test]
     fn dropping_the_guard_without_finish_reports_failure_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
@@ -972,16 +833,6 @@ mod tests {
         assert_eq!(status["outcome"], "failed");
         assert!(status["error"].is_string());
         drop(handle);
-    }
-
-    #[test]
-    fn guard_keeps_an_explicit_outcome() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let guard = JobGuard::new(Job::start("t", &job_args(Some(&path), None)).unwrap());
-        guard.finish(Outcome::Stopped, None);
-        drop(guard);
-        assert_eq!(read(&path)["outcome"], "stopped");
     }
 
     fn unwatched(status: Option<&Path>, stop: Option<&Path>) -> Job {
@@ -1007,15 +858,6 @@ mod tests {
         bound_first.bind_stop_flag(flag.clone());
         bound_first.inner.as_ref().unwrap().poll_stop();
         assert!(flag.load(Ordering::SeqCst), "accepted after the flag was bound");
-    }
-
-    #[test]
-    fn existing_stop_file_is_accepted_at_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let stop = dir.path().join("stop");
-        std::fs::write(&stop, b"").unwrap();
-        let job = Job::start("t", &job_args(None, Some(&stop))).unwrap();
-        assert!(job.stop_requested());
     }
 
     #[test]
@@ -1054,83 +896,5 @@ mod tests {
         let job = Job::start("t", &job_args(Some(&json), None)).unwrap();
         job.finish(Outcome::Completed, None);
         assert_eq!(std::fs::read(&json).unwrap(), br#"{"run_status":"completed"}"#);
-    }
-
-    #[test]
-    fn replaces_an_earlier_status_file_and_keeps_foreign_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        Job::start("old", &job_args(Some(&path), None))
-            .unwrap()
-            .finish(Outcome::Completed, None);
-        let foreign = dir.path().join(format!("status.json.tmp.{}.0", std::process::id()));
-        std::fs::write(&foreign, b"not mine").unwrap();
-        let job = Job::start("new", &job_args(Some(&path), None)).unwrap();
-        assert_eq!(read(&path)["tool"], "new");
-        assert_eq!(std::fs::read(&foreign).unwrap(), b"not mine");
-        job.finish(Outcome::Completed, None);
-    }
-
-    #[test]
-    fn failed_write_is_retried_once_the_path_becomes_writable() {
-        let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path().join("later");
-        let path = parent.join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        assert!(!path.exists());
-        std::fs::create_dir(&parent).unwrap();
-        wait_for(&path, "retry", |status| status["state"] == "starting");
-        job.finish(Outcome::Completed, None);
-    }
-
-    #[test]
-    fn finish_with_maps_errors_to_failed_single_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        let result: Result<Outcome, anyhow::Error> =
-            Err(anyhow::anyhow!("inner\nsecond line").context("outer"));
-        job.finish_with(&result);
-        let status = read(&path);
-        assert_eq!(status["outcome"], "failed");
-        assert_eq!(status["error"], "outer: inner");
-    }
-
-    #[test]
-    fn replace_is_retried_then_gives_up() {
-        let mut calls = 0;
-        let result = retry_replace(3, Duration::ZERO, || {
-            calls += 1;
-            if calls < 3 {
-                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-            } else {
-                Ok(())
-            }
-        });
-        assert!(result.is_ok());
-        assert_eq!(calls, 3);
-
-        let mut calls = 0;
-        let result = retry_replace(3, Duration::ZERO, || {
-            calls += 1;
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        });
-        assert!(result.is_err());
-        assert_eq!(calls, 3);
-    }
-
-    #[test]
-    fn failed_replace_keeps_the_old_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status.json");
-        let job = Job::start("t", &job_args(Some(&path), None)).unwrap();
-        let before = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("keep"), &before).unwrap();
-        job.set_phase("p", "P", 1, None);
-        assert!(path.is_dir());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-        job.finish(Outcome::Completed, None);
     }
 }

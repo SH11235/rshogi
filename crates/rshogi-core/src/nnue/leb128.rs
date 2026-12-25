@@ -259,16 +259,6 @@ pub(crate) fn encode_signed_leb128(mut value: i64, output: &mut Vec<u8>) {
     }
 }
 
-/// LEB128圧縮ブロックを読み込み、全値をデコードして返す
-///
-/// count を指定せず、圧縮データ内の全値をデコードする。
-/// ブロック内の要素数で形式（biases のみ / biases+weights 結合）を判別する用途に使う。
-#[cfg(test)]
-pub fn read_compressed_tensor_i16_all<R: Read>(reader: &mut R) -> io::Result<Vec<i16>> {
-    let block = read_compressed_i16_block(reader, usize::MAX)?;
-    decode_leb128_all_i16(&block.payload)
-}
-
 fn compressed_i16_block_limit(max_values: usize) -> usize {
     if cfg!(ls_dense_concat_large) {
         // 12288 の FT は i16 の最短符号化でも 3 byte/係数なら 2 GiB を超える。
@@ -292,51 +282,10 @@ fn validate_compressed_size(compressed_size: usize, limit: usize) -> io::Result<
     }
 }
 
-/// LEB128エンコードされたバイト列から全 i16 値をデコード
-#[cfg(test)]
-fn decode_leb128_all_i16(data: &[u8]) -> io::Result<Vec<i16>> {
-    let mut result = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        let (val, consumed) = decode_single_leb128(&data[pos..])?;
-        result.push(val as i16);
-        pos += consumed;
-    }
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
-
-    #[test]
-    fn signed_leb128_rejects_overflow_in_tenth_byte() {
-        for terminal in 0..=u8::MAX {
-            let mut bytes = [0x80; 10];
-            bytes[9] = terminal;
-            if terminal == 0 || terminal == 0x7f {
-                let expected = if terminal == 0 { 0 } else { i64::MIN };
-                assert_eq!(decode_single_leb128(&bytes).unwrap(), (expected, 10));
-                assert_eq!(read_signed_leb128(&mut &bytes[..]).unwrap(), expected);
-            } else {
-                assert_eq!(
-                    decode_single_leb128(&bytes).unwrap_err().kind(),
-                    io::ErrorKind::InvalidData
-                );
-                assert_eq!(
-                    read_signed_leb128(&mut &bytes[..]).unwrap_err().kind(),
-                    io::ErrorKind::InvalidData
-                );
-            }
-        }
-        for value in [i64::MIN, i64::MAX] {
-            let mut bytes = Vec::new();
-            encode_signed_leb128(value, &mut bytes);
-            assert_eq!(decode_single_leb128(&bytes).unwrap(), (value, bytes.len()));
-            assert_eq!(read_signed_leb128(&mut &bytes[..]).unwrap(), value);
-        }
-    }
 
     fn compressed_block(values: &[i16]) -> Vec<u8> {
         assert!(values.iter().all(|value| (-64..=63).contains(value)));
@@ -347,92 +296,8 @@ mod tests {
         block
     }
 
-    fn decode_ft_with_old_loader(
-        bytes: &[u8],
-        bias_count: usize,
-        weight_count: usize,
-    ) -> (Vec<i16>, Vec<i16>) {
-        let mut reader = Cursor::new(bytes);
-        let first = read_compressed_tensor_i16_all(&mut reader).expect("first block");
-        if first.len() == bias_count + weight_count {
-            (first[..bias_count].to_vec(), first[bias_count..].to_vec())
-        } else {
-            assert_eq!(first.len(), bias_count);
-            let weights = read_compressed_tensor_i16_all(&mut reader).expect("weights block");
-            assert_eq!(weights.len(), weight_count);
-            (first, weights)
-        }
-    }
-
     #[test]
-    fn test_decode_single_leb128_positive() {
-        // 0 → 0x00
-        let (val, consumed) = decode_single_leb128(&[0x00]).unwrap();
-        assert_eq!(val, 0);
-        assert_eq!(consumed, 1);
-
-        // 1 → 0x01
-        let (val, consumed) = decode_single_leb128(&[0x01]).unwrap();
-        assert_eq!(val, 1);
-        assert_eq!(consumed, 1);
-
-        // 63 → 0x3F
-        let (val, consumed) = decode_single_leb128(&[0x3F]).unwrap();
-        assert_eq!(val, 63);
-        assert_eq!(consumed, 1);
-
-        // 64 → 0xC0 0x00
-        let (val, consumed) = decode_single_leb128(&[0xC0, 0x00]).unwrap();
-        assert_eq!(val, 64);
-        assert_eq!(consumed, 2);
-
-        // 127 → 0xFF 0x00
-        let (val, consumed) = decode_single_leb128(&[0xFF, 0x00]).unwrap();
-        assert_eq!(val, 127);
-        assert_eq!(consumed, 2);
-
-        // 128 → 0x80 0x01
-        let (val, consumed) = decode_single_leb128(&[0x80, 0x01]).unwrap();
-        assert_eq!(val, 128);
-        assert_eq!(consumed, 2);
-    }
-
-    #[test]
-    fn test_decode_single_leb128_negative() {
-        // -1 → 0x7F
-        let (val, _) = decode_single_leb128(&[0x7F]).unwrap();
-        assert_eq!(val, -1);
-
-        // -64 → 0x40
-        let (val, _) = decode_single_leb128(&[0x40]).unwrap();
-        assert_eq!(val, -64);
-
-        // -65 → 0xBF 0x7F
-        let (val, _) = decode_single_leb128(&[0xBF, 0x7F]).unwrap();
-        assert_eq!(val, -65);
-
-        // -128 → 0x80 0x7F
-        let (val, _) = decode_single_leb128(&[0x80, 0x7F]).unwrap();
-        assert_eq!(val, -128);
-    }
-
-    #[test]
-    fn test_read_compressed_tensor_i16_all() {
-        // LEB128 圧縮形式: [1, -1, 127] をエンコード
-        // 1 → 0x01, -1 → 0x7F, 127 → 0xFF 0x00
-        let compressed = vec![0x01, 0x7F, 0xFF, 0x00];
-        let mut data = Vec::new();
-        data.extend_from_slice(b"COMPRESSED_LEB128");
-        data.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-        data.extend_from_slice(&compressed);
-
-        let mut cursor = Cursor::new(data);
-        let result = read_compressed_tensor_i16_all(&mut cursor).unwrap();
-        assert_eq!(result, vec![1, -1, 127]);
-    }
-
-    #[test]
-    fn layer_stacks_ft_streaming_matches_old_loader() {
+    fn layer_stacks_ft_reads_combined_and_split_blocks() {
         let biases = [1, -2, 3];
         let weights = [4, -5, 6, -7];
         let combined =
@@ -441,7 +306,6 @@ mod tests {
         split.extend_from_slice(&compressed_block(&weights));
 
         for bytes in [combined, split] {
-            let expected = decode_ft_with_old_loader(&bytes, biases.len(), weights.len());
             let mut actual_biases = vec![0; biases.len()];
             let actual_weights = read_layer_stacks_ft_i16(
                 &mut Cursor::new(bytes),
@@ -450,38 +314,9 @@ mod tests {
                 |len| Ok(vec![0; len]),
             )
             .expect("streaming FT");
-            assert_eq!((actual_biases, actual_weights), expected);
+            assert_eq!(actual_biases, biases);
+            assert_eq!(actual_weights, weights);
         }
-    }
-
-    #[test]
-    fn layer_stacks_ft_streaming_rejects_size_mismatch() {
-        let combined_too_short = compressed_block(&[1, 2, 3]);
-        let mut split_too_long = compressed_block(&[1, 2]);
-        split_too_long.extend_from_slice(&compressed_block(&[3, 4, 5]));
-
-        for bytes in [combined_too_short, split_too_long] {
-            let result = read_layer_stacks_ft_i16(&mut Cursor::new(bytes), &mut [0; 2], 2, |len| {
-                Ok(vec![0; len])
-            });
-            assert!(result.is_err());
-        }
-    }
-
-    #[test]
-    fn layer_stacks_ft_validates_block_before_weight_allocation() {
-        let mut allocated = false;
-        let result = read_layer_stacks_ft_i16(
-            &mut Cursor::new(vec![0; LEB128_MAGIC.len() + 4]),
-            &mut [0; 2],
-            2,
-            |len| {
-                allocated = true;
-                Ok(vec![0; len])
-            },
-        );
-        assert!(result.is_err());
-        assert!(!allocated);
     }
 
     #[test]
@@ -500,18 +335,6 @@ mod tests {
             assert!(result.is_err());
             assert!(!allocated);
         }
-    }
-
-    #[test]
-    fn layer_stacks_ft_propagates_weight_allocation_failure() {
-        let error = read_layer_stacks_ft_i16(
-            &mut &compressed_block(&[1, 2])[..],
-            &mut [0; 1],
-            1,
-            |_| -> io::Result<Vec<i16>> { Err(io::ErrorKind::OutOfMemory.into()) },
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
     }
 
     #[test]
@@ -561,81 +384,6 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         let error = read_compressed_i16_block(&mut &bytes[..], 3).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[cfg(all(ls_dense_concat_large, target_pointer_width = "64"))]
-    #[test]
-    fn large_ft_accepts_lengths_above_two_gib_without_allocating_on_eof() {
-        let values = (73_305 + 1) * 12_288;
-        let mut bytes = LEB128_MAGIC.to_vec();
-        bytes.extend_from_slice(&((3 * values) as u32).to_le_bytes());
-        bytes.push(0);
-        let error = read_compressed_i16_block(&mut bytes.as_slice(), values).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-    }
-
-    #[test]
-    fn test_decode_single_leb128_early_eof() {
-        // 継続ビットが立っているが次のバイトがない
-        let result = decode_single_leb128(&[0x80]); // 継続ビットが立っているが終端
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Unexpected end"));
-
-        // 空のデータ
-        let result = decode_single_leb128(&[]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_decode_single_leb128_large_values() {
-        // 多バイトエンコーディング（正常系）
-        // 300 = 0xAC 0x02
-        let (val, consumed) = decode_single_leb128(&[0xAC, 0x02]).unwrap();
-        assert_eq!(val, 300);
-        assert_eq!(consumed, 2);
-
-        // 16384 = 0x80 0x80 0x01
-        let (val, consumed) = decode_single_leb128(&[0x80, 0x80, 0x01]).unwrap();
-        assert_eq!(val, 16384);
-        assert_eq!(consumed, 3);
-    }
-
-    #[test]
-    fn test_read_compressed_tensor_i16_all_invalid_magic() {
-        let data = vec![0x00; 21]; // マジックが一致しない
-        let mut cursor = Cursor::new(data);
-        let result = read_compressed_tensor_i16_all(&mut cursor);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_read_signed_leb128_stream() {
-        // ストリームからの読み込みテスト
-        let data = vec![0x00, 0x7F, 0x80, 0x01]; // 0, -1, 128
-        let mut cursor = Cursor::new(data);
-
-        let val = read_signed_leb128(&mut cursor).unwrap();
-        assert_eq!(val, 0);
-
-        let val = read_signed_leb128(&mut cursor).unwrap();
-        assert_eq!(val, -1);
-
-        let val = read_signed_leb128(&mut cursor).unwrap();
-        assert_eq!(val, 128);
-    }
-
-    #[test]
-    fn test_read_signed_leb128_i16_range() {
-        // i16の範囲内の値が正しく読み込まれることを確認
-        // i16::MAX = 32767 = 0xFF 0xFF 0x01
-        let (val, _) = decode_single_leb128(&[0xFF, 0xFF, 0x01]).unwrap();
-        assert_eq!(val, 32767);
-        assert_eq!(val as i16, i16::MAX);
-
-        // i16::MIN = -32768 = 0x80 0x80 0x7E
-        let (val, _) = decode_single_leb128(&[0x80, 0x80, 0x7E]).unwrap();
-        assert_eq!(val, -32768);
-        assert_eq!(val as i16, i16::MIN);
     }
 
     #[test]

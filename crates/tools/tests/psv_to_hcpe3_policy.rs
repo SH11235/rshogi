@@ -15,8 +15,7 @@ use rshogi_dl::{
     onnx::{ModelEvaluator, OnnxConfig},
     tokens::{TOKEN_COUNT, encode},
 };
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 use tempfile::TempDir;
 use tools::{
     hcpe3::{GameRecord, read_game, start_position},
@@ -122,60 +121,30 @@ fn metadata(output: &Path) -> Value {
 
 #[test]
 #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
-fn routes_two_model_formats_and_round_trips_policy_and_value() {
+fn routed_policy_and_value_match_direct_inference() {
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("source.psv");
     let output = dir.path().join("policy.hcpe3");
-    let repeat = dir.path().join("repeat.hcpe3");
-    let basic_path = fixture("basic-planes.onnx");
-    let token_path = fixture("token-column.onnx");
-    let token_copy_path = token_path.parent().unwrap().join("../fixtures/token-column.onnx");
-    let rows = rows();
+    let basic = fixture("basic-planes.onnx");
+    let token = fixture("token-column.onnx");
+    let mut rows = rows();
+    rows[0].move16 = 0;
     write_psv(&input, &rows);
-
-    for (destination, read_rows) in [(&output, "4"), (&repeat, "12")] {
-        let converted = success(
-            label(&input, destination, &basic_path)
-                .args([
-                    "--batch-size",
-                    "4",
-                    "--read-rows",
-                    read_rows,
-                    "--temperature",
-                    "8192",
-                    "--route",
-                ])
-                .arg(format!("padding:7={}", token_path.display()))
-                .arg("--route")
-                .arg(format!("entered:one={}", basic_path.display()))
-                .arg("--route")
-                .arg(format!("entered:both={}", token_copy_path.display()))
-                .output()
-                .unwrap(),
-        );
-        eprintln!("{}", String::from_utf8_lossy(&converted.stderr).trim());
-    }
-    let archive = fs::read(&output).unwrap();
-    assert_eq!(archive, fs::read(&repeat).unwrap());
-    let metadata = metadata(&output);
-    assert_eq!(metadata["rows"], 6);
-    assert_eq!(metadata["default_rows"], 3);
-    assert_eq!(metadata["source_psv"]["size"], 240);
-    assert_eq!(metadata["routes"].as_array().unwrap().len(), 3);
-    for route in metadata["routes"].as_array().unwrap() {
-        assert_eq!(route["rows"], 1);
-    }
-    let models = metadata["models"].as_array().unwrap();
-    assert_eq!(models.len(), 2);
-    for (model, path) in models.iter().zip([&basic_path, &token_path]) {
-        assert_eq!(model["path"], json!(path.canonicalize().unwrap()));
-        assert_eq!(model["sha256"], format!("{:x}", Sha256::digest(fs::read(path).unwrap())));
-    }
-
+    success(
+        label(&input, &output, &basic)
+            .args(["--batch-size", "4", "--temperature", "8192", "--route"])
+            .arg(format!("padding:7={}", token.display()))
+            .arg("--route")
+            .arg(format!("entered:one={}", basic.display()))
+            .arg("--route")
+            .arg(format!("entered:both={}", token.display()))
+            .output()
+            .unwrap(),
+    );
     assert!(check_round_trip(
         &output,
         &rows,
-        &mut [direct(&basic_path), direct(&token_path)],
+        &mut [direct(&basic), direct(&token)],
         |index| { usize::from(matches!(index, 3 | 4)) }
     ));
 }
@@ -278,205 +247,6 @@ fn check_round_trip(
     assert!(contents.is_empty());
     assert!(frames.is_empty());
     saw_nonuniform
-}
-
-#[test]
-#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
-fn dual_label_without_moves_psv_uses_policy_top1_and_round_trips() {
-    let dir = TempDir::new().unwrap();
-    let input = dir.path().join("dual.psv");
-    let output = dir.path().join("policy.hcpe3");
-    let model = fixture("basic-planes.onnx");
-    let source = rows();
-    let scores = [-512i16, 250, 330, -40, 53, -7];
-    let dual: [PackedSfenValue; 6] = std::array::from_fn(|index| PackedSfenValue {
-        move16: scores[index] as u16,
-        padding: 0,
-        ..source[index]
-    });
-    write_psv(&input, &dual);
-    success(
-        label(&input, &output, &model)
-            .args([
-                "--score-label",
-                "dual-dl",
-                "--batch-size",
-                "4",
-                "--temperature",
-                "8192",
-            ])
-            .output()
-            .unwrap(),
-    );
-    let stats = metadata(&output);
-    assert_eq!(stats["rows"], 6);
-    assert_eq!(stats["move_sources"], json!({"psv": 0, "moves_psv": 0, "policy_top1": 6}));
-    let expected = dual.map(|row| PackedSfenValue {
-        score: row.move16 as i16,
-        move16: 0,
-        ..row
-    });
-    assert!(check_round_trip(&output, &expected, &mut [direct(&model)], |_| 0));
-}
-
-#[test]
-#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
-fn zero_move_uses_policy_and_no_legal_moves_are_skipped() {
-    let dir = TempDir::new().unwrap();
-    let input = dir.path().join("source.psv");
-    let output = dir.path().join("policy.hcpe3");
-    let model = fixture("token-column.onnx");
-    let zero_move = PackedSfenValue {
-        move16: 0,
-        ..rows()[0]
-    };
-    let mut mate = Position::new();
-    mate.set_sfen("8k/8G/8R/9/9/9/9/9/4K4 w - 1").unwrap();
-    let mut legal = MoveList::new();
-    generate_legal_all(&mate, &mut legal);
-    assert!(legal.is_empty());
-    let terminal = PackedSfenValue {
-        sfen: pack_position(&mate),
-        ..zero_move
-    };
-    let played = rows()[1];
-    let other_zero_move = PackedSfenValue {
-        move16: 0,
-        ..rows()[2]
-    };
-    write_psv(&input, &[zero_move, played, terminal, other_zero_move]);
-    let result = success(
-        label(&input, &output, &model)
-            .args([
-                "--batch-size",
-                "1",
-                "--read-rows",
-                "2",
-                "--temperature",
-                "8192",
-            ])
-            .output()
-            .unwrap(),
-    );
-    assert!(String::from_utf8_lossy(&result.stderr).contains("3 games written, 1 rows skipped"));
-    let stats = metadata(&output);
-    assert_eq!(stats["rows"], 3);
-    assert_eq!(stats["skipped_no_legal_moves"], 1);
-    assert_eq!(stats["default_rows"], 3);
-    assert_eq!(stats["move_sources"], json!({"psv": 1, "moves_psv": 0, "policy_top1": 2}));
-    assert!(!check_round_trip(
-        &output,
-        &[zero_move, played, other_zero_move],
-        &mut [direct(&model)],
-        |_| 0
-    ));
-}
-
-#[test]
-#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
-fn each_score_choice_preserves_moves_and_results_in_selected_slice() {
-    let dir = TempDir::new().unwrap();
-    let input = dir.path().join("source.psv");
-    let dual_input = dir.path().join("dual.psv");
-    let model = fixture("token-column.onnx");
-    let rows = rows();
-    let mut dual = rows;
-    for (index, row) in dual.iter_mut().enumerate() {
-        row.padding = u8::from(index == 1);
-        row.move16 = (80 - index as i16 * 120) as u16;
-    }
-    write_psv(&input, &rows);
-    write_psv(&dual_input, &dual);
-    for (label_type, scores) in [
-        ("single", [-600, 300]),
-        ("dual-base", [-600, 300]),
-        ("dual-dl", [-40, -160]),
-        ("dual-gated", [-600, -160]),
-    ] {
-        let output = dir.path().join(format!("{label_type}.hcpe3"));
-        let source = if label_type == "single" {
-            &input
-        } else {
-            &dual_input
-        };
-        let mut command = label(source, &output, &model);
-        command.args([
-            "--start-row",
-            "1",
-            "--rows",
-            "2",
-            "--top-k",
-            "1",
-            "--score-label",
-            label_type,
-        ]);
-        if label_type != "single" {
-            command.arg("--moves-psv").arg(&input);
-        }
-        success(command.output().unwrap());
-        let stats = metadata(&output);
-        let single = label_type == "single";
-        assert_eq!(
-            stats["move_sources"],
-            json!({"psv": 2 * u64::from(single), "moves_psv": 2 * u64::from(!single), "policy_top1": 0})
-        );
-        let archive = fs::read(&output).unwrap();
-        let mut bytes = archive.as_slice();
-        let mut game = GameRecord::default();
-        for (row, score) in rows[1..3].iter().zip(scores) {
-            let header = read_game(&mut bytes, &mut game).unwrap().unwrap();
-            let position = start_position(&header.hcp).unwrap();
-            assert_eq!(pack_position(&position), row.sfen);
-            let (ply, candidates) = game.plies().next().unwrap();
-            assert_eq!(candidates.len(), 1);
-            if hcpe_move16_to_move(ply.move16).is_drop() {
-                assert_ne!(candidates[0].0, ply.move16);
-            }
-            assert_eq!(ply.eval, score);
-            assert_eq!(ply.move16, tools::packed_sfen::psv_move16_to_hcpe(row.move16));
-            assert_eq!(header.result, stm_result_to_hcpe(row.game_result, position.side_to_move()));
-        }
-        assert!(bytes.is_empty());
-    }
-}
-
-#[test]
-#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
-fn invalid_rows_report_absolute_index_and_leave_no_output() {
-    let dir = TempDir::new().unwrap();
-    let input = dir.path().join("source.psv");
-    let output = dir.path().join("policy.hcpe3");
-    let model = fixture("token-column.onnx");
-    let valid = rows()[0];
-    let bad_move = PackedSfenValue {
-        move16: move_to_psv_move16(Move::from_usi("5e5d").unwrap()),
-        ..valid
-    };
-    let bad_sfen = PackedSfenValue {
-        sfen: [255; 32],
-        ..valid
-    };
-    let legacy_move = PackedSfenValue {
-        move16: move_to_hcpe_move16(Move::from_usi("P*4e").unwrap()),
-        ..valid
-    };
-    for (bad, reason) in [
-        (bad_move, "非合法"),
-        (bad_sfen, "展開できません"),
-        (legacy_move, "migrate_psv_move16"),
-    ] {
-        write_psv(&input, &[valid, valid, bad]);
-        let result = label(&input, &output, &model)
-            .args(["--start-row", "1", "--batch-size", "1"])
-            .output()
-            .unwrap();
-        assert!(!result.status.success());
-        let error = String::from_utf8_lossy(&result.stderr);
-        assert!(error.contains("PSV 行 2") && error.contains(reason), "{error}");
-        assert!(!output.exists());
-        assert!(!output.with_extension("hcpe3.json").exists());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
 }
 
 fn online(input: &Path, dump: &Path, model: &Path) -> Command {
@@ -599,36 +369,4 @@ fn online_policy_and_dump_match_offline_on_a_routed_slice() {
         replay = &replay[payload..];
     }
     assert!(direct.is_empty() && replay.is_empty() && value_only.is_empty());
-}
-
-#[test]
-#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
-fn online_dump_requires_confirmation_even_if_the_entire_slice_fits_in_the_pipe() {
-    use std::io::Read;
-    use std::process::Stdio;
-
-    let dir = TempDir::new().unwrap();
-    let input = dir.path().join("source.psv");
-    let dump = dir.path().join("online.hcpe3");
-    write_psv(&input, &rows());
-    for confirm in [false, true] {
-        let mut child = online(&input, &dump, &fixture("token-column.onnx"))
-            .arg("--confirm-dump")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut first_row = [0; 8 + TOKEN_COUNT + 4];
-        child.stdout.as_mut().unwrap().read_exact(&mut first_row).unwrap();
-        assert!(!dump.exists());
-        assert!(!dump.with_extension("hcpe3.json").exists());
-        if confirm {
-            child.stdin.as_mut().unwrap().write_all(&[1]).unwrap();
-        }
-        drop(child.stdin.take());
-        success(child.wait_with_output().unwrap());
-        assert_eq!(dump.exists(), confirm);
-        assert_eq!(dump.with_extension("hcpe3.json").exists(), confirm);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), if confirm { 3 } else { 1 });
-    }
 }

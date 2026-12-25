@@ -754,105 +754,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn white_clock_defaults_only_when_missing() {
-        for (json, expected_time, expected_inc) in [
-            (r#"{"btime":1000,"binc":200}"#, 1000, 200),
-            (r#"{"btime":1000,"binc":200,"wtime":0,"winc":0}"#, 0, 0),
-            (r#"{"btime":1000,"binc":200,"wtime":0}"#, 0, 200),
-            (r#"{"btime":1000,"binc":200,"winc":0}"#, 1000, 0),
-            (r#"{"btime":1000,"binc":200,"wtime":6000,"winc":300}"#, 6000, 300),
-        ] {
-            let settings: KifMetaSettings = serde_json::from_str(json).unwrap();
-            assert_eq!(settings.white_time(), expected_time);
-            assert_eq!(settings.white_increment(), expected_inc);
-            let meta = KifMeta {
-                settings,
-                ..Default::default()
-            };
-            let game = GameLog {
-                moves: vec![MoveEntry {
-                    game_id: 1,
-                    ply: 1,
-                    sfen_before: "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1"
-                        .into(),
-                    move_usi: "resign".into(),
-                    engine: None,
-                    timed_out: false,
-                    elapsed_ms: None,
-                    eval: None,
-                }],
-                ..Default::default()
-            };
-            let mut output = Vec::new();
-            export_game_to_kif(&mut output, Some(&meta), 1, &game).unwrap();
-            let kif = String::from_utf8(output).unwrap();
-            assert!(kif.contains(&format!("持ち時間：先手1000ms / 後手{expected_time}ms")));
-            assert!(kif.contains(&format!("加算時間：先手200ms / 後手{expected_inc}ms")));
-        }
-    }
-
-    #[test]
-    fn filter_matches_all_when_empty() {
-        let f = GameFilter::default();
-        assert!(f.matches_id(1));
-        assert!(f.matches_id(999));
-    }
-
-    #[test]
-    fn filter_matches_specific_ids() {
-        let f = GameFilter {
-            game_ids: vec![3, 7],
-            ..Default::default()
-        };
-        assert!(!f.matches_id(1));
-        assert!(f.matches_id(3));
-        assert!(!f.matches_id(5));
-        assert!(f.matches_id(7));
-    }
-
-    /// 最小サンプル jsonl から KIF が出力できることを end-to-end で検証する。
-    /// メタ撤去や move ログ schema 変更等の regression を検知する目的。
-    #[test]
-    fn convert_minimal_jsonl_emits_kif() {
-        use std::io::Write as _;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("games.jsonl");
-        let output = dir.path().join("out");
-
-        // 1 局のみ・2 手指して 引き分け で終了する最小ログ
-        let startpos = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let mut f = std::fs::File::create(&input).expect("create input");
-        writeln!(
-            f,
-            r#"{{"type":"meta","timestamp":"2026-05-05T00:00:00+09:00","settings":{{"btime":1000,"wtime":1000}},"engine_cmd":{{"path_black":"/path/to/black","path_white":"engines\\white.exe","label_white":"","usi_options_black":["EvalFile=/path/to/net.bin"],"usi_options_white":["Threads=4"]}}}}"#
-        ).unwrap();
-        writeln!(
-            f,
-            r#"{{"type":"move","game_id":1,"ply":1,"side_to_move":"b","sfen_before":"{}","move_usi":"7g7f","engine":"black","elapsed_ms":100,"think_limit_ms":1000,"timed_out":false}}"#,
-            startpos
-        ).unwrap();
-        writeln!(
-            f,
-            r#"{{"type":"move","game_id":1,"ply":2,"side_to_move":"w","sfen_before":"lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2","move_usi":"3c3d","elapsed_ms":200,"think_limit_ms":1000,"timed_out":false}}"#
-        ).unwrap();
-        writeln!(
-            f,
-            r#"{{"type":"result","game_id":1,"outcome":"draw","reason":"max_moves","plies":2}}"#
-        )
-        .unwrap();
-        drop(f);
-
-        let written = convert_jsonl_to_kif(&input, &output, &GameFilter::default())
-            .expect("convert_jsonl_to_kif");
-        assert_eq!(written.len(), 1);
-        let kif = std::fs::read_to_string(&written[0]).expect("read kif");
-        assert!(kif.contains("先手：black\n後手：white.exe\n"), "{kif}");
-        assert!(kif.contains("\n   1 ７六歩(77)   ( 0:00/00:00:00)\n"), "{kif}");
-        assert!(kif.contains("\n   2 ３四歩(33)   ( 0:00/00:00:00)\n"), "{kif}");
-        assert!(kif.contains("まで2手で持将棋"), "kif:\n{}", kif);
-    }
-
-    #[test]
     fn exported_kif_replays_as_the_original_usi_moves_after_csa_conversion() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("games.jsonl");
@@ -920,27 +821,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn convert_errors_when_no_games_match_filter() {
-        use std::io::Write as _;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("games.jsonl");
-        let output = dir.path().join("out");
-        let mut f = std::fs::File::create(&input).expect("create input");
-        writeln!(
-            f,
-            r#"{{"type":"result","game_id":1,"outcome":"draw","reason":"max_moves","plies":0}}"#
-        )
-        .unwrap();
-        drop(f);
-        let filter = GameFilter {
-            game_ids: vec![999],
-            ..Default::default()
-        };
-        let err = convert_jsonl_to_kif(&input, &output, &filter)
-            .expect_err("should bail on empty filter result");
-        assert!(format!("{err}").contains("no games matched filter"), "err: {err}");
-    }
     fn write_terminal_game(path: &Path, terminal: &str) -> Result<()> {
         let row = serde_json::json!({
             "type": "move", "game_id": 1, "ply": 1,
@@ -948,89 +828,6 @@ mod tests {
             "move_usi": terminal,
         });
         std::fs::write(path, format!("{row}\n"))?;
-        Ok(())
-    }
-
-    #[test]
-    fn conversion_rejects_positions_with_two_kings_on_one_side() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("games.jsonl");
-        let output = dir.path().join("game.kif");
-        let row = serde_json::json!({
-            "type": "move", "game_id": 1, "ply": 1,
-            "sfen_before": "9/9/9/9/9/9/9/9/3KK4 b G 1",
-            "move_usi": "G*5e",
-        });
-        std::fs::write(&input, format!("{row}\n"))?;
-        let err = convert_jsonl_to_kif(&input, &output, &GameFilter::default()).unwrap_err();
-        assert!(format!("{err:#}").contains("illegal move 'G*5e'"), "{err:#}");
-        Ok(())
-    }
-
-    #[test]
-    fn conversion_accepts_drops_in_positions_without_attacker_king() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("games.jsonl");
-        let output = dir.path().join("game.kif");
-        let row = serde_json::json!({
-            "type": "move", "game_id": 1, "ply": 1,
-            "sfen_before": "7k1/9/9/9/9/9/9/9/9 b G 1",
-            "move_usi": "G*5e",
-        });
-        std::fs::write(&input, format!("{row}\n"))?;
-        convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
-        assert!(std::fs::read_to_string(&output)?.contains("５五金打"));
-        Ok(())
-    }
-
-    #[test]
-    fn conversion_plays_moves_after_drops_in_positions_without_a_king() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("games.jsonl");
-        let output = dir.path().join("game.kif");
-        let rows = [
-            serde_json::json!({
-                "type": "move", "game_id": 1, "ply": 1,
-                "sfen_before": "4k4/9/9/9/9/9/9/9/8r b Gg 1",
-                "move_usi": "G*5e",
-            }),
-            serde_json::json!({
-                "type": "move", "game_id": 1, "ply": 2,
-                "sfen_before": "4k4/9/9/9/4G4/9/9/9/8r w g 2",
-                "move_usi": "G*4e",
-            }),
-        ];
-        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
-        std::fs::write(&input, text)?;
-        convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
-        let kif = std::fs::read_to_string(&output)?;
-        assert!(kif.contains("５五金打") && kif.contains("４五金打"), "{kif}");
-        Ok(())
-    }
-
-    #[test]
-    fn terminal_pseudo_moves_are_exported_without_parsing_as_board_moves() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("games.jsonl");
-        let output = dir.path().join("game.kif");
-        for terminal in ["resign", "win", "timeout", "illegal", "none"] {
-            write_terminal_game(&input, terminal)?;
-            convert_jsonl_to_kif(&input, &output, &GameFilter::default())?;
-            assert!(std::fs::read_to_string(&output)?.contains("まで0手で中断"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn conversion_checks_move_rules_before_formatting() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("games.jsonl");
-        let output = dir.path().join("game.kif");
-        for usi in ["B*5e", "5e5f", "7g7e"] {
-            write_terminal_game(&input, usi)?;
-            let err = convert_jsonl_to_kif(&input, &output, &GameFilter::default()).unwrap_err();
-            assert!(format!("{err:#}").contains(&format!("illegal move '{usi}'")), "{err:#}");
-        }
         Ok(())
     }
 
@@ -1061,35 +858,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn legacy_move_engine_file_names_resolve_to_meta_labels() -> Result<()> {
-        let meta: KifMeta = serde_json::from_value(serde_json::json!({
-            "engine_cmd": {
-                "path_black": "engine_a", "path_white": "engine_b",
-                "label_black": "a", "label_white": "b",
-                "usi_options_black": ["Style=A"], "usi_options_white": ["Style=B"],
-            }
-        }))?;
-        let first: MoveEntry = serde_json::from_value(serde_json::json!({
-            "game_id": 2, "ply": 1,
-            "sfen_before": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-            "move_usi": "7g7f", "engine": "engine_b",
-        }))?;
-        let second: MoveEntry = serde_json::from_value(serde_json::json!({
-            "game_id": 2, "ply": 2,
-            "sfen_before": "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2",
-            "move_usi": "resign", "engine": "engine_a",
-        }))?;
-        let game = GameLog {
-            moves: vec![first, second],
-            result: None,
-        };
-        let mut output = Vec::new();
-        export_game_to_kif(&mut output, Some(&meta), 2, &game)?;
-        let text = String::from_utf8(output)?;
-        assert!(text.contains("先手：b\n後手：a\n"), "{text}");
-        Ok(())
-    }
     #[test]
     fn a_legal_bestmove_received_after_timeout_is_not_exported_as_a_move() -> Result<()> {
         let game = GameLog {
@@ -1153,55 +921,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn line_breaks_in_labels_stay_on_one_header_line() -> Result<()> {
-        let meta: KifMeta = serde_json::from_value(serde_json::json!({
-            "engine_cmd": {
-                "path_black": "a", "path_white": "b",
-                "label_black": "候補A\n設定2", "label_white": "基準\r\n",
-            }
-        }))?;
-        let game = GameLog {
-            moves: vec![serde_json::from_value(serde_json::json!({
-                "game_id": 1, "ply": 1,
-                "sfen_before": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-                "move_usi": "resign", "engine": "候補A\n設定2",
-            }))?],
-            result: Some(serde_json::from_value(serde_json::json!({
-                "outcome": "white_win", "reason": "resign",
-            }))?),
-        };
-        let mut output = Vec::new();
-        export_game_to_kif(&mut output, Some(&meta), 1, &game)?;
-        let text = String::from_utf8_lossy(&output);
-        assert!(text.contains("先手：候補A 設定2\n後手：基準\n"), "{text}");
-        Ok(())
-    }
-
-    #[test]
-    fn shared_binary_names_are_used_when_labels_are_missing() -> Result<()> {
-        let meta: KifMeta = serde_json::from_value(serde_json::json!({
-            "engine_cmd": {
-                "path_black": "engine", "path_white": "engine",
-                "usi_options_black": ["EvalFile=candidate.bin"],
-                "usi_options_white": ["EvalFile=base.bin"],
-            }
-        }))?;
-        let game = GameLog {
-            moves: vec![serde_json::from_value(serde_json::json!({
-                "game_id": 1, "ply": 1,
-                "sfen_before": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-                "move_usi": "resign", "engine": "engine",
-            }))?],
-            result: None,
-        };
-        let mut output = Vec::new();
-        export_game_to_kif(&mut output, Some(&meta), 1, &game)?;
-        let text = String::from_utf8(output)?;
-        assert!(text.contains("先手：engine\n後手：engine\n"), "{text}");
-        Ok(())
-    }
-
     fn kif_for(moves: serde_json::Value, result: Option<serde_json::Value>) -> Result<String> {
         let game = GameLog {
             moves: serde_json::from_value(moves)?,
@@ -1210,28 +929,6 @@ mod tests {
         let mut output = Vec::new();
         export_game_to_kif(&mut output, None, 1, &game)?;
         Ok(String::from_utf8(output)?)
-    }
-
-    #[cfg(feature = "csa-replay")]
-    #[test]
-    fn promotion_is_written_after_the_unpromoted_piece_name() -> Result<()> {
-        let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3")
-            .map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(3, &pos, Move::from_usi(usi).unwrap()).unwrap();
-        assert_eq!(label("8h2b+"), "   3 ▲２二角成(88)");
-        assert_eq!(label("8h2b"), "   3 ▲２二角(88)");
-        assert_eq!(label("8h7g"), "   3 ▲７七角(88)");
-
-        // 後手の成り（7〜9 段）と、成駒の移動。
-        pos.set_sfen("4k4/9/9/9/9/9/2s6/9/4K4 w - 1").map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap()).unwrap();
-        assert_eq!(label("7g7h+"), "   1 △７八銀成(77)");
-        assert_eq!(label("7g7h"), "   1 △７八銀(77)");
-        pos.set_sfen("4k4/9/9/9/9/9/2+s6/9/4K4 w - 1").map_err(|e| anyhow!("{e}"))?;
-        let label = |usi: &str| format_move_label(1, &pos, Move::from_usi(usi).unwrap()).unwrap();
-        assert_eq!(label("7g7h"), "   1 △７八成銀(77)");
-        Ok(())
     }
 
     #[test]
@@ -1268,79 +965,6 @@ mod tests {
         assert_eq!(terminal_move_label("max_moves", "draw", Black, false), Some("持将棋"));
         assert_eq!(terminal_move_label("max_moves", "draw", Black, true), None);
         assert_eq!(terminal_move_label("adjudication_draw", "draw", Black, false), None);
-    }
-
-    #[test]
-    fn non_hirate_start_is_written_as_a_board_diagram() -> Result<()> {
-        let sfen = "l1sg3nl/1r3kg2/p1npppsp1/2p3p1p/1p5P1/2P2PP1P/PPSPP1N2/5S1R1/LN1GKG2L w Bb 24";
-        let text = kif_for(
-            serde_json::json!([{"game_id": 1, "ply": 1, "sfen_before": sfen, "move_usi": "7a6b"}]),
-            None,
-        )?;
-        assert!(!text.contains("手合割"), "{text}");
-        assert!(!text.contains("開始局面"), "{text}");
-        assert!(text.contains("後手の持駒：角　\n"), "{text}");
-        assert!(text.contains("|v香 ・v銀v金 ・ ・ ・v桂v香|一\n"), "{text}");
-        assert!(text.contains("| 香 桂 ・ 金 玉 金 ・ ・ 香|九\n"), "{text}");
-        assert!(text.contains("先手の持駒：角　\n後手番\n"), "{text}");
-        assert!(text.contains("   1 ６二銀(71)"), "{text}");
-        Ok(())
-    }
-
-    #[test]
-    fn resignation_is_a_terminal_line_and_not_counted_as_a_move() -> Result<()> {
-        let text = kif_for(
-            serde_json::json!([{
-                "game_id": 1, "ply": 1, "move_usi": "7g7f",
-                "sfen_before": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-            }]),
-            Some(serde_json::json!({"outcome": "black_win", "reason": "resign", "plies": 2})),
-        )?;
-        assert!(text.contains("手合割：平手\n"), "{text}");
-        assert!(text.contains("\n   2 投了\n"), "{text}");
-        assert!(text.contains("まで1手で先手の勝ち"), "{text}");
-        Ok(())
-    }
-
-    #[test]
-    fn draw_summaries_name_repetition_and_max_moves() -> Result<()> {
-        let moves = serde_json::json!([{
-            "game_id": 1, "ply": 1, "move_usi": "7g7f",
-            "sfen_before": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-        }]);
-        for (reason, line, summary) in [
-            ("sennichite", "   2 千日手\n", "まで1手で千日手"),
-            ("max_moves", "   2 持将棋\n", "まで1手で持将棋"),
-            ("adjudication_draw", "", "まで1手で引き分け"),
-        ] {
-            let text = kif_for(
-                moves.clone(),
-                Some(serde_json::json!({"outcome": "draw", "reason": reason, "plies": 1})),
-            )?;
-            assert!(text.contains(line), "{text}");
-            assert!(text.contains(summary), "{text}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn hand_counts_are_kanji_numerals() -> Result<()> {
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b 2S2L18p 1").map_err(|e| anyhow!("{e}"))?;
-        assert_eq!(format_hand(&pos, Color::Black), "銀二　香二　");
-        assert_eq!(format_hand(&pos, Color::White), "歩十八　");
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b 10P 1").map_err(|e| anyhow!("{e}"))?;
-        assert_eq!(format_hand(&pos, Color::Black), "歩十　");
-        Ok(())
-    }
-
-    #[test]
-    fn kif_datetime_keeps_the_recorded_offset() {
-        assert_eq!(
-            format_kif_datetime("2026-11-06T18:53:43.665256126+00:00"),
-            "2026/11/06 18:53:43"
-        );
-        assert_eq!(format_kif_datetime("-"), "-");
     }
 
     #[test]

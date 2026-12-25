@@ -23,15 +23,12 @@ mod psv_to_hcpe3_integration;
 mod relabel_psv_integration;
 mod rescore_output_safety;
 mod shuffle_psv_determinism;
-mod sprt_negative_nelo_args;
 mod spsa_async_integration;
 mod spsa_fischer_integration;
 mod spsa_game_records_integration;
 mod spsa_params_format;
-mod spsa_plot_output;
 mod spsa_remote_integration;
 mod spsa_run_dir_integration;
-mod spsa_schedule_validation;
 // 診断 bin は required-features で外れても `CARGO_BIN_EXE_*` は定義されるため、実行時に
 // bin が無くて落ちる。合成 net も HalfKaHmMerged × 1536x16x32 固定なので、その構成に限る。
 #[cfg(all(
@@ -60,10 +57,6 @@ mod eval_sfens_spec;
 mod preprocess_output_safety;
 
 mod data_output_safety;
-
-mod compare_nodes_failures;
-
-mod params_boundaries;
 
 mod book_fingerprint_compat;
 

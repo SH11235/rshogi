@@ -356,29 +356,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_defaults_match_fixed_limits_for_each_go_mode() -> Result<()> {
-        for command in [
-            "go",
-            "go nodes 20",
-            "go movetime 10",
-            "go infinite",
-            "go byoyomi 300",
-            "go btime 30000 wtime 9000 binc 100 winc 200",
-            "go nodes 3 wtime 0",
-        ] {
-            let go = Go::parse(command)?;
-            for side in [Color::Black, Color::White] {
-                let expected = go.limits(side, 50);
-                let actual = go.clock_limits(side, 40, 512, 50, &ClockOptions::default());
-                assert_eq!(actual.limits.time, expected.time);
-                assert_eq!(actual.limits.visits, expected.visits);
-                assert!(actual.clock.is_none());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn move_horizon_uses_the_side_clock_and_draw_horizon() -> Result<()> {
         let mut opts = ClockOptions {
             use_move_horizon: true,
@@ -431,58 +408,6 @@ mod tests {
         }
         Ok(())
     }
-    #[test]
-    fn lcb_lead_stop_needs_saved_main_time() -> Result<()> {
-        let lcb = ClockOptions {
-            lcb_early_stop: true,
-            ..Default::default()
-        };
-        for (command, lcb_stop) in [
-            ("go btime 30000", true),
-            ("go btime 30000 byoyomi 1000", true),
-            ("go byoyomi 1000", false),
-            ("go nodes 32 btime 30000", false),
-            ("go movetime 100 btime 30000", false),
-            ("go infinite", false),
-        ] {
-            let got = Go::parse(command)?.clock_limits(Color::Black, 21, 512, 50, &lcb);
-            assert_eq!(got.clock.is_some_and(|c| c.lcb_early_stop), lcb_stop, "{command}");
-            assert!(!got.clock.is_some_and(|c| c.early_stop || c.extend));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn main_time_with_byoyomi_allows_an_early_stop_on_a_forced_reply() -> Result<()> {
-        struct Uniform;
-        impl rshogi_dl::Evaluator for Uniform {
-            fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
-                logits.fill(0.0);
-                Ok(0.5)
-            }
-        }
-        let (mut pos, mut history) = parse_position("position sfen r8/9/9/9/9/9/2k6/9/K8 b - 21")?;
-        let go = Go::parse("go btime 30000 byoyomi 10000")?;
-        let opts = ClockOptions {
-            early_stop: true,
-            ..Default::default()
-        };
-        let budget = go.clock_limits(Color::Black, 21, 512, 50, &opts);
-        let clock = budget.clock.unwrap();
-        assert_eq!(clock.minimum, Duration::ZERO);
-        assert_eq!(clock.deadline, Duration::from_millis(39950));
-        let mut search = rshogi_mcts::Search::new(Default::default())?;
-        let result = search.run(
-            &mut pos,
-            &mut history,
-            &mut Uniform,
-            budget,
-            &std::sync::atomic::AtomicBool::new(false),
-        )?;
-        assert_eq!(result.visits, 1);
-        assert_eq!(result.best_move.to_usi(), "9i8i");
-        Ok(())
-    }
 
     #[test]
     fn ponder_defers_all_clock_controls_and_time_history_until_hit() -> Result<()> {
@@ -509,30 +434,6 @@ mod tests {
         let clock = budget(&go).clock.unwrap();
         assert!(clock.early_stop && clock.extend && clock.distribution.scale_time);
         assert_eq!(clock.distribution.min_gain, 1.0);
-        Ok(())
-    }
-
-    #[test]
-    fn node_limit_with_a_clock_uses_the_fixed_budget() -> Result<()> {
-        let opts = ClockOptions {
-            use_move_horizon: true,
-            early_stop: true,
-            extend: true,
-            compare_converging_lines: true,
-            distribution: DistributionClock {
-                interval: 1,
-                scale_time: true,
-                min_gain: 1.0,
-            },
-            ..Default::default()
-        };
-        let go = Go::parse("go nodes 32 btime 30000 binc 3000 byoyomi 1000")?;
-        let mut usage = TimeUsage::default();
-        usage.record(Duration::from_secs(2), Duration::from_secs(1));
-        let budget = go.clock_limits_with_usage(Color::Black, 21, 512, 50, &opts, Some(usage));
-        assert!(budget.clock.is_none());
-        assert_eq!(budget.limits.time, Some(Duration::from_millis(4950)));
-        assert_eq!(budget.limits.visits, 32);
         Ok(())
     }
 

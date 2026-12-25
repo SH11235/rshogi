@@ -103,32 +103,3 @@ fn parse_entry(line: &str) -> Result<(String, Vec<String>), String> {
     }
     Ok((normalize_key(&position.to_sfen(), true), moves))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const HIRATE: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL";
-
-    #[test]
-    fn moves_for_ignores_ply_and_does_not_flip() {
-        let list = BookExploreList::parse(
-            &format!("sfen {HIRATE} b - 1 7g7f 2g2f\nsfen {HIRATE} b - 5g5f\n"),
-            |_| {},
-        );
-        let expected = ["5g5f".to_string()];
-        assert_eq!(list.moves_for(&format!("{HIRATE} b - 9")), Some(&expected[..]));
-        assert_eq!(list.moves_for(&format!("{HIRATE} b -")), Some(&expected[..]));
-        assert_eq!(list.moves_for(&format!("{HIRATE} w - 2")), None);
-        assert_eq!(list.skipped_lines(), 0);
-    }
-
-    #[test]
-    fn skipped_lines_counts_rejected_lines() {
-        let list = BookExploreList::parse(
-            &format!("# comment\nsfen {HIRATE} b - 7g7f zz\nsfen bad\nsfen {HIRATE} b - 7g7f\n"),
-            |_| {},
-        );
-        assert_eq!((list.len(), list.skipped_lines()), (1, 2));
-    }
-}

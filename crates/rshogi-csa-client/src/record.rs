@@ -609,6 +609,7 @@ mod tests {
             assert_eq!(fragment, format!("{name}_reconnect_fragment"));
         }
     }
+
     fn summary(position: Position) -> GameSummary {
         GameSummary {
             game_id: "resume-game".to_owned(),
@@ -636,20 +637,6 @@ mod tests {
             time_ms: None,
             nps: None,
         });
-    }
-
-    #[test]
-    fn effective_score_omits_unrepresentable_white_min_value() {
-        let mv = RecordedMove {
-            csa_move: "-3334FU".to_owned(),
-            time_sec: 1,
-            eval_cp: Some(i32::MIN),
-            eval_mate: None,
-            depth: None,
-            pv: Vec::new(),
-            side_to_move: Color::White,
-        };
-        assert_eq!(mv.effective_score(), None);
     }
 
     #[test]

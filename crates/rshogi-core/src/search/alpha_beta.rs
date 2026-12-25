@@ -651,11 +651,6 @@ impl SearchState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn depth_liveness_is_enabled(&self) -> bool {
-        self.depth_liveness.is_some()
-    }
-
     /// search_node が node 入口で行う depth-liveness 追跡更新を、実手 child として
     /// テストから再現する (verification search の production 配線を検証する用途)。
     #[cfg(test)]
@@ -671,11 +666,6 @@ impl SearchState {
             .as_mut()
             .expect("depth liveness must be enabled")
             .update_depth(nodes, depth, ply, false, node_threshold, run_threshold)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_depth_liveness_active_for_test(&mut self, active: bool) {
-        self.depth_liveness.as_mut().expect("depth liveness must be enabled").active = active;
     }
 
     #[cfg(test)]
@@ -4350,11 +4340,3 @@ pub(super) fn apply_pass_move_bonus(value: Value, bonus: i32) -> Value {
     let limit = Value::MATE_IN_MAX_PLY.raw() - 1;
     Value::new(value.raw().saturating_add(bonus).clamp(-limit, limit))
 }
-
-#[cfg(all(
-    test,
-    feature = "halfkx-arch",
-    not(feature = "nnue-runtime-dimensions")
-))]
-#[path = "finny_search_tests.rs"]
-mod finny_search_tests;

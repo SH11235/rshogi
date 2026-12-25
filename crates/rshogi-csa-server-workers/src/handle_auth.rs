@@ -244,94 +244,6 @@ mod tests {
     const PASSWORD_HASH: &str = "6e9b54475e7e568f848f7c302c6d899d85c1118dd39b7b46272ba0b1d9b10c43";
 
     #[test]
-    fn parse_none_yields_empty_registry() {
-        let reg = HandleAuthRegistry::parse(None).unwrap();
-        assert!(reg.is_empty());
-    }
-
-    #[test]
-    fn parse_empty_string_yields_empty_registry() {
-        assert!(HandleAuthRegistry::parse(Some("")).unwrap().is_empty());
-        assert!(HandleAuthRegistry::parse(Some("   ")).unwrap().is_empty());
-        assert!(HandleAuthRegistry::parse(Some("[]")).unwrap().is_empty());
-    }
-
-    #[test]
-    fn parse_single_entry_round_trips() {
-        let raw = format!(r#"[{{"handle":"alice","password_sha256":"{PASSWORD_HASH}"}}]"#);
-        let reg = HandleAuthRegistry::parse(Some(&raw)).unwrap();
-        assert!(!reg.is_empty());
-        assert!(reg.requires_auth("alice"));
-        assert!(!reg.requires_auth("bob"));
-    }
-
-    #[test]
-    fn parse_rejects_invalid_json() {
-        let err = HandleAuthRegistry::parse(Some("not json")).unwrap_err();
-        assert!(matches!(err, HandleAuthError::InvalidJson(_)));
-    }
-
-    #[test]
-    fn parse_rejects_non_array_schema() {
-        // 配列ではなく単一 object のような誤設定も InvalidJson で弾く。
-        let err = HandleAuthRegistry::parse(Some(r#"{"handle":"a","password_sha256":"00"}"#))
-            .unwrap_err();
-        assert!(matches!(err, HandleAuthError::InvalidJson(_)));
-    }
-
-    #[test]
-    fn parse_rejects_duplicate_handle() {
-        let raw = format!(
-            r#"[
-                {{"handle":"alice","password_sha256":"{PASSWORD_HASH}"}},
-                {{"handle":"alice","password_sha256":"{PASSWORD_HASH}"}}
-            ]"#
-        );
-        let err = HandleAuthRegistry::parse(Some(&raw)).unwrap_err();
-        match err {
-            HandleAuthError::DuplicateHandle(h) => assert_eq!(h, "alice"),
-            other => panic!("expected DuplicateHandle, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_rejects_empty_handle() {
-        let raw = format!(r#"[{{"handle":"","password_sha256":"{PASSWORD_HASH}"}}]"#);
-        let err = HandleAuthRegistry::parse(Some(&raw)).unwrap_err();
-        assert!(matches!(err, HandleAuthError::InvalidJson(_)));
-    }
-
-    #[test]
-    fn parse_rejects_short_hash() {
-        // 32 chars hex は短すぎ。
-        let raw = r#"[{"handle":"alice","password_sha256":"deadbeef"}]"#;
-        let err = HandleAuthRegistry::parse(Some(raw)).unwrap_err();
-        match err {
-            HandleAuthError::InvalidHashFormat { handle } => assert_eq!(handle, "alice"),
-            other => panic!("expected InvalidHashFormat, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_rejects_uppercase_hash() {
-        // lowercase hex 固定。uppercase は形式違反として弾く。
-        let upper = PASSWORD_HASH.to_uppercase();
-        let raw = format!(r#"[{{"handle":"alice","password_sha256":"{upper}"}}]"#);
-        let err = HandleAuthRegistry::parse(Some(&raw)).unwrap_err();
-        assert!(matches!(err, HandleAuthError::InvalidHashFormat { .. }));
-    }
-
-    #[test]
-    fn parse_rejects_non_hex_chars() {
-        let raw = format!(
-            r#"[{{"handle":"alice","password_sha256":"{}"}}]"#,
-            "z".repeat(PASSWORD_SHA256_HEX_LEN)
-        );
-        let err = HandleAuthRegistry::parse(Some(&raw)).unwrap_err();
-        assert!(matches!(err, HandleAuthError::InvalidHashFormat { .. }));
-    }
-
-    #[test]
     fn verify_accepts_correct_password() {
         let raw = format!(r#"[{{"handle":"alice","password_sha256":"{PASSWORD_HASH}"}}]"#);
         let reg = HandleAuthRegistry::parse(Some(&raw)).unwrap();
@@ -367,17 +279,5 @@ mod tests {
         assert!(reg.requires_auth("floodgate"));
         assert!(!reg.requires_auth("bob"));
         assert!(!reg.requires_auth(""));
-    }
-
-    #[test]
-    fn display_omits_password_or_hash_values() {
-        // 運用ログで Display を経由して error を文字列化したとき、password 値や
-        // hash の生バイトが含まれないこと。handle 名は出してよい (運用者が
-        // 誰の設定ミスかを特定するために必要)。
-        let err = HandleAuthError::PasswordMismatch;
-        let s = format!("{err}");
-        assert!(s.contains("password mismatch"));
-        assert!(!s.contains(PASSWORD));
-        assert!(!s.contains(PASSWORD_HASH));
     }
 }

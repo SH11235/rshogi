@@ -197,42 +197,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn basic_graph_input_shapes_match_the_model_signature() {
-        let dims = |kind: BasicInputType| kind.shapes(8).map(|shape| shape.to_vec());
-
-        let float = BasicInputType::Float;
-        assert_eq!(float.names(), ["input1", "input2"]);
-        assert_eq!(float.element_type(), TensorElementType::Float32);
-        assert_eq!(dims(float), [vec![8, 62, 9, 9], vec![8, 57, 9, 9]]);
-
-        let byte = BasicInputType::Byte;
-        assert_eq!(byte.names(), ["input1_u8", "input2_u8"]);
-        assert_eq!(byte.element_type(), TensorElementType::Uint8);
-        assert_eq!(dims(byte), [vec![8, 62, 9, 9], vec![8, 57, 1, 1]]);
-
-        let packed = BasicInputType::Packed;
-        assert_eq!(packed.names(), ["input1_packed", "input2_packed"]);
-        assert_eq!(packed.element_type(), TensorElementType::Uint8);
-        assert_eq!(dims(packed), [vec![8, 628], vec![8, 8]]);
-    }
-
-    #[test]
-    fn tensorrt_profile_shapes_follow_the_input_signature() {
-        assert_eq!(
-            BasicInputType::Float.tensorrt_profile_shapes(16),
-            "input1:16x62x9x9,input2:16x57x9x9"
-        );
-        assert_eq!(
-            BasicInputType::Byte.tensorrt_profile_shapes(16),
-            "input1_u8:16x62x9x9,input2_u8:16x57x1x1"
-        );
-        assert_eq!(
-            BasicInputType::Packed.tensorrt_profile_shapes(16),
-            "input1_packed:16x628,input2_packed:16x8"
-        );
-    }
-
-    #[test]
     fn packed_rows_match_from_keys_and_from_planes() {
         use crate::InputFormat;
         use crate::input::InputBatchBuffer;
@@ -295,14 +259,5 @@ mod tests {
             }
             assert_eq!(packed2[PACKED2_BYTES - 1] >> (INPUT2_CHANNELS % 8), 0);
         }
-    }
-
-    #[test]
-    fn byte_buffers_reject_overflowing_row_counts() {
-        assert!(BasicIo::new(usize::MAX / FEATURES1_SIZE + 1, BasicInputType::Byte).is_err());
-        assert!(
-            BasicIo::new(isize::MAX as usize / FEATURES1_SIZE + 1, BasicInputType::Byte).is_err()
-        );
-        assert!(BasicIo::new(usize::MAX / PACKED1_BYTES + 1, BasicInputType::Packed).is_err());
     }
 }

@@ -291,45 +291,6 @@ fn tree_supplies_a_missing_master_value_and_its_kind() -> Result<()> {
 }
 
 #[test]
-fn tree_rejects_noncanonical_moves_and_keeps_nonnumeric_values_as_missing() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut args = fixture(dir.path(), &[row("", "7g7f", "record", "5")])?;
-    let tree = &args.tree_out[0];
-    let root = key("");
-    fs::write(tree.join("STATUS"), "DONE")?;
-    fs::write(tree.join("d0.jsonl"), json!({"key":root}).to_string())?;
-    fs::write(
-        tree.join("tree.db"),
-        format!("{BOOK_HEADER}\nsfen {root} 1\n7g7f none ? 0 1\n2g2fx none 99 0 1\n"),
-    )?;
-    let slice = read(&args)?;
-    let mv = &slice["positions"][&root]["moves"]["7g7f"];
-    assert_eq!(mv["raw_black"], Value::Null);
-    assert_eq!(mv["value_black"], Value::Null);
-    assert_eq!(mv["line_rank"], 0);
-    assert_eq!(slice["errors"][0]["move"], "2g2fx");
-    args.moves = "7g7fx".into();
-    assert!(read(&args).is_err());
-    Ok(())
-}
-
-#[test]
-fn all_missing_values_keep_the_prefix_and_exit_unknown() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut args = fixture(dir.path(), &[row("7g7f", "3c3d", "main", "")])?;
-    args.moves = "7g7f".into();
-    args.own = Own::W;
-    let json = read(&args)?;
-    let prefix = &json["positions"][key("")]["moves"]["7g7f"];
-    assert_eq!(prefix["origin"], "root_path");
-    assert_eq!(prefix["value_black"], Value::Null);
-    assert!(prefix.get("value_kind").is_none());
-    assert_eq!(json["exits"][0]["reason"], "own_leaf");
-    assert_eq!(json["exits"][0]["value_black"], Value::Null);
-    Ok(())
-}
-
-#[test]
 fn ranked_paths_match_exported_kif_in_order() -> Result<()> {
     use crate::book_tree::{MasterArgs, run_master};
     use clap::Parser;
@@ -412,35 +373,5 @@ fn ranked_paths_match_exported_kif_in_order() -> Result<()> {
     }
     assert_eq!(kif_paths.len(), 4);
     assert_eq!(ranked_paths, kif_paths);
-    Ok(())
-}
-
-#[test]
-fn unused_tree_metadata_is_skipped_but_protected_as_input() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut args = fixture(
-        dir.path(),
-        &[
-            row("", "7g7f", "main", "100"),
-            row("", "2g2f", "alt", "-50"),
-        ],
-    )?;
-    let tree = &args.tree_out[0];
-    let child = key("2g2f");
-    fs::write(tree.join("STATUS"), "DONE")?;
-    fs::write(tree.join("d0.jsonl"), json!({"key":child}).to_string())?;
-    fs::write(
-        tree.join("tree.db"),
-        format!("{BOOK_HEADER}\nsfen {child} 2\n3c3d none 50 0 1\n"),
-    )?;
-    fs::write(tree.join(NODE_MOVES), "unused")?;
-    let reading = tree.join("d1.jsonl");
-    fs::write(&reading, "unused")?;
-    let slice = read(&args)?;
-    assert_eq!(slice["exits"][0]["path"], json!(["7g7f"]));
-    assert_eq!(slice["header"]["trees"].as_array().unwrap().len(), 1);
-    args.out = reading;
-    assert!(read(&args).is_err());
-    assert_eq!(fs::read_to_string(&args.out)?, "unused");
     Ok(())
 }

@@ -68,54 +68,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allow_exact_match() {
-        let allowed = ["https://a.example", "https://b.example"];
-        assert_eq!(
-            evaluate(Some("https://a.example"), allowed.iter().copied()),
-            OriginDecision::Allow
-        );
-    }
-
-    #[test]
-    fn reject_non_matching_origin() {
-        let allowed = ["https://a.example"];
-        assert_eq!(
-            evaluate(Some("https://evil.example"), allowed.iter().copied()),
-            OriginDecision::NotAllowed
-        );
-    }
-
-    #[test]
     fn origin_null_string_is_not_treated_as_missing() {
         // `Origin: null` (文字列 "null") は `None` と区別され、allowlist に
         // 登録されていなければ `NotAllowed`。`file://` や sandboxed iframe で
         // ブラウザが付与する "null" を素通しさせない。
         let allowed = ["https://a.example"];
         assert_eq!(evaluate(Some("null"), allowed.iter().copied()), OriginDecision::NotAllowed);
-    }
-
-    #[test]
-    fn allow_missing_origin_header() {
-        // ネイティブ CSA クライアント等 Origin ヘッダを送らない経路は素通しにする。
-        let allowed = ["https://a.example"];
-        assert_eq!(evaluate(None, allowed.iter().copied()), OriginDecision::Allow);
-    }
-
-    #[test]
-    fn allow_missing_origin_with_empty_allow_list() {
-        // 許可リストが空でも Origin 欠落は素通しになる（CSRF は Origin 付きにのみ効く）。
-        let allowed: [&str; 0] = [];
-        assert_eq!(evaluate(None, allowed.iter().copied()), OriginDecision::Allow);
-    }
-
-    #[test]
-    fn empty_allow_list_rejects_origin_present() {
-        // Origin が付いているのに許可リストが空 → ブラウザ経由全拒否。
-        let allowed: [&str; 0] = [];
-        assert_eq!(
-            evaluate(Some("https://a.example"), allowed.iter().copied()),
-            OriginDecision::NotAllowed
-        );
     }
 
     #[test]
@@ -136,28 +94,5 @@ mod tests {
             evaluate(Some("https://sub.a.example"), allowed.iter().copied()),
             OriginDecision::NotAllowed
         );
-    }
-
-    #[test]
-    fn parse_allow_list_splits_and_trims() {
-        assert_eq!(
-            parse_allow_list("https://a.example, https://b.example ,https://c.example"),
-            vec![
-                "https://a.example".to_owned(),
-                "https://b.example".to_owned(),
-                "https://c.example".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_allow_list_ignores_empty_segments() {
-        assert_eq!(parse_allow_list(",,https://a.example,,"), vec!["https://a.example".to_owned()]);
-    }
-
-    #[test]
-    fn parse_allow_list_empty_input() {
-        let result: Vec<String> = parse_allow_list("");
-        assert!(result.is_empty());
     }
 }

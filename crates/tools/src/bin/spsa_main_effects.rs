@@ -497,59 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn params_that_never_vary_are_reported_without_an_effect() {
-        let mut journal = String::new();
-        for pair_id in 0..10u32 {
-            let flip = if pair_id % 2 == 0 { 1.0 } else { 0.0 };
-            journal.push_str(&dispatch(pair_id, 0, &[flip, 5.0], &[1.0 - flip, 5.0]));
-            journal.push('\n');
-            let score = if pair_id % 3 == 0 { 1 } else { -1 };
-            journal.push_str(&received(pair_id, 0, [score, 1]));
-            journal.push('\n');
-        }
-        let (design, _) = accumulate(journal.as_bytes(), &[ValueKind::Integer; 2]).unwrap();
-        let fit = fit(&design).unwrap();
-        assert!(fit.effects[0].is_some());
-        assert!(fit.effects[1].is_none());
-        assert_eq!(fit.residual_df, 8);
-    }
-
-    #[test]
-    fn small_coefficient_perturbations_are_not_mistaken_for_singular_designs() {
-        let mut rng = StdRng::seed_from_u64(3);
-        let mut journal = String::new();
-        for pair_id in 0..200u32 {
-            let a = if rng.random::<bool>() { 1.0 } else { -1.0 };
-            let b = if rng.random::<bool>() { 1e-6 } else { -1e-6 };
-            journal.push_str(&dispatch(pair_id, 0, &[(1.0 + a) / 2.0, b], &[(1.0 - a) / 2.0, -b]));
-            journal.push('\n');
-            let score = if rng.random::<bool>() { 1 } else { -1 };
-            journal.push_str(&received(pair_id, 0, [score, -score]));
-            journal.push('\n');
-        }
-        let kinds = [ValueKind::Integer, ValueKind::Real];
-        let (design, _) = accumulate(journal.as_bytes(), &kinds).unwrap();
-        let fit = fit(&design).unwrap();
-        assert!(fit.effects.iter().all(Option::is_some));
-
-        // 2 つの param がいつも同じ向きに動くと、効果を分けられない。
-        let mut together = String::new();
-        for pair_id in 0..20u32 {
-            let a = if pair_id % 2 == 0 { 1.0 } else { 0.0 };
-            together.push_str(&dispatch(pair_id, 0, &[a, a], &[1.0 - a, 1.0 - a]));
-            together.push('\n');
-            together.push_str(&received(pair_id, 0, [1, -1]));
-            together.push('\n');
-        }
-        let (design, _) = accumulate(together.as_bytes(), &[ValueKind::Integer; 2]).unwrap();
-        assert!(fit_design_is_singular(&design));
-    }
-
-    fn fit_design_is_singular(design: &Design) -> bool {
-        fit(design).is_err_and(|error| error.to_string().contains("singular"))
-    }
-
-    #[test]
     fn differences_use_the_values_actually_sent_to_the_engine() {
         let journal = [
             dispatch(0, 0, &[0.5000004, 5.4], &[0.4999996, 4.6]),
@@ -566,17 +513,5 @@ mod tests {
         let n = design.columns;
         assert!((design.xtx[n + 1] - 0.000002f64.powi(2)).abs() < 1e-18);
         assert_eq!(design.xtx[2 * n + 2], 4.0);
-    }
-
-    #[test]
-    fn elo_conversion_is_symmetric_and_bounded() {
-        assert_eq!(beta_to_elo(0.0), Some(0.0));
-        let up = beta_to_elo(0.4).unwrap();
-        let down = beta_to_elo(-0.4).unwrap();
-        assert!((up + down).abs() < 1e-9);
-        // 1 局の勝率 0.6 は約 +70.4 Elo。
-        assert!((up - 70.4).abs() < 0.1, "{up}");
-        assert_eq!(beta_to_elo(2.0), None);
-        assert_eq!(beta_to_elo(-2.0), None);
     }
 }

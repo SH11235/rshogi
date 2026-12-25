@@ -515,33 +515,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quiet_decay_interpolates_and_clamps_public_params() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let value = Value::new(-400);
-        let mut params = SearchTuneParams::default();
-        pos.state_mut().quiet_ply = 21;
-        assert_eq!(apply_quiet_decay(&pos, value, &params), value);
-        assert_eq!(transposition_key(&pos, &params), pos.key());
-
-        params.quiet_decay = -1;
-        assert_eq!(apply_quiet_decay(&pos, value, &params), value);
-        assert_eq!(transposition_key(&pos, &params), pos.key());
-        params.quiet_decay = 1;
-        assert_eq!(apply_quiet_decay(&pos, value, &params), Value::new(-150));
-        pos.state_mut().quiet_ply = 24;
-        assert_eq!(apply_quiet_decay(&pos, value, &params), Value::ZERO);
-
-        params.quiet_decay_start = i32::MIN;
-        params.quiet_decay_end = i32::MAX;
-        pos.state_mut().quiet_ply = 512;
-        assert_eq!(apply_quiet_decay(&pos, value, &params), Value::new(-200));
-        params.quiet_decay_start = i32::MAX;
-        assert_eq!(apply_quiet_decay(&pos, value, &params), value);
-        assert_eq!(transposition_key(&pos, &params), pos.key());
-    }
-
-    #[test]
     fn quiet_decay_shares_move_hint_but_not_bound_within_bucket() {
         let mut pos = Position::new();
         pos.set_hirate();

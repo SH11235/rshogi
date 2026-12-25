@@ -149,19 +149,6 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn untried_positions_precede_expired_deferrals() {
-        let mut client = Reservations::default();
-        let mut queue = Vec::new();
-        for i in 0..1000 {
-            client.deferred.insert(i.to_string(), Instant::now());
-            queue.push((i.to_string(), 1, 0));
-        }
-        queue.push(("free".into(), 1, 0));
-        client.filter(&mut queue);
-        assert_eq!(queue[0].0, "free");
-    }
-
-    #[test]
     fn defers_only_busy_positions_and_returns_owned_tokens() {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = Reservations {

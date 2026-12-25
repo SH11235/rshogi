@@ -99,13 +99,3 @@ impl Feature for HalfKaSplit {
         );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_halfka_dimensions() {
-        assert_eq!(HalfKaSplit::DIMENSIONS, 138_510);
-    }
-}

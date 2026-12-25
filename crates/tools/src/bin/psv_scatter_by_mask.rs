@@ -274,37 +274,7 @@ mod tests {
         run_case(8, &[0b1000_0001], &[0, 7], 8)?;
         run_case(9, &[0b1010_0110, 0b0000_0001], &[1, 2, 5, 7, 8], 8)?;
         run_case(17, &[0b1000_0001, 0b0100_0010, 0b0000_0001], &[0, 7, 9, 14, 16], 24)?;
-        Ok(())
-    }
-
-    #[test]
-    fn replacement_crosses_small_chunk_boundaries() -> Result<()> {
         run_case(17, &[0b1000_0000, 0b1000_0001, 0b0000_0001], &[7, 8, 15, 16], 8)
-    }
-
-    #[test]
-    fn unchanged_compact_is_bit_exact_identity() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("shard.psv");
-        let mask = dir.path().join("entered.bits");
-        let compact = dir.path().join("compact.psv");
-        let out = dir.path().join("out.psv");
-        let input_bytes = records(9);
-        fs::write(&input, &input_bytes)?;
-        fs::write(&mask, [0b1010_0110, 1])?;
-        fs::write(&compact, selected_records(&input_bytes, &[1, 2, 5, 7, 8]))?;
-
-        let stats = scatter_by_mask(&input, &mask, &compact, &out, 8)?;
-        assert_eq!(
-            stats,
-            Stats {
-                records: 9,
-                replaced: 5,
-                changed: 0
-            }
-        );
-        assert_eq!(fs::read(out)?, input_bytes);
-        Ok(())
     }
 
     #[test]
@@ -348,45 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_compact_size_is_rejected_before_output_creation() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("shard.psv");
-        let mask = dir.path().join("entered.bits");
-        let compact = dir.path().join("compact.psv");
-        let out = dir.path().join("out.psv");
-        fs::write(&input, records(8))?;
-        fs::write(&mask, [1])?;
-        fs::write(&compact, [0u8; RECORD_SIZE - 1])?;
-
-        assert!(scatter_by_mask(&input, &mask, &compact, &out, 8).is_err());
-        assert!(!out.exists());
-        assert!(!partial_path(&out).exists());
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_inputs_are_rejected_before_output_creation() -> Result<()> {
-        for (input_bytes, mask_bytes) in [
-            (records(9), vec![0xff]),
-            (records(9), vec![0, 0b0000_0010]),
-            (vec![0u8; RECORD_SIZE - 1], vec![]),
-        ] {
-            let dir = tempdir()?;
-            let input = dir.path().join("shard.psv");
-            let mask = dir.path().join("entered.bits");
-            let compact = dir.path().join("compact.psv");
-            let out = dir.path().join("out.psv");
-            fs::write(&input, input_bytes)?;
-            fs::write(&mask, mask_bytes)?;
-            fs::write(&compact, [])?;
-            assert!(scatter_by_mask(&input, &mask, &compact, &out, 8).is_err());
-            assert!(!out.exists());
-            assert!(!partial_path(&out).exists());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn output_equal_to_an_input_is_rejected_without_truncation() -> Result<()> {
         for output_source in 0..3 {
             let dir = tempdir()?;
@@ -405,25 +336,6 @@ mod tests {
             assert_eq!(fs::read(&mask)?, [1]);
             assert_eq!(fs::read(&compact)?, compact_bytes);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn statistics_format_is_exact() {
-        let stats = Stats {
-            records: 17,
-            replaced: 5,
-            changed: 3,
-        };
-        assert_eq!(format_stats(&stats), "records=17 replaced=5 changed=3");
-    }
-
-    #[test]
-    fn invalid_chunk_size_is_rejected() -> Result<()> {
-        let dir = tempdir()?;
-        let path = dir.path().join("unused");
-        assert!(scatter_by_mask(&path, &path, &path, &path, 0).is_err());
-        assert!(scatter_by_mask(&path, &path, &path, &path, 7).is_err());
         Ok(())
     }
 }

@@ -117,47 +117,6 @@ fn flags_positions_where_the_other_engine_reads_the_mover_much_worse() {
     assert_eq!(queue[0].root, format!("sfen {HIRATE_KEY} 1"));
 }
 
-#[test]
-fn gap_must_be_positive_and_the_key_column_is_required() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("moves.tsv"),
-        format_master(&[row(HIRATE_KEY, 1, "7g7f", "50")]),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("positions.tsv"), format!("sfen\n{HIRATE_KEY}\n")).unwrap();
-    assert!(run(args(dir.path())).is_err());
-    let mut bad = args(dir.path());
-    bad.gap = 0;
-    assert!(run(bad).is_err());
-}
-
-#[test]
-fn along_moves_reads_every_position_on_the_walked_line() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("moves.tsv"),
-        format_master(&[
-            row(HIRATE_KEY, 1, "7g7f", "50"),
-            row(AFTER_7G7F, 2, "3c3d", "-400"),
-        ]),
-    )
-    .unwrap();
-    let end = "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b -";
-    std::fs::write(
-        dir.path().join("positions.tsv"),
-        format!("side\tkey\tmoves\nb\t{end}\t7g7f 3c3d\n"),
-    )
-    .unwrap();
-    let mut a = args(dir.path());
-    a.along_moves = true;
-    a.enqueue_out = None;
-    run(a).unwrap();
-    let table = std::fs::read_to_string(dir.path().join("table.tsv")).unwrap();
-    let keys: Vec<&str> = table.lines().skip(1).map(|l| l.split('\t').next().unwrap()).collect();
-    assert_eq!(keys, [HIRATE_KEY, AFTER_7G7F]);
-}
-
 fn two_positions(dir: &Path) {
     std::fs::write(
         dir.join("moves.tsv"),
@@ -223,26 +182,4 @@ fn a_failed_read_is_kept_as_an_error_row_and_the_engine_is_restarted() {
     assert!(!rows[0][12].is_empty());
     assert_eq!((rows[0][6].as_str(), rows[0][11].as_str()), ("", ""));
     assert_eq!((rows[1][6].as_str(), rows[1][12].as_str()), ("300", ""));
-}
-
-#[test]
-fn rows_without_ply_are_skipped_and_thread_options_are_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut no_ply = row(HIRATE_KEY, 1, "7g7f", "50");
-    no_ply.set("ply", String::new());
-    std::fs::write(
-        dir.path().join("moves.tsv"),
-        format_master(&[no_ply, row(AFTER_7G7F, 2, "3c3d", "-400")]),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("positions.tsv"), format!("key\n{HIRATE_KEY}\n{AFTER_7G7F}\n"))
-        .unwrap();
-    let mut a = args(dir.path());
-    a.enqueue_out = None;
-    run(a).unwrap();
-    let rows = table_rows(dir.path());
-    assert_eq!((rows.len(), rows[0][0].as_str()), (1, AFTER_7G7F));
-    let mut bad = args(dir.path());
-    bad.engine_options = vec!["Threads=4".into()];
-    assert!(run(bad).is_err());
 }

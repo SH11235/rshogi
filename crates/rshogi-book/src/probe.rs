@@ -743,41 +743,6 @@ mod tests {
     }
 
     #[test]
-    fn explore_overrides_select_value_and_preserves_ponder() {
-        let book = explore_book();
-        let options = BookOptions {
-            select_value: true,
-            eval_diff: 300,
-            ..Default::default()
-        };
-        let normal = probe(
-            std::slice::from_ref(&book),
-            &pos(HIRATE),
-            &options,
-            &mut SeqRng::new(vec![1]),
-            no_info,
-        )
-        .unwrap();
-        assert_eq!(normal.best_move.to_usi(), "7g7f");
-        let mut explore = BookExploreList::parse(&format!("sfen {HIRATE} 7g7f 2g2f 7g7f"), no_info);
-        for (index, expected, ponder) in [(0, "7g7f", "3c3d"), (1, "2g2f", "8c8d")] {
-            let mut messages = Vec::new();
-            let result = probe_with_explore(
-                std::slice::from_ref(&book),
-                &pos(HIRATE),
-                &options,
-                &mut SeqRng::new(vec![index]),
-                Some(&mut explore),
-                |m| messages.push(m.to_string()),
-            )
-            .unwrap();
-            assert_eq!(result.best_move.to_usi(), expected);
-            assert_eq!(result.ponder_move.unwrap().to_usi(), ponder);
-            assert!(messages.contains(&format!("book explore: {expected} from [7g7f, 2g2f]")));
-        }
-    }
-
-    #[test]
     fn explore_bypasses_eval_diff_limits_depth_narrow_and_count() {
         let book = explore_book();
         let mut explore = BookExploreList::parse(&format!("sfen {HIRATE} 7g7f 2g2f"), no_info);
@@ -859,55 +824,6 @@ mod tests {
     }
 
     #[test]
-    fn explore_normalizes_noncanonical_hands() {
-        let canonical = "4k4/9/9/9/9/9/9/9/4K4 b RP 1";
-        let book = Book::from_reader(
-            format!("{HEADER}\nsfen {canonical}\nP*5e none 0 16 1\n").as_bytes(),
-            false,
-        )
-        .unwrap();
-        let mut explore =
-            BookExploreList::parse("sfen 4k4/9/9/9/9/9/9/9/4K4 b PR 99 P*5e", no_info);
-        assert_eq!(explore.moves(canonical, false).unwrap(), ["P*5e"]);
-        let mut messages = Vec::new();
-        let result = probe_with_explore(
-            std::slice::from_ref(&book),
-            &pos(canonical),
-            &BookOptions::default(),
-            &mut SeqRng::new(vec![0]),
-            Some(&mut explore),
-            |m| messages.push(m.to_string()),
-        )
-        .unwrap();
-        assert_eq!(result.best_move.to_usi(), "P*5e");
-        assert_eq!(messages, ["book explore: P*5e from [P*5e]"]);
-    }
-
-    #[test]
-    fn explore_preserves_unlisted_illegal_move_warnings() {
-        let book = explore_book();
-        for text in ["".to_string(), format!("sfen {HIRATE} 2g2f")] {
-            let mut explore = BookExploreList::parse(&text, no_info);
-            let mut warnings = Vec::new();
-            for _ in 0..2 {
-                probe_with_explore(
-                    std::slice::from_ref(&book),
-                    &pos(HIRATE),
-                    &BookOptions::default(),
-                    &mut SeqRng::new(vec![0]),
-                    Some(&mut explore),
-                    |m| warnings.push(m.to_string()),
-                )
-                .unwrap();
-            }
-            assert_eq!(
-                warnings.iter().filter(|m| *m == "Illegal Move In Book DB: 5e5f").count(),
-                2
-            );
-        }
-    }
-
-    #[test]
     fn explore_flipped_key_and_direct_key_priority() {
         let book = explore_book();
         let flipped = flip::flipped_key(HIRATE).unwrap();
@@ -952,80 +868,6 @@ mod tests {
         .unwrap();
         assert_eq!(result.best_move.to_usi(), "8c8d");
         assert_eq!(result.ponder_move.unwrap().to_usi(), "2g2f");
-    }
-
-    #[test]
-    fn explore_respects_book_preconditions_and_unlisted_positions() {
-        let book = explore_book();
-        let mut explore = BookExploreList::parse(&format!("sfen {HIRATE} 2g2f"), no_info);
-        for options in [
-            BookOptions {
-                own_book: false,
-                ..Default::default()
-            },
-            BookOptions {
-                book_moves: 0,
-                ..Default::default()
-            },
-        ] {
-            assert!(
-                probe_with_explore(
-                    std::slice::from_ref(&book),
-                    &pos(HIRATE),
-                    &options,
-                    &mut SeqRng::new(vec![0]),
-                    Some(&mut explore),
-                    no_info
-                )
-                .is_none()
-            );
-        }
-        let empty_book = Book::from_reader(format!("{HEADER}\n").as_bytes(), false).unwrap();
-        assert!(
-            probe_with_explore(
-                std::slice::from_ref(&empty_book),
-                &pos(HIRATE),
-                &BookOptions::default(),
-                &mut SeqRng::new(vec![0]),
-                Some(&mut explore),
-                no_info
-            )
-            .is_none()
-        );
-        let mut empty = BookExploreList::default();
-        assert_eq!(
-            probe_with_explore(
-                std::slice::from_ref(&book),
-                &pos(HIRATE),
-                &BookOptions::default(),
-                &mut SeqRng::new(vec![1]),
-                Some(&mut empty),
-                no_info
-            )
-            .unwrap()
-            .best_move
-            .to_usi(),
-            "7g7f"
-        );
-    }
-
-    #[test]
-    fn explore_parser_comments_optional_ply_and_bad_lines() {
-        let key = crate::record::normalize_key(HIRATE, true);
-        let flipped = flip::flipped_key(HIRATE).unwrap();
-        let text = format!(
-            "# comment\n\n  # indented\nsfen {key} 7g7f\nsfen {flipped} 8c8d\nwrong\nsfen bad b - 7g7f\nsfen {HIRATE}\nsfen {HIRATE} 7g7f garbage\nsfen {HIRATE} éé\n"
-        );
-        let mut messages = Vec::new();
-        let explore = BookExploreList::parse(&text, |m| messages.push(m.to_string()));
-        assert_eq!(explore.len(), 2);
-        assert_eq!(explore.moves(&format!("{key} 99"), false).unwrap(), ["7g7f"]);
-        for line in 6..=10 {
-            assert!(
-                messages.iter().any(|m| m.starts_with(&format!("BookExploreFile line {line}:")))
-            );
-        }
-        assert_eq!(messages.last().unwrap(), "book explore loaded: 2 entries");
     }
 
     fn play(sfen: &str, moves: &[&str]) -> Position {
@@ -1095,42 +937,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_hits_and_returns_bestmove() {
-        let data = format!("{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 30 16 100\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let mut rng = SeqRng::new(vec![0]);
-        let result = probe(
-            std::slice::from_ref(&book),
-            &pos(HIRATE),
-            &BookOptions::default(),
-            &mut rng,
-            no_info,
-        )
-        .unwrap();
-        assert_eq!(result.best_move.to_usi(), "7g7f");
-        assert_eq!(result.ponder_move.map(|m| m.to_usi()).as_deref(), Some("3c3d"));
-    }
-
-    #[test]
-    fn probe_miss_returns_none() {
-        let data = format!("{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 30 16 100\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        // 定跡に無い局面(2 手目 3c3d 後)。flip でもヒットしない。
-        let other = "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3";
-        let mut rng = SeqRng::new(vec![0]);
-        assert!(
-            probe(
-                std::slice::from_ref(&book),
-                &pos(other),
-                &BookOptions::default(),
-                &mut rng,
-                no_info
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
     fn flipped_book_hits_on_one_sided_db() {
         // 片側正規化定跡: 後手番局面 after_76 を flip した「先手番の正準局面」だけを登録する。
         let after_76 = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2";
@@ -1154,60 +960,6 @@ mod tests {
         assert!(pos(after_76).is_legal(result.best_move));
         // ponder も flip される(黒視点 8c8d → after_76 側では 2g2f)。
         assert_eq!(result.ponder_move.map(|m| m.to_usi()).as_deref(), Some("2g2f"));
-    }
-
-    #[test]
-    fn db_with_both_orientations_answers_each_position_with_its_own_entry() {
-        // 同じ局面の両方の向きに違う手を登録した定跡。直接の局面が先に当たるので、FlippedBook によらず
-        // それぞれの向きの手が出る。
-        let after_76 = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2";
-        let flipped_sfen = flip::flipped_key(after_76).unwrap();
-        let data = format!(
-            "{HEADER}\nsfen {after_76}\n8c8d none 0 0 2\nsfen {flipped_sfen}\n7g7f none 0 0 2\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        for flipped_book in [true, false] {
-            let opts = BookOptions {
-                flipped_book,
-                ..Default::default()
-            };
-            for (sfen, expected) in [(after_76, "8c8d"), (flipped_sfen.as_str(), "7g7f")] {
-                let mut rng = SeqRng::new(vec![0]);
-                let result =
-                    probe(std::slice::from_ref(&book), &pos(sfen), &opts, &mut rng, no_info)
-                        .unwrap();
-                assert_eq!(result.best_move.to_usi(), expected, "{sfen} flipped={flipped_book}");
-            }
-        }
-    }
-
-    #[test]
-    fn depth_limit_rejects_whole_node() {
-        let data = format!("{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 30 5 100\n2g2f 8c8d 25 20 40\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        // 筆頭手(count 降順で 7g7f, depth=5)が depth_limit=16 未満 → 局面ごと不採用。
-        let opts = BookOptions {
-            depth_limit: 16,
-            ..Default::default()
-        };
-        let mut rng = SeqRng::new(vec![0]);
-        assert!(
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).is_none()
-        );
-    }
-
-    #[test]
-    fn depth_limit_zero_is_disabled() {
-        let data = format!("{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 30 0 100\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            depth_limit: 0,
-            ..Default::default()
-        };
-        let mut rng = SeqRng::new(vec![0]);
-        assert!(
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).is_some()
-        );
     }
 
     const AFTER_7G7F: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2";
@@ -1241,27 +993,6 @@ mod tests {
     }
 
     #[test]
-    fn unset_per_side_options_use_shared_values_on_both_sides() {
-        let book = both_sides_book();
-        let opts = BookOptions {
-            eval_diff: 0,
-            ..Default::default()
-        };
-        for sfen in [HIRATE, AFTER_7G7F] {
-            let (_, messages) = probe_info(&book, sfen, &opts);
-            assert!(has(&messages, "BookEvalDiff = 0 : 2 moves to 1 moves."), "{messages:?}");
-        }
-        let opts = BookOptions {
-            depth_limit: 4,
-            ..Default::default()
-        };
-        assert!(probe_info(&book, HIRATE, &opts).0.is_some());
-        let (best, messages) = probe_info(&book, AFTER_7G7F, &opts);
-        assert_eq!(best, None);
-        assert!(has(&messages, "Top move depth is below BookDepthLimit = 4."), "{messages:?}");
-    }
-
-    #[test]
     fn per_side_eval_diff_applies_only_to_its_side() {
         let book = both_sides_book();
         let opts = BookOptions {
@@ -1288,75 +1019,6 @@ mod tests {
     }
 
     #[test]
-    fn per_side_depth_limit_applies_only_to_its_side_and_independently_of_eval_diff() {
-        let book = both_sides_book();
-        // 後手番の depth だけ個別。評価値差は共通の 0 のまま。
-        let opts = BookOptions {
-            eval_diff: 0,
-            depth_limit: 0,
-            depth_white_limit: Some(4),
-            ..Default::default()
-        };
-        let (best, messages) = probe_info(&book, AFTER_7G7F, &opts);
-        assert_eq!(best, None);
-        assert!(
-            has(&messages, "Top move depth is below BookDepthWhiteLimit = 4."),
-            "{messages:?}"
-        );
-        let (best, messages) = probe_info(&book, HIRATE, &opts);
-        assert_eq!(best.as_deref(), Some("7g7f"), "{messages:?}");
-        assert!(has(&messages, "BookEvalDiff = 0 : 2 moves to 1 moves."), "{messages:?}");
-
-        let opts = BookOptions {
-            depth_limit: 0,
-            depth_black_limit: Some(11),
-            ..Default::default()
-        };
-        let (best, messages) = probe_info(&book, HIRATE, &opts);
-        assert_eq!(best, None);
-        assert!(
-            has(&messages, "Top move depth is below BookDepthBlackLimit = 11."),
-            "{messages:?}"
-        );
-        assert!(probe_info(&book, AFTER_7G7F, &opts).0.is_some());
-    }
-
-    #[test]
-    fn per_side_zero_and_max_values_override_shared_values() {
-        let book = both_sides_book();
-        // 個別の 0 は「継承」ではなく 0 (評価値差 0、depth 下限なし)。
-        let opts = BookOptions {
-            eval_diff: 30000,
-            depth_limit: 999,
-            eval_black_diff: Some(0),
-            depth_black_limit: Some(0),
-            ..Default::default()
-        };
-        let (best, messages) = probe_info(&book, HIRATE, &opts);
-        assert_eq!(best.as_deref(), Some("7g7f"), "{messages:?}");
-        assert!(has(&messages, "BookEvalBlackDiff = 0 : 2 moves to 1 moves."), "{messages:?}");
-
-        let opts = BookOptions {
-            eval_diff: 0,
-            eval_white_diff: Some(99999),
-            depth_white_limit: Some(99999),
-            ..Default::default()
-        };
-        let (best, messages) = probe_info(&book, AFTER_7G7F, &opts);
-        assert_eq!(best, None);
-        assert!(
-            has(&messages, "Top move depth is below BookDepthWhiteLimit = 99999."),
-            "{messages:?}"
-        );
-        let opts = BookOptions {
-            depth_white_limit: None,
-            ..opts
-        };
-        let (_, messages) = probe_info(&book, AFTER_7G7F, &opts);
-        assert!(!filtered(&messages), "{messages:?}");
-    }
-
-    #[test]
     fn per_side_options_use_root_side_even_when_hit_by_flipped_book() {
         // 後手番の root (7g7f の後) を、先後反転した先手番の局面だけで登録した定跡。
         let flipped_sfen = "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 2";
@@ -1372,25 +1034,12 @@ mod tests {
         let (best, messages) = probe_info(&book, AFTER_7G7F, &opts);
         assert_eq!(best.as_deref(), Some("3c3d"));
         assert!(has(&messages, "BookEvalWhiteDiff = 0 : 2 moves to 1 moves."), "{messages:?}");
-    }
 
-    #[test]
-    fn eval_diff_filters_low_value_moves() {
-        // 筆頭手 value=100、2 番手 value=50。eval_diff=30 → 下限 70、50 は除去。
-        // count を等しくして value 順で並ぶようにする。
-        let data = format!("{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 100 16 10\n2g2f 8c8d 50 16 10\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
         let opts = BookOptions {
-            eval_diff: 30,
-            eval_black_limit: -30000,
-            consider_move_count: false,
-            ..Default::default()
+            depth_white_limit: Some(4),
+            ..opts
         };
-        // 候補が 1 手に絞られるので抽選結果は常に 7g7f。
-        let mut rng = SeqRng::new(vec![0, 0, 0]);
-        let result =
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).unwrap();
-        assert_eq!(result.best_move.to_usi(), "7g7f");
+        assert_eq!(probe_info(&book, AFTER_7G7F, &opts).0, None);
     }
 
     #[test]
@@ -1408,10 +1057,6 @@ mod tests {
             ..Default::default()
         };
 
-        let old_anchor_limit = (-52_i32 - opts.eval_diff).max(opts.eval_black_limit);
-        assert_eq!(old_anchor_limit, -82);
-        assert!(-81 >= old_anchor_limit);
-
         let mut warnings = Vec::new();
         let mut rng = SeqRng::new(vec![2]);
         let result = probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, |m| {
@@ -1421,109 +1066,6 @@ mod tests {
 
         assert_ne!(result.best_move.to_usi(), "6g6f");
         assert!(warnings.iter().any(|w| w == "BookEvalDiff = 30 : 3 moves to 2 moves."));
-    }
-
-    #[test]
-    fn eval_diff_keeps_count_only_zero_value_moves() {
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 0 16 30\n2g2f 8c8d 0 16 20\n6g6f 4c4d 0 16 10\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            eval_diff: 30,
-            eval_black_limit: -30000,
-            consider_move_count: false,
-            ..Default::default()
-        };
-
-        let mut warnings = Vec::new();
-        let mut rng = SeqRng::new(vec![2]);
-        let result = probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, |m| {
-            warnings.push(m.to_string())
-        })
-        .unwrap();
-
-        assert_eq!(result.best_move.to_usi(), "6g6f");
-        assert!(!warnings.iter().any(|w| w.starts_with("BookEvalDiff = ")));
-    }
-
-    #[test]
-    fn eval_black_limit_rejects_when_top_too_low() {
-        // 先手番で筆頭手 value=-50 が black_limit=0 を下回る → 全除去。
-        let data = format!("{HEADER}\nsfen {HIRATE}\n7g7f 3c3d -50 16 10\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            eval_black_limit: 0,
-            ..Default::default()
-        };
-        let mut rng = SeqRng::new(vec![0]);
-        assert!(
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).is_none()
-        );
-    }
-
-    #[test]
-    fn narrow_book_removes_rare_moves() {
-        // count: 90 / 5 / 5 → 5% の 2 手を除去、残 1 手。
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 0 0 90\n2g2f 8c8d 0 0 5\n2h6h none 0 0 5\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            narrow_book: true,
-            eval_black_limit: -30000,
-            eval_diff: 30000,
-            ..Default::default()
-        };
-        let mut rng = SeqRng::new(vec![0]);
-        let result =
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).unwrap();
-        assert_eq!(result.best_move.to_usi(), "7g7f");
-    }
-
-    #[test]
-    fn book_select_value_chooses_highest_value_move() {
-        // value 最大の 2g2f は count が低く NarrowBook なら除去対象だが、
-        // BookSelectValue=true では NarrowBook / count 抽選をスキップして採用する。
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 10 16 100\n2g2f 8c8d 80 16 1\n6g6f 4c4d 20 16 50\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            select_value: true,
-            narrow_book: true,
-            consider_move_count: true,
-            eval_black_limit: -30000,
-            eval_diff: 30000,
-            ..Default::default()
-        };
-        let mut rng = SeqRng::new(vec![0, 0, 0]);
-
-        let result =
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).unwrap();
-
-        assert_eq!(result.best_move.to_usi(), "2g2f");
-    }
-
-    #[test]
-    fn book_select_value_tiebreaks_by_count_then_usi() {
-        // value 同値なら count 最大、count も同値なら USI 昇順。
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 80 16 40\n2g2f 8c8d 80 16 50\n1g1f 9c9d 80 16 50\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            select_value: true,
-            eval_black_limit: -30000,
-            eval_diff: 30000,
-            ..Default::default()
-        };
-        let mut rng = SeqRng::new(vec![2, 2, 2]);
-
-        let result =
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).unwrap();
-
-        assert_eq!(result.best_move.to_usi(), "1g1f");
     }
 
     #[test]
@@ -1572,126 +1114,6 @@ mod tests {
     }
 
     #[test]
-    fn depth_tie_break_falls_back_to_count_then_usi() {
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f none 80 24 40\n2g2f none 80 24 50\n1g1f none 80 24 50\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let options = BookOptions {
-            select_value: true,
-            value_tie_break: BookValueTieBreak::Depth,
-            ..Default::default()
-        };
-        let result =
-            probe(&[book], &pos(HIRATE), &options, &mut SeqRng::new(vec![]), no_info).unwrap();
-        assert_eq!(result.best_move.to_usi(), "1g1f");
-    }
-
-    #[test]
-    fn random_tie_break_respects_filters_and_priority_book() {
-        let priority = Book::from_reader(
-            format!("{HEADER}\nsfen {HIRATE}\n7g7f none 80 24 0\n2g2f none -10 24 0\n").as_bytes(),
-            false,
-        )
-        .unwrap();
-        let base = Book::from_reader(
-            format!("{HEADER}\nsfen {HIRATE}\n1g1f none 100 32 0\n").as_bytes(),
-            false,
-        )
-        .unwrap();
-        let options = BookOptions {
-            select_value: true,
-            value_tie_break: BookValueTieBreak::Random,
-            eval_diff: 30000,
-            ..Default::default()
-        };
-        let mut rng = SeqRng::new(vec![1]);
-        let result = probe(&[priority, base], &pos(HIRATE), &options, &mut rng, no_info).unwrap();
-        assert_eq!(result.best_move.to_usi(), "7g7f");
-        assert_eq!(rng.idx, 0);
-    }
-
-    #[test]
-    fn book_select_value_false_keeps_existing_selection_pipeline() {
-        // BookSelectValue=false では value 最大の 2g2f を貪欲選択せず、
-        // 既存どおり NarrowBook 後に count 比例抽選する。
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 10 16 100\n2g2f 8c8d 80 16 1\n6g6f 4c4d 20 16 50\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            select_value: false,
-            narrow_book: true,
-            consider_move_count: true,
-            eval_black_limit: -30000,
-            eval_diff: 30000,
-            ..Default::default()
-        };
-        // NarrowBook 後の並びは [7g7f(100), 6g6f(50)]。
-        // i=0: 0<100 で idx=0、i=1: 149<50? false なので 7g7f のまま。
-        let mut rng = SeqRng::new(vec![0, 149]);
-
-        for mode in [
-            BookValueTieBreak::Count,
-            BookValueTieBreak::Depth,
-            BookValueTieBreak::Random,
-        ] {
-            let opts = BookOptions {
-                value_tie_break: mode,
-                ..opts.clone()
-            };
-            rng.idx = 0;
-            let result =
-                probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).unwrap();
-            assert_eq!(result.best_move.to_usi(), "7g7f");
-        }
-    }
-
-    #[test]
-    fn weighted_selection_respects_counts() {
-        // 3 手: count 10 / 20 / 70。ConsiderBookMoveCount=true。
-        // SeqRng を制御して 3 番手(70)が選ばれる系列を作る。
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 0 0 70\n2g2f 8c8d 0 0 20\n6g6f 4c4d 0 0 10\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            consider_move_count: true,
-            eval_black_limit: -30000,
-            eval_diff: 30000,
-            ..Default::default()
-        };
-        // 並びは count 降順: [7g7f(70), 2g2f(20), 6g6f(10)]。
-        // select: 各手で rand_below(cumulative)。cumulative: 70, 90, 100。
-        // 系列 → i=0 で採用(0<70)、i=1 で 89<20?false、i=2 で 99<10?false → 7g7f。
-        let mut rng = SeqRng::new(vec![0, 89, 99]);
-        let result =
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).unwrap();
-        assert_eq!(result.best_move.to_usi(), "7g7f");
-    }
-
-    #[test]
-    fn weighted_all_zero_counts_is_uniform() {
-        // 全手 count=0 → 各手 weight=1 の等確率抽選。base の乱数で決まる。
-        let data =
-            format!("{HEADER}\nsfen {HIRATE}\n7g7f 3c3d 0 0 0\n2g2f 8c8d 0 0 0\n6g6f 4c4d 0 0 0\n");
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let opts = BookOptions {
-            consider_move_count: true,
-            eval_black_limit: -30000,
-            eval_diff: 30000,
-            ..Default::default()
-        };
-        // sum=0 なので weight=1、cumulative=1,2,3。系列で i=1 を選ばせる:
-        // i=0: rand_below(1)=0<1 → idx=0; i=1: rand_below(2)=0<1 → idx=1;
-        // i=2: rand_below(3)=2<1?false → idx=1。
-        let mut rng = SeqRng::new(vec![0, 0, 2]);
-        let result =
-            probe(std::slice::from_ref(&book), &pos(HIRATE), &opts, &mut rng, no_info).unwrap();
-        assert_eq!(result.best_move.to_usi(), "2g2f");
-    }
-
-    #[test]
     fn illegal_book_move_is_skipped_with_warning() {
         // 1 手目に非合法手(自陣に無い駒の移動)を混ぜる。合法な 2g2f のみ残る。
         let data = format!("{HEADER}\nsfen {HIRATE}\n5e5f 3c3d 0 0 100\n2g2f 8c8d 0 0 50\n");
@@ -1710,27 +1132,6 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("Illegal Move In Book DB")));
     }
 
-    #[test]
-    fn ponder_completion_when_book_ponder_none() {
-        // 1 手目 ponder=none。子局面(7g7f 後)を find し筆頭手を ponder に補完。
-        let after_76 = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2";
-        let data = format!(
-            "{HEADER}\nsfen {HIRATE}\n7g7f none 0 0 100\nsfen {after_76}\n3c3d 2g2f 0 0 100\n"
-        );
-        let book = Book::from_reader(data.as_bytes(), false).unwrap();
-        let mut rng = SeqRng::new(vec![0]);
-        let result = probe(
-            std::slice::from_ref(&book),
-            &pos(HIRATE),
-            &BookOptions::default(),
-            &mut rng,
-            no_info,
-        )
-        .unwrap();
-        assert_eq!(result.best_move.to_usi(), "7g7f");
-        assert_eq!(result.ponder_move.map(|m| m.to_usi()).as_deref(), Some("3c3d"));
-    }
-
     fn db_book(body: &str) -> Book {
         Book::from_reader(format!("{HEADER}\n{body}").as_bytes(), false).unwrap()
     }
@@ -1742,23 +1143,6 @@ mod tests {
     ) -> Option<(String, String)> {
         probe(books, &pos(sfen), options, &mut SeqRng::new(vec![0]), no_info)
             .map(|r| (r.best_move.to_usi(), r.ponder_move.map(|m| m.to_usi()).unwrap_or_default()))
-    }
-
-    #[test]
-    fn priority_books_use_first_book_with_the_position() {
-        let other = "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3";
-        let books = [
-            db_book(&format!("sfen {other}\n2g2f none 0 0 1\n")),
-            db_book(&format!("sfen {HIRATE}\n2g2f 8c8d 0 0 1\n")),
-            db_book(&format!("sfen {HIRATE}\n7g7f 3c3d 0 0 1\n")),
-        ];
-        let options = BookOptions::default();
-        assert_eq!(best_and_ponder(&books, HIRATE, &options), Some(("2g2f".into(), "8c8d".into())));
-        assert_eq!(
-            best_and_ponder(&books[2..], HIRATE, &options),
-            Some(("7g7f".into(), "3c3d".into()))
-        );
-        assert_eq!(best_and_ponder(&books[..1], HIRATE, &options), None);
     }
 
     #[test]

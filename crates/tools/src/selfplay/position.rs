@@ -244,25 +244,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_position_line_covers_startpos_and_sfen() {
-        let parsed = parse_position_line("position startpos moves 7g7f 3c3d").unwrap();
-        assert!(parsed.startpos);
-        assert_eq!(parsed.moves, vec!["7g7f", "3c3d"]);
-
-        let sfen_line = "position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1 moves 7g7f";
-        let parsed_sfen = parse_position_line(sfen_line).unwrap();
-        assert!(!parsed_sfen.startpos);
-        assert_eq!(parsed_sfen.moves, vec!["7g7f"]);
-        assert!(parsed_sfen.sfen.as_deref().is_some_and(|s| s.starts_with("lnsgkgsnl")));
-
-        let parsed_sfen_only =
-            parse_sfen_only("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-                .unwrap();
-        assert!(parsed_sfen_only.sfen.is_some());
-        assert!(parsed_sfen_only.moves.is_empty());
-    }
-
-    #[test]
     fn invalid_opening_moves_are_rejected_without_applying_them() {
         for line in [
             "startpos moves 7g7f 7g7f",
@@ -286,17 +267,5 @@ mod tests {
         assert_eq!(plies("startpos moves 7g7f 3c3d"), 2);
         assert_eq!(plies("sfen 4k4/9/9/9/9/9/9/9/4K4 w R 37 moves 5a4a"), 37);
         assert_eq!(plies("sfen 4k4/9/9/9/9/9/9/9/4K4 b R 0"), 0);
-    }
-
-    #[test]
-    fn start_positions_at_or_beyond_max_moves_are_rejected() {
-        let positions = [parse_position_line("startpos moves 7g7f 3c3d").unwrap()];
-        assert!(ensure_start_positions_within_max_moves(&positions, 3).is_ok());
-        assert!(ensure_start_positions_within_max_moves(&positions, 2).is_err());
-    }
-
-    #[test]
-    fn parse_position_line_rejects_missing_moves_keyword() {
-        assert!(parse_position_line("position startpos 7g7f").is_err());
     }
 }

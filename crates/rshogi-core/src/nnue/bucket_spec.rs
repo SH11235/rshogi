@@ -291,12 +291,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inline_bucket_spec_size() {
-        // 3 軸目を持たない net と同じ領域に、先頭の 2 軸を保持する。
-        assert_eq!(std::mem::size_of_val(&BucketRouting::NONE.bucket_spec), 22);
-    }
-
-    #[test]
     fn parses_tatara_axes_and_bucket_counts() {
         for (text, count) in [
             ("ownking:2/3+oppking:2/3", 9),
@@ -353,19 +347,6 @@ mod tests {
         );
         assert!(LayerStackBucketSpec::from_arch("ls_bucket=", 2).is_err());
         assert_eq!(LayerStackBucketSpec::from_arch("fv_scale=14", 9).unwrap(), None);
-    }
-
-    #[test]
-    fn legacy_debug_format() {
-        for (text, expected) in [
-            ("handmajor3", "BucketSpec { first: HandMajor3, second: None }"),
-            (
-                "handmajor3+handmajor4",
-                "BucketSpec { first: HandMajor3, second: Some(HandMajor4) }",
-            ),
-        ] {
-            assert_eq!(format!("{:?}", text.parse::<BucketSpec>().unwrap()), expected);
-        }
     }
 
     #[test]

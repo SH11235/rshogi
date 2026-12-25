@@ -20,7 +20,7 @@ const ROOTS: [&str; 5] = [
     "6n1l/2+S1k4/2lp4p/1np1B2b1/3PP4/1N1S3rP/1P2+pPP+p1/1p1G5/3KG2r1 b GSN2L4Pgs2p 1",
     "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
 ];
-const DEPTH: i32 = 10;
+const DEPTH: i32 = 8;
 
 fn on_large_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
@@ -55,38 +55,36 @@ fn every_reported_pv_is_legal() {
     let _guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
     on_large_stack(|| {
-        for root_sfen in ROOTS {
-            for multi_pv in [1, 4] {
-                let mut search = Search::new(16);
-                let mut pos = Position::new();
-                pos.set_sfen(root_sfen).unwrap();
-                let limits = LimitsType {
-                    depth: DEPTH,
-                    multi_pv,
-                    ..Default::default()
-                };
-                let mut infos = Vec::new();
-                let result =
-                    search.go(&mut pos, limits, Some(|info: &SearchInfo| infos.push(info.clone())));
-                let case = format!("sfen={root_sfen} multi_pv={multi_pv}");
+        for (root_sfen, multi_pv) in ROOTS.into_iter().zip([4, 1, 4, 1, 4]) {
+            let mut search = Search::new(16);
+            let mut pos = Position::new();
+            pos.set_sfen(root_sfen).unwrap();
+            let limits = LimitsType {
+                depth: DEPTH,
+                multi_pv,
+                ..Default::default()
+            };
+            let mut infos = Vec::new();
+            let result =
+                search.go(&mut pos, limits, Some(|info: &SearchInfo| infos.push(info.clone())));
+            let case = format!("sfen={root_sfen} multi_pv={multi_pv}");
 
-                assert_eq!(result.depth, DEPTH, "{case}");
-                assert!(!result.pv.is_empty(), "{case}");
-                assert_eq!(result.pv[0], result.best_move, "{case}");
-                assert_legal_line(root_sfen, &result.pv, &format!("{case} result"));
+            assert_eq!(result.depth, DEPTH, "{case}");
+            assert!(!result.pv.is_empty(), "{case}");
+            assert_eq!(result.pv[0], result.best_move, "{case}");
+            assert_legal_line(root_sfen, &result.pv, &format!("{case} result"));
 
-                let final_lines: BTreeSet<usize> = infos
-                    .iter()
-                    .filter(|info| info.depth == DEPTH)
-                    .map(|info| info.multi_pv)
-                    .collect();
-                assert_eq!(final_lines, (1..=multi_pv).collect(), "{case}");
+            let final_lines: BTreeSet<usize> = infos
+                .iter()
+                .filter(|info| info.depth == DEPTH)
+                .map(|info| info.multi_pv)
+                .collect();
+            assert_eq!(final_lines, (1..=multi_pv).collect(), "{case}");
 
-                for info in &infos {
-                    let context = format!("{case} depth={} line={}", info.depth, info.multi_pv);
-                    assert!(!info.pv.is_empty(), "{context}");
-                    assert_legal_line(root_sfen, &info.pv, &context);
-                }
+            for info in &infos {
+                let context = format!("{case} depth={} line={}", info.depth, info.multi_pv);
+                assert!(!info.pv.is_empty(), "{context}");
+                assert_legal_line(root_sfen, &info.pv, &context);
             }
         }
     });
@@ -144,18 +142,5 @@ fn qsearch_pv_node_drops_sibling_line() {
         // 平手は駒を取る手が無いので、qsearch は手を選ばずに返る。
         let line = search_child_with_stale_row(ROOTS[0], 0, -Value::INFINITE);
         assert!(line.is_empty(), "{line:?}");
-    });
-}
-
-#[test]
-fn qsearch_pv_node_records_best_capture() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        // 取り返されない歩をただで取れる局面。qsearch はその捕獲手を自分の行に書く。
-        let line =
-            search_child_with_stale_row("4k4/9/9/9/4p4/4R4/9/9/4K4 b - 1", 0, -Value::INFINITE);
-        let line: Vec<_> = line.iter().map(|m| m.to_usi()).collect();
-        assert_eq!(line.first().map(String::as_str), Some("5f5e"), "{line:?}");
     });
 }

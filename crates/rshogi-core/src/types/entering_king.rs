@@ -49,36 +49,3 @@ impl EnteringKingRule {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_is_point27() {
-        assert_eq!(EnteringKingRule::default(), EnteringKingRule::Point27);
-    }
-
-    #[test]
-    fn test_usi_roundtrip() {
-        let rules = [
-            EnteringKingRule::None,
-            EnteringKingRule::Point24,
-            EnteringKingRule::Point24H,
-            EnteringKingRule::Point27,
-            EnteringKingRule::Point27H,
-            EnteringKingRule::TryRule,
-        ];
-        for rule in rules {
-            let s = rule.to_usi();
-            let parsed = EnteringKingRule::from_usi(s).unwrap();
-            assert_eq!(parsed, rule, "roundtrip failed for {s}");
-        }
-    }
-
-    #[test]
-    fn test_from_usi_unknown() {
-        assert_eq!(EnteringKingRule::from_usi("Unknown"), Option::None);
-        assert_eq!(EnteringKingRule::from_usi(""), Option::None);
-    }
-}

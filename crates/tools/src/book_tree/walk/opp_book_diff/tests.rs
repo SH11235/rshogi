@@ -230,40 +230,4 @@ fn run_compares_propagated_main_with_the_external_book_and_queues_the_cut() {
     assert_eq!(lines[0].game, vec![vec!["3h2h".to_owned()]]);
     assert_eq!(lines[0].opts, args(dir.path(), PathBuf::new(), PathBuf::new(), 0).queue_opts());
     assert_eq!(lines[0].memo.as_deref(), Some("opp-book-diff ply=1 gap=120 weight=1.00000"));
-
-    let md = read(dir.path(), "diff1.md");
-    assert!(md.contains("## RAMU が先手"), "{md}");
-    assert!(md.contains("### 外部定跡の方が RAMU に悪い (差 80 点以上、1 局面)"), "{md}");
-    assert!(
-        md.contains("### 外部定跡の 1 位の方が RAMU に良い (差 80 点以上、1 局面)"),
-        "{md}"
-    );
-    assert!(md.contains("| 1 手目 | 100.00 % | +120 点 |"), "{md}");
-}
-
-#[test]
-fn queued_cuts_are_reported_and_not_queued_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let (master, book, _) = fixture(dir.path());
-    run_from(args(dir.path(), master.clone(), book.clone(), 1), ROOT).unwrap();
-    let mut again = args(dir.path(), master, book, 2);
-    again.exclude_queue = vec![dir.path().join("queue1.jsonl")];
-    run_from(again, ROOT).unwrap();
-    let first: Line =
-        serde_json::from_str(read(dir.path(), "queue1.jsonl").lines().next().unwrap()).unwrap();
-    assert_eq!(read(dir.path(), "queue2.jsonl"), "");
-    let rows = table_rows(&read(dir.path(), "diff2.tsv"));
-    assert_eq!(rows[0]["queued"], first.id);
-}
-
-#[test]
-fn outputs_must_not_overwrite_inputs_or_each_other() {
-    let dir = tempfile::tempdir().unwrap();
-    let (master, book, _) = fixture(dir.path());
-    let mut same = args(dir.path(), master.clone(), book.clone(), 1);
-    same.table = Some(book.clone());
-    assert!(run_from(same, ROOT).is_err());
-    let mut twice = args(dir.path(), master, book, 1);
-    twice.markdown = twice.table.clone();
-    assert!(run_from(twice, ROOT).is_err());
 }

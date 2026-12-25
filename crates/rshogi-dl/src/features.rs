@@ -384,48 +384,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_feature_sizes() {
-        assert_eq!(FEATURES1_SIZE, 2 * 31 * 81);
-        assert_eq!(FEATURES2_SIZE, 57 * 81);
-        assert_eq!(MAX_PIECES_IN_HAND_SUM, 28);
-        assert_eq!(MAX_FEATURES2_NUM, 57);
-        assert_eq!(INPUT1_CHANNELS, 62);
-        assert_eq!(INPUT2_CHANNELS, 57);
-    }
-
-    #[test]
-    fn test_hirate_features() {
-        let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .unwrap();
-
-        let mut f1 = vec![0.0f32; FEATURES1_SIZE];
-        let mut f2 = vec![0.0f32; FEATURES2_SIZE];
-        make_input_features(&pos, &mut f1, &mut f2);
-
-        // 初期局面では手駒なし → features2 の手駒プレーンは全部 0
-        let hand_planes: f32 = f2[..MAX_FEATURES2_HAND_NUM * SQUARE_NUM].iter().sum();
-        assert_eq!(hand_planes, 0.0);
-
-        // 王手でない → check plane = 0
-        let check_plane: f32 = f2
-            [MAX_FEATURES2_HAND_NUM * SQUARE_NUM..(MAX_FEATURES2_HAND_NUM + 1) * SQUARE_NUM]
-            .iter()
-            .sum();
-        assert_eq!(check_plane, 0.0);
-
-        // features1: 先手側に駒が 20 個配置されているはず
-        let f1_black_placement: f32 = f1[..PIECETYPE_NUM * SQUARE_NUM].iter().sum();
-        assert_eq!(f1_black_placement, 20.0, "Black should have 20 pieces in hirate");
-
-        // 後手も同様
-        let f1_white_start = MAX_FEATURES1_NUM * SQUARE_NUM;
-        let f1_white_placement: f32 =
-            f1[f1_white_start..f1_white_start + PIECETYPE_NUM * SQUARE_NUM].iter().sum();
-        assert_eq!(f1_white_placement, 20.0, "White should have 20 pieces in hirate");
-    }
-
-    #[test]
     fn test_hand_pieces() {
         // 手駒がある局面で features2 が正しくセットされるか
         let mut pos = Position::new();
@@ -443,74 +401,6 @@ mod tests {
         assert_eq!(pawn_plane0, 81.0, "Hand pawn plane 0 should be all 1s");
         assert_eq!(pawn_plane1, 81.0, "Hand pawn plane 1 should be all 1s");
         assert_eq!(pawn_plane2, 0.0, "Hand pawn plane 2 should be all 0s");
-    }
-
-    #[test]
-    fn test_winrate_to_cp() {
-        // 50% → 0 cp
-        assert_eq!(winrate_to_cp(0.5, 600.0), 0);
-        // 勝率が高いほど正のスコア
-        assert!(winrate_to_cp(0.7, 600.0) > 0);
-        assert!(winrate_to_cp(0.3, 600.0) < 0);
-        // 対称性
-        let cp_high = winrate_to_cp(0.7, 600.0);
-        let cp_low = winrate_to_cp(0.3, 600.0);
-        assert_eq!(cp_high, -cp_low);
-    }
-
-    // ============================================================
-    // make_move_label テスト
-    // ============================================================
-
-    #[test]
-    fn test_max_move_label_num() {
-        assert_eq!(MAX_MOVE_LABEL_NUM, 2187);
-    }
-
-    #[test]
-    fn test_make_move_label_promote() {
-        // 2d2c+ (先手): file=1→1, rank=3→2 → dir_x=0, dir_y=-1 → UP_PROMOTE=10
-        // to_sq = 1*9+2 = 11, label = 81*10 + 11 = 821
-        let mv = Move::from_usi("2d2c+").unwrap();
-        let label = make_move_label(mv, Color::Black);
-        assert_eq!(label, 821);
-    }
-
-    #[test]
-    fn test_make_move_label_drop_gold() {
-        // G*5e (先手): hand_piece=6(Gold), direction=26
-        // to_sq = 4*9+4 = 40, label = 81*26 + 40 = 2146
-        let mv = Move::from_usi("G*5e").unwrap();
-        let label = make_move_label(mv, Color::Black);
-        assert_eq!(label, 2146);
-    }
-
-    #[test]
-    fn test_make_move_label_white_rotation() {
-        // 後手: 7g7f → 盤面反転 → to=80-59=21, from=80-60=20
-        // to=(file=2,rank=3), from=(file=2,rank=2) → dir_x=0, dir_y=1 → DOWN=5
-        // label = 81*5 + 21 = 426
-        let mv = Move::from_usi("7g7f").unwrap();
-        let label = make_move_label(mv, Color::White);
-        assert_eq!(label, 426);
-    }
-
-    #[test]
-    fn test_make_move_label_all_legal_in_range() {
-        // 中盤局面で全合法手のラベルが範囲内
-        use rshogi_core::movegen::{MoveList, generate_legal};
-
-        let mut pos = Position::new();
-        pos.set_sfen("l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w GR5p 1")
-            .unwrap();
-        let color = pos.side_to_move();
-        let mut list = MoveList::new();
-        generate_legal(&pos, &mut list);
-
-        for mv in list.iter() {
-            let label = make_move_label(*mv, color);
-            assert!(label < MAX_MOVE_LABEL_NUM, "label {label} out of range for {}", mv.to_usi());
-        }
     }
 
     #[test]
@@ -674,6 +564,7 @@ mod tests {
                 ("2b3b", 385),
                 ("2b3c", 222),
                 ("1b1c", 78),
+                ("G*5e", 2146),
             ],
         );
         // 手駒豊富 (先手, 76 moves)

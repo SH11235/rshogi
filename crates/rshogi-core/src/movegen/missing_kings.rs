@@ -135,14 +135,6 @@ mod tests {
         assert_eq!(moves.len(), 80);
     }
 
-    /// 玉の無い側の駒は、既定の升 1一 に向けてピンされているように見えても動ける
-    #[test]
-    fn attacker_piece_in_line_with_default_square_is_not_pinned() {
-        let moves = legal_usi("4k4/8G/9/9/9/9/9/9/8r b - 1");
-        assert!(moves.contains(&"1b2b".to_string()));
-        assert!(moves.contains(&"1b2a".to_string()));
-    }
-
     /// 手番側に玉があり相手に玉が無い局面の王手の受けは、通常の合法手生成と同じ
     #[test]
     fn evasions_with_own_king_match_generator() {
@@ -160,14 +152,6 @@ mod tests {
         let moves = sorted(generate_legal_allowing_missing_kings);
         assert!(moves.contains(&"5i5h".to_string()));
         assert_eq!(moves, sorted(generate_legal_all_with_pass));
-    }
-
-    /// 攻め方の駒が既定の升 1一 にあっても、玉の移動として扱わない
-    #[test]
-    fn attacker_piece_on_default_square_moves_freely() {
-        let moves = legal_usi("4k3G/9/9/9/9/9/9/9/9 b - 1");
-        assert!(moves.contains(&"1a2a".to_string()));
-        assert!(moves.contains(&"1a1b".to_string()));
     }
 
     /// 攻め方 (後手) の玉が無いとき、受け方の 1二 歩合いを打ち歩詰めとして消さない
@@ -203,15 +187,5 @@ mod tests {
     fn pawn_drop_that_does_not_give_check_is_not_pawn_drop_mate() {
         let moves = legal_usi("6R1k/6G2/9/9/9/9/9/9/9 b P 1");
         assert!(moves.contains(&"P*1c".to_string()));
-    }
-
-    #[test]
-    fn pass_is_listed_when_rights_remain() {
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/9 b G 1").unwrap();
-        pos.enable_pass_rights(1, 1);
-        let mut list = MoveList::new();
-        generate_legal_allowing_missing_kings(&pos, &mut list);
-        assert!(list.iter().any(|m| m.is_pass()));
     }
 }

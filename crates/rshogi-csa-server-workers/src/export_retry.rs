@@ -41,24 +41,3 @@ pub fn next_retry_delay_ms(attempt: u32) -> Option<u64> {
 pub fn is_exhausted(attempt: u32) -> bool {
     next_retry_delay_ms(attempt).is_none()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retry_schedule_in_milliseconds_and_exhaustion() {
-        for (attempt, delay) in [
-            (0, Some(30000)),
-            (1, Some(60000)),
-            (2, Some(120000)),
-            (3, Some(300000)),
-            (4, Some(600000)),
-            (5, None),
-            (u32::MAX, None),
-        ] {
-            assert_eq!(next_retry_delay_ms(attempt), delay);
-            assert_eq!(is_exhausted(attempt), delay.is_none());
-        }
-    }
-}

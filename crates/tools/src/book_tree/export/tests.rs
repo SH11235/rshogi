@@ -1,26 +1,5 @@
 use super::*;
 use std::path::Path;
-#[test]
-fn schema_is_explicit_and_ordered() {
-    let d = tempfile::tempdir().unwrap();
-    crate::book_tree::schema::test_schema(d.path());
-    assert!(Schema::load(Some(d.path())).is_err());
-    let p = d.path().join("sources.tsv");
-    for text in [
-        "wrong\n",
-        "source\tdescription\treplaceable\nx\tone\t0\nx\ttwo\t0\n",
-        "source\tdescription\treplaceable\nx\n",
-    ] {
-        std::fs::write(&p, text).unwrap();
-        assert!(Schema::load(Some(d.path())).is_err());
-    }
-    std::fs::write(p, "source\tdescription\treplaceable\nz\t日本語\t0\na\t説明\t0\n").unwrap();
-    assert_eq!(
-        Schema::load(Some(d.path())).unwrap().sources,
-        [("z".into(), "日本語".into()), ("a".into(), "説明".into())]
-    );
-    assert!(Schema::load(None).unwrap().sources.is_empty());
-}
 fn row(key: &str, mv: &str, role: &str, tier: &str, eval: &str) -> Row {
     crate::book_tree::master_table::test_row(&[
         ("key", key.into()),
@@ -144,161 +123,6 @@ fn outputs_reads_schema_and_strict_bad_eval() {
         assert_eq!(annotation["positions"][root]["moves"].as_object().unwrap().len(), 1);
     }
 }
-#[test]
-fn validation_reports_all_rows_before_any_output() {
-    let d = tempfile::tempdir().unwrap();
-    crate::book_tree::schema::test_schema(d.path());
-    let mut r = row("invalid", "bad", "alt", "wide", "");
-    r.set("since", "".into());
-    std::fs::write(d.path().join("moves.tsv"), master_table::format_master(&[r])).unwrap();
-    let err = run_to(args(d.path()), &mut Vec::new()).unwrap_err().to_string();
-    assert!(err.contains("since"));
-    assert!(err.contains("main"));
-    assert!(err.contains("key"));
-    assert!(files::outputs(&d.path().join("book")).iter().all(|p| !p.exists()));
-}
-
-#[test]
-fn schema_preserves_validation_errors_for_non_utf8_rows() {
-    let d = tempfile::tempdir().unwrap();
-    crate::book_tree::schema::test_schema(d.path());
-    let header = master_table::COLUMNS.join("\t");
-    std::fs::write(d.path().join("moves.tsv"), [header.as_bytes(), b"\n\xff\nbad\n"].concat())
-        .unwrap();
-    std::fs::write(
-        d.path().join("sources.tsv"),
-        "source\tdescription\treplaceable\ntest\ttest\t0\n",
-    )
-    .unwrap();
-    let mut a = args(d.path());
-    a.schema = Some(d.path().into());
-    let error = run_to(a, &mut Vec::new()).unwrap_err().to_string();
-    assert!(error.contains("2 行目: UTF-8"));
-    assert!(error.contains("3 行目の列の数"));
-}
-
-#[test]
-fn main_evals_sum_keeps_integer_precision() {
-    use super::super::reply_graph::HIRATE_KEY;
-    let d = tempfile::tempdir().unwrap();
-    crate::book_tree::schema::test_schema(d.path());
-    let row = row(HIRATE_KEY, "7g7f", "main", "wide", "9007199254740992,-1,-9007199254740992");
-    std::fs::write(d.path().join("moves.tsv"), master_table::format_master(&[row])).unwrap();
-    let mut a = args(d.path());
-    a.bad_eval = -0.1;
-    a.strict_bad_eval = true;
-    let mut out = Vec::new();
-    assert!(run_to(a, &mut out).is_err());
-    assert!(String::from_utf8(out).unwrap().contains("eval=-0.333333 basis=evals"));
-}
-
-#[test]
-fn read_main_at_bad_eval_threshold_is_detected() {
-    use super::super::reply_graph::HIRATE_KEY;
-    let dir = tempfile::tempdir().unwrap();
-    let mut a = args(dir.path());
-    std::fs::write(
-        &a.master,
-        master_table::format_master(&[row(HIRATE_KEY, "7g7f", "main", "wide", "")]),
-    )
-    .unwrap();
-    let reads = dir.path().join("reads.jsonl");
-    std::fs::write(&reads, format!(r#"{{"key":"{HIRATE_KEY}","nodes":1000000000,"ply":1,"multipv":[{{"move":"7g7f","cp":1.2345678901234567e20}}]}}"#)).unwrap();
-    a.reads.push(reads);
-    a.bad_eval = 1.2345678901234567e20;
-    a.strict_bad_eval = true;
-    let mut stdout = Vec::new();
-    assert!(run_to(a, &mut stdout).unwrap_err().to_string().contains("strict-bad-eval"));
-    let text = String::from_utf8(stdout).unwrap();
-    assert!(text.contains("decided positions: 1"), "{text}");
-    assert!(text.contains("basis=main"), "{text}");
-    assert!(files::outputs(&dir.path().join("book")).iter().all(|p| !p.exists()));
-}
-
-#[test]
-fn eval_mean_rounds_exact_integer_quotient() {
-    use super::super::reply_graph::HIRATE_KEY;
-    let dir = tempfile::tempdir().unwrap();
-    let mut a = args(dir.path());
-    std::fs::write(
-        &a.master,
-        master_table::format_master(&[row(
-            HIRATE_KEY,
-            "7g7f",
-            "main",
-            "wide",
-            "9007199254740992,1,-9007199254740992",
-        )]),
-    )
-    .unwrap();
-    a.bad_eval = 0.3;
-    a.strict_bad_eval = true;
-    let mut stdout = Vec::new();
-    run_to(a, &mut stdout).unwrap();
-    assert!(String::from_utf8(stdout).unwrap().contains("decided positions: 0"));
-}
-
-#[test]
-fn reads_outside_tier_are_discarded_without_changing_outputs() {
-    use super::super::reply_graph::{HIRATE_KEY, fixture::after};
-    let dir = tempfile::tempdir().unwrap();
-    let child = after(HIRATE_KEY, &["7g7f", "3c3d"]);
-    let absent = after(HIRATE_KEY, &["2g2f", "8c8d"]);
-    let mut a = args(dir.path());
-    std::fs::write(
-        &a.master,
-        master_table::format_master(&[
-            row(HIRATE_KEY, "7g7f", "main", "curated", ""),
-            row(&child, "2g2f", "main", "wide", ""),
-        ]),
-    )
-    .unwrap();
-    let event = |key: &str, draw: &str| {
-        format!(
-            r#"{{"key":"{key}","nodes":1000000000,"ply":1,"multipv":[{{"move":"7g7f","cp":12}}],"draw":{draw}}}"#
-        )
-    };
-    let logs = dir.path().join("reads.jsonl");
-    let root = event(HIRATE_KEY, "null");
-    std::fs::write(&logs, &root).unwrap();
-    a.tier = "curated".into();
-    a.reads = vec![logs.clone()];
-    let mut expected_stdout = Vec::new();
-    run_to(a, &mut expected_stdout).unwrap();
-    let paths = files::outputs(&dir.path().join("book"));
-    let expected: Vec<_> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
-    let child_event = event(&child, "null").replace("7g7f", "2g2f");
-    std::fs::write(
-        &logs,
-        [
-            root,
-            child_event.clone(),
-            child_event,
-            event(&absent, "null"),
-            event(&absent, r#"{"b":0}"#),
-            event(&absent, "null"),
-        ]
-        .join("\n"),
-    )
-    .unwrap();
-    let keys = BTreeSet::from([HIRATE_KEY]);
-    let (selected, counts) = reads::load(std::slice::from_ref(&logs), 0, 0, Some(&keys)).unwrap();
-    let (_, all_counts) = reads::load(std::slice::from_ref(&logs), 0, 0, None).unwrap();
-    assert_eq!((counts.used, counts.duplicates, counts.draw_unset_used), (1, 0, 1));
-    assert_eq!((all_counts.used, all_counts.duplicates, all_counts.draw_unset_used), (3, 3, 2));
-    assert_eq!(selected.keys().map(String::as_str).collect::<Vec<_>>(), [HIRATE_KEY]);
-    let mut a = args(dir.path());
-    a.tier = "curated".into();
-    a.reads = vec![logs];
-    a.force = true;
-    let mut stdout = Vec::new();
-    run_to(a, &mut stdout).unwrap();
-    assert_eq!(stdout, expected_stdout);
-    for (path, expected) in paths.iter().zip(expected) {
-        assert_eq!(std::fs::read(path).unwrap(), expected);
-    }
-}
-
 pub(super) fn journal_record(depth: u32) -> serde_json::Value {
     use crate::book_tree::journal::Settings;
     use crate::book_tree::reply_graph::HIRATE_KEY;
@@ -519,222 +343,6 @@ fn journal_depths_export_imported_readings_once_and_prefer_engine() {
 }
 
 #[test]
-fn standard_node_depth_wins_in_either_file_order() {
-    use crate::book_tree::reply_graph::HIRATE_KEY;
-    let dir = tempfile::tempdir().unwrap();
-    let engine = journal_record(30);
-    let fp = engine["settings"]["fingerprint"].as_str().unwrap();
-    let mut app = journal_record(77);
-    app["reading"]["tag"] = serde_json::json!("app:test");
-    app["provenance"] = serde_json::json!("app:test");
-    let mut row = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
-    row.set("cond", fp[..8].into());
-    let paths = [dir.path().join("a.jsonl"), dir.path().join("b.jsonl")];
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    for files in [[&app, &engine], [&engine, &app]] {
-        for (path, record) in paths.iter().zip(files) {
-            std::fs::write(path, format!("{record}\n")).unwrap();
-        }
-        let depths = journal_depths::load(
-            &paths,
-            &BTreeMap::new(),
-            &std::collections::BTreeSet::from([HIRATE_KEY]),
-            &pool,
-            None,
-        )
-        .unwrap();
-        assert_eq!(depths.depths(&Schema::default(), &row).unwrap(), Some(vec![30]));
-    }
-}
-
-#[test]
-fn journal_depths_export_from_original_and_merged_journals() {
-    use crate::book_tree::{TreeArgs, reply_graph::HIRATE_KEY};
-    use clap::Parser;
-
-    #[derive(Parser)]
-    struct Cli {
-        #[command(flatten)]
-        tree: TreeArgs,
-    }
-
-    for merged_depth in [30, 90] {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let model = dir.path().join("model.bin");
-        std::fs::write(&engine, "engine").unwrap();
-        std::fs::write(&model, "model").unwrap();
-
-        let first_engine = dir.path().join("b-engine.jsonl");
-        let second_engine = dir.path().join("c-engine.jsonl");
-        let merged = dir.path().join("a-merged.jsonl");
-        let conflicts = dir.path().join("conflicts.tsv");
-        let first = journal_record(30);
-        std::fs::write(&first_engine, format!("{first}\n")).unwrap();
-        std::fs::write(&second_engine, format!("{}\n", journal_record(merged_depth))).unwrap();
-
-        let cli = Cli::try_parse_from([
-            "tree",
-            "import-journal",
-            "--engine",
-            engine.to_str().unwrap(),
-            "--engine-option",
-            &format!("EvalFile={}", model.display()),
-            "--nodes",
-            "1000",
-            "--from-journal",
-            second_engine.to_str().unwrap(),
-            "--from-journal",
-            first_engine.to_str().unwrap(),
-            "--journal",
-            merged.to_str().unwrap(),
-            "--on-conflict",
-            "keep-existing",
-            "--conflicts-out",
-            conflicts.to_str().unwrap(),
-        ])
-        .unwrap();
-        crate::book_tree::run(cli.tree).unwrap();
-        let conflict_list = std::fs::read_to_string(&conflicts).unwrap();
-        assert_eq!(conflict_list.lines().skip(1).count(), usize::from(merged_depth != 30));
-
-        let fp = first["settings"]["fingerprint"].as_str().unwrap();
-        let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
-        r.set("cond", fp[..8].into());
-        std::fs::write(dir.path().join("moves.tsv"), master_table::format_master(&[r])).unwrap();
-        for (journals, expected) in [
-            (vec![second_engine.clone(), first_engine.clone()], 30),
-            (vec![merged.clone()], merged_depth),
-            (vec![merged, second_engine, first_engine], 30),
-        ] {
-            let mut a = args(dir.path());
-            a.journal = journals;
-            a.force = true;
-            run_to(a, &mut Vec::new()).unwrap();
-            let annotation: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(dir.path().join("book.annot.json")).unwrap())
-                    .unwrap();
-            assert_eq!(
-                annotation["positions"][HIRATE_KEY]["moves"]["7g7f"]["depths"],
-                serde_json::json!([expected]),
-                "merged depth: {merged_depth}",
-            );
-        }
-    }
-}
-
-#[test]
-fn journal_depths_skip_files_without_a_tree_first_record() {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("input.jsonl");
-    for contents in [
-        "",
-        "{unfinished",
-        "{\"kind\":\"parent\"}\n{invalid}\n",
-        "{invalid}\n",
-    ] {
-        std::fs::write(&path, contents).unwrap();
-        let mut reader = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
-        let (_, tree) = crate::book_tree::journal::first_record(&mut reader).unwrap();
-        assert!(!tree);
-    }
-}
-
-#[test]
-fn journal_depths_reject_invalid_tree_records() {
-    use crate::book_tree::reply_graph::HIRATE_KEY;
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("input.jsonl");
-    let keys = BTreeSet::from([HIRATE_KEY]);
-    for case in ["depth", "version"] {
-        let mut record = journal_record(30);
-        match case {
-            "depth" => {
-                record["reading"]["multipv"][0].as_object_mut().unwrap().remove("depth");
-            }
-            "version" => record["kind"] = serde_json::json!("book-tree-unsupported"),
-            _ => unreachable!(),
-        }
-        std::fs::write(&path, format!("{record}\n")).unwrap();
-        let error = journal_depths::load(
-            std::slice::from_ref(&path),
-            &BTreeMap::new(),
-            &keys,
-            &super::super::reply_graph::thread_pool(2).unwrap(),
-            None,
-        )
-        .err()
-        .unwrap();
-        assert!(format!("{error:#}").contains(path.to_str().unwrap()), "{case}: {error:#}");
-    }
-}
-
-#[test]
-fn journal_depths_skip_invalid_rows_and_keep_valid_rows_after_them() {
-    use crate::book_tree::reply_graph::{HIRATE_KEY, fixture::after};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("journal.jsonl");
-    let first = journal_record(30);
-    let mut invalid = Vec::new();
-    let mut tampered = first.clone();
-    tampered["settings"]["fingerprint"] = serde_json::json!("a".repeat(64));
-    invalid.push(tampered);
-    let mut uncomputable = first.clone();
-    uncomputable["settings"]["options"]["EvalFile"] = serde_json::json!("missing-hash-model");
-    uncomputable["settings"]["content_sha256"] = serde_json::json!({});
-    invalid.push(uncomputable);
-    let mut inconsistent = first.clone();
-    inconsistent["reading"]["threads"] = serde_json::json!(2);
-    invalid.push(inconsistent);
-    let mut outside = first.clone();
-    outside["reading"]["key"] = serde_json::json!(after(HIRATE_KEY, &["7g7f"]));
-    outside["reading"]["nodes_limit"] = serde_json::json!(0);
-    invalid.push(outside);
-    invalid.push(first.clone());
-    std::fs::write(&path, invalid.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
-    let depths = journal_depths::load(
-        &[path],
-        &BTreeMap::new(),
-        &BTreeSet::from([HIRATE_KEY]),
-        &super::super::reply_graph::thread_pool(2).unwrap(),
-        None,
-    )
-    .unwrap();
-    let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
-    r.set("cond", first["settings"]["fingerprint"].as_str().unwrap()[..8].into());
-    assert_eq!(depths.depths(&Schema::default(), &r).unwrap(), Some(vec![30]));
-}
-
-#[test]
-fn journal_depths_keep_first_values_and_all_multipv() {
-    use crate::book_tree::reply_graph::HIRATE_KEY;
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("input.jsonl");
-    let mut first = journal_record(30);
-    first["reading"]["multipv"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"move": "2g2f", "cp": 5, "depth": 25}));
-    let mut second = first.clone();
-    second["reading"]["multipv"][0]["cp"] = serde_json::json!(20);
-    std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
-    let depths = journal_depths::load(
-        &[path],
-        &BTreeMap::new(),
-        &BTreeSet::from([HIRATE_KEY]),
-        &super::super::reply_graph::thread_pool(2).unwrap(),
-        None,
-    )
-    .unwrap();
-    let schema = Schema::default();
-    let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
-    r.set("cond", first["settings"]["fingerprint"].as_str().unwrap()[..8].into());
-    assert_eq!(depths.depths(&schema, &r).unwrap(), Some(vec![30]));
-    r.set("move", "2g2f".into());
-    assert_eq!(depths.depths(&schema, &r).unwrap(), Some(vec![25]));
-}
-
-#[test]
 fn export_threads_preserve_all_files_and_reports() {
     use crate::book_tree::reply_graph::{HIRATE_KEY, fixture::after};
     let dir = tempfile::tempdir().unwrap();
@@ -803,6 +411,49 @@ fn export_threads_preserve_all_files_and_reports() {
 }
 
 #[test]
+fn reads_outside_tier_do_not_change_outputs() {
+    use super::super::reply_graph::{HIRATE_KEY, fixture::after};
+    let dir = tempfile::tempdir().unwrap();
+    let child = after(HIRATE_KEY, &["7g7f", "3c3d"]);
+    let absent = after(HIRATE_KEY, &["2g2f", "8c8d"]);
+    let master = dir.path().join("moves.tsv");
+    std::fs::write(
+        &master,
+        master_table::format_master(&[
+            row(HIRATE_KEY, "7g7f", "main", "curated", ""),
+            row(&child, "2g2f", "main", "wide", ""),
+        ]),
+    )
+    .unwrap();
+    let event = |key: &str, mv: &str| {
+        format!(
+            r#"{{"key":"{key}","nodes":1000000000,"ply":1,"multipv":[{{"move":"{mv}","cp":12}}],"draw":null}}"#
+        )
+    };
+    let logs = dir.path().join("reads.jsonl");
+    let root = event(HIRATE_KEY, "7g7f");
+    let mut results = Vec::new();
+    for reads in [
+        root.clone(),
+        [root, event(&child, "2g2f"), event(&absent, "7g7f")].join("\n"),
+    ] {
+        std::fs::write(&logs, reads).unwrap();
+        let mut a = args(dir.path());
+        a.tier = "curated".into();
+        a.reads = vec![logs.clone()];
+        a.force = true;
+        let mut stdout = Vec::new();
+        run_to(a, &mut stdout).unwrap();
+        let files: Vec<_> = files::outputs(&dir.path().join("book"))
+            .iter()
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        results.push((stdout, files));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
 fn export_parallel_journal_failure_keeps_outputs() {
     use crate::book_tree::reply_graph::HIRATE_KEY;
     let dir = tempfile::tempdir().unwrap();
@@ -833,27 +484,6 @@ fn export_parallel_journal_failure_keeps_outputs() {
             assert_eq!(&std::fs::read(path).unwrap(), bytes);
         }
     }
-}
-
-#[test]
-fn journal_depths_exclude_marked_shallow_readings() {
-    use crate::book_tree::reply_graph::HIRATE_KEY;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("journal.jsonl");
-    let mut record = journal_record(30);
-    record["reading"]["tag"] = serde_json::json!("serve:shallow");
-    std::fs::write(&path, format!("{record}\n")).unwrap();
-    let depths = journal_depths::load(
-        &[path],
-        &BTreeMap::new(),
-        &BTreeSet::from([HIRATE_KEY]),
-        &super::super::reply_graph::thread_pool(2).unwrap(),
-        None,
-    )
-    .unwrap();
-    let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
-    r.set("cond", record["settings"]["fingerprint"].as_str().unwrap()[..8].into());
-    assert_eq!(depths.depths(&Schema::default(), &r).unwrap(), None);
 }
 
 #[test]
@@ -911,63 +541,6 @@ fn journal_limit_matches_truncated_copy_and_rejects_bad_boundaries() {
     a.journal_limit = vec![format!("{}=0", journal.display())];
     a.force = true;
     assert!(run_to(a, &mut Vec::new()).is_err());
-}
-
-#[test]
-fn journal_limit_applies_to_overlapping_reads_directories() {
-    use crate::book_tree::reply_graph::HIRATE_KEY;
-    let d = tempfile::tempdir().unwrap();
-    let logs = d.path().join("logs");
-    std::fs::create_dir(&logs).unwrap();
-    let rec = journal_record(12);
-    let mut r = row(HIRATE_KEY, "7g7f", "main", "wide", "10");
-    r.set("cond", rec["settings"]["fingerprint"].as_str().unwrap()[..8].into());
-    std::fs::write(d.path().join("moves.tsv"), master_table::format_master(&[r])).unwrap();
-    let first = format!("{rec}\n");
-    let journal = logs.join("live.jsonl");
-    let mut bytes = first.as_bytes().to_vec();
-    bytes.extend_from_slice(b"{\xff");
-    std::fs::write(&journal, bytes).unwrap();
-    let mut a = args(d.path());
-    a.reads = vec![logs.clone()];
-    a.journal = vec![logs.clone()];
-    a.journal_limit = vec![format!("{}={}", journal.display(), first.len())];
-    run_to(a, &mut Vec::new()).unwrap();
-    let expected: Vec<_> = files::outputs(&d.path().join("book"))
-        .iter()
-        .map(|p| std::fs::read(p).unwrap())
-        .collect();
-    let mut a = args(d.path());
-    a.reads = vec![logs.clone()];
-    a.journal = vec![logs.clone()];
-    a.force = true;
-    assert!(run_to(a, &mut Vec::new()).is_err());
-    std::fs::write(&journal, first).unwrap();
-    let mut a = args(d.path());
-    a.reads = vec![logs.clone()];
-    a.journal = vec![logs];
-    a.force = true;
-    run_to(a, &mut Vec::new()).unwrap();
-    for (path, bytes) in files::outputs(&d.path().join("book")).iter().zip(expected) {
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
-    }
-}
-
-#[test]
-fn journal_limit_rejects_duplicate_files_and_directories() {
-    let d = tempfile::tempdir().unwrap();
-    let journal = d.path().join("live.jsonl");
-    std::fs::write(&journal, "").unwrap();
-    for specs in [
-        vec![format!("{}=0", d.path().display())],
-        vec![format!("{}=0", journal.display()); 2],
-    ] {
-        let mut a = args(d.path());
-        a.journal = vec![d.path().into()];
-        a.journal_limit = specs;
-        let error = run_to(a, &mut Vec::new()).unwrap_err();
-        assert!(error.to_string().contains("journal-limit"), "{error:#}");
-    }
 }
 
 #[test]

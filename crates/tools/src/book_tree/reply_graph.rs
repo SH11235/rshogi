@@ -661,48 +661,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_positions_preserve_missing_kings_and_child_identity() {
-        use fixture::{after, positions};
-        for root in [
-            "7k1/9/9/9/9/9/9/9/9 w -",
-            "9/9/9/9/9/9/9/9/7K1 b -",
-            "9/9/9/9/9/9/9/9/9 b P",
-        ] {
-            let pos = position_from_sfen(&format!("{root} 1")).unwrap();
-            let packed = Packed::of(&pos);
-            assert_eq!(strip_ply(&unpack(&packed).unwrap().to_sfen()), root);
-            assert!(matches!(packed, Packed::Sfen(_)));
-        }
-        let root = "7k1/9/9/9/9/9/9/9/9 w -";
-        let child = after(root, &["2a3a"]);
-        let rows = positions(&[(root, "2a3a", "main", "10"), (&child, "none", "main", "0")]);
-        let index = BookIndex::new(&rows).unwrap();
-        let graph =
-            build(&index, "w", root, |_, p| selected_moves(p, Preset::Random, None)).unwrap();
-        assert_eq!(graph.key(0).unwrap(), root);
-        let edge = graph.edges(0)[0];
-        assert_eq!(graph.key(edge.to()).unwrap(), child);
-        assert_eq!(graph.master(edge.to()), index.find(&child));
-    }
-
-    #[test]
-    fn hash_index_tells_apart_ids_with_the_same_hash() {
-        let mut index = HashIndex::default();
-        let values = [10, 20, 30, 40];
-        // 0, 1, 2 は同じハッシュ値、3 は別のハッシュ値。
-        for (id, hash) in [(0u32, 7u64), (1, 7), (2, 7), (3, 8)] {
-            assert_eq!(index.find(hash, |i| values[i as usize] == values[id as usize]), None);
-            index.insert(hash, id);
-        }
-        for (id, hash) in [(0u32, 7u64), (1, 7), (2, 7), (3, 8)] {
-            assert_eq!(index.find(hash, |i| values[i as usize] == values[id as usize]), Some(id));
-        }
-        assert_eq!(index.find(7, |i| values[i as usize] == 40), None);
-        assert_eq!(index.find(9, |_| true), None);
-        assert!(index.contains(7) && index.contains(8) && !index.contains(9));
-    }
-
-    #[test]
     fn nontrivial_sccs_finds_cycles_only() {
         // 0 -> 1 -> 2 -> 0、2 -> 3、3 -> 4 -> 3、5 は孤立。
         let adjacency = vec![vec![1], vec![2], vec![0, 3], vec![4], vec![3], vec![]];

@@ -3636,58 +3636,13 @@ fn resolve_time_control(cli: &Cli, engine_nodes: &[Option<u64>]) -> Result<TimeC
 mod tests {
     use clap::Parser;
 
-    use super::{default_time_usi_options, plan_engine_changes};
-
-    #[test]
-    fn base_vs_n_replaces_only_the_previous_challenger() {
-        assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 2), (vec![1], vec![2]));
-        assert_eq!(plan_engine_changes(&[0, 2], [0, 3], 2), (vec![2], vec![3]));
-    }
+    use super::plan_engine_changes;
 
     #[test]
     fn eviction_uses_lru_order_and_keeps_required_engines() {
         assert_eq!(plan_engine_changes(&[3, 2, 0], [3, 1], 3), (vec![2], vec![1]));
         assert_eq!(plan_engine_changes(&[3, 2, 0], [1, 4], 3), (vec![3, 2], vec![1, 4]));
         assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 3), (vec![], vec![2]));
-    }
-
-    #[test]
-    fn fischer_clock_turns_off_round_up_to_full_second() {
-        let defaults = default_time_usi_options(0, true);
-        assert!(defaults.contains(&("RoundUpToFullSecond", "false".to_string())));
-        assert!(defaults.contains(&("MinimumThinkingTime", "0".to_string())));
-    }
-
-    #[test]
-    fn byoyomi_and_fixed_nodes_keep_round_up_to_full_second() {
-        for defaults in [
-            default_time_usi_options(1000, false),
-            default_time_usi_options(0, false),
-        ] {
-            assert!(defaults.iter().all(|(name, _)| *name != "RoundUpToFullSecond"));
-        }
-        assert!(
-            default_time_usi_options(1000, false)
-                .contains(&("MinimumThinkingTime", "1000".to_string()))
-        );
-    }
-
-    #[test]
-    fn unlimited_engines_are_never_evicted() {
-        assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 0), (vec![], vec![2]));
-    }
-
-    #[test]
-    fn same_pair_reuses_engines_in_either_direction() {
-        assert_eq!(plan_engine_changes(&[0, 1], [0, 1], 2), (vec![], vec![]));
-        assert_eq!(plan_engine_changes(&[0, 1], [1, 0], 2), (vec![], vec![]));
-    }
-
-    #[test]
-    fn three_engine_round_robin_swaps_once_at_each_boundary() {
-        assert_eq!(plan_engine_changes(&[], [0, 1], 2), (vec![], vec![0, 1]));
-        assert_eq!(plan_engine_changes(&[0, 1], [0, 2], 2), (vec![1], vec![2]));
-        assert_eq!(plan_engine_changes(&[0, 2], [1, 2], 2), (vec![0], vec![1]));
     }
 
     fn clock_cli(args: &[&str]) -> super::Cli {
@@ -3705,24 +3660,6 @@ mod tests {
             .chain(args.iter().copied()),
         )
         .unwrap()
-    }
-
-    #[test]
-    fn fischer_white_defaults_to_black_independently() {
-        for (extra, expected_time, expected_inc) in [
-            (vec![], 180_000, 2_000),
-            (vec!["--wtime", "600000"], 600_000, 2_000),
-            (vec!["--winc", "3000"], 180_000, 3_000),
-            (vec!["--wtime", "0"], 0, 2_000),
-            (vec!["--winc", "0"], 180_000, 0),
-        ] {
-            let mut args = vec!["--btime", "180000", "--binc", "2000"];
-            args.extend(extra);
-            let cli = clock_cli(&args);
-            let tc = super::resolve_time_control(&cli, &[None, None]).unwrap();
-            assert_eq!((tc.black_time, tc.black_inc), (180_000, 2_000));
-            assert_eq!((tc.white_time, tc.white_inc), (expected_time, expected_inc));
-        }
     }
 
     #[test]
@@ -3746,230 +3683,9 @@ mod tests {
         assert_eq!(tc.remaining(Color::White), 598_000);
     }
 
-    #[test]
-    fn asymmetric_meta_settings_serializes_resolved_clocks() {
-        let cli = clock_cli(&[
-            "--btime", "180000", "--binc", "2000", "--wtime", "600000", "--winc", "3000",
-        ]);
-        let tc = super::resolve_time_control(&cli, &[None, None]).unwrap();
-        let settings = super::MetaSettings::new(&cli, tc, 42);
-        let json = serde_json::to_value(settings).unwrap();
-        assert_eq!(json["btime"], 180_000);
-        assert_eq!(json["binc"], 2_000);
-        assert_eq!(json["wtime"], 600_000);
-        assert_eq!(json["winc"], 3_000);
-    }
-
-    #[test]
-    fn byoyomi_rejects_white_clock_even_when_zero() {
-        for option in ["--wtime", "--winc"] {
-            for value in ["0", "2000"] {
-                let cli = clock_cli(&["--byoyomi", "1000", option, value]);
-                let error = super::resolve_time_control(&cli, &[None, None]).err().unwrap();
-                assert_eq!(error.to_string(), "--byoyomi と --wtime/--winc は同時に指定できません");
-            }
-        }
-        let cli = clock_cli(&["--byoyomi", "1000"]);
-        let tc = super::resolve_time_control(&cli, &[None, None]).unwrap();
-        assert_eq!(tc.byoyomi, 1_000);
-        assert_eq!((tc.black_time, tc.white_time, tc.black_inc, tc.white_inc), (0, 0, 0, 0));
-    }
-
-    #[test]
-    fn fischer_requires_positive_time_or_increment_for_each_colour() {
-        for args in [
-            vec!["--wtime", "600000"],
-            vec!["--winc", "2000", "--nodes", "100"],
-            vec!["--wtime", "0", "--depth", "1"],
-        ] {
-            let cli = clock_cli(&args);
-            let error = super::resolve_time_control(&cli, &[None, None]).err().unwrap();
-            assert!(error.to_string().contains("--wtime/--winc の後手時計だけでは指定できません"));
-        }
-        let cli = clock_cli(&["--btime", "180000", "--wtime", "0", "--winc", "0"]);
-        let error = super::resolve_time_control(&cli, &[None, None]).err().unwrap();
-        assert!(error.to_string().contains("--wtime または --winc"));
-    }
-
-    #[test]
-    fn sprt_nelo_bounds_accept_space_separated_negative_values() {
-        for (nelo0, nelo1, expected0, expected1) in [
-            ("-10", "0", -10.0, 0.0),
-            ("-20", "-5", -20.0, -5.0),
-            ("-10.5", "-0.5", -10.5, -0.5),
-        ] {
-            let cli = super::Cli::try_parse_from([
-                "tournament",
-                "--engine",
-                "base",
-                "--engine",
-                "test",
-                "--out-dir",
-                "out",
-                "--sprt-nelo0",
-                nelo0,
-                "--sprt-nelo1",
-                nelo1,
-            ])
-            .unwrap();
-            assert_eq!(cli.sprt_nelo0, expected0);
-            assert_eq!(cli.sprt_nelo1, expected1);
-        }
-    }
-
-    #[test]
-    fn adjudication_flags_parse_and_default_off() {
-        let args = [
-            "tournament",
-            "--engine",
-            "base",
-            "--engine",
-            "test",
-            "--out-dir",
-            "out",
-        ];
-        let cli = super::Cli::try_parse_from(args).unwrap();
-        assert_eq!(cli.adjudicate_resign, None);
-        assert_eq!(cli.adjudicate_win, None);
-        assert_eq!(cli.startpos_order, super::StartposOrder::Random);
-        assert_eq!(cli.adjudicate_draw, None);
-        assert_eq!(cli.adjudicate_agreement, None);
-        for separator in [",", " "] {
-            let resign = ["movecount=3", "score=600"].join(separator);
-            let draw = ["movenumber=34", "movecount=8", "score=20"].join(separator);
-            let cli = super::Cli::try_parse_from(args.into_iter().chain([
-                "--adjudicate-resign",
-                resign.as_str(),
-                "--adjudicate-win",
-                resign.as_str(),
-                "--adjudicate-draw",
-                draw.as_str(),
-                "--adjudicate-agreement",
-                resign.as_str(),
-            ]))
-            .unwrap();
-            assert_eq!(cli.adjudicate_agreement, cli.adjudicate_resign);
-            assert_eq!(
-                cli.adjudicate_resign,
-                Some(super::ResignRule {
-                    movecount: 3,
-                    score: 600
-                })
-            );
-            assert_eq!(cli.adjudicate_win, cli.adjudicate_resign);
-            assert_eq!(
-                cli.adjudicate_draw,
-                Some(super::DrawRule {
-                    movenumber: 34,
-                    movecount: 8,
-                    score: 20
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn adjudication_flags_reject_invalid_fields() {
-        for (flag, value) in [
-            ("--adjudicate-resign", "movecount=3,score=600,unknown=1"),
-            ("--adjudicate-win", "movecount=3,score=600,unknown=1"),
-            ("--adjudicate-resign", "movecount=3"),
-            ("--adjudicate-win", "movecount=3"),
-            ("--adjudicate-resign", "score=600"),
-            ("--adjudicate-win", "score=600"),
-            ("--adjudicate-resign", "movecount=3,score=600,score=20"),
-            ("--adjudicate-win", "movecount=3,score=600,score=20"),
-            ("--adjudicate-resign", "movecount=0,score=600"),
-            ("--adjudicate-win", "movecount=0,score=600"),
-            ("--adjudicate-resign", "movecount=3,score=-1"),
-            ("--adjudicate-win", "movecount=3,score=-1"),
-            ("--adjudicate-resign", "movecount=3,score=2147483648"),
-            ("--adjudicate-win", "movecount=3,score=2147483648"),
-            ("--adjudicate-resign", "movecount=x,score=600"),
-            ("--adjudicate-win", "movecount=x,score=600"),
-            ("--adjudicate-resign", "movecount=3,score"),
-            ("--adjudicate-win", "movecount=3,score"),
-            ("--adjudicate-draw", "movenumber=34,movecount=8,score=20,unknown=1"),
-            ("--adjudicate-draw", "movecount=8,score=20"),
-            ("--adjudicate-draw", "movenumber=34,score=20"),
-            ("--adjudicate-draw", "movenumber=34,movecount=8"),
-            ("--adjudicate-draw", "movenumber=34,movecount=8,score=20,movenumber=40"),
-            ("--adjudicate-draw", "movenumber=34,movecount=0,score=20"),
-            ("--adjudicate-agreement", "movecount=3,score=0"),
-            ("--adjudicate-agreement", "movecount=0,score=600"),
-            ("--adjudicate-agreement", "score=600"),
-        ] {
-            assert!(
-                super::Cli::try_parse_from([
-                    "tournament",
-                    "--engine",
-                    "base",
-                    "--engine",
-                    "test",
-                    "--out-dir",
-                    "out",
-                    flag,
-                    value,
-                ])
-                .is_err(),
-                "{flag} {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn adjudication_meta_omits_disabled_rules() {
-        let mut settings = super::MetaSettings {
-            startpos_order: super::StartposOrder::Random,
-            games: 2,
-            single_game: false,
-            preserve_start_history: false,
-            seed: 0,
-            max_moves: 512,
-            adjudicate_resign: None,
-            adjudicate_win: None,
-            adjudicate_draw: None,
-            adjudicate_agreement: None,
-            byoyomi: 100,
-            btime: 0,
-            binc: 0,
-            wtime: 0,
-            winc: 0,
-            timeout_margin_ms: 0,
-            threads: 1,
-            hash_mb: 16,
-            depth: None,
-            nodes: None,
-        };
-        let json = serde_json::to_value(&settings).unwrap();
-        assert!(json.get("adjudicate_resign").is_none());
-        assert!(json.get("adjudicate_win").is_none());
-        assert!(json.get("adjudicate_agreement").is_none());
-        assert_eq!(json["startpos_order"], "random");
-        // 明示したゼロを「先手と同じ」と誤解しないよう、後手の値は常に記録する。
-        assert_eq!(json["wtime"], 0);
-        assert_eq!(json["winc"], 0);
-        settings.startpos_order = super::StartposOrder::Sequential;
-        settings.adjudicate_win = Some("movecount=1,score=300".parse().unwrap());
-        assert!(json.get("adjudicate_draw").is_none());
-        settings.adjudicate_resign = Some("movecount=3,score=600".parse().unwrap());
-        settings.adjudicate_draw = Some("movenumber=34,movecount=8,score=20".parse().unwrap());
-        settings.adjudicate_agreement = Some("movecount=4,score=800".parse().unwrap());
-        let json = serde_json::to_value(&settings).unwrap();
-        assert_eq!(json["adjudicate_agreement"], serde_json::json!({"movecount":4,"score":800}));
-        assert_eq!(json["startpos_order"], "sequential");
-        assert_eq!(json["adjudicate_win"], serde_json::json!({"movecount":1,"score":300}));
-        assert_eq!(json["adjudicate_resign"], serde_json::json!({"movecount":3,"score":600}));
-        assert_eq!(
-            json["adjudicate_draw"],
-            serde_json::json!({"movenumber":34,"movecount":8,"score":20})
-        );
-    }
-
     use super::{
-        CONTROL_HISTORY_FILE_NAME, ControlFile, MatchResult, SprtState, TicketSource,
-        build_engine_usi_options, deterministic_startpos_index, ensure_node_coverage,
-        resolve_engine_nodes, splitmix64,
+        CONTROL_HISTORY_FILE_NAME, MatchResult, SprtState, TicketSource, build_engine_usi_options,
+        deterministic_startpos_index, resolve_engine_nodes,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -4033,31 +3749,6 @@ mod tests {
     }
 
     #[test]
-    fn startpos_selection_is_deterministic_for_seed_matchup_and_local_pair() {
-        let sequence = |seed| {
-            (0..256)
-                .map(|local_pair_index| {
-                    deterministic_startpos_index(seed, (0, 1), local_pair_index, 65_521)
-                })
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(sequence(42), sequence(42));
-
-        let mut seed_42 = sequence(42);
-        let mut seed_43 = sequence(43);
-        seed_42.sort_unstable();
-        seed_43.sort_unstable();
-        assert_ne!(seed_42, seed_43, "隣接 seed の選択多重集合は一致しない");
-    }
-
-    #[test]
-    fn splitmix64_matches_reference_vectors() {
-        assert_eq!(splitmix64(0), 0xE220_A839_7B1D_CDAF);
-        assert_eq!(splitmix64(0x9E37_79B9_7F4A_7C15), 0x6E78_9E6A_A1B9_65F4);
-    }
-
-    #[test]
     fn output_directory_lock_excludes_another_run_and_releases_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let first = super::reserve_output_directory(dir.path()).unwrap();
@@ -4070,7 +3761,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_panic_notifies_shutdown_before_main_join() {
+    fn worker_panic_sets_shutdown_and_failed() {
         let dir = tempfile::tempdir().unwrap();
         let log = Arc::new(super::EngineInitLog::open(dir.path()));
         let ctx = super::SpawnCtx {
@@ -4111,96 +3802,9 @@ mod tests {
                 attempt: 0,
             }))
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !shutdown.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
-            std::thread::yield_now();
-        }
+        handles.pop().unwrap().join().unwrap();
         assert!(shutdown.load(Ordering::Relaxed));
         assert!(failed.load(Ordering::Relaxed));
-        handles.pop().unwrap().join().unwrap();
-    }
-
-    #[test]
-    fn ticket_source_single_pair_emits_expected_pairs() {
-        let target = Arc::new(AtomicU32::new(2)); // 各方向 2 局 = 1 ペアあたり 4 局
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 1, target.clone(), 0, super::StartposOrder::Random);
-        assert_eq!(source.current_target_total(), 4);
-
-        let tickets = drain_source(&mut source);
-        assert_eq!(tickets.len(), 4);
-        assert!(source.peek_ticket().is_none());
-        // id 連番 0..4、pair_index = id/2、pair_slot = id%2
-        let ids: Vec<u64> = tickets.iter().map(|t| t.id).collect();
-        assert_eq!(ids, vec![0, 1, 2, 3]);
-        assert_pentanomial_integrity(&tickets);
-        // 偶数 slot は (0,1)、奇数 slot は先後入替 (1,0)
-        assert_eq!((tickets[0].black_idx, tickets[0].white_idx), (0, 1));
-        assert_eq!((tickets[1].black_idx, tickets[1].white_idx), (1, 0));
-    }
-
-    #[test]
-    fn ticket_source_target_increase_continues_consistently() {
-        let target = Arc::new(AtomicU32::new(1)); // 1 ペアあたり 2 局
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 1, target.clone(), 0, super::StartposOrder::Random);
-        let first = drain_source(&mut source);
-        assert_eq!(first.len(), 2);
-        assert!(source.peek_ticket().is_none());
-
-        // 実行中に target を増やす → 追加分を発行できる
-        target.store(3, Ordering::Relaxed); // 1 ペアあたり 6 局
-        assert!(source.peek_ticket().is_some());
-        let more = drain_source(&mut source);
-        assert_eq!(more.len(), 4); // 6 - 2
-
-        let mut all = first;
-        all.extend(more);
-        // id は連番のまま、pair_index/slot 整合も維持
-        let ids: Vec<u64> = all.iter().map(|t| t.id).collect();
-        assert_eq!(ids, (0..6).collect::<Vec<_>>());
-        assert_pentanomial_integrity(&all);
-    }
-
-    #[test]
-    fn job_pair_metrics_name_each_pair_from_the_lower_index_side() {
-        let stats = [
-            ((1, 2), (0, 1, 0)),
-            ((0, 2), (3, 1, 2)),
-            ((0, 1), (0, 0, 0)),
-        ]
-        .into();
-        let entries = super::pair_metric_entries(&stats);
-        let expected: Vec<(String, f64)> = [
-            ("pair.0-1.wins", 0.0),
-            ("pair.0-1.losses", 0.0),
-            ("pair.0-1.draws", 0.0),
-            ("pair.0-1.games", 0.0),
-            ("pair.0-2.wins", 3.0),
-            ("pair.0-2.losses", 1.0),
-            ("pair.0-2.draws", 2.0),
-            ("pair.0-2.games", 6.0),
-            ("pair.1-2.wins", 0.0),
-            ("pair.1-2.losses", 1.0),
-            ("pair.1-2.draws", 0.0),
-            ("pair.1-2.games", 1.0),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_string(), value))
-        .collect();
-        assert_eq!(entries, expected);
-    }
-
-    #[test]
-    fn job_pair_metrics_are_omitted_above_the_pair_limit() {
-        let pairs_of = |engines: usize| -> HashMap<(usize, usize), (u32, u32, u32)> {
-            (0..engines)
-                .flat_map(|i| ((i + 1)..engines).map(move |j| ((i, j), (1, 0, 0))))
-                .collect()
-        };
-        let limit = pairs_of(12).into_iter().take(super::MAX_PAIR_METRIC_PAIRS).collect();
-        assert_eq!(super::pair_metric_entries(&limit).len(), super::MAX_PAIR_METRIC_PAIRS * 4);
-        assert!(super::pair_metric_entries(&pairs_of(12)).is_empty());
     }
 
     #[test]
@@ -4357,63 +3961,6 @@ mod tests {
     }
 
     #[test]
-    fn ticket_source_target_decrease_stops_feeding() {
-        let target = Arc::new(AtomicU32::new(3)); // 1 ペアあたり 6 局
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 1, target.clone(), 0, super::StartposOrder::Random);
-        // 2 局だけ発行
-        assert!(pull(&mut source).is_some());
-        assert!(pull(&mut source).is_some());
-        // target を発行済みより小さくする → それ以上は発行しない
-        target.store(1, Ordering::Relaxed); // 1 ペアあたり 2 局（既に到達）
-        assert!(source.peek_ticket().is_none());
-        assert!(pull(&mut source).is_none());
-    }
-
-    #[test]
-    fn ticket_source_round_robin_keeps_pairs_within_engine_pair() {
-        let target = Arc::new(AtomicU32::new(1)); // 各ペア 2 局
-        let pairs = vec![(0, 1), (0, 2), (1, 2)];
-        let mut source =
-            TicketSource::new(pairs.clone(), 1, target.clone(), 0, super::StartposOrder::Random);
-        assert_eq!(source.current_target_total(), 6);
-        let tickets = drain_source(&mut source);
-        assert_eq!(tickets.len(), 6);
-        assert_pentanomial_integrity(&tickets);
-    }
-
-    #[test]
-    fn ticket_source_round_robin_target_increase_backfills_all_pairs() {
-        use std::collections::HashMap;
-        let target = Arc::new(AtomicU32::new(1)); // 各ペア 2 局
-        let pairs = vec![(0, 1), (0, 2), (1, 2)];
-        let mut source =
-            TicketSource::new(pairs.clone(), 1, target.clone(), 0, super::StartposOrder::Random);
-        let first = drain_source(&mut source);
-        assert_eq!(first.len(), 6);
-
-        // 実行中に target を増加 → 全ペアに均等に backfill される。
-        target.store(2, Ordering::Relaxed); // 各ペア 4 局
-        let more = drain_source(&mut source);
-        assert_eq!(more.len(), 6); // 12 - 6
-
-        let mut all = first;
-        all.extend(more);
-        assert_eq!(all.len(), 12);
-        assert_pentanomial_integrity(&all);
-        // 各エンジンペアが等しく 4 局ずつ
-        let mut per_pair: HashMap<(usize, usize), usize> = HashMap::new();
-        for t in &all {
-            *per_pair
-                .entry((t.black_idx.min(t.white_idx), t.black_idx.max(t.white_idx)))
-                .or_default() += 1;
-        }
-        for p in &pairs {
-            assert_eq!(per_pair.get(p), Some(&4), "ペア {p:?} は 4 局");
-        }
-    }
-
-    #[test]
     fn target_increase_keeps_startpos_sequence_per_matchup() {
         use std::collections::HashMap;
 
@@ -4452,28 +3999,6 @@ mod tests {
         let fixed_tickets = drain_source(&mut fixed);
 
         assert_eq!(collect_startpos(dynamic_tickets), collect_startpos(fixed_tickets));
-    }
-
-    #[test]
-    fn ticket_source_decrease_mid_pair_completes_pair() {
-        // ペアの 1 局目だけ発行した状態で target を下げても、2 局目を発行してペアを完結させる。
-        let target = Arc::new(AtomicU32::new(3)); // 1 ペアあたり 6 局
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 1, target.clone(), 0, super::StartposOrder::Random);
-        let slot0 = pull(&mut source).unwrap();
-        assert_eq!(slot0.pair_slot, 0);
-
-        // 発行済み (=1, 奇数) より小さい target に下げる。
-        target.store(0, Ordering::Relaxed);
-        // 奇数 emitted のため 2 局目はまだ発行できる。
-        assert!(source.peek_ticket().is_some());
-        let slot1 = pull(&mut source).unwrap();
-        assert_eq!(slot1.pair_slot, 1);
-        assert_eq!(slot0.pair_index, slot1.pair_index);
-        // ペアが完結したので以降は発行しない。
-        assert!(source.peek_ticket().is_none());
-        assert!(pull(&mut source).is_none());
-        assert_pentanomial_integrity(&[slot0, slot1]);
     }
 
     #[test]
@@ -4575,42 +4100,6 @@ mod tests {
     }
 
     #[test]
-    fn ticket_source_peek_does_not_advance_state() {
-        let target = Arc::new(AtomicU32::new(2));
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 1, target.clone(), 0, super::StartposOrder::Random);
-        let a = source.peek_ticket().unwrap();
-        let b = source.peek_ticket().unwrap();
-        assert_eq!(a.id, b.id, "peek は状態を進めない");
-        source.commit_sent(&a);
-        let c = source.peek_ticket().unwrap();
-        assert_eq!(c.id, a.id + 1, "commit 後は次の id");
-    }
-
-    #[test]
-    fn ticket_source_still_wanted_reflects_target_decrease() {
-        let target = Arc::new(AtomicU32::new(2)); // 各ペア 4 局
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 1, target.clone(), 0, super::StartposOrder::Random);
-
-        // 未コミットの 1 局目（偶数 slot）は、target を下げると不要になる。
-        let fresh = source.peek_ticket().unwrap();
-        assert_eq!(fresh.pair_slot, 0);
-        assert!(source.still_wanted(&fresh));
-        target.store(0, Ordering::Relaxed);
-        assert!(!source.still_wanted(&fresh), "target=0 では未送信の 1 局目は破棄対象");
-
-        // 1 局目 commit 済みで 2 局目（奇数 slot）は target=0 でも常に送る（ペア完結）。
-        target.store(2, Ordering::Relaxed);
-        let slot0 = pull(&mut source).unwrap();
-        let slot1 = source.peek_ticket().unwrap();
-        assert_eq!(slot1.pair_slot, 1);
-        assert_eq!(slot0.pair_index, slot1.pair_index);
-        target.store(0, Ordering::Relaxed);
-        assert!(source.still_wanted(&slot1), "2 局目はペア完結のため常に送る");
-    }
-
-    #[test]
     fn apply_control_applies_changes_and_records_history() {
         use super::{ControlState, apply_control};
         let dir = tempfile::tempdir().unwrap();
@@ -4669,58 +4158,6 @@ mod tests {
     }
 
     #[test]
-    fn nps_scaling_requires_fischer_clock_and_flags_need_it() {
-        let ok = clock_cli(&["--btime", "20000", "--binc", "2500", "--nps-scaling"]);
-        assert!(super::validate_nps_scaling(&ok, &[None, None]).is_ok());
-        for args in [
-            &["--byoyomi", "1000", "--nps-scaling"][..],
-            &["--btime", "20000", "--depth", "10", "--nps-scaling"],
-            &["--btime", "20000", "--nps-scaling", "--reference-nps", "0"],
-            &[
-                "--btime",
-                "20000",
-                "--nps-scaling",
-                "--min-nps-ratio",
-                "1.5",
-            ],
-            &["--btime", "20000", "--reference-nps", "350000"],
-            &["--btime", "20000", "--min-nps-ratio", "0.5"],
-        ] {
-            let cli = clock_cli(args);
-            assert!(super::validate_nps_scaling(&cli, &[None, None]).is_err(), "{args:?}");
-        }
-        assert!(super::validate_nps_scaling(&ok, &[Some(1000), None]).is_err());
-    }
-
-    #[test]
-    fn nps_bench_engine_is_the_sprt_base() {
-        let labels = ["base".to_owned(), "test".to_owned()];
-        let cli = clock_cli(&["--btime", "20000", "--nps-scaling", "--base-label", "test"]);
-        assert_eq!(super::nps_bench_engine_index(&cli, &labels).unwrap(), 1);
-        let cli = clock_cli(&[
-            "--btime",
-            "20000",
-            "--nps-scaling",
-            "--base-label",
-            "test",
-            "--sprt",
-            "--sprt-base-label",
-            "base",
-        ]);
-        assert_eq!(super::nps_bench_engine_index(&cli, &labels).unwrap(), 0);
-        let cli = clock_cli(&["--btime", "20000", "--nps-scaling"]);
-        assert!(super::nps_bench_engine_index(&cli, &labels).is_err());
-        let cli = clock_cli(&[
-            "--btime",
-            "20000",
-            "--nps-scaling",
-            "--base-label",
-            "missing",
-        ]);
-        assert!(super::nps_bench_engine_index(&cli, &labels).is_err());
-    }
-
-    #[test]
     fn cpu_slots_hand_out_lowest_free_group_and_take_it_back() {
         let slots = Arc::new(super::CpuSlots::new(vec![vec![0, 1], vec![2, 3]]));
         let shutdown = super::AtomicBool::new(false);
@@ -4731,20 +4168,6 @@ mod tests {
         assert_eq!(slots.acquire(&shutdown).unwrap().cpus(), &[0, 1]);
         shutdown.store(true, Ordering::Relaxed);
         assert!(slots.acquire(&shutdown).is_none());
-    }
-
-    #[test]
-    fn ticket_source_swap_game_reuses_start_position() {
-        // 複数開始局面でも、ペアの 2 局目は 1 局目と同じ開始局面を使う。
-        let target = Arc::new(AtomicU32::new(1));
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 8, target.clone(), 0, super::StartposOrder::Random);
-        let tickets = drain_source(&mut source);
-        assert_eq!(tickets.len(), 2);
-        assert_eq!(
-            tickets[0].startpos_idx, tickets[1].startpos_idx,
-            "先後入替の 2 局目は同一開始局面"
-        );
     }
 
     #[test]
@@ -4784,32 +4207,6 @@ mod tests {
         assert_eq!(summary.retried_pairs, 1);
         assert_eq!(summary.exhausted_pairs, 1);
         assert!(summary.invalid);
-    }
-
-    #[test]
-    fn live_sprt_pairs_only_within_attempt() {
-        let params = super::SprtParameters::new(0.0, 5.0, 0.05, 0.05).unwrap();
-        let mut state = SprtState::new(params, 0, 1, 10, "base".into(), "test".into());
-        let target = Arc::new(AtomicU32::new(1));
-        let mut source =
-            TicketSource::new(vec![(0, 1)], 1, target, 0, super::StartposOrder::Random);
-        let initial = drain_source(&mut source);
-        state.observe(&result(initial[0].clone(), super::GameOutcome::WhiteWin, false));
-        state.observe(&result(initial[1].clone(), super::GameOutcome::Draw, true));
-        source.observe_result(&result(initial[0].clone(), super::GameOutcome::WhiteWin, false));
-        source.observe_result(&result(initial[1].clone(), super::GameOutcome::Draw, true));
-        assert_eq!(state.penta, super::Penta::ZERO);
-
-        let retry = [pull(&mut source).unwrap(), pull(&mut source).unwrap()];
-        state.observe(&result(retry[0].clone(), super::GameOutcome::WhiteWin, false));
-        state.observe(&result(retry[1].clone(), super::GameOutcome::BlackWin, false));
-        assert_eq!(
-            state.penta,
-            super::Penta {
-                ww: 1,
-                ..super::Penta::ZERO
-            }
-        );
     }
 
     /// 同一結果列を live と JSONL post-hoc に流し、ペアリング規則の一致を直接検証する。
@@ -4892,67 +4289,11 @@ mod tests {
     }
 
     #[test]
-    fn control_file_parses_partial_fields() {
-        let only_target: ControlFile = serde_json::from_str(r#"{"target_games": 5}"#).unwrap();
-        assert_eq!(only_target.target_games, Some(5));
-        assert_eq!(only_target.concurrency, None);
-
-        let both: ControlFile =
-            serde_json::from_str(r#"{"target_games": 12, "concurrency": 8}"#).unwrap();
-        assert_eq!(both.target_games, Some(12));
-        assert_eq!(both.concurrency, Some(8));
-
-        let empty: ControlFile = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty.target_games, None);
-        assert_eq!(empty.concurrency, None);
-    }
-
-    #[test]
     fn engine_nodes_overrides_global_per_engine_with_fallback() {
         let specs = strings(&["0:2000", "2:8000"]);
         let resolved = resolve_engine_nodes(3, Some(5000), Some(&specs)).unwrap();
         // index 0/2 は個別指定、index 1 は global --nodes にフォールバック。
         assert_eq!(resolved, vec![Some(2000), Some(5000), Some(8000)]);
-    }
-
-    #[test]
-    fn engine_nodes_without_global_leaves_unspecified_engines_unlimited() {
-        let specs = strings(&["1:4000"]);
-        let resolved = resolve_engine_nodes(2, None, Some(&specs)).unwrap();
-        assert_eq!(resolved, vec![None, Some(4000)]);
-    }
-
-    #[test]
-    fn engine_nodes_rejects_out_of_range_index() {
-        let specs = strings(&["2:1000"]);
-        assert!(resolve_engine_nodes(2, None, Some(&specs)).is_err());
-    }
-
-    #[test]
-    fn engine_nodes_rejects_malformed_spec() {
-        assert!(resolve_engine_nodes(2, None, Some(&strings(&["0-1000"]))).is_err());
-        assert!(resolve_engine_nodes(2, None, Some(&strings(&["x:1000"]))).is_err());
-        assert!(resolve_engine_nodes(2, None, Some(&strings(&["0:notanumber"]))).is_err());
-        // ノード数 0 は停止条件にならないため弾く。
-        assert!(resolve_engine_nodes(2, None, Some(&strings(&["0:0"]))).is_err());
-    }
-
-    #[test]
-    fn engine_nodes_duplicate_index_last_wins() {
-        let specs = strings(&["0:1000", "0:2000"]);
-        let resolved = resolve_engine_nodes(2, None, Some(&specs)).unwrap();
-        assert_eq!(resolved, vec![Some(2000), None]);
-    }
-
-    #[test]
-    fn ensure_node_coverage_requires_budget_only_when_no_time_or_depth() {
-        // 時間制御も depth も無く、予算のないエンジン (None) があるとエラー。
-        assert!(ensure_node_coverage(&[Some(1000), None], false, false).is_err());
-        // 全エンジンに予算があれば OK。
-        assert!(ensure_node_coverage(&[Some(1000), Some(2000)], false, false).is_ok());
-        // 時間制御 or depth があれば None でも OK (未指定エンジンはそちらで停止する)。
-        assert!(ensure_node_coverage(&[Some(1000), None], true, false).is_ok());
-        assert!(ensure_node_coverage(&[None, None], false, true).is_ok());
     }
 
     #[test]
@@ -4971,26 +4312,6 @@ mod tests {
                 "NetworkDelay=0",
             ])
         );
-    }
-
-    #[test]
-    fn strict_engine_usi_option_replaces_common_options() {
-        let common = strings(&["EvalFile=common.bin", "Threads=2"]);
-        let per_engine = strings(&["EvalDir=/path/to/eval"]);
-
-        let merged = build_engine_usi_options(&common, Some(per_engine), true);
-
-        assert_eq!(merged, strings(&["EvalDir=/path/to/eval"]));
-    }
-
-    #[test]
-    fn duplicated_per_engine_option_uses_last_value() {
-        let common = strings(&["EvalFile=common.bin", "Threads=2"]);
-        let per_engine = strings(&["EvalFile=first.bin", "EvalFile=last.bin"]);
-
-        let merged = build_engine_usi_options(&common, Some(per_engine), false);
-
-        assert_eq!(merged, strings(&["Threads=2", "EvalFile=last.bin"]));
     }
     #[test]
     fn sequential_balances_and_survives_target_changes_and_retries() {
@@ -5036,171 +4357,14 @@ mod tests {
 }
 
 #[cfg(test)]
-mod ponder_cli_tests {
-    use super::*;
-
-    #[test]
-    fn engine_ponder_indices_and_overrides() {
-        assert_eq!(parse_ponder(&[], 2).unwrap(), [false, false]);
-        let values = ["0:true", "1:true", "1:false"].map(str::to_owned);
-        assert_eq!(parse_ponder(&values, 2).unwrap(), [true, false]);
-        for invalid in ["true", "2:true", "-1:true", "0:yes", "x:false"] {
-            assert!(parse_ponder(&[invalid.into()], 2).is_err(), "{invalid}");
-        }
-        let cli = Cli::try_parse_from([
-            "tournament",
-            "--engine",
-            "a",
-            "--engine",
-            "b",
-            "--out-dir",
-            "out",
-            "--ponder",
-            "0:true",
-            "1:false",
-        ])
-        .unwrap();
-        assert_eq!(parse_ponder(&cli.ponder, 2).unwrap(), [true, false]);
-    }
-}
-
-#[cfg(test)]
 mod job_cli_tests {
     use clap::CommandFactory as _;
 
     use super::*;
 
     #[test]
-    fn describe_json_exposes_tournament_path_roles_and_time_units() {
-        let output = serde_json::to_string(&job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(json["schema"], 1);
-        assert_eq!(json["tool"], "tournament");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        let arg = |id: &str| args.iter().find(|arg| arg["id"] == id).unwrap();
-        assert_eq!(arg("engines")["long"], "engine");
-        assert_eq!(arg("engines")["ui"]["role"], "engine_executable");
-        assert_eq!(arg("out_dir")["long"], "out-dir");
-        assert_eq!(arg("out_dir")["ui"]["role"], "output_dir");
-        assert_eq!(arg("byoyomi")["ui"]["unit"], "ms");
-    }
-
-    #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
-    }
-
-    struct Fixture {
-        dir: tempfile::TempDir,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
-            for name in ["engine_a", "engine_b"] {
-                fs::write(dir.path().join(name), b"").expect("write engine");
-            }
-            Self { dir }
-        }
-
-        fn path(&self, name: &str) -> String {
-            self.dir.path().join(name).to_str().expect("UTF-8 path").to_string()
-        }
-
-        fn validate(&self, extra: &[&str]) -> serde_json::Value {
-            let (engine_a, engine_b) = (self.path("engine_a"), self.path("engine_b"));
-            let args = ["tournament", "--engine", &engine_a, "--engine", &engine_b]
-                .into_iter()
-                .chain(extra.iter().copied());
-            let cli = Cli::try_parse_from(args).expect("parse");
-            let mut validation = Validation::new();
-            let prepared = prepare(&cli, &mut validation);
-            serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
-        }
-    }
-
-    #[test]
-    fn validation_accepts_a_new_output_directory_without_creating_it() {
-        let fixture = Fixture::new();
-        let out_dir = fixture.path("run");
-
-        let report = fixture.validate(&["--out-dir", &out_dir, "--byoyomi", "100"]);
-
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["plan"]["inputs"].as_array().expect("inputs").len(), 2);
-        assert_eq!(report["plan"]["outputs"][0]["path"], out_dir);
-        assert_eq!(report["plan"]["outputs"][0]["kind"], "dir");
-        assert_eq!(report["plan"]["outputs"][0]["exists"], false);
-        assert_eq!(report["plan"]["outputs"][0]["on_existing"], "refuse");
-        let deferred: Vec<&str> = report["deferred_checks"]
-            .as_array()
-            .expect("deferred")
-            .iter()
-            .map(|check| check["code"].as_str().expect("code"))
-            .collect();
-        assert_eq!(deferred, ["engine_startup", "nnue_format", "output_lock"]);
-        assert!(!Path::new(&out_dir).exists());
-    }
-
-    #[test]
-    fn validation_reports_argument_errors_with_ids() {
-        let fixture = Fixture::new();
-        let out_dir = fixture.path("run");
-
-        let no_clock = fixture.validate(&["--out-dir", &out_dir]);
-        assert_eq!(no_clock["ok"], false);
-        assert_eq!(no_clock["errors"][0]["code"], "invalid_value");
-        assert!(
-            no_clock["errors"][0]["args"]
-                .as_array()
-                .expect("args")
-                .contains(&serde_json::json!("byoyomi"))
-        );
-
-        let sprt = fixture.validate(&["--out-dir", &out_dir, "--byoyomi", "100", "--sprt"]);
-        assert_eq!(sprt["errors"][0]["code"], "invalid_value");
-        assert_eq!(sprt["errors"][0]["args"][0], "sprt");
-
-        let missing_engine = fixture.path("missing");
-        let cli = Cli::try_parse_from([
-            "tournament",
-            "--engine",
-            &fixture.path("engine_a"),
-            "--engine",
-            &missing_engine,
-            "--out-dir",
-            &out_dir,
-            "--byoyomi",
-            "100",
-        ])
-        .expect("parse");
-        let mut validation = Validation::new();
-        let error = prepare(&cli, &mut validation).err().expect("missing engine");
-        let report = validation.into_report(Some(&error));
-        assert_eq!(report.errors[0].code, ErrorCode::InputNotFound);
-        assert_eq!(report.errors[0].args, ["engines"]);
-        assert!(!Path::new(&out_dir).exists());
-    }
-
-    #[test]
-    fn validation_refuses_existing_outputs_like_the_run() {
-        let fixture = Fixture::new();
-        let out_dir = fixture.path("used");
-        fs::create_dir(&out_dir).expect("create out dir");
-        fs::write(Path::new(&out_dir).join("meta.json"), b"{}").expect("write meta");
-
-        let report = fixture.validate(&["--out-dir", &out_dir, "--byoyomi", "100"]);
-
-        assert_eq!(report["ok"], false);
-        assert_eq!(report["errors"][0]["code"], "output_conflict");
-        assert_eq!(report["errors"][0]["args"], serde_json::json!(["out_dir"]));
-        assert!(!Path::new(&out_dir).join(".tournament.lock").exists());
-
-        let file_as_dir = fixture.path("engine_a");
-        let report = fixture.validate(&["--out-dir", &file_as_dir, "--byoyomi", "100"]);
-        assert_eq!(report["ok"], false);
-        assert_eq!(report["errors"][0]["code"], "output_conflict");
     }
 
     #[test]

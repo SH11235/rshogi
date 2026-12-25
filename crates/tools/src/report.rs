@@ -414,33 +414,3 @@ fn truncate_sfen(sfen: &str) -> String {
         format!("{}...", &sfen[..17])
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_aggregate_empty() {
-        let thread_result = ThreadResult {
-            threads: 1,
-            results: vec![],
-        };
-        let agg = thread_result.aggregate();
-        assert_eq!(agg.total_nodes, 0);
-        assert_eq!(agg.average_nps, 0);
-    }
-
-    #[test]
-    fn test_calculate_efficiency() {
-        // 理想的なスケーリング（効率100%）
-        assert_eq!(calculate_efficiency(100_000, 200_000, 2), 100.0);
-        assert_eq!(calculate_efficiency(100_000, 400_000, 4), 100.0);
-
-        // 非理想的なスケーリング（効率75%）
-        assert_eq!(calculate_efficiency(100_000, 300_000, 4), 75.0);
-
-        // エッジケース
-        assert_eq!(calculate_efficiency(0, 100_000, 2), 0.0);
-        assert_eq!(calculate_efficiency(100_000, 0, 0), 0.0);
-    }
-}

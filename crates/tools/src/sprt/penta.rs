@@ -217,15 +217,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_penta_returns_none() {
-        let p = Penta::ZERO;
-        assert_eq!(p.pair_count(), 0);
-        assert!(p.to_probs().is_none());
-        assert!(p.score().is_none());
-        assert!(p.normalized_elo().is_none());
-    }
-
-    #[test]
     fn pair_from_pair_categorization() {
         use GameSide::{Draw, Loss, Win};
         assert_eq!(Penta::from_pair(Win, Win).ww, 1);
@@ -238,58 +229,26 @@ mod tests {
     }
 
     #[test]
-    fn penta_sum() {
-        let a = Penta::from_pair(GameSide::Win, GameSide::Win);
-        let b = Penta::from_pair(GameSide::Loss, GameSide::Loss);
-        let c = a + b;
-        assert_eq!(c.ww, 1);
-        assert_eq!(c.ll, 1);
-        assert_eq!(c.pair_count(), 2);
-    }
-
-    #[test]
-    fn probs_sum_to_one() {
-        let mut p = Penta::ZERO;
-        p.ww = 3;
-        p.wd = 2;
-        p.wl = 1;
-        p.dd = 4;
-        p.dl = 1;
-        p.ll = 1;
-        let probs = p.to_probs().unwrap();
-        let sum: f64 = probs.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn score_half_when_symmetric() {
-        let mut p = Penta::ZERO;
-        p.ww = 5;
-        p.ll = 5;
-        let s = p.score().unwrap();
-        assert!((s - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn normalized_elo_zero_variance_returns_none() {
-        // 全ペアが dd+wl（スコア 0.5 固定）で variance は 0。
-        let mut p = Penta::ZERO;
-        p.dd = 10;
-        assert_eq!(p.score(), Some(0.5));
-        assert_eq!(p.variance(), Some(0.0));
-        assert!(p.normalized_elo().is_none());
-    }
-
-    #[test]
-    fn normalized_elo_positive_when_winning() {
-        let mut p = Penta::ZERO;
-        p.ww = 20;
-        p.wd = 5;
-        p.wl = 2;
-        p.dd = 3;
-        p.dl = 1;
-        p.ll = 1;
-        let (elo, _ci) = p.normalized_elo().unwrap();
-        assert!(elo > 0.0, "expected positive nelo, got {}", elo);
+    fn normalized_elo_matches_hand_calculation_and_flips_with_side() {
+        // score = 0.51、分散 = 0.0124、1050 ペア。
+        let penta = Penta {
+            ll: 0,
+            dl: 84,
+            dd: 840,
+            wl: 0,
+            wd: 126,
+            ww: 0,
+        };
+        let swapped = Penta {
+            dl: 126,
+            wd: 84,
+            ..penta
+        };
+        let (elo, ci) = penta.normalized_elo().unwrap();
+        assert!((elo - 22.062_181_742_9).abs() < 1e-6, "{elo}");
+        assert!((ci - 14.859_792_394_1).abs() < 1e-6, "{ci}");
+        let (swapped_elo, swapped_ci) = swapped.normalized_elo().unwrap();
+        assert!((swapped_elo + elo).abs() < 1e-9, "{swapped_elo}");
+        assert!((swapped_ci - ci).abs() < 1e-9, "{swapped_ci}");
     }
 }

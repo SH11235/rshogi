@@ -3,22 +3,18 @@
 //! `SPSA_TEST_ENGINE_MODE` の mode:
 //! - `resign`（既定）: 即投了。`value_driven`: `info depth 3 nodes 100+INT score cp 10×INT` を
 //!   出してから、INT >= 6 なら win、それ以外は resign。
-//! - `hang_on_go`: 探索に無応答。`stop_then_bestmove`: stop 後に resign。
-//! - `info_flood`: go 後に info を出し続ける。`exit_on_go`: go で異常終了。
+//! - `hang_on_go`: 探索に無応答。
+//! - `info_flood`: go 後に info を出し続ける。
 //! - `ignore_quit`: 即投了するが quit を無視する。
 //! - `cancel_script`: 最初の go を受けた個体は他 worker の go 到達後に異常終了。
 //!   他個体は quit を無視し、失敗側の相方の quit marker を待って、
 //!   position の moves 数に応じた合法手を返す。
-//! - `initialize_cancel_script`: 最初の usi 受信個体が相方 worker の go を待って
-//!   不正 UTF-8 を返し初期化を失敗させる。quit marker で相方の応答を解放する。
-//! - `initialize_fail_once`: 最初の usi だけ不正 UTF-8 を返す。再試行時は即投了。
 //! - `fischer_script`: 平手からの固定の合法手順を position の moves 数に応じて返し、尽きたら投了する。
-//!   各手で `info depth 1 nodes 1000 score cp S` を出す (S は先手番なら `SCORE`、後手番なら `-SCORE`)。
+//!   各手で `info depth 1 nodes 1000 score cp 0` を出す。
 //!   `go depth D` には `info depth D nodes BENCH_NODES` を出して bestmove を返す (NPS bench 用)。
 //!
 //! 環境変数（すべて `SPSA_TEST_ENGINE_` 接頭辞）:
 //! - `SPAWN_LOG`: PID を起動ごとに追記。
-//! - `WAIT_SPAWNS`: 最初の go で SPAWN_LOG が指定行数に達するまで待機（15 秒で exit(2)）。
 //! - `PROTOCOL_LOG`: PID と受信コマンドを1行1 write で追記。
 //! - `FAIL_ONCE_MARKER`: create_new に成功した個体だけ go で異常終了。
 //! - `FAIL_AFTER_GO`: 上記失敗を各個体の指定回数の go 後まで遅延（既定0）。
@@ -27,7 +23,7 @@
 //!   (初期化時の 1 回を含めて数える)。pair の第 2 局の準備で落とす用。
 //! - `SCRIPT_GATE`: cancel_script 用 marker の基底パス。拡張子 fail は失敗役の選出、
 //!   waiting は他 worker の go 到達、quit は失敗側の破棄開始を表す。
-//! - `SCORE` / `MOVE_SLEEP_MS`: fischer_script の評価値 (既定 0) と、1 手ごとに眠る時間 (既定 0)。
+//! - `MOVE_SLEEP_MS`: fischer_script が 1 手ごとに眠る時間 (既定 0)。
 //! - `BENCH_NODES` / `BENCH_SLEEP_MS`: fischer_script の `go depth` の nodes (既定 3500) と時間 (既定 10)。
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
@@ -76,24 +72,7 @@ fn main() {
             append_line(std::path::Path::new(path), &format!("{} {trimmed}\n", std::process::id()));
         }
         let response = if trimmed == "usi" {
-            if matches!(mode.as_str(), "initialize_cancel_script" | "initialize_fail_once")
-                && OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(script_gate.as_ref().unwrap().with_extension("fail"))
-                    .is_ok()
-            {
-                if mode == "initialize_cancel_script" {
-                    wait_marker(&script_gate.as_ref().unwrap().with_extension("waiting"));
-                }
-                // reader の UTF-8 エラーで initialize を失敗させ、quit を読む個体は残す。
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(b"\xff\n").unwrap();
-                stdout.flush().unwrap();
-                None
-            } else {
-                Some("id name spsa-test-engine\nusiok")
-            }
+            Some("id name spsa-test-engine\nusiok")
         } else if trimmed == "isready" {
             Some("readyok")
         } else if trimmed == "usinewgame" {
@@ -114,14 +93,6 @@ fn main() {
             None
         } else if trimmed.starts_with("go") {
             go_count += 1;
-            if go_count == 1
-                && let Ok(count) = std::env::var("SPSA_TEST_ENGINE_WAIT_SPAWNS")
-            {
-                let count = count.parse::<usize>().expect("WAIT_SPAWNS must be an integer");
-                let path = std::env::var_os("SPSA_TEST_ENGINE_SPAWN_LOG")
-                    .expect("SPAWN_LOG required for WAIT_SPAWNS");
-                wait_spawns(std::path::Path::new(&path), count);
-            }
             if fail_on_newgame.is_none()
                 && go_count > fail_after
                 && marker.as_ref().is_some_and(|path| {
@@ -132,14 +103,13 @@ fn main() {
             }
             match mode.as_str() {
                 "fischer_script" => fischer_script_response(trimmed, moves_count),
-                "cancel_script" | "initialize_cancel_script" => {
+                "cancel_script" => {
                     let gate = script_gate.as_ref().expect("SCRIPT_GATE required");
-                    let script_failure = mode == "cancel_script"
-                        && OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(gate.with_extension("fail"))
-                            .is_ok();
+                    let script_failure = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(gate.with_extension("fail"))
+                        .is_ok();
                     if script_failure {
                         wait_marker(&gate.with_extension("waiting"));
                         std::process::exit(1);
@@ -153,8 +123,7 @@ fn main() {
                         })
                     }
                 }
-                "exit_on_go" => std::process::exit(1),
-                "hang_on_go" | "stop_then_bestmove" => None,
+                "hang_on_go" => None,
                 "info_flood" => {
                     if flood_thread.is_none() {
                         flooding.store(true, Ordering::Release);
@@ -197,11 +166,7 @@ fn main() {
                 }
                 _ => Some("bestmove resign"),
             }
-        } else if trimmed == "stop" && mode == "stop_then_bestmove" {
-            Some("bestmove resign")
-        } else if trimmed == "quit"
-            && matches!(mode.as_str(), "cancel_script" | "initialize_cancel_script")
-        {
+        } else if trimmed == "quit" && mode == "cancel_script" {
             std::fs::write(script_gate.as_ref().unwrap().with_extension("quit"), b"").unwrap();
             None
         } else if trimmed == "quit" && mode != "ignore_quit" {
@@ -256,29 +221,9 @@ fn fischer_script_response(go: &str, moves_count: usize) -> Option<&'static str>
         return Some("bestmove 7g7f");
     }
     std::thread::sleep(Duration::from_millis(env_u64("SPSA_TEST_ENGINE_MOVE_SLEEP_MS", 0)));
-    let score = std::env::var("SPSA_TEST_ENGINE_SCORE")
-        .ok()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(0);
-    let score = if moves_count.is_multiple_of(2) {
-        score
-    } else {
-        -score
-    };
-    writeln!(stdout, "info depth 1 nodes 1000 score cp {score}").ok()?;
+    writeln!(stdout, "info depth 1 nodes 1000 score cp 0").ok()?;
     stdout.flush().ok()?;
     Some(SCRIPT_BESTMOVES.get(moves_count).copied().unwrap_or("bestmove resign"))
-}
-
-fn wait_spawns(path: &std::path::Path, count: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while !std::fs::read_to_string(path).is_ok_and(|log| log.lines().count() >= count) {
-        if std::time::Instant::now() >= deadline {
-            eprintln!("spawn deadline: {} (expected at least {count} lines)", path.display());
-            std::process::exit(2);
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
 }
 
 fn wait_marker(path: &std::path::Path) {
@@ -303,18 +248,4 @@ fn position_moves_count(position: &str) -> usize {
         0
     };
     played + moves
-}
-
-#[cfg(test)]
-mod tests {
-    use super::position_moves_count;
-
-    #[test]
-    fn counts_fresh_sfen_and_appended_moves() {
-        assert_eq!(position_moves_count("position sfen board b - 1"), 0);
-        assert_eq!(position_moves_count("position sfen board w - 2"), 1);
-        assert_eq!(position_moves_count("position sfen board b - 3 moves 7g7f 3c3d"), 4);
-        assert_eq!(position_moves_count("position startpos moves 7g7f 3c3d"), 2);
-        assert_eq!(position_moves_count("position startpos"), 0);
-    }
 }

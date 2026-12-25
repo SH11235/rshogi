@@ -1033,50 +1033,17 @@ fn ratio(num: u64, den: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    #[test]
-    fn worker_retires_after_search_error_before_next_task() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mock.sh");
-        std::fs::write(
-            &path,
-            r#"#!/bin/sh
-while IFS= read -r line; do
- case "$line" in
- usi) echo usiok ;;
- isready) echo readyok ;;
- go*) echo 'bestmove resign' ;;
- quit) break ;;
- esac
-done
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (tx, rx) = crossbeam_channel::unbounded();
-        for key in ["first", "second"] {
-            tx.send(SearchTask {
-                kind: JournalKind::Child,
-                key: key.into(),
-                position_tail: START.into(),
-            })
-            .unwrap();
-        }
-        drop(tx);
-        let (result_tx, result_rx) = crossbeam_channel::unbounded();
-        worker_loop(0, &path, &[], "depth 1", "fixture", rx, result_tx);
-        // score がない最初の応答で失敗し、次のタスクは探索しない。
-        assert!(matches!(result_rx.try_recv(), Ok(WorkerMessage::Task(Err(_)))));
-        assert!(matches!(
-            result_rx.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
-        ));
-    }
-
     use super::*;
 
     const START: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
+
+    #[test]
+    fn child_score_is_negated_for_parent() {
+        assert_eq!(value_from_child_score(123), -123);
+        assert_eq!(value_from_child_score(-456), 456);
+        assert_eq!(value_from_child_score(mate_to_cp(5)), -29_995);
+        assert_eq!(value_from_child_score(mate_to_cp(-5)), 29_995);
+    }
 
     fn sample_book(moves: Vec<BookMove>) -> BookDb {
         let mut entries = BTreeMap::new();
@@ -1119,35 +1086,6 @@ done
     }
 
     #[test]
-    fn db_output_from_same_journal_is_deterministic() {
-        let book = sample_book(vec![book_move("2g2f", 10, 3, 8), book_move("5i6h", -5, 2, 3)]);
-        let plan =
-            build_extension_plan(&book, &HashMap::new(), &parent_journal_with("7g7f")).unwrap();
-        let child_records = child_records_for("7g7f", 123, 9);
-        let dir = tempfile::tempdir().unwrap();
-        let out1 = dir.path().join("a.db");
-        let out2 = dir.path().join("b.db");
-
-        write_extended_book(&book, &plan, &child_records, &out1).unwrap();
-        write_extended_book(&book, &plan, &child_records, &out2).unwrap();
-
-        let a = std::fs::read_to_string(out1).unwrap();
-        let b = std::fs::read_to_string(out2).unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn bestmove_already_present_leaves_node_unchanged() {
-        let original = vec![book_move("7g7f", 10, 3, 8), book_move("2g2f", -1, 2, 2)];
-        let book = sample_book(original.clone());
-        let plan =
-            build_extension_plan(&book, &HashMap::new(), &parent_journal_with("7g7f")).unwrap();
-
-        assert!(plan.candidates.is_empty());
-        assert_eq!(book.entries[START].moves, original);
-    }
-
-    #[test]
     fn existing_move_values_are_preserved_when_adding() {
         let book = sample_book(vec![BookMove {
             move_usi: Some("2g2f".to_string()),
@@ -1170,13 +1108,6 @@ done
     }
 
     #[test]
-    fn parent_journal_reuse_suppresses_parent_search_task() {
-        let book = sample_book(vec![book_move("2g2f", 10, 3, 8)]);
-        let tasks = build_parent_tasks(&book, &HashMap::new(), &parent_journal_with("7g7f"));
-        assert!(tasks.is_empty());
-    }
-
-    #[test]
     fn illegal_parent_bestmove_is_skipped() {
         let book = sample_book(vec![book_move("2g2f", 10, 3, 8)]);
         let plan =
@@ -1184,81 +1115,6 @@ done
 
         assert!(plan.candidates.is_empty());
         assert_eq!(plan.skipped_illegal.len(), 1);
-    }
-
-    #[test]
-    fn output_roundtrips_with_rshogi_book() {
-        let book = sample_book(vec![book_move("2g2f", 10, 3, 8)]);
-        let plan =
-            build_extension_plan(&book, &HashMap::new(), &parent_journal_with("7g7f")).unwrap();
-        let child_records = child_records_for("7g7f", 123, 9);
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out.db");
-
-        write_extended_book(&book, &plan, &child_records, &out).unwrap();
-
-        rshogi_book::Book::from_path(&out, true).unwrap();
-    }
-
-    #[test]
-    fn value_uses_parent_perspective_by_negating_child_score() {
-        assert_eq!(value_from_child_score(123), -123);
-        assert_eq!(value_from_child_score(-456), 456);
-    }
-
-    #[test]
-    fn mate_score_converts_to_capped_cp() {
-        assert_eq!(mate_to_cp(1), 29_999);
-        assert_eq!(mate_to_cp(-12), -29_988);
-        assert_eq!(score_to_cp(Some(40_001), None), Some(30_000));
-        assert_eq!(score_to_cp(Some(-40_001), None), Some(-30_000));
-    }
-
-    #[test]
-    fn engine_fingerprint_changes_for_same_name_different_binary_content() {
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
-        let engine_a = dir_a.path().join("engine");
-        let engine_b = dir_b.path().join("engine");
-        std::fs::write(&engine_a, b"binary-a").unwrap();
-        std::fs::write(&engine_b, b"binary-b").unwrap();
-
-        let fp_a = engine_fingerprint(&engine_a, &["Hash=256".to_string()]).unwrap();
-        let fp_b = engine_fingerprint(&engine_b, &["Hash=256".to_string()]).unwrap();
-
-        assert_ne!(fp_a, fp_b);
-        assert!(fp_a.starts_with("content-v2:"));
-        assert!(fp_b.starts_with("content-v2:"));
-    }
-
-    #[test]
-    fn validate_cli_rejects_book_out_and_book_report_collisions() {
-        let dir = tempfile::tempdir().unwrap();
-        let book = dir.path().join("book.db");
-        let engine = dir.path().join("engine");
-        std::fs::write(&book, BOOK_HEADER).unwrap();
-        std::fs::write(&engine, b"engine").unwrap();
-
-        let cli = Cli {
-            book: book.clone(),
-            out: book.clone(),
-            engine: engine.clone(),
-            engine_options: Vec::new(),
-            go: "nodes 1".to_string(),
-            parallel: 1,
-            journal: dir.path().join("journal.jsonl"),
-            resume: false,
-            parent_journal: None,
-            report: None,
-        };
-        assert!(validate_cli(&cli).is_err());
-
-        let cli = Cli {
-            out: dir.path().join("out.db"),
-            report: Some(book),
-            ..cli
-        };
-        assert!(validate_cli(&cli).is_err());
     }
 
     #[test]

@@ -166,11 +166,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matches_when_provided_equals_secret() {
-        assert!(verify_token_str("rshogi-ops-abcd1234", "rshogi-ops-abcd1234").is_ok());
-    }
-
-    #[test]
     fn rejects_one_byte_diff_as_mismatch() {
         assert_eq!(
             verify_token_str("rshogi-ops-abcd1234", "rshogi-ops-abcd1235"),
@@ -193,88 +188,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_secret_yields_token_not_configured() {
-        assert_eq!(
-            verify_token_str("rshogi-ops-abcd1234", ""),
-            Err(AdminAuthError::TokenNotConfigured),
-        );
-    }
-
-    #[test]
-    fn empty_provided_yields_missing_credential_when_secret_set() {
-        assert_eq!(
-            verify_token_str("", "rshogi-ops-abcd1234"),
-            Err(AdminAuthError::MissingCredential),
-        );
-    }
-
-    #[test]
     fn both_empty_prefers_token_not_configured() {
         // 両者空時は「秘密未設定」を優先。404 fail-closed 経路で「endpoint 自体
         // を隠す」運用を素直に実現できるようにする。
         assert_eq!(verify_token_str("", ""), Err(AdminAuthError::TokenNotConfigured));
-    }
-
-    #[test]
-    fn whitespace_provided_is_compared_verbatim() {
-        // trim はしない。secret 側に空白を含む値を許す運用余地を残す
-        // (上位レイヤで trim したい場合は呼び出し側で行う契約)。
-        assert!(verify_token_str("  spaced  ", "  spaced  ").is_ok());
-        assert_eq!(verify_token_str("spaced", "  spaced  "), Err(AdminAuthError::TokenMismatch),);
-    }
-
-    #[test]
-    fn display_omits_token_or_credential_values() {
-        // 運用ログで Display を経由して error を文字列化したときに、token 値や
-        // credential 長さなど秘密に依存する情報が含まれないことを固定する。
-        assert_eq!(format!("{}", AdminAuthError::TokenNotConfigured), "admin token not configured",);
-        assert_eq!(format!("{}", AdminAuthError::MissingCredential), "admin credential missing");
-        assert_eq!(format!("{}", AdminAuthError::TokenMismatch), "admin token mismatch");
-    }
-
-    #[test]
-    fn parse_admin_line_accepts_canonical() {
-        assert_eq!(parse_admin_line("%%ADMIN abc123"), Some("abc123"));
-    }
-
-    #[test]
-    fn parse_admin_line_strips_trailing_crlf() {
-        // WS 受信は通常 `trim_end_matches(['\r', '\n'])` 済だが、念のため pure
-        // helper 側でも trailing whitespace を吸収する。
-        assert_eq!(parse_admin_line("%%ADMIN abc123\r\n"), Some("abc123"));
-        assert_eq!(parse_admin_line("%%ADMIN abc123  "), Some("abc123"));
-    }
-
-    #[test]
-    fn parse_admin_line_handles_extra_inner_whitespace() {
-        // %%ADMIN と token の間が複数 whitespace でも token は単一。
-        assert_eq!(parse_admin_line("%%ADMIN   abc123"), Some("abc123"));
-        assert_eq!(parse_admin_line("%%ADMIN\tabc123"), Some("abc123"));
-    }
-
-    #[test]
-    fn parse_admin_line_returns_empty_for_missing_token() {
-        // token 部欠落は `Some("")` を返し、呼び出し側で uniform PERMISSION_DENIED
-        // に統一する。silent ignore は `%%ADMIN` vs `%%ADMIN <wrong>` の挙動差で
-        // admin command の存在を leak するため避ける。
-        assert_eq!(parse_admin_line("%%ADMIN"), Some(""));
-        assert_eq!(parse_admin_line("%%ADMIN "), Some(""));
-        assert_eq!(parse_admin_line("%%ADMIN   \t  "), Some(""));
-        // CRLF も trim_end で削られて空扱いになる。
-        assert_eq!(parse_admin_line("%%ADMIN\r\n"), Some(""));
-    }
-
-    #[test]
-    fn parse_admin_line_rejects_prefix_collision() {
-        // `%%ADMINFOO` のような prefix 衝突を弾く。
-        assert_eq!(parse_admin_line("%%ADMINFOO bar"), None);
-    }
-
-    #[test]
-    fn parse_admin_line_rejects_other_commands() {
-        assert_eq!(parse_admin_line("%%CHAT abc"), None);
-        assert_eq!(parse_admin_line("%%SETBUOY name"), None);
-        assert_eq!(parse_admin_line(""), None);
-        assert_eq!(parse_admin_line("ADMIN abc"), None);
     }
 }

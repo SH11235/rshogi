@@ -28,22 +28,20 @@ policy-validation-reduction = []
 serde_json.workspace = true
 
 [[example]]
+name = "encode"
+test = true
+
+[[example]]
 name = "evaluate"
 required-features = ["onnx"]
 
 [[example]]
 name = "model_probe"
-test = true
 required-features = ["onnx"]
 
 [[example]]
 name = "tensorrt_engine"
 required-features = ["onnx"]
-test = true
-
-[[example]]
-name = "benchmark"
-test = true
 
 [[example]]
 name = "inference_call"

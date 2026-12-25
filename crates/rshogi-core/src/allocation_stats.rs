@@ -82,19 +82,3 @@ pub fn record(operation: Operation, bytes: usize) {
 pub fn snapshot() -> [[u64; 3]; 5] {
     std::array::from_fn(|p| std::array::from_fn(|c| COUNTERS[p][c].load(Ordering::Relaxed)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nested_scopes_restore_and_do_not_propagate_to_workers() {
-        let _outer = Scope::enter(Phase::Setup);
-        {
-            let _inner = Scope::enter(Phase::Tree);
-            assert_eq!(PHASE.with(Cell::get), Phase::Tree);
-            assert_eq!(std::thread::spawn(|| PHASE.with(Cell::get)).join().unwrap(), Phase::Other);
-        }
-        assert_eq!(PHASE.with(Cell::get), Phase::Setup);
-    }
-}

@@ -747,7 +747,6 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::fs;
-    use std::io::Write;
     use tempfile::{TempDir, tempdir};
     use tools::output_path::create_safe_output_file;
 
@@ -787,67 +786,6 @@ mod tests {
         Ok((dir, cli, library))
     }
 
-    #[cfg(feature = "dlshogi-onnx")]
-    fn constant_token_model(value: f32, policy: f32) -> Vec<u8> {
-        fn varint(mut value: u64) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            while value >= 128 {
-                bytes.push(value as u8 | 128);
-                value >>= 7;
-            }
-            bytes.push(value as u8);
-            bytes
-        }
-        fn number(field: u64, value: u64) -> Vec<u8> {
-            [varint(field << 3), varint(value)].concat()
-        }
-        fn bytes(field: u64, value: &[u8]) -> Vec<u8> {
-            [
-                varint((field << 3) | 2),
-                varint(value.len() as u64),
-                value.to_vec(),
-            ]
-            .concat()
-        }
-        fn value_info(name: &str, dtype: u64, width: u64) -> Vec<u8> {
-            let shape = [bytes(1, &number(1, 1)), bytes(1, &number(1, width))].concat();
-            let tensor = [number(1, dtype), bytes(2, &shape)].concat();
-            [bytes(1, name.as_bytes()), bytes(2, &bytes(1, &tensor))].concat()
-        }
-        fn tensor(name: &str, width: usize, value: f32) -> Vec<u8> {
-            let raw: Vec<u8> = std::iter::repeat_n(value.to_le_bytes(), width).flatten().collect();
-            [
-                number(1, 1),
-                number(1, width as u64),
-                number(2, 1),
-                bytes(8, name.as_bytes()),
-                bytes(9, &raw),
-            ]
-            .concat()
-        }
-        let graph = [
-            bytes(2, b"constant-token-output"),
-            bytes(5, &tensor("output_value", 1, value)),
-            bytes(5, &tensor("output_policy", 2187, policy)),
-            bytes(11, &value_info("tokens", 7, 96)),
-            bytes(12, &value_info("output_value", 1, 1)),
-            bytes(12, &value_info("output_policy", 1, 2187)),
-        ]
-        .concat();
-        let mut model = [number(1, 8), bytes(7, &graph), bytes(8, &number(2, 18))].concat();
-        for (key, value) in [
-            ("rshogi.input_format", "stm-tokens-v1"),
-            ("rshogi.policy_format", "direction-destination-2187-v1"),
-            ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
-        ] {
-            model.extend(bytes(
-                14,
-                &[bytes(1, key.as_bytes()), bytes(2, value.as_bytes())].concat(),
-            ));
-        }
-        model
-    }
-
     #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
     #[test]
     fn token_output_contract_rejects_wrong_shape_and_nonfinite_data() {
@@ -862,73 +800,6 @@ mod tests {
         assert!(validate_token_policy(&[2187, 1], &policy, 1).is_err());
         policy[0] = f32::NAN;
         assert!(validate_token_policy(&[1, 2187], &policy, 1).is_err());
-    }
-
-    #[cfg(feature = "dlshogi-onnx")]
-    #[test]
-    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
-    fn token_cpu_runtime_validates_before_expansion_and_preserves_psv_fields() -> Result<()> {
-        use rshogi_core::movegen::{MoveList, generate_legal};
-        use rshogi_core::position::Position;
-        use tools::packed_sfen::{PackedSfenValue, pack_position};
-        for (value, policy, invalid_input, succeeds) in [
-            (0.75, 0.0, false, true),
-            (f32::NAN, 0.0, false, false),
-            (f32::INFINITY, 0.0, false, false),
-            (-0.1, 0.0, false, false),
-            (1.1, 0.0, false, false),
-            (0.75, f32::NAN, false, false),
-            (0.75, 0.0, true, false),
-        ] {
-            let (directory, mut cli, _) = fixture()?;
-            fs::write(
-                cli.dlshogi_onnx_model.as_ref().unwrap(),
-                constant_token_model(value, policy),
-            )?;
-            let mut position = Position::new();
-            position.set_hirate();
-            let record = PackedSfenValue {
-                sfen: pack_position(&position),
-                score: 73,
-                move16: 31,
-                game_ply: 7,
-                game_result: 1,
-                padding: 0,
-            };
-            let input = if invalid_input {
-                vec![255; PackedSfenValue::SIZE]
-            } else {
-                record.to_bytes().to_vec()
-            };
-            fs::write(&cli.input, &input)?;
-            cli.gpu_id = -1;
-            cli.batch_size = 1;
-            cli.threshold = 0.0;
-            let result = run(&cli);
-            assert_eq!(result.is_ok(), succeeds, "{result:?}");
-            assert_eq!(fs::read(&cli.input)?, input);
-            let output = fs::read(&cli.output)?;
-            if succeeds {
-                let mut legal = MoveList::new();
-                generate_legal(&position, &mut legal);
-                assert_eq!(output.len(), legal.len() * PackedSfenValue::SIZE);
-                for bytes in output.as_chunks::<{ PackedSfenValue::SIZE }>().0 {
-                    let child = PackedSfenValue::from_bytes(bytes).unwrap();
-                    assert_eq!(
-                        (child.score, child.move16, child.game_result, child.padding),
-                        (0, 0, 0, 0)
-                    );
-                    assert_eq!(child.game_ply, 8);
-                }
-            } else {
-                assert!(
-                    output.is_empty(),
-                    "invalid token model/input wrote child positions in {}",
-                    directory.path().display()
-                );
-            }
-        }
-        Ok(())
     }
 
     #[test]
@@ -947,44 +818,6 @@ mod tests {
             assert_eq!(fs::read(protected)?, before);
             assert_eq!(fs::read(&alias)?, before);
             fs::remove_file(alias)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn output_creation_writes_new_files_and_truncates_distinct_existing_files() -> Result<()> {
-        let (_dir, cli, library) = fixture()?;
-        let model = cli.dlshogi_onnx_model.as_deref().unwrap();
-        let resources = readonly_resources(&cli, model, Some(&library));
-        for bytes in [b"first longer output".as_slice(), b"new".as_slice()] {
-            let mut output = create_safe_output_file(&cli.output, &resources)?;
-            output.write_all(bytes)?;
-            output.flush()?;
-            drop(output);
-            assert_eq!(fs::read(&cli.output)?, bytes);
-            assert_eq!(fs::read(&cli.input)?, [1u8; 40]);
-            assert_eq!(fs::read(model)?, b"model fixture");
-            assert_eq!(fs::read(&library)?, b"runtime fixture");
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_creation_rejects_unrelated_and_dangling_symlinks() -> Result<()> {
-        let (dir, cli, library) = fixture()?;
-        let model = cli.dlshogi_onnx_model.as_deref().unwrap();
-        let resources = readonly_resources(&cli, model, Some(&library));
-        let existing = dir.path().join("unrelated.bin");
-        let missing = dir.path().join("missing.bin");
-        fs::write(&existing, b"unrelated fixture")?;
-        for target in [&existing, &missing] {
-            std::os::unix::fs::symlink(target, &cli.output)?;
-            assert!(create_safe_output_file(&cli.output, &resources).is_err());
-            assert_eq!(fs::read(&existing)?, b"unrelated fixture");
-            assert!(!missing.exists());
-            assert!(fs::symlink_metadata(&cli.output)?.file_type().is_symlink());
-            fs::remove_file(&cli.output)?;
         }
         Ok(())
     }

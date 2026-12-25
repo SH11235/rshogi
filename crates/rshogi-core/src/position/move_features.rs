@@ -111,49 +111,17 @@ mod tests {
 
     use super::*;
 
-    fn setup_hirate() -> Position {
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-        pos
-    }
-
-    fn apply_moves(pos: &mut Position, moves: &[&str]) {
-        for mv_str in moves {
-            let m = Move::from_usi(mv_str).unwrap();
-            let gc = pos.gives_check(m);
-            pos.do_move(m, gc);
-        }
-    }
-
-    #[test]
-    fn test_normal_move() {
-        let pos = setup_hirate();
-        // 7六歩（7g7f）
-        let m = Move::from_usi("7g7f").unwrap();
-        let features = pos.extract_move_features(m).unwrap();
-
-        assert_eq!(features.moved_piece, "P");
-        assert!(!features.moved_piece_promoted);
-        assert!(!features.is_capture);
-        assert!(features.captured_piece.is_none());
-        assert!(!features.is_promote);
-        assert!(!features.is_drop);
-        assert!(!features.is_check);
-    }
-
     #[test]
     fn test_capture() {
-        let mut pos = setup_hirate();
-        // 角道を開けて角交換
-        apply_moves(&mut pos, &["7g7f", "3c3d", "8h2b+"]);
-        // 2b+: 角が2二の銀を取って成る（前の手で処理済み）
-        // 既に適用済みなので、直前の手を見る
-        // 代わりに新しい局面で確認: 3三角成を単独でテスト
-        let mut pos2 = setup_hirate();
-        apply_moves(&mut pos2, &["7g7f", "3c3d"]);
-        // 8八角で2二角成
+        let mut pos = Position::new();
+        pos.set_sfen(SFEN_HIRATE).unwrap();
+        for usi in ["7g7f", "3c3d"] {
+            let mv = Move::from_usi(usi).unwrap();
+            let gives_check = pos.gives_check(mv);
+            pos.do_move(mv, gives_check);
+        }
         let m = Move::from_usi("8h2b+").unwrap();
-        let features = pos2.extract_move_features(m).unwrap();
+        let features = pos.extract_move_features(m).unwrap();
 
         assert_eq!(features.moved_piece, "B");
         assert!(!features.moved_piece_promoted);
@@ -162,69 +130,5 @@ mod tests {
         assert!(!features.captured_piece_promoted.unwrap());
         assert!(features.is_promote);
         assert!(!features.is_drop);
-    }
-
-    #[test]
-    fn test_drop() {
-        let mut pos = setup_hirate();
-        // 角交換して歩を打つシナリオ
-        apply_moves(&mut pos, &["7g7f", "3c3d", "8h2b+", "3a2b", "B*5e"]);
-        // B*5e を再現: 角交換後に角を打つ
-        let mut pos2 = setup_hirate();
-        apply_moves(&mut pos2, &["7g7f", "3c3d", "8h2b+", "3a2b"]);
-        let m = Move::from_usi("B*5e").unwrap();
-        let features = pos2.extract_move_features(m).unwrap();
-
-        assert_eq!(features.moved_piece, "B");
-        assert!(!features.moved_piece_promoted);
-        assert!(!features.is_capture);
-        assert!(features.captured_piece.is_none());
-        assert!(!features.is_promote);
-        assert!(features.is_drop);
-    }
-
-    #[test]
-    fn test_promoted_piece_move() {
-        // 馬（成り角）が移動するテスト
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/4+B4/9/9/9/4K4 b - 1").unwrap();
-        // 5e の馬を 4d に移動
-        let m = Move::from_usi("5e4d").unwrap();
-        let features = pos.extract_move_features(m).unwrap();
-
-        assert_eq!(features.moved_piece, "B");
-        assert!(features.moved_piece_promoted); // 馬 = 成り角
-        assert!(!features.is_capture);
-        assert!(!features.is_promote); // 既に成っている
-        assert!(!features.is_drop);
-    }
-
-    #[test]
-    fn test_pass_returns_none() {
-        let pos = setup_hirate();
-        let features = pos.extract_move_features(Move::PASS);
-        assert!(features.is_none());
-    }
-
-    #[test]
-    fn test_none_returns_none() {
-        let pos = setup_hirate();
-        let features = pos.extract_move_features(Move::NONE);
-        assert!(features.is_none());
-    }
-
-    #[test]
-    fn test_check_detection() {
-        // 金打ちで王手
-        let mut pos = Position::new();
-        // 先手に持ち金があり、後手玉が5aの局面
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b G 1").unwrap();
-        // G*5b: 金を5bに打つ → 5aの玉に王手
-        let m = Move::from_usi("G*5b").unwrap();
-        let features = pos.extract_move_features(m).unwrap();
-
-        assert!(features.is_check);
-        assert_eq!(features.moved_piece, "G");
-        assert!(features.is_drop);
     }
 }

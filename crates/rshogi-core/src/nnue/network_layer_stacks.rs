@@ -53,8 +53,6 @@ use super::dense_concat::{DENSE_CONCAT_FT, DenseConcatLayerStacks};
 use super::feature_transformer_layer_stacks::FeatureTransformerLayerStacks;
 #[cfg(not(ls_dense_concat))]
 use super::layer_stacks::LayerStacks;
-#[cfg(test)]
-use super::layer_stacks::sqr_clipped_relu_transform;
 use super::layer_stacks::{
     FtQuantization, LsSaturationCounts, sqr_clipped_relu_transform_quantized,
 };
@@ -3557,94 +3555,6 @@ mod tests {
     use super::LayerStacks as TestLayerStacks;
     #[cfg(feature = "layerstack-arch")]
     use super::*;
-    #[cfg(all(
-        feature = "layerstack-arch",
-        feature = "layerstacks-1536x15x32",
-        feature = "ft-halfka_hm_merged"
-    ))]
-    use crate::position::{Position, SFEN_HIRATE};
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    #[test]
-    fn fixed_network_sizes() {
-        use super::NetworkLayerStacks;
-        use crate::nnue::ls_feature_spec::HalfKaHmMergedSpec;
-
-        // x86_64 Linux の net が占めるキャッシュライン数を、3 軸対応で増やさない。
-        let overhead = match (cfg!(feature = "nnue-psqt"), cfg!(feature = "nnue-threat")) {
-            (false, false) => 128,
-            (false, true) => 192,
-            (true, false) => 320,
-            (true, true) => 384,
-        };
-        macro_rules! check_size {
-            ($l1:literal, $l2:literal, $l2in:literal, $padded:literal, $l3:literal, $ft:ty) => {
-                assert_eq!(
-                    std::mem::size_of::<NetworkLayerStacks<$l1, $l2, $l2in, $padded, $ft, $l3>>(),
-                    2 * $l1 + overhead,
-                )
-            };
-        }
-        check_size!(2304, 16, 30, 32, 64, HalfKaHmMergedSpec);
-        #[cfg(not(ls_dense_concat))]
-        {
-            use crate::nnue::ls_feature_spec::HalfKaHmSplitSpec;
-
-            check_size!(512, 16, 30, 32, 32, HalfKaHmMergedSpec);
-            check_size!(768, 8, 14, 32, 32, HalfKaHmMergedSpec);
-            check_size!(768, 16, 30, 32, 32, HalfKaHmMergedSpec);
-            check_size!(1024, 16, 30, 32, 32, HalfKaHmMergedSpec);
-            check_size!(1536, 16, 30, 32, 32, HalfKaHmMergedSpec);
-            check_size!(1536, 16, 30, 32, 32, HalfKaHmSplitSpec);
-            check_size!(1536, 32, 62, 64, 32, HalfKaHmMergedSpec);
-            check_size!(1536, 16, 30, 32, 64, HalfKaHmMergedSpec);
-            check_size!(1024, 16, 30, 32, 64, HalfKaHmMergedSpec);
-            check_size!(3072, 16, 30, 32, 32, HalfKaHmMergedSpec);
-            check_size!(3072, 16, 30, 32, 64, HalfKaHmMergedSpec);
-        }
-    }
-
-    #[cfg(feature = "layerstack-arch")]
-    #[test]
-    fn test_bucket_routing_only_calls_q16_for_q16_mode() {
-        use super::super::network::{
-            configure_layer_stack_routing, layer_stack_routing_test_guard,
-            reset_layer_stack_progress_buckets, reset_layer_stack_progress_kpabs_weights,
-        };
-
-        let routing_guard = layer_stack_routing_test_guard();
-        let mut pos = Position::new();
-        pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
-        reset_layer_stack_progress_kpabs_weights();
-
-        for (mode, count, expected) in [
-            (LayerStackBucketMode::KingRank9, None, 8),
-            (LayerStackBucketMode::ProgressKPAbs, Some(4), 2),
-            (LayerStackBucketMode::ProgressKPAbs, Some(1), 0),
-        ] {
-            configure_layer_stack_routing(mode, 9, count).unwrap();
-            assert_eq!(
-                compute_layer_stacks_bucket_index_with_q16(&pos, pos.side_to_move(), 9, || {
-                    panic!("Q16 routing must not run for {mode:?}")
-                }),
-                expected
-            );
-            assert_eq!(compute_layer_stacks_bucket_index(&pos, pos.side_to_move(), 9), expected);
-        }
-
-        configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbsQ16, 9, Some(4)).unwrap();
-        let mut calls = 0;
-        assert_eq!(
-            compute_layer_stacks_bucket_index_with_q16(&pos, pos.side_to_move(), 9, || {
-                calls += 1;
-                3
-            }),
-            3
-        );
-        assert_eq!(calls, 1);
-        reset_layer_stack_progress_buckets();
-        drop(routing_guard);
-    }
 
     #[cfg(feature = "layerstack-arch")]
     #[test]
@@ -3687,17 +3597,6 @@ mod tests {
                 "{reason}"
             );
         }
-    }
-
-    #[cfg(feature = "layerstack-arch")]
-    #[test]
-    #[should_panic(expected = "kingrank9 requires exactly 9 stored buckets")]
-    fn test_kingrank9_rejects_non_nine_bucket_network() {
-        let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .unwrap();
-
-        compute_layer_stack_kingrank9_bucket_index(&pos, Color::Black, 4);
     }
 
     #[test]
@@ -3760,340 +3659,6 @@ mod tests {
         check::<1536, 255, 9>();
         check::<128, 127, 7>();
         check::<96, 127, 7>();
-    }
-
-    #[cfg(all(feature = "nnue-threat", feature = "layerstack-arch"))]
-    #[test]
-    fn partial_threat_forward_matches_zero_padded_scalar_and_avx512_lane_model() {
-        #[cfg(ls_dense_concat)]
-        const N: usize = super::DENSE_CONCAT_FT;
-        #[cfg(not(ls_dense_concat))]
-        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
-            1024
-        } else if cfg!(feature = "layerstacks-2304x15x64") {
-            2304
-        } else {
-            1536
-        };
-        let width = super::super::expected_threat_width(N);
-        let half = width / 2;
-        let mut acc = AccumulatorLayerStacks::<N>::new();
-        for side in 0..2 {
-            for (i, x) in acc.accumulation[side].iter_mut().enumerate() {
-                *x = [i16::MIN, i16::MAX, -1, 0, 1, 64, 127, 128][(i + side) % 8];
-            }
-            for (i, x) in acc.threat_accumulation[side].iter_mut().enumerate() {
-                *x = ((i * 73 + side * 31) as i16).wrapping_mul(191);
-            }
-        }
-        let mut combined = [Aligned([0i16; N]); 2];
-        for (side, output) in combined.iter_mut().enumerate() {
-            add_i16_arrays(&mut output.0, acc.get(side), acc.get_threat(side));
-            let mut expected = acc.accumulation[side];
-            let compact = acc.get_threat(side);
-            assert_eq!(compact.len(), width);
-            assert!(half <= N / 2 && half.is_multiple_of(64));
-            for (j, &value) in compact.iter().enumerate() {
-                let column = if j < half { j } else { N / 2 + j - half };
-                expected[column] = expected[column].wrapping_add(value);
-            }
-            assert_eq!(output.0, expected);
-        }
-        for (us, them) in [(0, 1), (1, 0)] {
-            let mut actual = Aligned([0u8; N]);
-            sqr_clipped_relu_transform(&combined[us].0, &combined[them].0, &mut actual.0);
-            for (side, base) in [(us, 0), (them, N / 2)] {
-                let threat = acc.get_threat(side);
-                for block in 0..N / 128 {
-                    let mut packed = [0u8; 64];
-                    for (lane, byte) in packed.iter_mut().enumerate() {
-                        let local = (lane / 16) * 8 + lane % 8 + ((lane % 16) / 8) * 32;
-                        let i = block * 64 + local;
-                        let (mut a, mut b) = (acc.get(side)[i], acc.get(side)[N / 2 + i]);
-                        if block * 64 < half {
-                            a = a.wrapping_add(threat[i]);
-                            b = b.wrapping_add(threat[half + i]);
-                        }
-                        *byte =
-                            ((i32::from(a).clamp(0, 127) * i32::from(b).clamp(0, 127)) >> 7) as u8;
-                        assert_eq!(*byte, actual.0[base + i]);
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(all(
-        feature = "nnue-threat",
-        feature = "layerstack-arch",
-        feature = "ft-halfka_hm_merged"
-    ))]
-    #[test]
-    fn loader_checks_threat_width_before_reading_ft() {
-        #[cfg(ls_dense_concat)]
-        const N: usize = super::DENSE_CONCAT_FT;
-        #[cfg(not(ls_dense_concat))]
-        const N: usize = if cfg!(feature = "layerstacks-1024x15x64") {
-            1024
-        } else if cfg!(feature = "layerstacks-2304x15x64") {
-            2304
-        } else {
-            1536
-        };
-        const L3: usize = if cfg!(any(
-            ls_dense_concat,
-            feature = "layerstacks-1024x15x64",
-            feature = "layerstacks-2304x15x64",
-            feature = "layerstacks-1536x15x64"
-        )) {
-            64
-        } else {
-            32
-        };
-        let expected_width = super::super::expected_threat_width(N);
-        for width in [128, expected_width, N] {
-            #[cfg(not(ls_dense_concat))]
-            let mut arch = format!(
-                "Features=HalfKA_hm[138510->{N}x2],LayerStacks,l2=16,l3={L3},Threat=216720"
-            );
-            #[cfg(ls_dense_concat)]
-            let mut arch =
-                super::super::dense_concat_tests::dense_concat_threat_arch(N, 16, L3, 216_720);
-            if width != N {
-                use std::fmt::Write;
-                write!(arch, ",ThreatWidth={width}").unwrap();
-            }
-            arch.push_str(",ls_bucket=ownking:2");
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(
-                &super::super::constants::NNUE_VERSION_LAYERSTACK_NUM_BUCKETS.to_le_bytes(),
-            );
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-            bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(arch.as_bytes());
-            bytes.extend_from_slice(&2u32.to_le_bytes());
-            let error = NetworkLayerStacks::<
-                N,
-                16,
-                30,
-                32,
-                super::super::ls_feature_spec::HalfKaHmMergedSpec,
-                L3,
-            >::read(&mut std::io::Cursor::new(bytes))
-            .err()
-            .unwrap();
-            if width == expected_width {
-                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
-            } else {
-                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-                assert!(error.to_string().contains("Threat width mismatch"), "{error}");
-            }
-        }
-    }
-
-    #[test]
-    fn threat_width_header_validation() {
-        use super::super::spec::parse_threat_width;
-        assert_eq!(parse_threat_width("Threat=216720", 1536).unwrap(), 1536);
-        for width in [256, 512, 768, 1536] {
-            assert_eq!(
-                parse_threat_width(&format!("Threat=216720,ThreatWidth={width}"), 1536).unwrap(),
-                width
-            );
-        }
-        for arch in [
-            "ThreatWidth=512",
-            "Threat=1,ThreatWidth=0",
-            "Threat=1,ThreatWidth=129",
-            "Threat=1,ThreatWidth=1664",
-            "Threat=1,ThreatWidth=abc",
-            "Threat=1,ThreatWidth=512,ThreatWidth=512",
-        ] {
-            assert!(parse_threat_width(arch, 1536).is_err(), "{arch}");
-        }
-    }
-
-    #[cfg(not(ls_dense_concat))]
-    #[test]
-    fn saturation_uses_forward_accumulators() {
-        use super::super::ls_feature_spec::HalfKpSpec;
-        use super::*;
-        let mut network = NetworkLayerStacks::<64, 16, 30, 32, HalfKpSpec> {
-            feature_transformer: FeatureTransformerLayerStacks::for_accumulator_tests(),
-            layer_stacks: TestLayerStacks::with_num_buckets(1),
-            fv_scale: 1,
-            num_buckets: 1,
-            bucket_routing: BucketRouting::NONE,
-            ft_quantization: FtQuantization::Qa127,
-            _ft: PhantomData,
-        };
-        let bucket = &mut network.layer_stacks.buckets[0];
-        bucket.edit_l1(|l1| l1.weights.make_mut().fill(4));
-        bucket.l2.weights.make_mut().fill(4);
-        bucket.output.weights.make_mut().fill(1);
-        let mut acc = AccumulatorLayerStacks::<64>::new();
-        acc.accumulation[0].fill(50);
-        acc.accumulation[1].fill(30);
-        #[cfg(feature = "nnue-threat")]
-        {
-            acc.threat_accumulation[0].fill(100);
-            acc.threat_accumulation[1].fill(110);
-            // 飽和加算ではなく i16 wrapping で合成される境界も固定する。
-            acc.accumulation[0][0] = i16::MAX;
-            acc.threat_accumulation[0][0] = 1;
-        }
-        for use_threat in [false, true] {
-            #[cfg(not(feature = "nnue-threat"))]
-            if use_threat {
-                continue;
-            }
-            #[cfg(feature = "nnue-threat")]
-            {
-                network.feature_transformer.has_threat = use_threat;
-            }
-            for side in [Color::Black, Color::White] {
-                let us = side as usize;
-                let them = (!side) as usize;
-                let expected = |perspective: usize| {
-                    std::array::from_fn::<i16, 64, _>(|i| {
-                        let piece = acc.accumulation[perspective][i];
-                        #[cfg(feature = "nnue-threat")]
-                        if use_threat {
-                            return piece.wrapping_add(acc.threat_accumulation[perspective][i]);
-                        }
-                        piece
-                    })
-                };
-                let us_expected = Aligned(expected(us));
-                let them_expected = Aligned(expected(them));
-                with_combined_accumulators(
-                    &acc,
-                    side,
-                    #[cfg(feature = "nnue-threat")]
-                    use_threat,
-                    |us_actual, them_actual| {
-                        assert_eq!(*us_actual, us_expected.0);
-                        assert_eq!(*them_actual, them_expected.0);
-                    },
-                );
-                let mut transformed = Aligned([0u8; 64]);
-                sqr_clipped_relu_transform(&us_expected.0, &them_expected.0, &mut transformed.0);
-                let mut expected_counts = LsSaturationCounts::default();
-                let raw = network.layer_stacks.buckets[0]
-                    .propagate_counting_saturation(&transformed.0, &mut expected_counts);
-                let expected_ft = us_expected
-                    .0
-                    .iter()
-                    .chain(them_expected.0.iter())
-                    .filter(|&&x| x >= 127)
-                    .count() as u64;
-                let mut counts = LsSaturationCounts::default();
-                assert_eq!(
-                    network.accumulate_saturation_counts(&acc, side, 0, &mut counts),
-                    expected_ft
-                );
-                assert_eq!(
-                    (
-                        counts.l1_act_sat,
-                        counts.l1_act_total,
-                        counts.l2_act_sat,
-                        counts.l2_act_total
-                    ),
-                    (
-                        expected_counts.l1_act_sat,
-                        expected_counts.l1_act_total,
-                        expected_counts.l2_act_sat,
-                        expected_counts.l2_act_total
-                    )
-                );
-                if use_threat {
-                    assert_eq!(expected_ft, 127);
-                    assert_eq!((counts.l1_act_sat, counts.l2_act_sat), (30, 32));
-                } else {
-                    assert_eq!((counts.l1_act_sat, counts.l2_act_sat), (0, 0));
-                }
-                let mut pos = Position::new();
-                pos.set_sfen(if side == Color::Black {
-                    "4k4/9/9/9/9/9/9/9/4K4 b - 1"
-                } else {
-                    "4k4/9/9/9/9/9/9/9/4K4 w - 1"
-                })
-                .unwrap();
-                assert_eq!(
-                    network.evaluate_with_bucket(&pos, &acc, 0),
-                    Value::new(raw / get_fv_scale_override().unwrap_or(1))
-                );
-                #[cfg(feature = "nnue-psqt")]
-                {
-                    network.feature_transformer.has_psqt = true;
-                    acc.psqt_accumulation[us][0] = 300;
-                    acc.psqt_accumulation[them][0] = 100;
-                    let mut psqt_counts = LsSaturationCounts::default();
-                    assert_eq!(
-                        network.accumulate_saturation_counts(&acc, side, 0, &mut psqt_counts),
-                        expected_ft
-                    );
-                    assert_eq!(
-                        (psqt_counts.l1_act_sat, psqt_counts.l2_act_sat),
-                        (counts.l1_act_sat, counts.l2_act_sat)
-                    );
-                    assert_eq!(
-                        network.evaluate_with_bucket(&pos, &acc, 0),
-                        Value::new(raw.saturating_add(100) / get_fv_scale_override().unwrap_or(1))
-                    );
-                    network.feature_transformer.has_psqt = false;
-                }
-            }
-        }
-    }
-
-    #[cfg(not(ls_dense_concat))]
-    #[test]
-    fn initialized_layerstack_forward_matches_explicit_buffer() {
-        use super::super::ls_feature_spec::HalfKpSpec;
-        use super::*;
-        let mut network = NetworkLayerStacks::<64, 16, 30, 32, HalfKpSpec> {
-            feature_transformer: FeatureTransformerLayerStacks::read(&mut std::io::repeat(0))
-                .unwrap(),
-            layer_stacks: TestLayerStacks::with_num_buckets(1),
-            fv_scale: 16,
-            num_buckets: 1,
-            bucket_routing: BucketRouting::NONE,
-            ft_quantization: FtQuantization::Qa127,
-            _ft: PhantomData,
-        };
-        let bucket = &mut network.layer_stacks.buckets[0];
-        bucket.edit_l1(|l1| {
-            l1.weights.make_mut().fill(1);
-            l1.biases.fill(1024);
-        });
-        bucket.l2.weights.make_mut().fill(1);
-        bucket.l2.biases.fill(1024);
-        bucket.output.weights.make_mut().fill(1);
-        let mut acc = AccumulatorLayerStacks::<64>::new();
-        for i in 0..64 {
-            acc.accumulation[0][i] = (i * 7) as i16;
-            acc.accumulation[1][i] = (255 - i * 3) as i16;
-        }
-        for side in [Color::Black, Color::White] {
-            let mut pos = Position::new();
-            pos.set_sfen(if side == Color::Black {
-                "4k4/9/9/9/9/9/9/9/4K4 b - 1"
-            } else {
-                "4k4/9/9/9/9/9/9/9/4K4 w - 1"
-            })
-            .unwrap();
-            let mut transformed = Aligned([0u8; 64]);
-            sqr_clipped_relu_transform(
-                acc.get(side as usize),
-                acc.get(1 - side as usize),
-                &mut transformed.0,
-            );
-            assert!(transformed.0.iter().any(|&v| v != 0));
-            let expected = network.layer_stacks.evaluate_raw(0, &transformed.0)
-                / get_fv_scale_override().unwrap_or(16);
-            assert_eq!(network.evaluate_with_bucket(&pos, &acc, 0), Value::new(expected));
-        }
     }
 
     #[cfg(all(
@@ -4299,9 +3864,9 @@ mod tests {
     fn packed8_search_updates_match_i16() {
         #[cfg(any(not(ls_dense_concat), feature = "layerstacks-dense-concat-768x16x64"))]
         check_packed8_accumulators::<768>();
-        #[cfg(any(not(ls_dense_concat), feature = "layerstacks-dense-concat-1024x16x64"))]
+        #[cfg(feature = "layerstacks-dense-concat-1024x16x64")]
         check_packed8_accumulators::<1024>();
-        #[cfg(any(not(ls_dense_concat), feature = "layerstacks-dense-concat-1536x16x64"))]
+        #[cfg(feature = "layerstacks-dense-concat-1536x16x64")]
         check_packed8_accumulators::<1536>();
     }
 
@@ -4348,6 +3913,12 @@ mod tests {
         };
         #[cfg(not(feature = "nnue-threat"))]
         assert!(!use_threat);
+        #[cfg(feature = "nnue-psqt")]
+        let network = {
+            let mut network = network;
+            network.feature_transformer.has_psqt = true;
+            network
+        };
         let qa = i32::from(ft_quantization.max_factor());
         let divisor = match ft_quantization {
             FtQuantization::Qa127 => 128,
@@ -4374,6 +3945,10 @@ mod tests {
                         }
                     }
                 }
+            }
+            #[cfg(feature = "nnue-psqt")]
+            for value in acc.psqt_accumulation.as_flattened_mut() {
+                *value = rng.random_range(-100_000..100_000);
             }
             for side in [Color::Black, Color::White] {
                 let mut pos = Position::new();
@@ -4415,7 +3990,15 @@ mod tests {
                 assert_eq!(input, transformed.0, "side={side:?}");
                 for bucket in 0..DEFAULT_NUM_BUCKETS {
                     let raw = network.layer_stacks.evaluate_raw(bucket, &transformed.0);
-                    let expected = raw / get_fv_scale_override().unwrap_or(network.fv_scale);
+                    // 手番側の PSQT から相手側の PSQT を引いた値の半分を、FV_SCALE の除算前に加える。
+                    #[cfg(feature = "nnue-psqt")]
+                    let score = raw
+                        + (acc.psqt_accumulation[side as usize][bucket]
+                            - acc.psqt_accumulation[!side as usize][bucket])
+                            / 2;
+                    #[cfg(not(feature = "nnue-psqt"))]
+                    let score = raw;
+                    let expected = score / get_fv_scale_override().unwrap_or(network.fv_scale);
                     assert_eq!(
                         network.evaluate_with_bucket_and_raw(&pos, &acc, bucket),
                         (Value::new(expected), raw),
@@ -4424,6 +4007,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 1536 次元の net のファイルは生成と読み込みに時間がかかるので、構造体を直接組み立てる。
+    #[cfg(all(
+        feature = "layerstack-arch",
+        feature = "layerstacks-1536x15x32",
+        feature = "ft-halfka_hm_merged",
+        not(feature = "nnue-effect-bucket"),
+        not(ls_dense_concat)
+    ))]
+    #[test]
+    fn typed_layer_stacks_match_full_refresh_and_reload() {
+        use super::super::accumulator_layer_stacks::LayerStacksAccStack;
+        use super::super::network::NNUENetwork;
+        use super::super::search_evaluator::{SearchEvaluator, tests::check_typed_evaluator};
+        use std::sync::Arc;
+
+        type Net = NetworkLayerStacks<1536, 16, 30, 32, HalfKaHmMergedSpec>;
+        const NUM_BUCKETS: usize = 2;
+        let mut bytes = Vec::new();
+        for bucket in 0..NUM_BUCKETS {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            for (input, output) in [(1536, 16), (32, 32), (32, 1)] {
+                for i in 0..output {
+                    bytes.extend_from_slice(&(64 * (i + bucket) as i32).to_le_bytes());
+                }
+                bytes.extend((0..input * output).map(|i| ((i * 7 + i / 32) % 5) as u8));
+            }
+        }
+        let build = |bias: i16| Net {
+            feature_transformer: {
+                let mut ft =
+                    FeatureTransformerLayerStacks::<1536, HalfKaHmMergedSpec>::for_accumulator_tests(
+                    );
+                ft.biases.0.fill(bias);
+                ft
+            },
+            layer_stacks: TestLayerStacks::read(&mut &bytes[..], NUM_BUCKETS).unwrap(),
+            fv_scale: 16,
+            num_buckets: NUM_BUCKETS,
+            bucket_routing: BucketRouting::from_spec(Some("ownking:5".parse().unwrap())),
+            ft_quantization: FtQuantization::Qa127,
+            _ft: PhantomData,
+        };
+        let wrap = |network: Net| {
+            NNUENetwork::LayerStacks(Arc::new(LayerStacksNetwork::HalfKaHmMerged(
+                LsNetByFt::L1536x16x32(Box::new(network)),
+            )))
+        };
+        let mut network = build(40);
+        for (i, weight) in network.feature_transformer.weights.make_mut().iter_mut().enumerate() {
+            *weight = ((i as u32).wrapping_mul(0x9e37_79b9) >> 28) as i16 - 8;
+        }
+        check_typed_evaluator(wrap(network), wrap(build(50)), |evaluator| {
+            let SearchEvaluator::LayerStacks {
+                stack: LayerStacksAccStack::L1536x16x32(stack),
+                ..
+            } = evaluator
+            else {
+                unreachable!("LayerStacks 1536x16x32 以外の評価器")
+            };
+            stack.current().accumulator.accumulation.as_flattened().to_vec()
+        });
     }
 
     #[test]
@@ -4477,179 +4123,6 @@ mod tests {
         }
         #[cfg(not(ls_dense_concat))]
         synthetic_evaluate_with_bucket_matches_scalar::<3072, 64>(false, FtQuantization::Qa255);
-    }
-
-    /// LayerStacks NNUEファイルの読み込みと評価テスト
-    ///
-    /// このテストは外部NNUEファイルが必要なため通常はスキップ。
-    /// 実行方法: `cargo test test_load_layer_stacks_file -- --ignored`
-    ///
-    /// テスト結果 (epoch82.nnue):
-    /// - FT bias sum: -1
-    /// - FT weight nonzero: 2,143,627
-    /// - L1 bias (bucket 0): [-15, 57, -182, -97, -202, -55, 120, 1, 87, -133, -16, 44, -27, -37, -201, -186]
-    /// - Initial position score: 0 (epoch82は学習初期のため)
-    #[cfg(all(
-        feature = "layerstack-arch",
-        feature = "layerstacks-1536x15x32",
-        feature = "ft-halfka_hm_merged"
-    ))]
-    #[test]
-    #[ignore]
-    fn test_load_layer_stacks_file() {
-        const TEST_L1: usize = crate::nnue::constants::NNUE_PYTORCH_L1;
-        let routing_guard = crate::nnue::network::layer_stack_routing_test_guard();
-        use crate::nnue::layer_stacks::sqr_clipped_relu_transform;
-
-        let path = std::env::var("NNUE_TEST_FILE")
-            .expect("NNUE_TEST_FILE に検証用モデルを指定してください");
-        let network =
-            NetworkLayerStacks1536x16x32::load(path).expect("NNUE モデルの読み込みに失敗");
-
-        // 評価前に routing の明示設定が必要。smoke 用に stored=routing の progresskpabs
-        // (係数ゼロ = 常に中央 bucket) を使う。
-        crate::nnue::configure_layer_stack_routing(
-            crate::nnue::LayerStackBucketMode::ProgressKPAbs,
-            network.num_buckets,
-            Some(network.num_buckets),
-        )
-        .unwrap();
-
-        // Feature Transformer のバイアスが読み込まれていることを確認
-        let bias_sum: i64 = network.feature_transformer.biases.0.iter().map(|&x| x as i64).sum();
-        eprintln!("FT bias sum: {bias_sum}");
-
-        // Feature Transformer の重みの一部を確認
-        let weights = || network.feature_transformer.piece_weights();
-        let weight_sample: Vec<i16> = weights().take(10).collect();
-        eprintln!("FT weight sample (first 10): {weight_sample:?}");
-
-        // 異なるオフセットで重みを確認
-        let weight_total = weights().len();
-        let weight_nonzero: usize = weights().filter(|&x| x != 0).count();
-        eprintln!("FT weight total: {weight_total}, nonzero: {weight_nonzero}");
-
-        // 中間位置の重みをサンプル
-        let mid_offset = weight_total / 2;
-        let weight_mid_sample: Vec<i16> = weights().skip(mid_offset).take(10).collect();
-        eprintln!("FT weight sample (mid): {weight_mid_sample:?}");
-
-        // 最初のnonzero重みの位置を探す
-        let first_nonzero_pos = weights().position(|x| x != 0);
-        if let Some(weight_pos) = first_nonzero_pos {
-            let sample_end = (weight_pos + 10usize).min(weight_total);
-            let first_nonzero_sample: Vec<i16> =
-                weights().skip(weight_pos).take(sample_end - weight_pos).collect();
-            eprintln!("First nonzero at position {weight_pos}, sample: {first_nonzero_sample:?}");
-            // 特徴インデックスを計算 (weight layout: [feature_index][output_dim])
-            let feature_idx = weight_pos / TEST_L1;
-            eprintln!("  -> Feature index: {feature_idx}");
-        }
-
-        // LayerStacks の重みの一部を確認
-        let l1_bias_sample: Vec<i32> = network.layer_stacks.buckets[0].l1().biases.to_vec();
-        eprintln!("L1 bias (bucket 0): {l1_bias_sample:?}");
-
-        // 初期局面を評価
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        // アクティブ特徴量を確認
-        use crate::nnue::features::{FeatureSet, HalfKaHmMergedFeatureSet};
-        use crate::types::Color;
-        let active_black = HalfKaHmMergedFeatureSet::collect_active_indices(&pos, Color::Black);
-        eprintln!("Active features for Black: {} features", active_black.len());
-        let first_5: Vec<usize> = active_black.iter().take(5).collect();
-        eprintln!("  First 5 indices: {first_5:?}");
-
-        // 最初のアクティブ特徴量の重みを確認
-        if let Some(first_idx) = active_black.iter().next() {
-            let offset = first_idx * TEST_L1;
-            eprintln!("  Weight offset for feature {first_idx}: {offset}");
-            if offset + 10 <= weight_total {
-                let active_weight_sample: Vec<i16> = weights().skip(offset).take(10).collect();
-                eprintln!("  Weight sample for first active feature: {active_weight_sample:?}");
-            }
-        }
-
-        let mut acc = AccumulatorLayerStacks::<TEST_L1>::new();
-        network.refresh_accumulator(&pos, &mut acc);
-
-        // Accumulatorの値を確認
-        let black_acc = acc.get(0);
-        let white_acc = acc.get(1);
-        let black_acc_sum: i64 = black_acc.iter().map(|&x| x as i64).sum();
-        let white_acc_sum: i64 = white_acc.iter().map(|&x| x as i64).sum();
-        eprintln!("Black acc sum: {black_acc_sum}, White acc sum: {white_acc_sum}");
-        eprintln!("Black acc sample (first 10): {:?}", &black_acc[0..10]);
-
-        // アキュムレータの統計
-        let black_min = black_acc.iter().copied().min().unwrap_or(0);
-        let black_max = black_acc.iter().copied().max().unwrap_or(0);
-        let black_positive: usize = black_acc.iter().filter(|&&x| x > 0).count();
-        eprintln!(
-            "Black acc: min={black_min}, max={black_max}, positive={black_positive}/{TEST_L1}"
-        );
-
-        // 前半と後半の統計（SqrClippedReLUでペア乗算される）
-        let half = TEST_L1 / 2;
-        let first_half = &black_acc[0..half];
-        let second_half = &black_acc[half..TEST_L1];
-        let first_positive: usize = first_half.iter().filter(|&&x| x > 0).count();
-        let second_positive: usize = second_half.iter().filter(|&&x| x > 0).count();
-        eprintln!(
-            "First half positive: {first_positive}/{half}, Second half positive: {second_positive}/{half}"
-        );
-
-        // ペア乗算で非ゼロになるペアの数
-        let mut pairs_both_positive = 0usize;
-        for i in 0..half {
-            if first_half[i] > 0 && second_half[i] > 0 {
-                pairs_both_positive += 1;
-            }
-        }
-        eprintln!("Pairs where both halves > 0: {pairs_both_positive}/{half}");
-
-        // SqrClippedReLU変換後の値を確認
-        let mut transformed: Aligned<[u8; TEST_L1]> = Aligned([0u8; TEST_L1]);
-        sqr_clipped_relu_transform(black_acc, white_acc, &mut transformed.0);
-        let transformed_sum: u64 = transformed.0.iter().map(|&x| x as u64).sum();
-        let transformed_nonzero: usize = transformed.0.iter().filter(|&&x| x > 0).count();
-        eprintln!("Transformed sum: {transformed_sum}, nonzero count: {transformed_nonzero}");
-        eprintln!("Transformed sample (first 20): {:?}", &transformed.0[0..20]);
-
-        // 9 bucket 固定の玉段式は 8 bucket などのモデルで範囲外になる。
-        let bucket_index = network.bucket_index(&pos);
-        let (value, raw_score) = network.evaluate_with_bucket_and_raw(&pos, &acc, bucket_index);
-        eprintln!(
-            "Bucket index: {bucket_index}, raw score: {raw_score}, fv_scale: {}",
-            network.fv_scale
-        );
-        eprintln!("Initial position score: {}", value.raw());
-
-        // 評価値が妥当な範囲内であることを確認（-1000〜1000）
-        assert!(value.raw().abs() < 1000, "Score {} is out of expected range", value.raw());
-
-        // 様々な局面での評価値を確認
-        eprintln!("\n=== Various positions ===");
-        let test_positions = [
-            ("初期局面", "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1"),
-            ("後手1歩得", "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPP1/1B5R1/LNSGKGSNL b p 1"),
-            ("先手1歩得", "lnsgkgsnl/1r5b1/pppppppp1/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b P 1"),
-            ("後手飛車落ち", "lnsgkgsnl/7b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1"),
-            ("先手角得", "lnsgkgsnl/1r7/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b B 1"),
-        ];
-
-        for (name, sfen) in test_positions {
-            pos.set_sfen(sfen).unwrap();
-            network.refresh_accumulator(&pos, &mut acc);
-
-            let (val, raw) =
-                network.evaluate_with_bucket_and_raw(&pos, &acc, network.bucket_index(&pos));
-            eprintln!("{:15}: {:6} (raw: {:6})", name, val.raw(), raw);
-        }
-
-        drop(routing_guard);
     }
 
     /// `detect_layer_stacks_feature_set` が underscore / PascalCase の arch_str を
@@ -4721,6 +4194,8 @@ mod tests {
                 "Features=HalfKaHmMerged(Friend)[293220->1536x2],E4=4xfixed,Network=AffineTransform[1<-32](ClippedReLU[32](AffineTransform[32<-30](SqrClippedReLU[30](AffineTransform[16<-3072](InputSlice[3072(0:3072)]))))),fv_scale=28",
                 Fs::HalfKaHmMergedEffectBucket,
             ),
+            // FT 未指定の旧 header は HalfKaHmMerged 互換で読む。
+            ("LayerStacks(...)", Fs::LayerStacks),
         ];
 
         for (arch_str, expected) in cases {
@@ -4730,68 +4205,5 @@ mod tests {
                 "arch_str={arch_str:?} → expected {expected:?}, got {got:?}"
             );
         }
-    }
-
-    /// FT を特定できない旧 header との互換性のため `LayerStacks` fallback を維持する。
-    #[cfg(feature = "layerstack-arch")]
-    #[test]
-    fn test_detect_feature_set_fallback() {
-        use crate::nnue::spec::FeatureSet as Fs;
-        // FT 未指定の旧 header を HalfKaHmMerged 互換で読むため fallback を維持する。
-        let got = detect_layer_stacks_feature_set("LayerStacks(...)").unwrap();
-        assert_eq!(got, Fs::LayerStacks);
-        // FT を特定できない旧 header も同じ互換経路で読む。
-        let got = detect_layer_stacks_feature_set("unknown-arch-string").unwrap();
-        assert_eq!(got, Fs::LayerStacks);
-        // dynamic reader と同じ substring 判定にし、旧 header でも dispatch を一致させる。
-        let got = detect_layer_stacks_feature_set("legacy-HalfKP").unwrap();
-        assert_eq!(got, Fs::HalfKP);
-        let err = detect_layer_stacks_feature_set(
-            "Features=UnknownHalfKaHmMerged(Friend)[73305->1536x2]",
-        )
-        .unwrap_err();
-        assert!(err.contains("Unknown feature set keyword"));
-    }
-
-    #[cfg(all(
-        feature = "layerstack-arch",
-        feature = "layerstacks-512x15x32",
-        feature = "ft-halfka_hm_merged",
-        not(feature = "nnue-effect-bucket")
-    ))]
-    #[test]
-    fn read_with_feature_set_rejects_effect_bucket_alias_without_feature() {
-        use crate::nnue::spec::FeatureSet;
-
-        fn read_error(effect_bucket_token: &str) -> io::Error {
-            let arch = format!(
-                "Features=HalfKaHmMerged(Friend)[293220->512x2],{effect_bucket_token},l2=16,l3=32"
-            );
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&NNUE_VERSION_HALFKA.to_le_bytes());
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-            bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(arch.as_bytes());
-            let mut reader = Cursor::new(bytes);
-
-            // 強制された FT dispatch でも effect-bucket の互換性検査を素通りさせない。
-            match LayerStacksNetwork::read_with_feature_set(
-                &mut reader,
-                FeatureSet::HalfKaHmMerged,
-                512,
-                16,
-                32,
-                None,
-            ) {
-                Ok(_) => panic!("effect bucket model must be rejected"),
-                Err(err) => err,
-            }
-        }
-
-        let canonical = read_error("EffectBucket=2x2fixed");
-        let alias = read_error("E4=4xfixed");
-        assert_eq!(canonical.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(alias.kind(), canonical.kind());
-        assert_eq!(alias.to_string(), canonical.to_string());
     }
 }

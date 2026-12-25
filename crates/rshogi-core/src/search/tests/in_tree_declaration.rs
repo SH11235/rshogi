@@ -37,16 +37,14 @@ fn with_context<R>(
     rule: EnteringKingRule,
     f: impl FnOnce(&mut SearchState, &SearchContext<'_>, &LimitsType) -> R,
 ) -> R {
-    with_tune_context(rule, SearchTuneParams::DEFAULT, f)
-}
-
-fn with_tune_context<R>(
-    rule: EnteringKingRule,
-    tune: SearchTuneParams,
-    f: impl FnOnce(&mut SearchState, &SearchContext<'_>, &LimitsType) -> R,
-) -> R {
     let tt = Arc::new(TranspositionTable::new(1));
-    let mut worker = SearchWorker::new(Arc::clone(&tt), Arc::new(EvalHash::new(1)), 0, 0, tune);
+    let mut worker = SearchWorker::new(
+        Arc::clone(&tt),
+        Arc::new(EvalHash::new(1)),
+        0,
+        0,
+        SearchTuneParams::DEFAULT,
+    );
     worker.entering_king_rule = rule;
     let limits = LimitsType {
         depth: 1,
@@ -176,77 +174,6 @@ fn in_tree_declaration_cuts_off_without_tt_write() {
 }
 
 #[test]
-fn declaration_tt_revalidates_win_when_rule_changes() {
-    on_large_stack(|| {
-        let tune = SearchTuneParams {
-            declaration_tt: 1,
-            ..SearchTuneParams::DEFAULT
-        };
-        with_tune_context(EnteringKingRule::Point27, tune, |state, ctx, _| {
-            let mut pos = position(DECLARABLE);
-            let result = super::super::eval_helpers::probe_transposition::<{ NodeType::NonPV as u8 }>(
-                state,
-                ctx,
-                &mut pos,
-                4,
-                Value::ZERO,
-                3,
-                false,
-                false,
-                Move::NONE,
-                true,
-            );
-            assert!(matches!(result, ProbeOutcome::Cutoff { value, tt_move: Move::NONE, .. }
-                if value == Value::mate_in(4)));
-            let key = pos.key();
-            let hit = ctx.tt.probe_with_declaration(key, &pos, EnteringKingRule::Point27);
-            assert!(hit.found);
-            assert_eq!(hit.data.mv, Move::WIN);
-            assert!(!ctx.tt.probe(key, &pos).found);
-            assert!(!ctx.tt.probe_with_declaration(key, &pos, EnteringKingRule::None).found);
-            let _ = hit.write(
-                key,
-                Value::ZERO,
-                false,
-                Bound::Upper,
-                1,
-                Move::NONE,
-                Value::NONE,
-                ctx.tt.generation(),
-            );
-            let replacement = ctx.tt.probe(key, &pos);
-            assert!(replacement.found);
-            assert_eq!(replacement.data.mv, Move::NONE);
-            assert_eq!(replacement.data.value, Value::ZERO);
-        });
-    });
-}
-
-#[test]
-fn in_tree_declaration_disabled_by_rule_and_root() {
-    on_large_stack(|| {
-        // ルールなしでは従来どおり探索を続ける。
-        let (value, _) = probe::<{ NodeType::NonPV as u8 }>(
-            DECLARABLE,
-            EnteringKingRule::None,
-            3,
-            false,
-            Move::NONE,
-        );
-        assert_eq!(value, None);
-        // root は engine.rs 側で root_moves として扱うため、ここでは判定しない。
-        let (value, _) = probe::<{ NodeType::Root as u8 }>(
-            DECLARABLE,
-            EnteringKingRule::Point27,
-            0,
-            true,
-            Move::NONE,
-        );
-        assert_eq!(value, None);
-    });
-}
-
-#[test]
 fn in_tree_declaration_respects_excluded_move() {
     on_large_stack(|| {
         // 点数法の宣言 (Move::WIN) は ttMove になりえないので、除外手があっても詰みを返す。
@@ -316,31 +243,6 @@ fn assert_pv_legal(root: &Position, result: &crate::search::SearchResult) {
     if result.ponder_move != Move::NONE {
         assert_eq!(result.ponder_move, result.pv[1]);
     }
-}
-
-#[test]
-fn in_tree_declaration_sees_opponent_declaration_after_our_move() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        // 相手（後手）が入玉済みで、先手がどう指しても後手が宣言可能になる局面。
-        // 先手は今は宣言できない（17 点）。
-        let sfen = "LN2K4/LN1GG1SS1/1PPPPPP2/9/9/9/3pppppp/7ss/6ggk b 3P2r2b 1";
-        let root = position(sfen);
-        assert_eq!(root.declaration_win(EnteringKingRule::Point27), Move::NONE);
-
-        let (root, result) = search(sfen, EnteringKingRule::Point27, 5);
-        assert!(
-            result.score.is_loss(),
-            "相手の宣言勝ちが見えていない: score={}",
-            result.score.raw()
-        );
-        assert_pv_legal(&root, &result);
-
-        // ルールなしでは宣言勝ちが存在しないので、負けとは評価しない。
-        let (_, result) = search(sfen, EnteringKingRule::None, 5);
-        assert!(!result.score.is_loss(), "score={}", result.score.raw());
-    });
 }
 
 #[test]

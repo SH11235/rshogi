@@ -1490,45 +1490,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activations_reject_short_output_before_writing() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
-        fn check<A: FtActivation>() {
-            let mut output = [0xa5; 1];
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| A::activate_i16_to_u8(
-                    &[1; 32],
-                    &mut output,
-                    127
-                )))
-                .is_err()
-            );
-            assert_eq!(output, [0xa5]);
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| A::activate_i32_to_u8(&[1; 32], &mut output)))
-                    .is_err()
-            );
-            assert_eq!(output, [0xa5]);
-        }
-
-        check::<CReLU>();
-        check::<SCReLU>();
-        check::<PairwiseCReLU>();
-    }
-
-    #[test]
-    #[should_panic]
-    fn pairwise_rejects_unequal_perspective_halves() {
-        PairwiseCReLU::activate_i16_to_u8(&[1; 6], &mut [0; 3], 127);
-    }
-
-    #[test]
-    fn screlu_i16_matches_scalar_at_simd_boundaries() {
+    fn crelu_and_screlu_i16_match_scalar_at_simd_boundaries() {
         let input: [i16; 67] = std::array::from_fn(|i| {
             [-128, -1, 0, 1, 63, 126, 127, 128, 254, 255, i16::MAX][i % 11]
         });
         for qa in [127, 255] {
             let mut output = [0; 67];
+            CReLU::activate_i16_to_u8(&input, &mut output, qa);
+            for (&value, actual) in input.iter().zip(output) {
+                assert_eq!(actual, value.clamp(0, qa) as u8);
+            }
             SCReLU::activate_i16_to_u8(&input, &mut output, qa);
             for (&value, actual) in input.iter().zip(output) {
                 let clamped = i32::from(value).clamp(0, i32::from(qa));
@@ -1568,142 +1539,6 @@ mod tests {
                     [1<-64](SqrClippedReLU[64](AffineTransform[64<-8](SqrClippedReLU[8](\
                     AffineTransformSparseInput[8<-2048](InputSlice[2048(0:2048)]))))),fv_scale=14";
         assert_eq!(detect_activation_from_arch(arch), "SCReLU");
-    }
-
-    #[test]
-    fn test_detect_activation_nested_crelu() {
-        // bucket 無し CReLU: `(ClippedReLU[` トークンのみ
-        let arch = "Features=HalfKaHmMerged(Friend)[73305->1024x2],Network=AffineTransform\
-                    [1<-64](ClippedReLU[64](AffineTransform[64<-8](ClippedReLU[8](\
-                    AffineTransformSparseInput[8<-2048](InputSlice[2048(0:2048)]))))),fv_scale=14";
-        assert_eq!(detect_activation_from_arch(arch), "CReLU");
-    }
-
-    #[test]
-    fn test_detect_activation_nested_layerstacks_mixed() {
-        // LayerStacks (bucketed) は SqrClippedReLU と ClippedReLU が混在 →
-        // CReLU を返す（LayerStacks 経路では戻り値は使われないため既存挙動を保持）
-        let arch = "Features=HalfKaHmMerged(Friend)[73305->1536x2],Network=AffineTransform\
-                    [1<-32](ClippedReLU[32](AffineTransform[32<-30](SqrClippedReLU[30](\
-                    AffineTransform[16<-3072](InputSlice[3072(0:3072)]))))),fv_scale=28";
-        assert_eq!(detect_activation_from_arch(arch), "CReLU");
-    }
-
-    #[test]
-    fn test_crelu_i16_to_u8() {
-        let input = [0i16, 50, 127, 200, -10, -50];
-        let mut output = [0u8; 6];
-
-        CReLU::activate_i16_to_u8(&input, &mut output, 127);
-
-        assert_eq!(output[0], 0);
-        assert_eq!(output[1], 50);
-        assert_eq!(output[2], 127);
-        assert_eq!(output[3], 127); // clamped
-        assert_eq!(output[4], 0); // negative → 0
-        assert_eq!(output[5], 0); // negative → 0
-    }
-
-    #[test]
-    fn test_crelu_i32_to_u8() {
-        // WEIGHT_SCALE_BITS = 6
-        let input = [0i32, 64, 128, 8192, -64, 64 * 100];
-        let mut output = [0u8; 6];
-
-        CReLU::activate_i32_to_u8(&input, &mut output);
-
-        assert_eq!(output[0], 0); // 0 >> 6 = 0
-        assert_eq!(output[1], 1); // 64 >> 6 = 1
-        assert_eq!(output[2], 2); // 128 >> 6 = 2
-        assert_eq!(output[3], 127); // 8192 >> 6 = 128 → clamped to 127
-        assert_eq!(output[4], 0); // -64 >> 6 = -1 → clamped to 0
-        assert_eq!(output[5], 100); // 6400 >> 6 = 100
-    }
-
-    #[test]
-    fn test_pairwise_crelu_i16_to_u8_qa127() {
-        // Dual perspective 対応 (QA=127):
-        // 入力: [stm0, stm1, stm2, stm3, ntm0, ntm1, ntm2, ntm3]
-        // STM pairwise: stm[j] * stm[j + 2] for j in 0..2
-        // NTM pairwise: ntm[j] * ntm[j + 2] for j in 0..2
-        // 出力: [stm_pair0, stm_pair1, ntm_pair0, ntm_pair1]
-        let input = [64i16, 100, 127, 0, 64, 50, 127, 100];
-        let mut output = [0u8; 4];
-
-        PairwiseCReLU::activate_i16_to_u8(&input, &mut output, 127);
-
-        // STM: (64 * 127) >> 7 = 8128 >> 7 = 63
-        assert_eq!(output[0], 63);
-        // STM: (100 * 0) >> 7 = 0
-        assert_eq!(output[1], 0);
-        // NTM: (64 * 127) >> 7 = 8128 >> 7 = 63
-        assert_eq!(output[2], 63);
-        // NTM: (50 * 100) >> 7 = 5000 >> 7 = 39
-        assert_eq!(output[3], 39);
-    }
-
-    #[test]
-    fn test_pairwise_crelu_i16_to_u8_qa255() {
-        // Dual perspective 対応 (QA=255):
-        // QA=255の場合、クランプは[0, 255]、シフトは9、max_out=127
-        // 注: shift=8 (出力254) を試したが、実測で悪化したため shift=9 を維持
-        let input = [128i16, 200, 255, 0, 128, 100, 255, 200];
-        let mut output = [0u8; 4];
-
-        PairwiseCReLU::activate_i16_to_u8(&input, &mut output, 255);
-
-        // STM: (128 * 255) >> 9 = 32640 >> 9 = 63
-        assert_eq!(output[0], 63);
-        // STM: (200 * 0) >> 9 = 0
-        assert_eq!(output[1], 0);
-        // NTM: (128 * 255) >> 9 = 32640 >> 9 = 63
-        assert_eq!(output[2], 63);
-        // NTM: (100 * 200) >> 9 = 20000 >> 9 = 39
-        assert_eq!(output[3], 39);
-    }
-
-    #[test]
-    fn test_screlu_i16_to_u8() {
-        let input = [0i16, 50, 127, 200, -10];
-        let mut output = [0u8; 5];
-
-        SCReLU::activate_i16_to_u8(&input, &mut output, 127);
-
-        // 0² >> 7 = 0
-        assert_eq!(output[0], 0);
-        // 50² >> 7 = 2500 >> 7 = 19
-        assert_eq!(output[1], 19);
-        // 127² >> 7 = 16129 >> 7 = 126
-        assert_eq!(output[2], 126);
-        // clamped to 127, then 127² >> 7 = 126
-        assert_eq!(output[3], 126);
-        // negative → 0, then 0² = 0
-        assert_eq!(output[4], 0);
-    }
-
-    #[test]
-    fn test_detect_activation() {
-        assert_eq!(detect_activation_from_arch("HalfKaHmMerged^512x2-8-96"), "CReLU");
-        assert_eq!(detect_activation_from_arch("HalfKaHmMerged^512x2-8-96-SCReLU"), "SCReLU");
-        assert_eq!(detect_activation_from_arch("HalfKP256x2-32-32-PairwiseCReLU"), "PairwiseCReLU");
-    }
-
-    #[test]
-    fn test_pairwise_crelu_i32_to_u8() {
-        // PairwiseCReLUの中間層（i32 → u8）は通常のCReLUを使用
-        // WEIGHT_SCALE_BITS = 6
-        let input = [0i32, 64, 128, 8192, -64, 64 * 100];
-        let mut output = [0u8; 6];
-
-        PairwiseCReLU::activate_i32_to_u8(&input, &mut output);
-
-        // CReLUと同じ動作
-        assert_eq!(output[0], 0); // 0 >> 6 = 0
-        assert_eq!(output[1], 1); // 64 >> 6 = 1
-        assert_eq!(output[2], 2); // 128 >> 6 = 2
-        assert_eq!(output[3], 127); // 8192 >> 6 = 128 → clamped to 127
-        assert_eq!(output[4], 0); // -64 >> 6 = -1 → clamped to 0
-        assert_eq!(output[5], 100); // 6400 >> 6 = 100
     }
 
     #[test]

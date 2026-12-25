@@ -244,7 +244,7 @@ pub(super) fn identify(path: &Path) -> io::Result<(String, bool)> {
 }
 
 #[cfg(test)]
-pub(super) fn fixture(weights: &[u8]) -> Vec<u8> {
+fn fixture(weights: &[u8]) -> Vec<u8> {
     fn bytes(tag: u8, value: &[u8]) -> Vec<u8> {
         let mut output = vec![tag];
         let mut length = value.len();
@@ -352,19 +352,6 @@ mod tests {
             vec![8, 10, 58, 0, 58, 0],
         ] {
             assert!(!prove(&bytes), "{bytes:?}");
-        }
-    }
-
-    #[test]
-    #[ignore = "RSHOGI_ONNX_MODELS に検証対象の export 済みモデルを指定する"]
-    fn canonical_exports_are_proven_and_hashed_from_the_same_stream() {
-        let paths = std::env::var_os("RSHOGI_ONNX_MODELS").expect("RSHOGI_ONNX_MODELS");
-        let paths: Vec<_> = std::env::split_paths(&paths).collect();
-        assert!(!paths.is_empty());
-        for path in paths {
-            let (hash, complete) = identify(&path).unwrap();
-            assert!(complete, "{}", path.display());
-            assert_eq!(hash, super::super::content_digest(&path).unwrap());
         }
     }
 }

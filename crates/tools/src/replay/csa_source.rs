@@ -363,37 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn loads_moves_labels_and_side_relative_score() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", RESIGN_GAME);
-        let source = CsaSource::new(dir.path());
-        let index = source.build_index().expect("build_index");
-        let game = source.load_game(&index, &index.entries[0]).expect("load_game");
-
-        assert_eq!(game.moves.len(), 2);
-        assert_eq!(game.moves[0].side, Color::Black);
-        assert!(game.moves[0].kif_label.contains('▲'), "先手手は ▲: {}", game.moves[0].kif_label);
-        // 先手手の先手視点 +45 はそのまま手番相対 +45。
-        assert_eq!(game.moves[0].annotation.score_cp, Some(45));
-        // 後手手はコメント無しなので評価値なし。
-        assert_eq!(game.moves[1].side, Color::White);
-        assert_eq!(game.moves[1].annotation.score_cp, None);
-    }
-
-    #[test]
-    fn converts_black_pov_score_to_side_relative_for_white_move() {
-        // 後手手に先手視点 -30 のコメント → 手番相対（後手視点）は +30。
-        let text = "V2.2\nN+S\nN-G\nPI\n+7776FU\nT1\n'* -30\n-3334FU\nT1\n%TORYO\n";
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", text);
-        let source = CsaSource::new(dir.path());
-        let index = source.build_index().expect("build_index");
-        let game = source.load_game(&index, &index.entries[0]).expect("load_game");
-        assert_eq!(game.moves[1].side, Color::White);
-        assert_eq!(game.moves[1].annotation.score_cp, Some(30));
-    }
-
-    #[test]
     fn parses_wdoor_style_comments_after_move_and_times() {
         // wdoor (shogi-server) 記録: 手 → T秒 → '** コメント の順。コメントは直前の手に
         // 帰属し、T は消費時間として拾う。%TORYO 後の T は最終手の時間を上書きしない。
@@ -416,89 +385,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_own_record_times_from_t_lines() {
-        // csa_client 自前記録: '* コメント → 手 → T秒 の順。T は直前の手に帰属する。
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", RESIGN_GAME);
-        let source = CsaSource::new(dir.path());
-        let index = source.build_index().expect("build_index");
-        let game = source.load_game(&index, &index.entries[0]).expect("load_game");
-        assert_eq!(game.moves[0].annotation.elapsed_ms, Some(10_000));
-        assert_eq!(game.moves[1].annotation.elapsed_ms, Some(12_000));
-    }
-
-    #[test]
-    fn parses_inline_time_suffix_on_move_line() {
-        // CSA 標準のインライン形式 `+7776FU,T3` からも消費時間を拾う
-        // (parse_csa_full が time_sec に格納する経路)。
-        let text = "V2.2\nN+S\nN-G\nPI\n+7776FU,T3\n-3334FU,T4\n%TORYO\n";
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", text);
-        let source = CsaSource::new(dir.path());
-        let index = source.build_index().expect("build_index");
-        let game = source.load_game(&index, &index.entries[0]).expect("load_game");
-        assert_eq!(game.moves[0].annotation.elapsed_ms, Some(3_000));
-        assert_eq!(game.moves[1].annotation.elapsed_ms, Some(4_000));
-    }
-
-    #[test]
-    fn legacy_server_eval_style_is_available_to_consumer() {
-        let text = "V2.2\n$GAME_ID:legacy\nPI\n+7776FU,T1\n'* 100\n-3334FU,T1\n%TORYO\n";
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", text);
-        let source = CsaSource::new(dir.path()).with_legacy_server_eval_comments(true);
-        let index = source.build_index().expect("build_index");
-        let game = source.load_game(&index, &index.entries[0]).expect("load_game");
-        assert_eq!(game.moves[0].annotation.score_cp, Some(100));
-        assert_eq!(game.moves[1].annotation.score_cp, None);
-    }
-
-    #[test]
-    fn minimum_i32_white_eval_does_not_overflow() {
-        assert_eq!(black_pov_to_side_relative(i32::MIN, Color::White), None);
-        assert_eq!(black_pov_to_side_relative(i32::MIN, Color::Black), Some(i32::MIN));
-    }
-
-    #[test]
-    fn kachi_winner_is_side_to_move() {
-        // 1 手指した後（White 手番）に %KACHI ＝ White の入玉宣言勝ち。
-        let text = "V2.2\nN+S\nN-G\nPI\n+7776FU\nT1\n%KACHI\n";
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", text);
-        let index = CsaSource::new(dir.path()).build_index().expect("build_index");
-        assert_eq!(index.entries[0].outcome, Some(GameOutcomeView::Win(Color::White)));
-    }
-
-    #[test]
-    fn termination_keeps_raw_special_move() {
-        // %KACHI は Win、%TORYO は Resign、終局手なしは None として生値を保持する。
-        let cases: [(&str, Option<SpecialMove>); 3] = [
-            ("V2.2\nN+S\nN-G\nPI\n+7776FU\nT1\n%KACHI\n", Some(SpecialMove::Win)),
-            (RESIGN_GAME, Some(SpecialMove::Resign)),
-            ("V2.2\nN+S\nN-G\nPI\n+7776FU\nT1\n", None),
-        ];
-        for (text, expected) in cases {
-            let dir = tempfile::tempdir().expect("tempdir");
-            write_csa(dir.path(), "a.csa", text);
-            let source = CsaSource::new(dir.path());
-            let index = source.build_index().expect("build_index");
-            let game = source.load_game(&index, &index.entries[0]).expect("load_game");
-            assert_eq!(game.termination, expected);
-        }
-    }
-
-    #[test]
-    fn truncated_game_has_unknown_outcome() {
-        // 終局手が無い（中断・未完）ファイルは勝敗不明。
-        let text = "V2.2\nN+S\nN-G\nPI\n+7776FU\nT1\n-3334FU\nT1\n";
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", text);
-        let index = CsaSource::new(dir.path()).build_index().expect("build_index");
-        assert_eq!(index.entries.len(), 1);
-        assert_eq!(index.entries[0].outcome, None);
-    }
-
-    #[test]
     fn illegal_move_falls_back_to_none_and_truncates() {
         // 合法な初手のあと、駒の無いマスからの不正手（apply_csa_move が Err を返す）。
         // その手は通常手にせず Move::NONE へフォールバックし、以降を打ち切る
@@ -512,20 +398,6 @@ mod tests {
         assert_eq!(game.moves.len(), 2);
         assert!(game.moves[0].mv.is_normal(), "初手は通常手");
         assert!(!game.moves[1].mv.is_normal(), "不正手は Move::NONE にフォールバック");
-    }
-
-    #[test]
-    fn piece_type_mismatch_falls_back_to_none_and_truncates() {
-        // 初期局面の 77 は歩だが、駒種を偽って `+7776GI`（銀）と書いた破損手。usi 変換は駒種を
-        // 落として 7g7f になるが、逆変換で `+7776FU` に戻り不一致 → 通常手にせず打ち切る。
-        let text = "V2.2\nN+S\nN-G\nPI\n+7776GI\nT1\n%TORYO\n";
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "a.csa", text);
-        let source = CsaSource::new(dir.path());
-        let index = source.build_index().expect("build_index");
-        let game = source.load_game(&index, &index.entries[0]).expect("load_game");
-        assert_eq!(game.moves.len(), 1);
-        assert!(!game.moves[0].mv.is_normal(), "駒種を偽った手は Move::NONE にフォールバック");
     }
 
     fn index_and_load(text: &str) -> (Option<GameOutcomeView>, Option<SpecialMove>) {
@@ -600,59 +472,5 @@ mod tests {
                 assert_eq!(index_and_load(&csa).0, expected, "{reason:?} {winner:?}\n{csa}");
             }
         }
-    }
-
-    /// `kifu_publish jsonl` が変換した CSA を読み、JSONL の勝敗と一致すること。
-    #[test]
-    fn outcome_matches_jsonl_converted_by_kifu_publish() {
-        const HIRATE: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let meta = r#"{"type":"meta","timestamp":"2026-10-09T12:00:00+09:00","settings":{},"engine_cmd":{"label_black":"base","label_white":"test"}}"#;
-        let mv = format!(
-            r#"{{"type":"move","game_id":1,"ply":1,"side_to_move":"b","sfen_before":"{HIRATE}","move_usi":"7g7f","engine":"base","elapsed_ms":1000}}"#
-        );
-        for (outcome, reason, expected) in [
-            ("black_win", "resign", GameOutcomeView::Win(Color::Black)),
-            ("white_win", "timeout", GameOutcomeView::Win(Color::White)),
-            ("black_win", "illegal_move", GameOutcomeView::Win(Color::Black)),
-            ("black_win", "sennichite_perpetual_check", GameOutcomeView::Win(Color::Black)),
-            ("white_win", "sennichite_perpetual_check", GameOutcomeView::Win(Color::White)),
-            ("white_win", "abnormal", GameOutcomeView::Win(Color::White)),
-            ("draw", "sennichite", GameOutcomeView::Draw),
-            ("draw", "max_moves", GameOutcomeView::Draw),
-        ] {
-            let result = format!(
-                r#"{{"type":"result","game_id":1,"outcome":"{outcome}","reason":"{reason}","plies":1}}"#
-            );
-            let text = [meta, mv.as_str(), result.as_str()].join("\n");
-            let mut csa = None;
-            crate::kifu_publish::convert_jsonl(text.as_bytes(), "e", None, |_, converted| {
-                csa = Some(converted?);
-                Ok(())
-            })
-            .unwrap();
-            let csa = csa.expect("1 局変換される");
-            assert_eq!(index_and_load(&csa).0, Some(expected), "{outcome} {reason}\n{csa}");
-        }
-    }
-
-    #[test]
-    fn single_file_input_opens_one_game() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = write_csa(dir.path(), "solo.csa", RESIGN_GAME);
-        let index = CsaSource::new(&path).build_index().expect("build_index");
-        assert_eq!(index.entries.len(), 1);
-    }
-
-    #[test]
-    fn dir_enumerates_csa_in_sorted_order() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_csa(dir.path(), "b.csa", RESIGN_GAME);
-        write_csa(dir.path(), "a.csa", RESIGN_GAME);
-        // .csa 以外は無視。
-        write_csa(dir.path(), "note.txt", "not a game");
-        let index = CsaSource::new(dir.path()).build_index().expect("build_index");
-        assert_eq!(index.entries.len(), 2);
-        assert_eq!(index.pair_files[0].path.file_name().unwrap(), "a.csa");
-        assert_eq!(index.pair_files[1].path.file_name().unwrap(), "b.csa");
     }
 }

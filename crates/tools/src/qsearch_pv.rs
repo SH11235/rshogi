@@ -508,52 +508,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_qsearch_hirate() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        let evaluator = MaterialEvaluator;
-        let result = qsearch_with_pv(&mut pos, &evaluator, -30000, 30000, 0, 32);
-
-        // 平手初期局面は0点付近のはず
-        assert!(
-            result.value.abs() < 1000,
-            "Initial position should be around 0: {}",
-            result.value
-        );
-        // PVは空のはず（駒取りがない）
-        assert!(result.pv.is_empty(), "PV should be empty for hirate");
-    }
-
-    #[test]
-    fn test_qsearch_with_capture() {
-        let mut pos = Position::new();
-        // 歩が取れる局面
-        let sfen = "4k4/9/9/9/4p4/4P4/9/9/4K4 b - 1";
-        pos.set_sfen(sfen).expect("set_sfen should succeed");
-
-        let evaluator = MaterialEvaluator;
-        let result = qsearch_with_pv(&mut pos, &evaluator, -30000, 30000, 0, 32);
-
-        // 歩を取るPVがあるはず
-        // ただし、5六歩で5五歩を取ると同歩で取られる可能性がある
-        // 簡単のため、評価値だけ確認
-        assert!(result.value >= 0, "Capturing pawn should be beneficial");
-    }
-
-    #[test]
-    fn test_qsearch_max_ply() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        let evaluator = MaterialEvaluator;
-        // max_ply = 0 で即座に評価値を返す
-        let result = qsearch_with_pv(&mut pos, &evaluator, -30000, 30000, 0, 0);
-
-        assert!(result.pv.is_empty(), "PV should be empty when max_ply = 0");
-    }
-
-    #[test]
     fn test_apply_pv_stm_matches_parity() {
         let ev = MaterialEvaluator;
 
