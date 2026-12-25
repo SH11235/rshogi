@@ -1,0 +1,80 @@
+name: RAMU 7-bit dot replication and validation
+on:
+  push:
+    branches: [experiment/wasm-dot-replication-20261226]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      RUSTFLAGS: "-C target-feature=+simd128"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+      - name: Toolchain and system
+        run: |
+          rustup show
+          rustup target add wasm32-wasip1
+          node -p 'JSON.stringify(process.versions)'
+          lscpu
+      - name: Download published RAMU model for compatibility and performance testing
+        run: |
+          mkdir -p sparse-data
+          curl --fail --location --retry 3 --max-time 300 -o sparse-data/ramu.bin https://ramu-shogi.sh11235.com/nnue/files/ramu-layerstacks1536x16x64-20261101.bin
+          curl --fail --location --retry 3 --max-time 120 -o sparse-data/progress.bin https://ramu-shogi.sh11235.com/nnue/files/progress-hao-full-cuda-e1.bin
+          printf '%s\n' 'fc3a86ab393d054c915db41882ed4b09e8a1c46086ff3e0d8a6ee49ca78190de  sparse-data/ramu.bin' '8d0058b899768c00e71be5508c5c4544d8c8ce24b30c32024c2a0a4452dbdb53  sparse-data/progress.bin' | sha256sum -c -
+      - name: Build baseline and candidate
+        shell: bash
+        run: |
+          python3 scripts/l1-study/runner.py runner
+          build() {
+            cargo build --locked -p rshogi-usi --bin rshogi-usi --target wasm32-wasip1 --profile production --no-default-features --features edition-universal,layerstack-arch,layerstacks-1536x15x64,ft-halfka_hm_merged,use-lazy-evaluate,search-updates,search-pass-rules
+            cp target/wasm32-wasip1/production/rshogi-usi.wasm "$1"
+          }
+          src=crates/rshogi-core/src/nnue/layers.rs
+          git show 0cac01b86b5a930415594d617d1392e2c10e3b3d:"$src" > "$src"
+          build sparse-data/base.wasm
+          cp sparse-data/base.wasm sparse-data/repeat.wasm
+          export RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd"
+          build sparse-data/control.wasm
+          git restore "$src"
+          build sparse-data/dot.wasm
+          wc -c sparse-data/*.wasm
+      - name: Compare unseen roots including both sides to move
+        run: TRIALS=8 DEPTH=11 node scripts/l1-study/paired.mjs base dot repeat control
+      - name: Cleanup
+        if: always()
+        run: rm -rf sparse-data
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Format and check paths
+        run: |
+          cargo fmt
+          git diff --stat
+          git diff -- crates/rshogi-core/src/nnue/layers.rs
+          bash scripts/check-tracked-abs-paths.sh
+      - name: Wasm 7-bit and full-range scalar reference tests
+        run: |
+          rustup target add wasm32-wasip1
+          export CARGO_TARGET_WASM32_WASIP1_RUNNER="node $GITHUB_WORKSPACE/scripts/run_wasi.mjs"
+          RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd" cargo test -p rshogi-core --lib --target wasm32-wasip1 affine_reference -- --test-threads=1
+      - name: Clippy
+        if: always()
+        run: |
+          cargo clippy --fix --allow-dirty --tests
+          git diff --stat
+          git diff -- crates/rshogi-core/src/nnue/layers.rs
+          git restore .
+      - name: Workspace tests
+        if: always()
+        run: cargo test --quiet
