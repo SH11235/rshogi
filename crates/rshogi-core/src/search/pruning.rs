@@ -80,7 +80,8 @@ pub(super) fn try_futility_pruning(
 // =============================================================================
 
 /// Step14 の枝刈り
-#[inline]
+// 引数の構造体をメモリ経由で渡さないよう、手のループに展開させる。
+#[inline(always)]
 pub(super) fn step14_pruning(
     ctx: &SearchContext<'_>,
     step_ctx: Step14Context<'_>,
