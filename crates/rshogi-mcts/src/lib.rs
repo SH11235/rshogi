@@ -1123,7 +1123,7 @@ impl Edge {
             value: match outcome {
                 Some(Outcome::Loss) => Some(1.0),
                 Some(Outcome::Win) => Some(0.0),
-                _ => (self.visits > 0).then(|| (self.value_sum / self.visits as f64) as f32),
+                _ => (self.visits > 0).then_some((self.value_sum / self.visits as f64) as f32),
             },
         }
     }
@@ -1534,7 +1534,7 @@ impl Search {
                 edge.mv,
                 edge.prior,
                 edge.visits,
-                (edge.visits > 0).then(|| edge.value_sum / edge.visits as f64),
+                (edge.visits > 0).then_some(edge.value_sum / edge.visits as f64),
             )
         })
     }

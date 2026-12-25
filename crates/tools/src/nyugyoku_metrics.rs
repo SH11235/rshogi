@@ -803,7 +803,7 @@ impl SliceAggregator {
     fn finish(self) -> Result<SliceMetrics> {
         let ci = self.bootstrap.finish()?;
         Ok(SliceMetrics {
-            agreement: (self.count > 0).then(|| self.sum / self.count as f64),
+            agreement: (self.count > 0).then_some(self.sum / self.count as f64),
             n_pairs: self.count,
             n_games: self.n_games,
             ci95_lo: ci.map(|(lo, _)| lo),

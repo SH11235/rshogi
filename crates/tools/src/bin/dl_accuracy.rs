@@ -110,7 +110,7 @@ impl Counts {
     }
 
     fn report(self) -> Value {
-        let rate = |n| (self.rows > 0).then(|| n as f64 / self.rows as f64);
+        let rate = |n| (self.rows > 0).then_some(n as f64 / self.rows as f64);
         json!({
             "rows": self.rows,
             "policy": rate(self.policy),

@@ -258,8 +258,8 @@ pub(crate) fn extract_prev_king_sq(dirty_piece: &DirtyPiece, perspective: Color)
         Color::Black => F_KING,
         Color::White => E_KING,
     };
-    for i in 0..dirty_piece.dirty_num as usize {
-        let v = dirty_piece.changed_piece[i].old_piece.fb.value() as usize;
+    for changed in &dirty_piece.changed_piece[..dirty_piece.dirty_num as usize] {
+        let v = changed.old_piece.fb.value() as usize;
         if (king_base..king_base + 81).contains(&v) {
             return Square::from_u8((v - king_base) as u8);
         }
@@ -1809,9 +1809,7 @@ pub fn append_changed_threat_indices(
     let mut old_bb = Bitboard::EMPTY;
     let mut new_bb = Bitboard::EMPTY;
 
-    for i in 0..dirty_piece.dirty_num as usize {
-        let cp = &dirty_piece.changed_piece[i];
-
+    for cp in &dirty_piece.changed_piece[..dirty_piece.dirty_num as usize] {
         // old square: King を含めて占有復元、Threat 情報は非 King のみ
         if let Some(old_sq) = decode_board_square_fb(cp.old_piece.fb) {
             old_bb |= Bitboard::from_square(old_sq);

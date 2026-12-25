@@ -198,7 +198,7 @@ impl serde::Serialize for PonderStats {
         let mut state = serializer.serialize_struct("PonderStats", 3)?;
         state.serialize_field("sent", &self.sent)?;
         state.serialize_field("hits", &self.hits)?;
-        let rate = (self.sent > 0).then(|| self.hits as f64 / self.sent as f64);
+        let rate = (self.sent > 0).then_some(self.hits as f64 / self.sent as f64);
         state.serialize_field("hit_rate", &rate)?;
         state.end()
     }

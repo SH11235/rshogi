@@ -856,8 +856,7 @@ impl DynamicLayerStacksNetwork {
             let current_psqt = &mut after[..self.num_buckets];
             current_psqt.copy_from_slice(source_psqt);
 
-            for index in source + 1..=current {
-                let dirty = stack.dirty[index];
+            for &dirty in &stack.dirty[source + 1..=current] {
                 count_update!();
                 let fast_applied = self.try_apply_dirty_piece_fast(
                     current_acc,

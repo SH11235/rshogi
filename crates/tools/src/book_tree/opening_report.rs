@@ -935,7 +935,7 @@ impl Summary {
             .filter(|e| deviates(e))
             .filter_map(|e| e.value.map(|v| (v, e.row.weight)))
             .collect();
-        let ratio = |points: f64, n: u64| (n > 0).then(|| points / n as f64);
+        let ratio = |points: f64, n: u64| (n > 0).then_some(points / n as f64);
         Self {
             mean,
             quantiles,

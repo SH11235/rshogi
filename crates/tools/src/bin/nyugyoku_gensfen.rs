@@ -366,11 +366,8 @@ fn partition_manifest(
     state: &mut RunState,
     checkpoint_interval: usize,
 ) -> Result<()> {
-    for partition in 0..state.partitions {
-        truncate_partition_to_checkpoint(
-            &partition_path(partitions_dir, partition),
-            state.partition_bytes[partition],
-        )?;
+    for (partition, &bytes) in state.partition_bytes[..state.partitions].iter().enumerate() {
+        truncate_partition_to_checkpoint(&partition_path(partitions_dir, partition), bytes)?;
     }
     sync_directory(partitions_dir)?;
     let mut writers = PartitionWriters::new(partitions_dir, &state.partition_hashes)?;

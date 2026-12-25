@@ -272,7 +272,7 @@ fn rate(workers: usize, count: usize, seconds: f64, mut nps: Vec<f64>) -> Journa
     });
     JournalRates {
         positions_per_hour: (count > 0 && seconds > 0.0)
-            .then(|| workers as f64 * 3600.0 * count as f64 / seconds),
+            .then_some(workers as f64 * 3600.0 * count as f64 / seconds),
         nps_per_engine,
     }
 }
