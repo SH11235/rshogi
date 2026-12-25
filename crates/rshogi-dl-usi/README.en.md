@@ -1,9 +1,9 @@
-<!-- i18n-source: aba61945e5f0abb25e150072f9ba348bd7f936a5 -->
+<!-- i18n-source: 428255ddd5befd00ad57c63c085a7840f6261acd -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi-dl-usi
 
-An MCTS USI engine using a policy/value model. It requires an ONNX model in the basic format or `stm-tokens-v1` format, and a shared library compatible with ONNX Runtime API 24. No model is bundled.
+An MCTS USI engine using a policy/value model. It requires an ONNX model in the basic, `stm-tokens-v1`, or `stm-tokens-v2-*` format, and a shared library compatible with ONNX Runtime API 24. No model is bundled.
 
 ```bash
 cargo build --release -p rshogi-dl-usi --features onnx
@@ -123,7 +123,7 @@ go nodes 128
 | MinimumThinkingTime | 2000 | Minimum thinking time (ms) in the same formula. Remaining clock takes precedence |
 | SlowMover | 100 | Multiplier (%) for optimum time in the same formula |
 | RoundUpToFullSecond | true | Rounds thinking time up to full-second boundaries in the same formula |
-| VisitLeadEarlyStop | false | After 1/10 of normal budget and minimum time have elapsed, stops if the leader's lead exceeds the estimated remaining visits. Stops at minimum time if there is only one legal move. Requires BestMoveMode=Visits |
+| VisitLeadEarlyStop | false | After 1/10 of the normal budget and the minimum time have elapsed, stops if the visit-count gap between the leader and the move it is compared against (normally the runner-up) exceeds the estimated remaining visits. Stops at the minimum time if there is only one legal move. Requires BestMoveMode=Visits |
 | ExtendCloseSearch | false | From move 21 onward, if remaining main time exceeds twice the normal budget at check time and the top two moves have close visit counts or the runner-up has a higher win rate, extends once by up to 2x |
 | VisitDistributionInterval | 100 | Number of completed root visits accumulated between distribution comparisons |
 | MinVisitKLGainMicros | 0 | Stops after minimum time if the KL increment of the visit distribution since the previous check falls below this value in millionths per visit. 0 disables it |
@@ -315,6 +315,8 @@ The MCTS batch workspace is still required even when `NNCacheMiB=0`. With the de
 | rshogi.input_format | stm-tokens-v1 |
 | rshogi.policy_format | direction-destination-2187-v1 |
 | rshogi.value_format | stm-expected-score-sigmoid-v1 |
+
+`stm-tokens-v2-attacks`, `stm-tokens-v2-position`, and `stm-tokens-v2-attacks-position` models take u8 `tokens:[B,W]`. The first 96 columns are the same tokens as in `stm-tokens-v1`, followed by 6 columns of whole-position features (for formats that include `position`) and 81×33 columns of per-square attack and threat features (for formats that include `attacks`). The threat features indicate whether the piece on the square is attacked by the opponent, whether it is attacked by the opponent and undefended by its own side, and whether it attacks two or more opposing pieces other than pawns. Set `rshogi.input_format` in the metadata to the format name, and use the same values as in `stm-tokens-v1` for the other two entries. Among the whole-position features, the points required for an entering king declaration are generated from `EnteringKingRule`, and the number of moves until a draw is generated from `MaxMovesToDraw`, so set both to the same values as in training. The number of moves until a draw is included in the inference cache lookup.
 
 value is the expected score for the side to move (1 for a win, 0.5 for a draw, 0 for a loss). Match settings such as `EnteringKingRule` to the rules used when training the model. For token-format model definitions and export, see the [Python package](../../python/rshogi-dl/README.md). Basic-only APIs in existing tools do not accept token models.
 

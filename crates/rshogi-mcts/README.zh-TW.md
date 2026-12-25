@@ -1,4 +1,4 @@
-<!-- i18n-source: 25b4337dfcc7cb1c2254a4bd9f7527bd0ddd5dc9 -->
+<!-- i18n-source: 18e57894cbfede8af62398773da3efda9a9ddfdc -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi-mcts

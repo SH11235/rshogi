@@ -1,9 +1,9 @@
-<!-- i18n-source: aba61945e5f0abb25e150072f9ba348bd7f936a5 -->
+<!-- i18n-source: 428255ddd5befd00ad57c63c085a7840f6261acd -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi-dl-usi
 
-這是使用 policy/value 模型的 MCTS USI 引擎。需要基本格式（basic）或 `stm-tokens-v1` 格式的 ONNX 模型，以及支援 ONNX Runtime API 24 的共用函式庫。本引擎未隨附模型。
+這是使用 policy/value 模型的 MCTS USI 引擎。需要基本格式（basic）、`stm-tokens-v1` 格式或 `stm-tokens-v2-*` 格式的 ONNX 模型，以及支援 ONNX Runtime API 24 的共用函式庫。本引擎未隨附模型。
 
 ```bash
 cargo build --release -p rshogi-dl-usi --features onnx
@@ -103,7 +103,7 @@ go nodes 128
 | BestLcbSpread | Fixed | `LowerConfidenceBound` 的標準誤差取法。Fixed 使用勝率尺度下 0.25 的固定標準差，Measured 使用由子節點價值平方和求得的標準誤差 |
 | BestLcbStdevsMilli | 1960 | `LowerConfidenceBound` 中從平均值扣除的標準誤差倍數（千分比） |
 | BestLcbMinVisitsMilli | 150 | `LowerConfidenceBound` 中參與比較的候選棋步所需、相對於走訪次數最多棋步的走訪次數比例（千分比）。恰好等於該比例的候選棋步也包含在內 |
-| BestLcbInPV | false | `LowerConfidenceBound` 中，讀筋的第 2 手以後也依相同規則選取 |
+| BestLcbInPV | false | 使用 `LowerConfidenceBound` 時，主要變例自第 2 手起也依相同規則選取 |
 | VirtualLoss | false | 設為 true 時，將等待批次評估的走訪暫時視為勝率 0 計入邊的平均值，以選擇搜尋中的棋步 |
 | DiscardPendingLeafCollisions | false | 捨棄碰撞到等待推論葉節點的嘗試，並保留暫時走訪直到批次結束。將 `DNN_Batch_Size` 作為嘗試次數上限 |
 | GpuProvider | CUDA | `Device` 為 0 以上時的執行提供者。可選 CUDA 或 DirectML（僅限 Windows） |
@@ -123,25 +123,25 @@ go nodes 128
 | MinimumThinkingTime | 2000 | 同一公式的最小思考時間（ms），以剩餘計時器時間優先 |
 | SlowMover | 100 | 同一公式的最佳時間倍率（%） |
 | RoundUpToFullSecond | true | 在同一公式中將思考時間無條件進位至整秒 |
-| VisitLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，若首位領先差距大於預估剩餘走訪次數就結束搜尋。若只有一步合法棋步，則在到達最小時間時結束。僅可在 BestMoveMode=Visits 時使用 |
+| VisitLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，若首位與比較對象棋步（通常為次位）的走訪次數差距大於預估剩餘走訪次數，則結束搜尋。若合法棋步只有一步，則在達到最小時間時結束。僅可在 BestMoveMode=Visits 時使用 |
 | ExtendCloseSearch | false | 第 21 手起，若剩餘基本時間超過判定當時一般預算的 2 倍，且前兩名棋步的走訪次數接近或第二名勝率較高，則最多延長一次至原本的 2 倍 |
 | VisitDistributionInterval | 100 | 每累積多少次根節點已完成走訪就比較一次分布 |
 | MinVisitKLGainMicros | 0 | 若走訪分布相較上次的 KL 增量除以這段期間的走訪次數後低於設定值的百萬分之一，則在最小時間之後停止搜尋。0 為停用 |
 | PolicyKLTime | false | 將走訪分布對策略的 KL 的 4 倍（限制在 0.5〜4 倍）乘上實際耗時校正前的一般預算。即使與 UseTimeHistory 併用，KL 校正帶來的增幅上限仍為原預算的 4 倍。遵守最小／最大時間與絕對期限，且在觸發 ExtendCloseSearch 延長後不再重新校正 |
 | CompareConvergingLines | false | 在 VisitLeadEarlyStop 判定中，若於一般預算的 1/8 之後，首位與次位的主要變例在 2 手後或 4 手後匯合，則改與第三位比較 |
-| LcbLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，即使其他棋步各自獲得全部預估剩餘走訪次數、標準誤差隨之縮小，若仍沒有棋步能超過 `LowerConfidenceBound` 所選棋步的勝率下信賴界，就結束搜尋。這是近似判定：維持目前的平均值，不考慮所選棋步平均值下降的情況。達不到 BestLcbMinVisitsMilli 比例的棋步不納入；若有可能達到該比例的未走訪棋步，或走訪次數最多的棋步獲得全部剩餘走訪後所選棋步可能低於該比例，則不結束。若只有一步合法棋步，則在到達最小時間時結束。僅在有剩餘持有時間時生效，且僅可在 BestMoveMode=LowerConfidenceBound 時使用。此判定不使用 CompareConvergingLines，ExtendCloseSearch 在到達一般預算後再判斷是否延長 |
-| FutileVisitsThresholdMilli | 0 | 在根節點，若棋步的走訪次數加上剩餘走訪次數上限後，仍達不到走訪次數最多棋步的走訪次數的此比例（千分比），就不選擇該棋步。0 為無效。剩餘走訪次數上限取走訪次數上限的剩餘量，以及在有時間上限的搜尋中（含 `go movetime`）經過一般預算的 1/10 後，依此前的走訪速度與含 ExtendCloseSearch 可能延長在內的預算剩餘量估算的次數，兩者中的較小值。PolicyKLTime 之後增加的預算不計入估算。若可選的棋步只有被排除的棋步，則從中選擇 |
+| LcbLeadEarlyStop | false | 經過一般預算的 1/10 與最小時間後，即使其他棋步各自獲得全部預估剩餘走訪次數、標準誤差隨之縮小，若仍沒有棋步能超過 `LowerConfidenceBound` 所選棋步的勝率信賴下界，就結束搜尋。這是近似判定：維持目前的平均值，不考慮所選棋步平均值下降的情況。未達 BestLcbMinVisitsMilli 比例的棋步不列入考量；若存在可能達到該比例的未走訪棋步，或走訪次數最多的棋步獲得全部剩餘走訪次數後，所選棋步可能低於該比例，則不結束。若只有一步合法棋步，則在到達最小時間時結束。僅在有剩餘基本時間時生效，且僅可在 BestMoveMode=LowerConfidenceBound 時使用。此判定不使用 CompareConvergingLines；ExtendCloseSearch 則在到達一般預算後再判斷是否延長 |
+| FutileVisitsThresholdMilli | 0 | 在根節點，若棋步的走訪次數加上剩餘走訪次數上限後，仍未達走訪次數最多棋步之走訪次數的此比例（千分比），則不選擇該棋步。0 為停用。剩餘走訪次數上限取以下兩者的較小值：走訪次數上限的剩餘量；以及在有時間上限的搜尋中（含 `go movetime`），經過一般預算的 1/10 後，依此前的走訪速度與含 ExtendCloseSearch 可能延長在內的剩餘預算所估算的次數。PolicyKLTime 之後增加的預算不計入估算。若可選棋步只有被排除的棋步，則從中選擇 |
 | UseTimeHistory | false | 將下一次的一般預算除以同一對局中「實際時間 ÷ 一般預算」的平均值。校正倍率為 0.5〜2 倍，並受最小／最大時間限制。在對局開始、結束、棋步回溯或分支時重設。若 GUI 每手僅傳送 `position sfen <現局面>`，歷程將每手重設而使校正無法生效 |
 | CountBatchDuplicateMisses | false | 啟用快取且批次寬度為 2 以上時，每次搜尋會統計同一批次內與先前 miss 輸入相同的列數總和，並以 `info string nn_batch_duplicate_misses` 顯示。重複列仍會送入推論 |
 | ImmediateCacheHits | false | 在收集批次期間，立即展開命中 NN 快取的葉節點，並將其走訪反映到下一次選擇。不額外補足已命中的推論列 |
 | ImmediateKnownLeaves | false | 在收集批次期間，立即反映終局、已確定結果或達深度上限的葉節點並繼續收集。即時反映上限為 1 個批次的寬度 |
 | BatchTreePercent | 0 | 每次開始收集批次時，最多收集至樹節點數的指定比例（1〜100%，無條件捨去，至少 1 列）。0 為停用。無論何種情況都以 `DNN_Batch_Size` 與評估器容量為上限 |
-| PrefetchRows | 0 | 在每個批次中為預讀保留指定列數（需要 `UCT_Threads` 不小於 2、`NNCacheMiB` 不小於 1，且小於 `DNN_Batch_Size`，不能與 `StagedExpansion` 併用）。葉節點只收集到扣除這些列後的寬度，剩餘的列以及葉節點不足而空出的列，依選擇分數由高到低向下尋找未評估的局面來填補。若要以與不預讀相同的葉節點數比較，請將 `DNN_Batch_Size` 調高相同的數值。預讀結果只登錄到 NN 快取，不改變訪問次數與樹的統計。啟用時，以 `info string nn_prefetch_rows` 顯示每次搜尋的預讀列數。0 為停用 |
+| PrefetchRows | 0 | 在每個批次中為預讀保留指定列數（須滿足 `UCT_Threads` 不小於 2、`NNCacheMiB` 不小於 1，且 `PrefetchRows` 小於 `DNN_Batch_Size`，不可與 `StagedExpansion` 併用）。葉節點僅收集扣除這些列後的數量，剩餘的列以及因葉節點不足而空出的列，會依選擇分數由高到低向下尋找未評估的局面來填補。若要在與不預讀時相同的葉節點數下比較，請將 `DNN_Batch_Size` 調高相同的數值。預讀結果僅存入 NN 快取，不會改變走訪次數與樹的統計。啟用時，以 `info string nn_prefetch_rows` 顯示每次搜尋的預讀列數。0 為停用 |
 | ReuseSubtree | false | 若包含手數的起始 SFEN 相同且棋步序列延續，則繼承實際所下分支的走訪統計與主要變例 |
 | ReuseSubtreeMaxNodes | 0 | 切換為根節點的子樹節點數上限。0 表示不限數量 |
 | MovePathSubtreeReuse | false | 當 `ReuseSubtree=true` 時，也能重複使用 `DrawValueMode=Mover` 或因一般重複局面而確定結果的子樹。在序列搜尋中也涵蓋超過半數容量的子樹 |
-| GraphSearch | false | 將經由不同著手順序到達同一局面的子節點合併為一個節點，並依節點自身的評估與按邊訪問次數加權的子節點勝率重新計算節點勝率。只有經由吃子、打入、升變或步・香・桂移動到達、且盤面與路徑上任何局面都不同的子節點按手數共用，其餘子節點依之前的著手順序區分。僅在 `UCT_Threads=1` 時可用，不能與 `CorrectProvenValues`、`PV_Mate_Search_Threads`、`RootChildMateSearchThreads` 同時使用。不沿用搜尋樹，每步都以新樹搜尋。鍵與表（每個節點最多約 110 位元組，與 `TranspositionStats` 併用時約 150 位元組）計入 `TreeMemoryMB`，因此節點數上限會降低 |
-| TranspositionStats | false | 不改變搜尋，每次搜尋以 `info string transpositions` 顯示新建子節點的局面已在樹中的次數、依 `GraphSearch` 規則可共用的次數，經過這些節點的訪問次數，因千日手、連續王手、搜尋內同一局面或持駒優劣而結束的葉節點數（`path_results`），其中祖先有可共用節點的數量（`below_shared`），以及與該祖先之上的局面一致的數量（`crossing_shared`，其結果可能被其他著手順序使用）。僅在 `UCT_Threads=1` 時可用。不使用 `GraphSearch` 時，計數所用的鍵與表（每個節點最多約 150 位元組）在建立搜尋器時配置於 `TreeMemoryMB` 之外 |
+| GraphSearch | false | 將經由不同棋步順序到達同一局面的子節點合併為一個節點，並根據節點自身的評估，以及依邊的走訪次數加權的子節點勝率，重新計算節點勝率。只有經由吃子、打入、升變，或步、香、桂的移動到達，且盤面與路徑上任何局面都不同的子節點，才會依手數共用；其餘子節點則依先前的棋步順序區分。僅在 `UCT_Threads=1` 時可用，無法與 `CorrectProvenValues`、`PV_Mate_Search_Threads`、`RootChildMateSearchThreads` 同時使用。不沿用搜尋樹，每步都以新樹搜尋。鍵與表（每個節點最多約 110 位元組，與 `TranspositionStats` 併用時約 150 位元組）會計入 `TreeMemoryMB`，因此節點數上限會降低 |
+| TranspositionStats | false | 在不改變搜尋的情況下，每次搜尋皆以 `info string transpositions` 顯示新建立子節點的局面已在樹中的次數、依 `GraphSearch` 規則可共用的次數、經過這些節點的走訪次數；因千日手、連續將軍、搜尋內同一局面或持駒優劣而終止的葉節點數（`path_results`），其中祖先包含可共用節點的數量（`below_shared`），以及與該祖先之上的局面一致的數量（`crossing_shared`，其結果可能被其他棋步順序使用）。僅在 `UCT_Threads=1` 時可用。不使用 `GraphSearch` 時，計數所用的鍵與表（每個節點最多約 150 位元組）會在建立搜尋器時配置於 `TreeMemoryMB` 之外 |
 | USI_Ponder | false | 支援 `go ponder` 與 `ponderhit`，並將主要變例中的應手附加於 `bestmove` |
 | Stochastic_Ponder | false | ponder 期間退回預測棋步，改搜尋對手行棋的局面 |
 | LeafMatePlies | 0 | 在非根的未展開局面中，推論前檢查短手數將死的上限（0、1、3、5）。0 為停用。確認將死的葉節點會直接確定勝利。 |
@@ -150,9 +150,9 @@ go nodes 128
 | RootDfpnNodesLimit | 0 | 根節點 df-pn 的節點數上限。0 表示無節點數上限。 |
 | RootDfpnTimeMillis | 300 | 在計時搜尋中若 MCTS 先行結束，則從 `go` 起算最多等待 df-pn 結束到此時間（ms），同時套用該手的時間上限與絕對期限。設為 0、明確指定 `go nodes` 或收到 `stop` 時不額外等待。別名為 `DfPn_Min_Search_Millisecs`。 |
 | DfPn_Hash | 2048 | 根節點 df-pn 使用的置換表大小（1〜4096 MiB）。啟用時會隨專用執行緒一併配置，並跨手重複使用該記憶體空間。 |
-| PV_Mate_Search_Threads | 0 | 從根節點沿訪問次數最多的著手前進，以獨立執行緒的 df-pn 檢查尚未檢查的局面（不含根節點）的執行緒數（0〜8）。0 為停用。對照對局歷史與手數上限確認過的詰み，會作為該節點的勝局寫入搜尋樹。已檢查的標記只在該手的搜尋期間保留。不能與 `CorrectProvenValues` 同時使用。輔助執行緒與搜尋執行緒、根節點 df-pn 共用 CPU。 |
-| PV_Mate_Search_Nodes | 500000 | 主要變化上每個局面的 df-pn 節點數上限（1〜10000000）。置換表依節點數上限按比例配置 1〜1024 MiB。 |
-| RootChildMateSearchThreads | 0 | 依訪問次數由多到少，以獨立執行緒的 df-pn 檢查根節點子節點的執行緒數（0〜8）。0 為停用。詰み的處理與組合限制與 `PV_Mate_Search_Threads` 相同。與主要變化一側分別記錄已檢查標記，同一局面也會依各自的節點數上限檢查。 |
+| PV_Mate_Search_Threads | 0 | 從根節點沿著走訪次數最多的棋步前進，以獨立執行緒的 df-pn 檢查未檢查局面（不含根節點）的執行緒數（0〜8）。0 為停用。經對照對局歷程與手數上限確認的將死，會作為該節點的勝局寫入搜尋樹。已檢查標記僅在該手的搜尋期間保留。無法與 `CorrectProvenValues` 同時使用。輔助執行緒會與搜尋執行緒及根節點 df-pn 共用 CPU。 |
+| PV_Mate_Search_Nodes | 500000 | 主要變例上每個局面的 df-pn 節點數上限（1〜10000000）。置換表依節點數上限按比例配置 1〜1024 MiB。 |
+| RootChildMateSearchThreads | 0 | 依走訪次數由多到少，以獨立執行緒的 df-pn 檢查根節點子節點的執行緒數（0〜8）。0 為停用。將死的處理及組合限制與 `PV_Mate_Search_Threads` 相同。與主要變例側分開記錄已檢查標記，同一局面也會依各自的節點數上限進行檢查。 |
 | RootChildMateSearchNodes | 20000 | 每個根節點子節點的 df-pn 節點數上限（1〜10000000）。 |
 
 根節點與葉節點的 df-pn 會遍歷守方的所有合法應手，在對局歷程與終局設定下確認所有分支都為將死後才會採用。若無法還原分支或耗盡驗證預算，則改用 MCTS 的搜尋結果。在根節點採用將死時，會顯示已驗證的最長分支。`LeafMatePlies` 也會針對所有證明將死的分支確認對局規則。判定細節與量測方式請參閱 [rshogi-mcts 的 README](../rshogi-mcts/README.zh-TW.md)。
@@ -260,6 +260,8 @@ MCTS 的批次工作區與快取的批次工作區分屬獨立額度，會額外
 | rshogi.input_format | stm-tokens-v1 |
 | rshogi.policy_format | direction-destination-2187-v1 |
 | rshogi.value_format | stm-expected-score-sigmoid-v1 |
+
+`stm-tokens-v2-attacks`、`stm-tokens-v2-position`、`stm-tokens-v2-attacks-position` 模型接收 u8 的 `tokens:[B,W]`。前 96 欄與 `stm-tokens-v1` 的 token 相同，其後依序為 6 欄整體局面特徵（包含 `position` 的格式），以及 81×33 欄逐格的攻擊範圍與受攻狀態特徵（包含 `attacks` 的格式）。受攻狀態特徵表示該格棋子是否受到對方攻擊、是否受到對方攻擊且沒有己方保護，以及該棋子是否攻擊兩枚以上非步兵的對方棋子。中繼資料的 `rshogi.input_format` 填寫格式名稱，其餘兩項的值與 `stm-tokens-v1` 相同。整體局面特徵中，入玉宣言所需點數由 `EnteringKingRule` 產生，距離和局的手數由 `MaxMovesToDraw` 產生，因此請設為與訓練時相同的值。距離和局的手數也會納入推論快取的比對條件。
 
 value 為輪到下棋一方的期望得分（勝 1、和局 0.5、負 0）。使用時請確保 `EnteringKingRule` 等設定與模型的訓練規則一致。token 格式的模型定義與 export 請參閱 [Python 套件](../../python/rshogi-dl/README.md)。現有 tools 的基本格式專用 API 不受理 token 模型。
 

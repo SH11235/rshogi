@@ -1,4 +1,4 @@
-<!-- i18n-source: 6e72536e06b626183118b18dca6e060453675c29 -->
+<!-- i18n-source: 73347d17f7523b3d75257f4b58e54f7c8e791336 -->
 [日本語](README.md) | [English](README.en.md) | **简体中文** | [繁體中文](README.zh-TW.md)
 
 # rshogi tools
@@ -15,14 +15,20 @@
 | 通过对局一次性测量多个功能开关与系数的效果 | [spsa 的测量](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
 | 生成训练数据 | [gensfen](docs/gensfen.md) / [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | 加工、预处理或重新评估训练数据 | [数据处理工具选择指南](docs/pack_tools.md) / [preprocess_psv](docs/preprocess_psv.md) / [rescore_psv](docs/rescore_psv.md) |
+| 将 NNUE 的评估值与原训练数据的评估值混合后用于蒸馏 | [psv_dual_label distill-scores](docs/psv_dual_label.md#nnue-の静的評価から蒸留用の-sidecar-を作る) |
 | 制作 DL 训练用数据 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | 测量搜索速度，比较两个引擎在搜索阶段的性能 | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | 比较深度学习引擎的推理统计数据 | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |
 | 验证搜索结果是否一致 | [compare_nodes](docs/compare_nodes.md) |
+| 测量诘将棋的解题时间，检查作品的余诘、非限定与变同 | [mate_bench](docs/mate_bench.md) |
 | 检查 DL 策略/价值一致率及与训练数据的重叠 | [dl_accuracy](docs/dl_accuracy.md) |
 | 诊断或转换 NNUE 模型 | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | 搜索开局库树并写入源数据 | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
-| 检查与导出开局库源数据 | [book_mine](docs/book_mine.md#元データの管理) |
+| 减少多台机器对同一局面的同时搜索 | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
+| 输出搜索中的树快照与接下来要搜索的局面（可通过 `--memo-dir` 复用判定结果） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
+| 检查与导出开局库源数据（写入与添加时会检查手数的奇偶与行棋方是否一致） | [book_mine](docs/book_mine.md#元データの管理) |
+| 将他人的对局与开局库的 main 路线对照，根据各出口的胜、和、负，查找胜负与开局库的值相矛盾的出口和对局、对手的开局库延续得更远的浅出口，以及出口局面评估值较好的对局 | [book_mine master game-exits](docs/book_mine.md#master-game-exits-他者の対局を-main-の線に当てた出口) |
+| 沿开局库的主线前进，查找打破循环的着法 | [book_mine master main-line](docs/book_mine.md#master-main-line-main-対-main-で定跡が切れる所) |
 | 对局前检查开局库选项 | [book_option_check](docs/book_option_check.md) |
 | 从 GUI 或脚本调用工具 | [从其他程序调用工具](docs/job-interface.md) |
 | 查找其他工具 | [按用途分类的全部工具列表](docs/tools-reference.md) |

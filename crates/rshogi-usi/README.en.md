@@ -1,4 +1,4 @@
-<!-- i18n-source: 67226175ac55ab226f9b7f01bda24ba777985c2c -->
+<!-- i18n-source: 3b71f4e5602f085c1650061d1d4347edd5c48c3e -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi-usi
@@ -228,7 +228,7 @@ In shortest mating sequence modes (`Tsume` / `All`), the attacker delivers check
 
 All of `Tsume`, `All`, and `Estimate` share the following behavior:
 
-- Alternate solutions and equal-length variations are not reported (one of the sequences is returned).
+- Alternate solutions and equal-length variations are not reported (one sequence is returned). To check a `Tsume` sequence for alternate solutions, non-unique moves (hi-gentei), and equal-length variations, use `--check-work` in `mate_bench` ([usage](../tools/docs/mate_bench.md)).
 - If the time limit or `stop` is reached before finding the sequence completes, `checkmate timeout` is returned (including while `Tsume` is still finishing futile-interposition checks and leftover-piece comparisons).
 - During the sequence-finding phase, searches that prove minimality (such as `Tsume`'s proof that no mate exists 2 plies shorter) and searches that shorten mates during estimation (`Estimate` and the intermediate estimation in `Tsume`) run with `MateThreads` threads.
   The search that selects the sequence runs on 1 thread.

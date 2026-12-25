@@ -1,9 +1,9 @@
-<!-- i18n-source: aba61945e5f0abb25e150072f9ba348bd7f936a5 -->
+<!-- i18n-source: 428255ddd5befd00ad57c63c085a7840f6261acd -->
 [日本語](README.md) | [English](README.en.md) | **简体中文** | [繁體中文](README.zh-TW.md)
 
 # rshogi-dl-usi
 
-这是一款使用 policy/value 模型的 MCTS USI 引擎。运行时需要基本格式（basic）或 `stm-tokens-v1` 格式的 ONNX 模型，以及支持 ONNX Runtime API 24 的共享库。本引擎不附带模型。
+这是一款使用 policy/value 模型的 MCTS USI 引擎。运行时需要基本格式（basic）、`stm-tokens-v1` 格式或 `stm-tokens-v2-*` 格式的 ONNX 模型，以及支持 ONNX Runtime API 24 的共享库。本引擎不附带模型。
 
 ```bash
 cargo build --release -p rshogi-dl-usi --features onnx
@@ -102,7 +102,7 @@ go nodes 128
 | BestLcbSpread | Fixed | `LowerConfidenceBound` 的标准误差取法。Fixed 使用胜率尺度下 0.25 的固定标准差，Measured 使用由子节点价值平方和求出的标准误差 |
 | BestLcbStdevsMilli | 1960 | `LowerConfidenceBound` 中从平均值减去的标准误差倍数（千分比） |
 | BestLcbMinVisitsMilli | 150 | `LowerConfidenceBound` 中参与比较的候选着法所需的、相对访问最多着法的访问次数比例（千分比）。恰好等于该比例的候选着法也包括在内 |
-| BestLcbInPV | false | `LowerConfidenceBound` 中，读筋的第 2 手及以后也按同一规则选取 |
+| BestLcbInPV | false | 使用 `LowerConfidenceBound` 时，主要变例的第 2 手及以后也按同一规则选取 |
 | VirtualLoss | false | 设为 true 时，将批次中等待评估的访问临时按胜率 0 计入边的平均值，并据此在搜索中选择着法 |
 | DiscardPendingLeafCollisions | false | 丢弃碰撞到等待推理叶节点的尝试，并将虚拟访问保留至批次结束。此时将 `DNN_Batch_Size` 作为尝试次数的上限 |
 | GpuProvider | CUDA | `Device` 大于等于 0 时的执行提供程序。可选 CUDA 或 DirectML（仅限 Windows） |
@@ -122,20 +122,20 @@ go nodes 128
 | MinimumThinkingTime | 2000 | 同一公式中的最小思考时间（ms）。剩余时间优先 |
 | SlowMover | 100 | 同一公式中最佳时间的倍率（%） |
 | RoundUpToFullSecond | true | 在同一公式中将思考时间向上取整至整秒 |
-| VisitLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，若首位着法的访问次数领先优势大于剩余预估访问次数，则提前结束搜索。若仅有唯一合法着法，则在达到最小时间时结束。仅可在 BestMoveMode=Visits 时使用 |
+| VisitLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，若首位着法与比较对象着法（通常为次位）的访问次数之差大于预估剩余访问次数，则提前结束搜索。若合法着法唯一，则在达到最小时间时结束。仅在 BestMoveMode=Visits 时可用 |
 | ExtendCloseSearch | false | 从第 21 手起，若剩余基本用时超过判定时常规预算的 2 倍，且前 2 名候选着法访问次数接近或次席胜率更高，则仅延长一次，最多延长至 2 倍 |
 | VisitDistributionInterval | 100 | 根节点每累计完成多少次访问后比较一次访问分布 |
 | MinVisitKLGainMicros | 0 | 若相比上次的访问分布 KL 增量按单次访问平均后低于设定值的百万分之一，则在达到最小时间后停止。0 表示禁用 |
 | PolicyKLTime | false | 将访问分布相对于策略的 KL 值的 4 倍（裁剪至 0.5~4 倍）乘在实际耗时校正前的常规预算上。与 UseTimeHistory 同时使用时，KL 校正带来的增幅也不超过原预算的 4 倍。仍受最小/最大时间与绝对期限约束，且触发 ExtendCloseSearch 延长后不再重新校正 |
 | CompareConvergingLines | false | 在 VisitLeadEarlyStop 判定中，经过常规预算的 1/8 后，若首位与次席的主要变例在 2 手后或 4 手后合流，则改为与第三位比较 |
-| LcbLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，即使其他着法各自获得全部预估剩余访问次数、标准误差随之缩小，若仍没有着法能超过 `LowerConfidenceBound` 所选着法的胜率下置信界，则提前结束搜索。这是近似判定：保持当前平均值不变，不考虑所选着法平均值下降的情况。达不到 BestLcbMinVisitsMilli 比例的着法不计入；若有可能达到该比例的未访问着法，或访问最多着法获得全部剩余访问后所选着法可能低于该比例，则不结束。若仅有唯一合法着法，则在达到最小时间时结束。仅在有剩余持有时间时生效，且仅可在 BestMoveMode=LowerConfidenceBound 时使用。此判定不使用 CompareConvergingLines，ExtendCloseSearch 在达到常规预算后再判断是否延长 |
-| FutileVisitsThresholdMilli | 0 | 在根节点，若着法的访问次数加上剩余访问次数上限后，仍达不到访问最多着法的访问次数的此比例（千分比），则不选择该着法。0 为无效。剩余访问次数上限取访问次数上限的剩余量，以及在有时间上限的搜索中（含 `go movetime`）经过常规预算的 1/10 后，根据此前的访问速度和含 ExtendCloseSearch 可能延长在内的预算剩余量估算的次数，两者中的较小值。PolicyKLTime 之后增加的预算不计入估算。若可选的着法只有被排除的着法，则从中选择 |
+| LcbLeadEarlyStop | false | 在经过常规预算的 1/10 且达到最小时间后，即使其他着法各自获得全部预估剩余访问次数、标准误差随之缩小，也仍没有着法能超过 `LowerConfidenceBound` 所选着法的胜率下置信界时，提前结束搜索。这是近似判定：保持当前平均值不变，不考虑所选着法平均值下降的情况。达不到 BestLcbMinVisitsMilli 比例的着法不计入；若存在可能达到该比例的未访问着法，或在访问次数最多的着法获得全部剩余访问后所选着法可能低于该比例，则不结束。若仅有唯一合法着法，则在达到最小时间时结束。仅在基本用时有剩余时生效，且仅可在 BestMoveMode=LowerConfidenceBound 时使用。此判定不使用 CompareConvergingLines；ExtendCloseSearch 在达到常规预算后再判断是否延长 |
+| FutileVisitsThresholdMilli | 0 | 在根节点，若某着法的访问次数加上剩余访问次数上限后，仍达不到最多访问着法访问次数的该比例（千分比），则不选择该着法。0 表示禁用。剩余访问次数上限取以下两者的较小值：访问次数上限的剩余量，以及在有时间上限的搜索（含 `go movetime`）中经过常规预算的 1/10 后，根据此前的访问速度和包含 ExtendCloseSearch 可能延长部分在内的剩余预算估算出的次数。PolicyKLTime 之后增加的预算不计入估算。若可选着法只有被排除的着法，则从中选择 |
 | UseTimeHistory | false | 将下一次的常规预算除以同一对局中“实际耗时 ÷ 常规预算”的平均值。校正倍率为 0.5~2 倍，且受最小/最大时间限制。在对局开始/结束、着法回退或出现分支时重置。若 GUI 每手仅发送 `position sfen <当前局面>`，历史记录会每手重置，该校正不会生效 |
 | CountBatchDuplicateMisses | false | 启用缓存且批次宽度大于等于 2 时，在每次搜索中统计同一批次内与此前 miss 输入相同的行数，并通过 `info string nn_batch_duplicate_misses` 输出。重复行仍会传入推理 |
 | ImmediateCacheHits | false | 在批次收集期间，立即展开命中 NN 缓存的叶节点，并将其访问反映到下一次选择中。命中数量不另行补足推理行 |
 | ImmediateKnownLeaves | false | 在批次收集期间，立即反映终局、已确定或达到深度上限的叶节点并继续收集。即时反映的数量上限为 1 个批次的宽度 |
 | BatchTreePercent | 0 | 每次开始收集批次时，最多收集当前树节点数的指定百分比（1~100%，向下取整，至少 1 行）。0 表示禁用。该上限同时受 `DNN_Batch_Size` 与评估器容量限制 |
-| PrefetchRows | 0 | 在每个批次中为预读保留指定行数（需要 `UCT_Threads` 不小于 2、`NNCacheMiB` 不小于 1，且小于 `DNN_Batch_Size`，不能与 `StagedExpansion` 同时使用）。叶节点只收集到扣除这些行后的宽度，剩余的行以及叶节点不足而空出的行，按选择分数从高到低向下查找未评估的局面来填充。若要以与不预读相同的叶节点数进行比较，请将 `DNN_Batch_Size` 增加相同的数值。预读结果只登记到 NN 缓存，不改变访问次数和树的统计。启用时，以 `info string nn_prefetch_rows` 显示每次搜索的预读行数。0 表示禁用 |
+| PrefetchRows | 0 | 在每个批次中为预读保留指定行数（需要 `UCT_Threads` 不小于 2、`NNCacheMiB` 不小于 1，且 `PrefetchRows` 小于 `DNN_Batch_Size`，不能与 `StagedExpansion` 同时使用）。叶节点只收集到扣除这些行后的宽度，剩余的行以及叶节点不足而空出的行，按选择分数从高到低向下查找未评估的局面来填充。若要以与不预读相同的叶节点数进行比较，请将 `DNN_Batch_Size` 增加相同的数值。预读结果只登记到 NN 缓存，不改变访问次数和树的统计。启用时，以 `info string nn_prefetch_rows` 显示每次搜索的预读行数。0 表示禁用 |
 | ReuseSubtree | false | 若包含手数的起始 SFEN 相同且着法序列延续，则继承实际走出分支的访问统计和主要变例 |
 | ReuseSubtreeMaxNodes | 0 | 替换为新根节点时子树节点数的上限。0 表示不限 |
 | MovePathSubtreeReuse | false | 当 `ReuseSubtree=true` 时，即使处于 `DrawValueMode=Mover` 模式或子树包含常规重复判定的确定结果，也可复用子树。在串行搜索中，超过容量一半的子树也可纳入复用范围 |
@@ -149,9 +149,9 @@ go nodes 128
 | RootDfpnNodesLimit | 0 | 根节点 df-pn 的节点数上限。0 表示无上限 |
 | RootDfpnTimeMillis | 300 | 在带计时的搜索中，若 MCTS 先结束，则自 `go` 起最长等待 df-pn 至此时间（ms），同时受当前行棋时间上限与绝对期限约束。设为 0、显式指定 `go nodes` 或收到 `stop` 时不额外等待。别名为 `DfPn_Min_Search_Millisecs` |
 | DfPn_Hash | 2048 | 根节点 df-pn 使用的置换表大小（1~4096 MiB）。启用时随专用线程一同分配，并在各手之间复用该内存区域 |
-| PV_Mate_Search_Threads | 0 | 从根节点沿访问次数最多的着法前进，用独立线程的 df-pn 检查尚未检查的局面（不含根节点）的线程数（0~8）。0 为禁用。对照对局历史和手数上限确认过的杀棋，作为该节点的胜局写入搜索树。已检查的标记只在该手的搜索期间保留。不能与 `CorrectProvenValues` 同时使用。辅助线程与搜索线程、根节点 df-pn 共享 CPU |
-| PV_Mate_Search_Nodes | 500000 | 主要变化上每个局面的 df-pn 节点数上限（1~10000000）。置换表按节点数上限成比例分配 1~1024 MiB |
-| RootChildMateSearchThreads | 0 | 按访问次数从多到少，用独立线程的 df-pn 检查根节点子节点的线程数（0~8）。0 为禁用。杀棋的处理和组合限制与 `PV_Mate_Search_Threads` 相同。与主要变化一侧分别记录已检查标记，同一局面也会按各自的节点数上限检查 |
+| PV_Mate_Search_Threads | 0 | 用于从根节点沿访问次数最多的着法前进、在独立线程中通过 df-pn 检查尚未检查局面（不含根节点）的线程数（0~8）。0 表示禁用。经对照对局历史和手数上限确认的将死，会作为该节点的胜局写入搜索树。已检查标记仅在该手的搜索期间保留。不能与 `CorrectProvenValues` 同时使用。辅助线程与搜索线程、根节点 df-pn 共享 CPU |
+| PV_Mate_Search_Nodes | 500000 | 主要变例上每个局面的 df-pn 节点数上限（1~10000000）。置换表根据节点数上限按比例分配 1~1024 MiB |
+| RootChildMateSearchThreads | 0 | 按访问次数从多到少，在独立线程中用 df-pn 检查根节点子节点的线程数（0~8）。0 表示禁用。对将死的处理和组合限制与 `PV_Mate_Search_Threads` 相同。与主要变例一侧分开记录已检查标记，同一局面也会按各自的节点数上限进行检查 |
 | RootChildMateSearchNodes | 20000 | 每个根节点子节点的 df-pn 节点数上限（1~10000000） |
 
 根节点和叶节点的 df-pn 会遍历防守方的所有合法应手，在对局历史和终局规则设置下确认所有分支均构成将死后才会采用。若无法还原分支或耗尽验证预算，则使用 MCTS 的搜索结果。当根节点采用将死结果时，会输出经过验证的最长分支。`LeafMatePlies` 同样会对证明将死的所有分支校验对局规则。判定细节与测量方法请参阅 [rshogi-mcts 的 README](../rshogi-mcts/README.zh-CN.md)。
@@ -278,6 +278,8 @@ MCTS 的批次工作区与缓存的批次工作区分别独立统计，额外叠
 | rshogi.input_format | stm-tokens-v1 |
 | rshogi.policy_format | direction-destination-2187-v1 |
 | rshogi.value_format | stm-expected-score-sigmoid-v1 |
+
+`stm-tokens-v2-attacks`、`stm-tokens-v2-position`、`stm-tokens-v2-attacks-position` 模型接收 u8 类型的 `tokens:[B,W]`。前 96 列与 `stm-tokens-v1` 的 token 相同，其后依次为 6 列全局局面特征（包含 `position` 的格式）和 81×33 列逐格的攻击范围与受攻状态特征（包含 `attacks` 的格式）。受攻状态特征表示该格棋子是否受到对方攻击、是否受到对方攻击且没有己方保护，以及是否攻击对方两枚以上非步兵棋子。元数据中的 `rshogi.input_format` 填写格式名，其余两项的值与 `stm-tokens-v1` 相同。全局局面特征中，入玉宣言所需点数由 `EnteringKingRule` 生成，距和棋的手数由 `MaxMovesToDraw` 生成，因此请设为与训练时相同的值。距和棋的手数也会纳入推理缓存的匹配条件。
 
 value 为行棋方的期望得分（胜 1、和棋 0.5、负 0）。请确保模型的训练规则与 `EnteringKingRule` 等设置保持一致。token 格式的模型定义与导出方法请参阅 [Python 包](../../python/rshogi-dl/README.md)。现有工具的基本格式专用 API 不接受 token 模型。
 

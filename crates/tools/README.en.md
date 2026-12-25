@@ -1,4 +1,4 @@
-<!-- i18n-source: 6e72536e06b626183118b18dca6e060453675c29 -->
+<!-- i18n-source: 73347d17f7523b3d75257f4b58e54f7c8e791336 -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi tools
@@ -15,14 +15,20 @@ Command-line tools for shogi engine match evaluation, training data generation a
 | Measure the effects of multiple feature switches and coefficients in one set of games | [spsa measurement](docs/spsa.md#摂動だけを掛けて主効果を測る) / [spsa_main_effects](docs/spsa_main_effects.md) |
 | Generate training data | [gensfen](docs/gensfen.md) / [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | Process, preprocess, or rescore training data | [How to choose data processing tools](docs/pack_tools.md) / [preprocess_psv](docs/preprocess_psv.md) / [rescore_psv](docs/rescore_psv.md) |
+| Blend NNUE evaluations with the original training labels for distillation | [psv_dual_label distill-scores](docs/psv_dual_label.md#nnue-の静的評価から蒸留用の-sidecar-を作る) |
 | Create data for DL training | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | Measure search speed and compare two engines during search | [benchmark](docs/benchmark.md) / [search_only_ab](docs/search_only_ab.md) |
 | Compare inference statistics for deep learning engines | [search_only_ab](docs/search_only_ab.md#dl-エンジンを訪問数で比べる) |
 | Verify search result agreement | [compare_nodes](docs/compare_nodes.md) |
+| Measure tsumeshogi solving time and check compositions for cooks, non-unique moves, and equal-length alternative defenses | [mate_bench](docs/mate_bench.md) |
 | Measure DL policy/value agreement and training data overlap | [dl_accuracy](docs/dl_accuracy.md) |
 | Diagnose or convert NNUE networks | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | Search and register opening book trees | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
-| Audit and export opening book master data | [book_mine](docs/book_mine.md#元データの管理) |
+| Reduce simultaneous searches of the same position across multiple machines | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
+| Output a snapshot of a tree still being searched and the positions to search next (`--memo-dir` reuses previous checks) | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
+| Audit and export opening book master data (registration and addition verify that ply parity matches the side to move) | [book_mine](docs/book_mine.md#元データの管理) |
+| Match other players' games against the book's main lines and, based on wins, draws, and losses per exit, find exits and games where the result contradicts the book value, shallow exits where the opponent's book continues further, and games with a favorable evaluation at the exit position | [book_mine master game-exits](docs/book_mine.md#master-game-exits-他者の対局を-main-の線に当てた出口) |
+| Follow the main line of the opening book and find moves that break repetition cycles | [book_mine master main-line](docs/book_mine.md#master-main-line-main-対-main-で定跡が切れる所) |
 | Verify opening book options before a match | [book_option_check](docs/book_option_check.md) |
 | Call tools from a GUI or script | [Calling tools from other programs](docs/job-interface.md) |
 | Browse other tools | [Full tool reference by purpose](docs/tools-reference.md) |

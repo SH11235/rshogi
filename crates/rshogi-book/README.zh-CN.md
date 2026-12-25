@@ -1,4 +1,4 @@
-<!-- i18n-source: f308d18625d11da1bcb017a3c43caecaf02927dd -->
+<!-- i18n-source: 028e88d52adabf012d15b37ba9a3667c2d32f2db -->
 [日本語](README.md) | [English](README.en.md) | **简体中文** | [繁體中文](README.zh-TW.md)
 
 # rshogi-book
