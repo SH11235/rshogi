@@ -993,7 +993,7 @@ def _graph_replay_warning(replays: int, steps: int) -> str | None:
         return None
     return (
         f"CUDA graph replayed only {replays} of the first {steps} updates in this run. "
-        "Batch size or missing policy targets may have caused eager fallback."
+        "Batch size, missing policy targets or too many legal moves may have caused eager fallback."
     )
 
 
