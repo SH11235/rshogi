@@ -41,7 +41,7 @@
 use super::{ContHistKey, HistoryTables, LOW_PLY_HISTORY_SIZE, SharedHistories};
 use crate::movegen::{ExtMove, ExtMoveBuffer};
 use crate::position::Position;
-use crate::types::{Color, DEPTH_QS, Depth, Move, Piece, PieceType, Value};
+use crate::types::{Color, DEPTH_QS, Depth, Move, Piece, PieceType, Square, Value};
 
 // =============================================================================
 // Stage（指し手生成の段階）
@@ -611,6 +611,7 @@ impl MovePicker {
                 .get_table(key.piece, key.to)
         });
         let [ch0, ch1, ch2, ch3, _, ch5] = tables;
+        let checks = CheckSquareTable::new(pos);
 
         if self.ply < LOW_PLY_HISTORY_SIZE as i32 {
             debug_assert!(self.ply >= 0, "ply must be non-negative: {}", self.ply);
@@ -621,7 +622,6 @@ impl MovePicker {
                 let m = ext.mv;
                 let to = m.to();
                 let pc = m.moved_piece_after();
-                let pt = pc.piece_type();
 
                 let mut value = 2 * history.main_history.get(us, m) as i32;
                 value += 2 * shared.pawn_history(pawn_idx, pc, to) as i32;
@@ -631,7 +631,7 @@ impl MovePicker {
                 value += ch3.get(pc, to) as i32;
                 value += ch5.get(pc, to) as i32;
 
-                if pos.check_squares(pt).contains(to) && pos.see_ge(m, Value::new(-75)) {
+                if checks.contains(pc, to) && pos.see_ge(m, Value::new(-75)) {
                     value += 16384;
                 }
 
@@ -646,7 +646,6 @@ impl MovePicker {
                 let m = ext.mv;
                 let to = m.to();
                 let pc = m.moved_piece_after();
-                let pt = pc.piece_type();
 
                 let mut value = 2 * history.main_history.get(us, m) as i32;
                 value += 2 * shared.pawn_history(pawn_idx, pc, to) as i32;
@@ -656,7 +655,7 @@ impl MovePicker {
                 value += ch3.get(pc, to) as i32;
                 value += ch5.get(pc, to) as i32;
 
-                if pos.check_squares(pt).contains(to) && pos.see_ge(m, Value::new(-75)) {
+                if checks.contains(pc, to) && pos.see_ge(m, Value::new(-75)) {
                     value += 16384;
                 }
 
@@ -797,6 +796,31 @@ impl MovePicker {
 // =============================================================================
 // ユーティリティ関数
 // =============================================================================
+
+/// 移動後の駒種と升から、王手になる升かどうかを分岐なしで引く表。
+///
+/// 駒種ごとに、升の番号の bit をそのまま 2 語に並べる (`Bitboard` は 63 升で語が分かれる)。
+struct CheckSquareTable([[u64; 2]; 16]);
+
+impl CheckSquareTable {
+    #[inline]
+    fn new(pos: &Position) -> Self {
+        let mut table = [[0; 2]; 16];
+        for raw in 1..=PieceType::NUM as u8 {
+            if let Some(pt) = PieceType::from_u8(raw) {
+                let squares = pos.check_squares(pt);
+                table[raw as usize] = [squares.p0() | (squares.p1() << 63), squares.p1() >> 1];
+            }
+        }
+        Self(table)
+    }
+
+    #[inline(always)]
+    fn contains(&self, pc: Piece, to: Square) -> bool {
+        let sq = to.index();
+        (self.0[pc.index() & 15][(sq >> 6) & 1] >> (sq & 63)) & 1 != 0
+    }
+}
 
 /// 王手の回避手で、駒を取る手を静かな手より先に並べるための加点。
 /// `sort_descending_by_rank` で並べられる範囲に収める。
@@ -1321,6 +1345,31 @@ mod tests {
             let mut moves = [ExtMove::new(Move::NONE, 0), ExtMove::new(Move::NONE, value)];
             assert!(!sort_descending_by_rank(&mut moves));
             assert_eq!(moves.map(|m| m.value), [0, value]);
+        }
+    }
+
+    #[test]
+    fn check_square_table_matches_position() {
+        let mut pos = Position::new();
+        for sfen in [
+            crate::position::SFEN_HIRATE,
+            "4k4/9/9/9/4B4/9/9/9/4K4 b RGrb4s4n4l18p3g 1",
+            "8k/9/9/9/9/9/9/9/K8 w RB2G2S2N2Lrb2g2s2n2l18p 1",
+        ] {
+            pos.set_sfen(sfen).unwrap();
+            let table = CheckSquareTable::new(&pos);
+            for pt in (1..=PieceType::NUM as u8).filter_map(PieceType::from_u8) {
+                for sq in Square::all() {
+                    let expected = pos.check_squares(pt).contains(sq);
+                    for color in [Color::Black, Color::White] {
+                        assert_eq!(
+                            table.contains(Piece::make(color, pt), sq),
+                            expected,
+                            "{pt:?} {sq:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
