@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 
+from .contract import TOKEN_COUNT
 from .model import FeedForward, SelfAttention, SquareTransformer
 from ._residual_norm import compiled_residual_forward
 
@@ -48,6 +49,8 @@ def tuned_training_forward(
     run_ffn = select_forward(ffn_forward, compile_ffn)
     attention_operation = SelfAttention.forward
     if fuse_packed_attention:
+        if model.config.encoder_tokens != TOKEN_COUNT:
+            raise ValueError(f"fuse_packed_attention requires {TOKEN_COUNT} encoder tokens")
         try:
             from ._packed_attention import packed_attention_forward
         except ImportError as error:

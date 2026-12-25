@@ -132,6 +132,8 @@ class TrainerTest(unittest.TestCase):
                        replace(graph, compile_ffn=True, fuse_norm_cast=True, fuse_ffn_expand_bias_gradient=True)):
             with self.assertRaisesRegex(TrainingError, "hand_token_pool"):
                 self.run_training("fixed", config, model_config=model)
+        with self.assertRaisesRegex(ValueError, "96 encoder tokens"):
+            tuned_training_forward(SquareTransformer(model), 2, fused_norm=False, fuse_packed_attention=True)
 
     def test_training_exits_and_augmentation(self):
         model = replace(TEST_CONFIG, layers=8, loop_steps=2, move_geometry_bias=True, hl_gauss=True)
