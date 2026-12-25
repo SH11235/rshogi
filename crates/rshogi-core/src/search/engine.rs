@@ -18,8 +18,8 @@ use super::time_manager::{
 };
 use super::{
     DEFAULT_DRAW_VALUE_BLACK, DEFAULT_DRAW_VALUE_WHITE, LimitsType, NumaPolicy, RootMove,
-    SearchTuneParams, SearchWorker, SharedHistories, Skill, SkillOptions, ThreadPool,
-    TimeManagement, TimePoint,
+    SearchTuneParams, SearchTuneRef, SearchWorker, SharedHistories, Skill, SkillOptions,
+    ThreadPool, TimeManagement, TimePoint,
 };
 use crate::movegen::{MoveList, generate_legal_all_with_pass};
 use crate::position::Position;
@@ -108,7 +108,7 @@ pub(crate) fn compute_aspiration_window(
     rm: &RootMove,
     thread_id: usize,
     stability: i32,
-    tune_params: &SearchTuneParams,
+    tune_params: SearchTuneRef<'_>,
 ) -> (Value, Value, Value) {
     // mean_squared_score がない場合は巨大なdeltaでフルウィンドウにする
     let fallback = {
@@ -1299,7 +1299,13 @@ impl Search {
     }
 
     /// 探索チューニングパラメータを一括設定
-    pub fn set_search_tune_params(&mut self, params: SearchTuneParams) {
+    ///
+    /// 適用したかを返す。探索係数を固定した build (`fixed-search-params`) では、焼き込んだ値と
+    /// 違えば何も変えずに `false` を返す。
+    pub fn set_search_tune_params(&mut self, params: SearchTuneParams) -> bool {
+        if SearchTuneParams::IS_FIXED && params != SearchTuneParams::DEFAULT {
+            return false;
+        }
         let previous = self.search_tune_params;
         self.search_tune_params = params;
         if let Some(worker) = &mut self.worker {
@@ -1319,9 +1325,13 @@ impl Search {
                 self.thread_pool.clear_histories();
             }
         }
+        true
     }
 
     /// 探索チューニング項目を1つ更新（USI option名ベース）
+    ///
+    /// 未知の名前なら `None`。探索係数を固定した build (`fixed-search-params`) で違う値を渡したときは
+    /// 適用せず、[`rejected`](super::SearchTuneSetResult::rejected) を立てて返す。
     pub fn set_search_tune_option(
         &mut self,
         name: &str,
@@ -2544,12 +2554,12 @@ where
                 &worker.state.root_moves[pv_idx],
                 worker.thread_id,
                 eval_stability.min(pv_stability),
-                &worker.search_tune_params,
+                worker.search_tune_params.search_ref(),
             );
             worker.state.seek_mate = seek_mate_for(
                 worker.state.root_moves[pv_idx].previous_score,
                 search_depth,
-                worker.search_tune_params.seek_mate_threshold_base,
+                worker.search_tune_params.search_ref().seek_mate_threshold_base,
             );
             let mut failed_high_cnt = 0;
             let mut pv_aborted = false;
@@ -2714,7 +2724,7 @@ where
 
             let best_root = &worker.state.root_moves[0];
             if (best_root.score.raw() - best_root.average_score.raw()).abs()
-                < worker.search_tune_params.asp_stability_eval_margin
+                < worker.search_tune_params.search_ref().asp_stability_eval_margin
             {
                 eval_stability += 1;
             } else {
@@ -3093,6 +3103,45 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn tune_setters_report_whether_the_value_was_applied() {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let mut search = Search::new_with_eval_hash(1, 1);
+                let initial = search.search_tune_params();
+                let spec = SearchTuneParams::option_specs()[0];
+                let mut changed = initial;
+                changed.iir_prior_reduction_threshold_shallow = if spec.default < spec.max {
+                    spec.default + 1
+                } else {
+                    spec.min
+                };
+                let value = changed.iir_prior_reduction_threshold_shallow;
+
+                assert!(
+                    !search.set_search_tune_option(spec.usi_name, spec.default).unwrap().rejected
+                );
+                let result = search.set_search_tune_option(spec.usi_name, value).unwrap();
+                assert_eq!(result.rejected, SearchTuneParams::IS_FIXED);
+                let expected = if SearchTuneParams::IS_FIXED {
+                    initial
+                } else {
+                    changed
+                };
+                assert_eq!(search.search_tune_params(), expected);
+
+                assert!(search.set_search_tune_params(initial));
+                assert_eq!(search.set_search_tune_params(changed), !SearchTuneParams::IS_FIXED);
+                assert_eq!(search.search_tune_params(), expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn changing_threads_after_search_resets_histories_to_current_params() {
         use crate::types::{Color, Piece, Square};
 

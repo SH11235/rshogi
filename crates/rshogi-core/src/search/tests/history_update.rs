@@ -150,7 +150,8 @@ fn observe_completed_node(
     for (i, key) in keys.iter().enumerate() {
         let after = h.continuation_history[key.in_check as usize][key.capture as usize]
             .get(key.piece, key.to, pc, to);
-        let updated = crate::search::history::continuation_history_weight(&tune, i + 1) > 0
+        let updated = crate::search::history::continuation_history_weight(tune.search_ref(), i + 1)
+            > 0
             && !capture
             && (!pos.in_check() || i < 2)
             && !(sentinel_move.is_some() && i == 0);
@@ -189,6 +190,7 @@ fn observe_completed_node(
 }
 
 #[test]
+#[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
 fn completed_search_observes_history_entries() {
     let guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);

@@ -31,18 +31,15 @@ use rshogi_core::nnue::{
 use rshogi_core::position::Position;
 use rshogi_core::search::{
     DEFAULT_DRAW_VALUE_BLACK, DEFAULT_DRAW_VALUE_WHITE, LimitsType, NumaPolicy, PonderhitHandle,
-    Search, SearchInfo, SearchResult, SearchTuneParams,
+    Search, SearchInfo, SearchResult, SearchTuneParams, parse_spsa_params,
 };
 use rshogi_core::types::{Color, EnteringKingRule, Move, PieceType};
 use serde_json::json;
 
 #[cfg(feature = "allocation-stats")]
 mod allocation_stats;
-mod spsa_params;
 #[cfg(feature = "search-tree-sample")]
 mod tree_sample;
-
-use spsa_params::parse_spsa_params;
 
 #[cfg(all(feature = "mimalloc", feature = "allocation-stats"))]
 compile_error!(
@@ -812,7 +809,9 @@ impl UsiEngine {
                 report.clamped
             );
         }
-        report.warn_unknown(&path.display().to_string());
+        let source = path.display().to_string();
+        report.warn_unknown(&source);
+        report.warn_rejected(&source);
     }
 
     /// build に焼き込んだ SPSA の値を適用する。焼き込んだ build では調整用のオプションを広告しないので、
@@ -830,13 +829,14 @@ impl UsiEngine {
             report.applied, report.clamped
         );
         report.warn_unknown("embedded SPSA params");
+        report.warn_rejected("embedded SPSA params");
     }
 
     fn apply_spsa_params(&mut self, entries: &[(String, i32)]) -> SpsaApplyReport {
         let mut report = SpsaApplyReport::default();
-        for (name, value) in entries {
+        for (i, (name, value)) in entries.iter().enumerate() {
             // engine_options.txt で固定した値は .params でも変えない
-            if self.fixed_options.contains_key(&name.to_ascii_lowercase()) {
+            if self.option_fixed_by_file(name).is_some() {
                 continue;
             }
             let applied = if name.starts_with(NET_DELTA_OPTION_PREFIX) {
@@ -851,6 +851,11 @@ impl UsiEngine {
             {
                 if result.clamped {
                     report.clamped += 1;
+                }
+                // 同じ名前の行が後にあれば、有効なのはその行の値
+                if result.rejected && !entries[i + 1..].iter().any(|(later, _)| later == name) {
+                    report.rejected.push(name.clone());
+                    continue;
                 }
                 Some(result.applied)
             } else {
@@ -1048,13 +1053,27 @@ impl UsiEngine {
             }
         }
 
-        if let Some(fixed) = self.fixed_options.get(&name.to_ascii_lowercase()) {
+        if let Some(fixed) = self.option_fixed_by_file(&name) {
             println!(
                 "info string {name} is fixed to '{fixed}' by {ENGINE_OPTIONS_FILE}; setoption ignored"
             );
             return;
         }
         self.set_option(name, value);
+    }
+
+    /// engine_options.txt で固定した値。探索係数を build で固定しているときは、ファイルに書かれた値が
+    /// 有効とは限らないので、探索係数については `None` を返す。
+    fn option_fixed_by_file(&self, name: &str) -> Option<&str> {
+        let key = name.to_ascii_lowercase();
+        if SearchTuneParams::IS_FIXED
+            && SearchTuneParams::option_specs()
+                .iter()
+                .any(|spec| spec.usi_name.eq_ignore_ascii_case(&key))
+        {
+            return None;
+        }
+        self.fixed_options.get(&key).map(String::as_str)
     }
 
     /// オプションを 1 つ適用する。setoption と engine_options.txt の両方から呼ぶ。
@@ -1082,7 +1101,13 @@ impl UsiEngine {
             if let Some(search) = self.search.as_mut()
                 && let Some(result) = search.set_search_tune_option(name.as_str(), parsed)
             {
-                if result.clamped {
+                if result.rejected {
+                    println!(
+                        "info string Warning: {name}={parsed} ignored: this build has fixed search \
+                         parameters ({name} is {})",
+                        result.applied
+                    );
+                } else if result.clamped {
                     println!(
                         "info string Warning: {}={} is out of range, clamped to {} ({}..{})",
                         name, parsed, result.applied, result.min, result.max
@@ -2615,9 +2640,22 @@ struct SpsaApplyReport {
     applied: usize,
     clamped: usize,
     unknown: Vec<String>,
+    /// 探索係数を固定した build で、焼き込んだ値と違うため適用しなかった名前
+    rejected: Vec<String>,
 }
 
 impl SpsaApplyReport {
+    fn warn_rejected(&self, source: &str) {
+        if !self.rejected.is_empty() {
+            println!(
+                "info string Warning: {} SPSA parameters in {source} ignored: this build has fixed \
+                 search parameters: {}",
+                self.rejected.len(),
+                self.rejected.join(", ")
+            );
+        }
+    }
+
     fn warn_unknown(&self, source: &str) {
         if !self.unknown.is_empty() {
             println!(
@@ -2987,6 +3025,7 @@ mod tests {
 
     #[test]
     #[serial]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn embedded_spsa_params_are_applied_without_advertising_spsa_options() {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
@@ -3043,6 +3082,55 @@ mod tests {
                     &default_value,
                 ]);
                 assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), expected);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "fixed-search-params")]
+    #[test]
+    #[serial]
+    fn fixed_search_params_build_rejects_other_values_from_every_source() {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(|| {
+                let mut engine = UsiEngine::new();
+                let fixed = engine.search.as_ref().unwrap().search_tune_params();
+                assert_eq!(fixed, SearchTuneParams::default());
+                let spec = &SearchTuneParams::option_specs()[0];
+                let other = if spec.default < spec.max {
+                    spec.default + 1
+                } else {
+                    spec.min
+                };
+                let other_text = other.to_string();
+
+                engine.cmd_setoption(&["setoption", "name", spec.usi_name, "value", &other_text]);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), fixed);
+
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join(ENGINE_OPTIONS_FILE);
+                std::fs::write(&path, format!("{} {other}\n", spec.usi_name)).unwrap();
+                engine.apply_engine_options_from(&path);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), fixed);
+                assert_eq!(engine.option_fixed_by_file(spec.usi_name), None);
+
+                let net = format!("{NET_DELTA_OPTION_PREFIX}out_w_b0_0");
+                let entry = |name: &str, value| (name.to_string(), value);
+                let report =
+                    engine.apply_spsa_params(&[entry(spec.usi_name, other), entry(&net, 3)]);
+                assert_eq!(report.rejected, [spec.usi_name]);
+                assert_eq!(report.applied, 1);
+                assert_eq!(engine.current_net_deltas().len(), 1);
+                assert_eq!(engine.search.as_ref().unwrap().search_tune_params(), fixed);
+
+                let report = engine.apply_spsa_params(&[
+                    entry(spec.usi_name, other),
+                    entry(spec.usi_name, spec.default),
+                ]);
+                assert!(report.rejected.is_empty());
+                assert_eq!(report.applied, 2);
             })
             .unwrap()
             .join()

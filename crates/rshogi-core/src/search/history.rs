@@ -19,7 +19,7 @@ use std::rc::Rc;
 use crate::types::{Color, Move, Piece, PieceType, Square};
 
 use super::tt_history::TTMoveHistory;
-use super::tune_params::SearchTuneParams;
+use super::tune_params::{SearchTuneParams, SearchTuneRef};
 
 // =============================================================================
 // 定数
@@ -721,11 +721,11 @@ impl HistoryTables {
 
     /// すべての履歴テーブルをクリア
     pub fn clear(&mut self) {
-        self.clear_with_params(&SearchTuneParams::DEFAULT);
+        self.clear_with_params(SearchTuneParams::DEFAULT.search_ref());
     }
 
     /// SPSA パラメータに基づいた初期値ですべての履歴テーブルをクリア
-    pub fn clear_with_params(&mut self, tp: &SearchTuneParams) {
+    pub fn clear_with_params(&mut self, tp: SearchTuneRef<'_>) {
         self.main_history.clear_with_init(tp.main_history_init as i16);
         self.low_ply_history.clear_with_init(tp.low_ply_history_init as i16);
         self.capture_history.clear_with_init(tp.capture_history_init as i16);
@@ -769,10 +769,10 @@ impl HistoryCell {
 
     /// 既定の初期値で、履歴をヒープ上に作成する。
     pub fn new_boxed() -> Box<Self> {
-        Self::new_boxed_with_params(&SearchTuneParams::DEFAULT)
+        Self::new_boxed_with_params(SearchTuneParams::DEFAULT.search_ref())
     }
 
-    pub(super) fn new_boxed_with_params(params: &SearchTuneParams) -> Box<Self> {
+    pub(super) fn new_boxed_with_params(params: SearchTuneRef<'_>) -> Box<Self> {
         // SAFETY: UnsafeCell<HistoryTables> はゼロ初期化が有効な HistoryTables と同じ
         // レイアウトを持ち、PhantomData はサイズ 0 のマーカー型。
         let mut cell = unsafe { Box::<Self>::new_zeroed().assume_init() };
@@ -830,7 +830,7 @@ impl HistoryCell {
 /// `min(121*depth-77, 1633) + 375*(bestMove == ttMove)`
 /// - `is_tt_move`: bestMoveがTT手と一致する場合はtrue
 #[inline]
-pub fn stat_bonus(depth: i32, is_tt_move: bool, tune_params: &SearchTuneParams) -> i32 {
+pub fn stat_bonus(depth: i32, is_tt_move: bool, tune_params: SearchTuneRef<'_>) -> i32 {
     let base = (tune_params.stat_bonus_depth_mult * depth + tune_params.stat_bonus_offset)
         .min(tune_params.stat_bonus_max);
     if is_tt_move {
@@ -845,7 +845,7 @@ pub fn stat_bonus(depth: i32, is_tt_move: bool, tune_params: &SearchTuneParams) 
 /// `min(825*depth-196, 2159) - 16*moveCount`
 /// quiet/capture 共通で使用。
 #[inline]
-pub fn stat_malus(depth: i32, move_count: i32, tune_params: &SearchTuneParams) -> i32 {
+pub fn stat_malus(depth: i32, move_count: i32, tune_params: SearchTuneRef<'_>) -> i32 {
     (tune_params.stat_malus_depth_mult * depth + tune_params.stat_malus_offset)
         .min(tune_params.stat_malus_max)
         - tune_params.stat_malus_move_count_mult * move_count
@@ -857,7 +857,7 @@ pub fn stat_malus(depth: i32, move_count: i32, tune_params: &SearchTuneParams) -
 
 /// LowPlyHistory用のボーナスを計算
 #[inline]
-pub fn low_ply_history_bonus(bonus: i32, tune_params: &SearchTuneParams) -> i32 {
+pub fn low_ply_history_bonus(bonus: i32, tune_params: SearchTuneRef<'_>) -> i32 {
     bonus * tune_params.low_ply_history_multiplier / 1024 + tune_params.low_ply_history_offset
 }
 
@@ -865,7 +865,7 @@ pub fn low_ply_history_bonus(bonus: i32, tune_params: &SearchTuneParams) -> i32 
 ///
 /// `ply_back` は 1..=6 を想定する。範囲外は0を返す。
 #[inline]
-pub fn continuation_history_weight(tune_params: &SearchTuneParams, ply_back: usize) -> i32 {
+pub fn continuation_history_weight(tune_params: SearchTuneRef<'_>, ply_back: usize) -> i32 {
     match ply_back {
         1 => tune_params.continuation_history_weight_1,
         2 => tune_params.continuation_history_weight_2,
@@ -885,7 +885,7 @@ pub fn continuation_history_weight(tune_params: &SearchTuneParams, ply_back: usi
 pub fn continuation_history_bonus_with_offset(
     bonus: i32,
     ply_back: usize,
-    tune_params: &SearchTuneParams,
+    tune_params: SearchTuneRef<'_>,
 ) -> i32 {
     if ply_back < 2 {
         // 88 * (i < 2) → ply_back=1 のみ近接plyオフセットを加算
@@ -899,7 +899,7 @@ pub fn continuation_history_bonus_with_offset(
 ///
 /// `bonus * (bonus > 0 ? 850 : 550) / 1024`
 #[inline]
-pub fn pawn_history_bonus(bonus: i32, tune_params: &SearchTuneParams) -> i32 {
+pub fn pawn_history_bonus(bonus: i32, tune_params: SearchTuneRef<'_>) -> i32 {
     if bonus > 0 {
         bonus * tune_params.pawn_history_pos_multiplier / 1024
     } else {

@@ -7,6 +7,10 @@ use std::env;
 
 include!("build/checks.rs");
 include!("build/result_features.rs");
+include!("build/embedded_spsa.rs");
+
+#[path = "src/search/spsa_params.rs"]
+mod spsa_params;
 
 fn has_feature(name: &str) -> bool {
     // Cargo は有効化された feature を `CARGO_FEATURE_<UPPER_SNAKE>` 環境変数で
@@ -39,6 +43,19 @@ fn main() {
         if width > 2304 {
             println!("cargo:rustc-cfg=ls_dense_concat_large");
         }
+    }
+
+    if has_feature("fixed-search-params") {
+        println!("cargo:rerun-if-changed=build/embedded_spsa.rs");
+        println!("cargo:rerun-if-changed=src/search/spsa_params.rs");
+        let Some((_, entries)) = read_embedded_spsa_params() else {
+            panic!(
+                "rshogi-core build.rs: feature `fixed-search-params` は探索係数を build 時の値に固定するので、\
+                 値の指定が必要です。環境変数 {EMBED_SPSA_VAR} に .params の絶対パスを渡すか、\
+                 この feature を外してください。"
+            );
+        };
+        write_spsa_entries("fixed_search_params.rs", &entries);
     }
 
     println!("cargo:rerun-if-changed=Cargo.toml");
