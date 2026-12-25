@@ -11,6 +11,12 @@ mod bitboard256;
 mod check_candidate;
 mod core;
 mod sliders;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd"
+))]
+mod sliders_avx512;
 mod step_effects;
 mod tables;
 mod utils;

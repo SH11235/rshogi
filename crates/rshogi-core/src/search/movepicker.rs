@@ -856,20 +856,26 @@ fn partial_insertion_sort(moves: &mut [ExtMove], end: usize, limit: i32) -> usiz
         moves.swap(p, if take { sorted_end } else { p });
     }
     let prefix = &mut moves[..=sorted_end];
-    if prefix.len() <= INSERTION_SORT_MAX || prefix.len() > crate::movegen::MAX_MOVES {
-        for i in 1..prefix.len() {
-            let tmp = prefix[i];
-            let mut q = i;
-            while q > 0 && prefix[q - 1].value < tmp.value {
-                prefix[q] = prefix[q - 1];
-                q -= 1;
-            }
-            prefix[q] = tmp;
-        }
+    if prefix.len() <= INSERTION_SORT_MAX {
+        insertion_sort_descending(prefix);
     } else if prefix.len() > RANK_SORT_MAX || !sort_descending_by_rank(prefix) {
         sort_descending_stable(prefix);
     }
     sorted_end
+}
+
+/// 値の降順に並べる。同じ値の手は元の順を保つ。
+#[inline(always)]
+fn insertion_sort_descending(moves: &mut [ExtMove]) {
+    for i in 1..moves.len() {
+        let tmp = moves[i];
+        let mut q = i;
+        while q > 0 && moves[q - 1].value < tmp.value {
+            moves[q] = moves[q - 1];
+            q -= 1;
+        }
+        moves[q] = tmp;
+    }
 }
 
 /// 値の降順に並べる。同じ値の手は元の順を保つ。値が広すぎて並べられないときは何もせず `false` を返す。
@@ -924,34 +930,50 @@ fn place_by_rank<const N: usize>(
 
 /// 値の降順に並べる。同じ値の手は元の順を保つ (挿入ソートと同じ並びになる)。
 ///
-/// (値の降順, 元の位置の昇順) を 1 つの u64 のキーにすると全順序になるので、
-/// 安定でないソートでも結果は 1 通りに決まる。
+/// 順位で並べられる長さの塊に区切って並べ、前から順に併合する。
+/// 生成手数の上限では塊が数個なので、併合を木の形に組まなくても手の移動はほとんど増えない。
 ///
-/// 作業用の配列 (約 10 KB) を持つので、呼び出し元のフレームに展開させない
+/// 作業用の配列を持つので、呼び出し元のフレームに展開させない
 /// (短い列の経路と、探索の再帰のフレームを大きくしないため)。
 #[inline(never)]
 fn sort_descending_stable(moves: &mut [ExtMove]) {
-    use std::mem::MaybeUninit;
-    let n = moves.len();
-    assert!(n <= crate::movegen::MAX_MOVES);
-    let mut keys = [MaybeUninit::<u64>::uninit(); crate::movegen::MAX_MOVES];
-    let mut copy = [MaybeUninit::<ExtMove>::uninit(); crate::movegen::MAX_MOVES];
-    for (i, mv) in moves.iter().enumerate() {
-        // i32 の大小を保って u32 に写し、反転して降順にする。
-        let descending = !((mv.value as u32) ^ 0x8000_0000);
-        keys[i].write((u64::from(descending) << 32) | i as u64);
-        copy[i].write(*mv);
+    let mut right = [ExtMove::new(Move::NONE, 0); RANK_SORT_MAX];
+    let mut start = 0;
+    while start < moves.len() {
+        let end = moves.len().min(start + RANK_SORT_MAX);
+        let block = &mut moves[start..end];
+        if !sort_descending_by_rank(block) {
+            insertion_sort_descending(block);
+        }
+        if start > 0 {
+            let right = &mut right[..block.len()];
+            right.copy_from_slice(block);
+            merge_right_descending(&mut moves[..end], right);
+        }
+        start = end;
     }
-    // SAFETY: n <= MAX_MOVES なので配列の中に収まり、先頭 n 個は上の loop で書き込み済み。
-    // MaybeUninit<u64> と u64 は同じ配置。元の配列はこの slice に名前を譲り、以後は slice だけで読み書きする。
-    let keys = unsafe { std::slice::from_raw_parts_mut(keys.as_mut_ptr().cast::<u64>(), n) };
-    keys.sort_unstable();
-    for (dst, &key) in moves.iter_mut().zip(keys.iter()) {
-        let index = (key & 0xffff_ffff) as usize;
-        assert!(index < n);
-        // SAFETY: index < n で、copy の先頭 n 個は書き込み済み。
-        *dst = unsafe { copy[index].assume_init() };
+}
+
+/// 降順に並んだ `moves` の前側と `right` を、`moves` の全体へ安定に併合する。
+///
+/// `moves` の末尾の `right.len()` 個は上書きしてよい領域。後ろから埋めるので、
+/// 前側のまだ読んでいない手を壊さず、`right` が尽きた時点で残りは正しい位置にある。
+#[inline(always)]
+fn merge_right_descending(moves: &mut [ExtMove], right: &[ExtMove]) {
+    let mut j = right.len();
+    for k in (0..moves.len()).rev() {
+        // 書く位置が k のとき、右は j 手、前側は k + 1 - j 手残っている。
+        if j == 0 || k < j {
+            break;
+        }
+        let l = moves[k - j];
+        let r = right[j - 1];
+        // 同じ値なら右の手が後ろ。どちらを取るかは予測できないので、分岐にさせない。
+        let take_right = r.value <= l.value;
+        moves[k] = std::hint::select_unpredictable(take_right, r, l);
+        j -= usize::from(take_right);
     }
+    moves[..j].copy_from_slice(&right[..j]);
 }
 
 /// 駒の価値（MVV用）
@@ -1349,6 +1371,54 @@ mod tests {
             let mut moves = [ExtMove::new(Move::NONE, 0), ExtMove::new(Move::NONE, value)];
             assert!(!sort_descending_by_rank(&mut moves));
             assert_eq!(moves.map(|m| m.value), [0, value]);
+        }
+    }
+
+    #[test]
+    fn stable_sort_matches_std_at_every_length() {
+        use rand::{RngCore, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(600);
+        let pairs = |m: &[ExtMove]| m.iter().map(|m| (m.mv.to_u32(), m.value)).collect::<Vec<_>>();
+        for len in 0..=600usize {
+            // 0 は全部同じ値、u32::MAX は順位で並べられない広さの値になる。
+            for spread in [0, 1, 3, 40, 500_000, u32::MAX] {
+                let mut moves: Vec<_> = (0..len)
+                    .map(|i| {
+                        let offset = (u64::from(rng.next_u32()) % (u64::from(spread) + 1)) as u32;
+                        let value = offset.wrapping_sub(spread / 2) as i32;
+                        ExtMove::new(Move::from_u16(i as u16 + 1), value)
+                    })
+                    .collect();
+                let mut expected = moves.clone();
+                expected.sort_by_key(|m| std::cmp::Reverse(m.value));
+                // 並べ終えた列と逆順の列は、併合で片側だけが先に尽きる。
+                let sorted = expected.clone();
+                let reversed: Vec<_> = expected.iter().rev().copied().collect();
+                sort_descending_stable(&mut moves);
+                assert_eq!(pairs(&moves), pairs(&expected), "len={len} spread={spread}");
+                for mut input in [sorted, reversed] {
+                    let mut expected = input.clone();
+                    expected.sort_by_key(|m| std::cmp::Reverse(m.value));
+                    sort_descending_stable(&mut input);
+                    assert_eq!(pairs(&input), pairs(&expected), "len={len} spread={spread}");
+                }
+            }
+            // 広すぎる値が 1 手だけあると、その塊だけ並べ方が変わる。
+            if len > 0 {
+                let mut moves: Vec<_> = (0..len)
+                    .map(|i| {
+                        let value = (rng.next_u32() % 9) as i32;
+                        ExtMove::new(Move::from_u16(i as u16 + 1), value)
+                    })
+                    .collect();
+                moves[rng.next_u32() as usize % len].value =
+                    [i32::MIN, i32::MAX][rng.next_u32() as usize % 2];
+                let mut expected = moves.clone();
+                expected.sort_by_key(|m| std::cmp::Reverse(m.value));
+                sort_descending_stable(&mut moves);
+                assert_eq!(pairs(&moves), pairs(&expected), "len={len}");
+            }
         }
     }
 

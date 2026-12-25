@@ -1,9 +1,9 @@
 //! 指し手生成器
 
 use crate::bitboard::{
-    Bitboard, FILE_BB, RANK_BB, SQUARE_BB, between_bb, bishop_effect, check_candidate_bb,
-    dragon_effect, gold_effect, horse_effect, king_effect, knight_effect, lance_effect, line_bb,
-    pawn_effect, rook_effect, silver_effect,
+    Bitboard, FILE_BB, RANK_BB, RookBishopEffects, SQUARE_BB, between_bb, bishop_effect,
+    check_candidate_bb, dragon_effect, gold_effect, horse_effect, king_effect, knight_effect,
+    lance_effect, line_bb, pawn_effect, rook_effect, silver_effect,
 };
 use crate::position::Position;
 use crate::types::{Color, Move, Piece, PieceType, Square};
@@ -1439,8 +1439,9 @@ impl Position {
         let knights = knight_effect(them, pawn_sq) & self.pieces(c, PieceType::Knight);
         let silvers = silver_effect(them, pawn_sq) & (self.pieces(c, PieceType::Silver) | hd);
         let golds = gold_effect(them, pawn_sq) & (gold_like | hd);
-        let bishops = bishop_effect(pawn_sq, occ) & (self.pieces(c, PieceType::Bishop) | horses);
-        let rooks = rook_effect(pawn_sq, occ) & (self.pieces(c, PieceType::Rook) | dragons);
+        let sliders = RookBishopEffects::new(pawn_sq, occ);
+        let bishops = sliders.bishop() & (self.pieces(c, PieceType::Bishop) | horses);
+        let rooks = sliders.rook() & (self.pieces(c, PieceType::Rook) | dragons);
 
         knights | silvers | golds | bishops | rooks
     }
