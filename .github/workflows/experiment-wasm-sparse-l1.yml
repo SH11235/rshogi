@@ -1,0 +1,45 @@
+name: Experimental sparse L1 WASI (do not merge)
+on:
+  push:
+    branches: [experiment/wasm-sparse-l1-ramu-20261226]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      RUSTFLAGS: "-C target-feature=+simd128"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Toolchain and system
+        run: |
+          rustup show
+          rustup target add wasm32-wasip1
+          node -p 'JSON.stringify(process.versions)'
+          lscpu
+      - name: Download published RAMU model for compatibility and performance testing
+        run: |
+          mkdir -p sparse-data
+          curl --fail --location --retry 3 --max-time 300 -o sparse-data/ramu.bin https://ramu-shogi.sh11235.com/nnue/files/ramu-layerstacks1536x16x64-20261101.bin
+          curl --fail --location --retry 3 --max-time 120 -o sparse-data/progress.bin https://ramu-shogi.sh11235.com/nnue/files/progress-hao-full-cuda-e1.bin
+          printf '%s\n' 'fc3a86ab393d054c915db41882ed4b09e8a1c46086ff3e0d8a6ee49ca78190de  sparse-data/ramu.bin' '8d0058b899768c00e71be5508c5c4544d8c8ce24b30c32024c2a0a4452dbdb53  sparse-data/progress.bin' | sha256sum -c -
+      - name: Build baseline and candidate
+        shell: bash
+        run: |
+          python3 scripts/experiment_sparse_l1/patch.py runner
+          build() {
+            cargo build --locked -p rshogi-usi --bin rshogi-usi --target wasm32-wasip1 --profile production
+            cp target/wasm32-wasip1/production/rshogi-usi.wasm "$1"
+          }
+          build sparse-data/base.wasm
+          python3 scripts/experiment_sparse_l1/patch.py candidate
+          build sparse-data/candidate.wasm
+          git restore crates/rshogi-core/src/nnue/dynamic_halfkx.rs
+          python3 scripts/experiment_sparse_l1/patch.py trace
+          build sparse-data/trace.wasm
+      - name: Compare deterministic search and paired NPS
+        run: node scripts/experiment_sparse_l1/bench.mjs sparse-data/base.wasm sparse-data/candidate.wasm sparse-data/trace.wasm
+      - name: Remove downloaded model
+        if: always()
+        run: rm -rf sparse-data
