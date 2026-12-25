@@ -1,4 +1,4 @@
-name: Experimental fixed-edition sparse L1 WASI (do not merge)
+name: Experimental fixed-edition sparse L1 WASI gate4 (do not merge)
 on:
   push:
     branches: [experiment/wasm-sparse-l1-fixed-ramu-20261226]
@@ -33,7 +33,7 @@ jobs:
             cp target/wasm32-wasip1/production/rshogi-usi.wasm "$1"
           }
           build sparse-data/base.wasm
-          python3 scripts/experiment_sparse_l1/patch.py candidate
+          python3 scripts/experiment_sparse_l1/patch.py gate
           build sparse-data/candidate.wasm
           git restore crates/rshogi-core/src/nnue/layers.rs
           python3 scripts/experiment_sparse_l1/patch.py trace
