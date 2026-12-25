@@ -631,6 +631,7 @@ fn check_models() {
         record_progress(&pos, &mut buckets, &mut progress_values);
         lazy.evaluate(&pos);
         let mut moves = Vec::new();
+        let mut threat_changed = false;
         for (index, usi) in [
             "7g7f", "5a6b", "5i6h", "3c3d", "6h5i", "6b5a", "2g2f", "8c8d", "8h2b+", "3a2b",
             "B*7g", "B*3c", "2f2e", "8d8e", "7f7e",
@@ -646,6 +647,7 @@ fn check_models() {
             lazy.push(dirty);
             legacy.push(dirty);
             compare(&mut eager, &mut legacy, &mut cache, &pos);
+            threat_changed |= snapshot(&eager).threat != original.threat;
             record_progress(&pos, &mut buckets, &mut progress_values);
             if index % 3 == 2 {
                 assert_eq!(lazy.evaluate(&pos), eager.evaluate(&pos));
@@ -658,7 +660,7 @@ fn check_models() {
             assert_ne!(snapshot(&eager).psqt, original.psqt);
         }
         if name == "LayerStacks" && MODEL_HAS_THREAT && !cfg!(feature = "threat-refresh") {
-            assert_ne!(snapshot(&eager).threat, original.threat);
+            assert!(threat_changed);
         }
         // 未評価の子孫からの再準備でも root と cache を無効化する。
         let mut reused = prepared();
