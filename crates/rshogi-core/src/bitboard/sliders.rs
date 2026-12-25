@@ -466,16 +466,19 @@ pub struct RookBishopEffects {
     target_feature = "avx512cd"
 )))]
 impl RookBishopEffects {
+    /// `sq` に置いた飛・角の、占有 `occupied` での利きを用意する。
     #[inline(always)]
     pub fn new(sq: Square, occupied: Bitboard) -> Self {
         Self { sq, occupied }
     }
 
+    /// 飛車の利きを返す。
     #[inline(always)]
     pub fn rook(self) -> Bitboard {
         rook_effect(self.sq, self.occupied)
     }
 
+    /// 角の利きを返す。
     #[inline(always)]
     pub fn bishop(self) -> Bitboard {
         bishop_effect(self.sq, self.occupied)
