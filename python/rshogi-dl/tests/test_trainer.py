@@ -32,7 +32,9 @@ from rshogi_dl.parity import check_parity, open_session
 from rshogi_dl.paths import ArtifactPathError
 from rshogi_dl.psv_stream import iter_psv_batches
 from rshogi_dl.sharded import DatasetError, compress_dataset, convert_jsonl, dataset_info, iter_batches
-from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, _settings, _transfer, evaluate, main, run_training
+from rshogi_dl.trainer import (
+    TrainerConfig, TrainingError, _config_dict, _graph_replay_warning, _settings, _transfer, evaluate, main, run_training,
+)
 from rshogi_dl.trainer_checkpoint import (
     ResumeError, capture_rng, load_resume, restore_rng, validate_scaler_state,
 )
@@ -1688,6 +1690,11 @@ class TrainerTest(unittest.TestCase):
             with self.assertRaisesRegex(TrainingError, "no CPU fallback"):
                 self.run_training("cuda", replace(self.config, device="cuda"))
         self.assertFalse((self.root / "cuda").exists())
+
+    def test_cuda_graph_replay_warning(self) -> None:
+        self.assertIsNone(_graph_replay_warning(126, 256))
+        for replays in (125, 0):
+            self.assertIn(f"{replays} of the first 256 updates", _graph_replay_warning(replays, 256))
 
     def test_cuda_graph_requires_cuda_bf16_fused_eager(self) -> None:
         for execution in ("cuda-graph", "cuda-graph-fused-norm"):
