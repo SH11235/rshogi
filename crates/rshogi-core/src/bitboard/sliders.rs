@@ -5,6 +5,20 @@ use crate::types::{Color, Square};
 use super::utils::msb64;
 use super::{Bitboard, Bitboard256, FILE_BB, RANK_BB};
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd"
+))]
+pub use super::sliders_avx512::{RookBishopEffects, bishop_effect, rook_effect};
+
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd"
+)))]
+pub use self::{bishop_effect_qugiy as bishop_effect, rook_effect_qugiy as rook_effect};
+
 const _: () = assert!(std::mem::align_of::<SliderTable>() >= 32);
 
 /// 8方向の単一レイ
@@ -55,27 +69,27 @@ fn slider_attacks() -> &'static SliderTable {
     &SLIDER_TABLE
 }
 
+// 盤面の下位レーンは 63 マス、上位レーンは残りの 18 マスを持つ。
+pub(super) const fn ray(file: i32, rank: i32, df: i32, dr: i32) -> Bitboard {
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    let mut f = file + df;
+    let mut r = rank + dr;
+    while f >= 0 && f < 9 && r >= 0 && r < 9 {
+        let sq = (f * 9 + r) as usize;
+        if sq < 63 {
+            lo |= 1u64 << sq;
+        } else {
+            hi |= 1u64 << (sq - 63);
+        }
+        f += df;
+        r += dr;
+    }
+    Bitboard::from_u64_pair(lo, hi)
+}
+
 impl SliderTable {
     const fn build() -> Self {
-        // 盤面の下位レーンは 63 マス、上位レーンは残りの 18 マスを持つ。
-        const fn ray(file: i32, rank: i32, df: i32, dr: i32) -> Bitboard {
-            let mut lo = 0u64;
-            let mut hi = 0u64;
-            let mut f = file + df;
-            let mut r = rank + dr;
-            while f >= 0 && f < 9 && r >= 0 && r < 9 {
-                let sq = (f * 9 + r) as usize;
-                if sq < 63 {
-                    lo |= 1u64 << sq;
-                } else {
-                    hi |= 1u64 << (sq - 63);
-                }
-                f += df;
-                r += dr;
-            }
-            Bitboard::from_u64_pair(lo, hi)
-        }
-
         // 128 bit 全体のバイト反転には、各レーンの反転とレーン交換が必要。
         const fn byte_reverse(bb: Bitboard) -> Bitboard {
             Bitboard::from_u64_pair(bb.p1().swap_bytes(), bb.p0().swap_bytes())
@@ -426,10 +440,49 @@ pub fn rook_rank_effect(sq: Square, occupied: Bitboard) -> Bitboard {
     hi.byte_reverse() | lo
 }
 
-/// 飛車の利き
+/// 飛車の利き（Qugiyアルゴリズム）
 #[inline]
-pub fn rook_effect(sq: Square, occupied: Bitboard) -> Bitboard {
+pub fn rook_effect_qugiy(sq: Square, occupied: Bitboard) -> Bitboard {
     rook_rank_effect(sq, occupied) | rook_file_effect(sq, occupied)
+}
+
+/// 飛車と角の両方の利き。両方が必ず要る箇所で、それぞれ 1 回だけ参照する。
+///
+/// この経路ではまとめて計算する利点が無いため、参照した時点で個別に計算する。
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd"
+)))]
+#[derive(Clone, Copy)]
+pub struct RookBishopEffects {
+    sq: Square,
+    occupied: Bitboard,
+}
+
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512cd"
+)))]
+impl RookBishopEffects {
+    /// `sq` に置いた飛・角の、占有 `occupied` での利きを用意する。
+    #[inline(always)]
+    pub fn new(sq: Square, occupied: Bitboard) -> Self {
+        Self { sq, occupied }
+    }
+
+    /// 飛車の利きを返す。
+    #[inline(always)]
+    pub fn rook(self) -> Bitboard {
+        rook_effect(self.sq, self.occupied)
+    }
+
+    /// 角の利きを返す。
+    #[inline(always)]
+    pub fn bishop(self) -> Bitboard {
+        bishop_effect(self.sq, self.occupied)
+    }
 }
 
 /// 方向付きのレイ利き
@@ -477,7 +530,7 @@ pub fn direct_effect(sq: Square, dir: Direct, occupied: Bitboard) -> Bitboard {
 
 /// 角の利き（Qugiyアルゴリズム）
 #[inline]
-pub fn bishop_effect(sq: Square, occupied: Bitboard) -> Bitboard {
+pub fn bishop_effect_qugiy(sq: Square, occupied: Bitboard) -> Bitboard {
     let table = slider_attacks();
     // SAFETY: Square::index() は 0..=80、qugiy_bishop_mask は [Square::NUM][2] の固定長配列。
     let bishop_mask = unsafe { table.qugiy_bishop_mask.get_unchecked(sq.index()) };
@@ -886,6 +939,78 @@ mod tests {
                 let expected = bishop_naive(sq, occ);
                 assert_eq!(bishop_effect(sq, occ), expected, "sq={:?}", sq);
             }
+        }
+    }
+
+    #[test]
+    fn rook_bishop_effects_random_matches_naive() {
+        let mut seed = 0x2468_ACE1_3579_BDF0u64;
+        for _ in 0..32 {
+            let occ = random_bitboard(&mut seed);
+            for sq in Square::all() {
+                let both = RookBishopEffects::new(sq, occ);
+                assert_eq!(both.rook(), rook_naive(sq, occ), "sq={sq:?}");
+                assert_eq!(both.bishop(), bishop_naive(sq, occ), "sq={sq:?}");
+            }
+        }
+    }
+
+    /// `line` の占有の全パターンを、線の外が空の場合と埋まった場合の両方で渡す。
+    fn for_each_line_occupancy(line: Bitboard, mut f: impl FnMut(Bitboard, Bitboard)) {
+        let line = line.as_u128();
+        let outside = Bitboard::ALL.as_u128() & !line;
+        let to_bb = |bits: u128| Bitboard::from_u64_pair(bits as u64, (bits >> 64) as u64);
+        let mut subset = 0u128;
+        loop {
+            f(to_bb(subset), to_bb(subset | outside));
+            subset = subset.wrapping_sub(line) & line;
+            if subset == 0 {
+                break;
+            }
+        }
+    }
+
+    // AVX-512 の経路は、avx512f / avx512cd を有効にしてビルドし、対応 CPU で実行したときだけ通る。
+    // それ以外のビルドでは汎用の経路を確かめる。
+    #[test]
+    fn rook_effect_matches_naive_for_every_line_occupancy() {
+        for sq in Square::all() {
+            let mut patterns = 0;
+            for_each_line_occupancy(rook_naive(sq, Bitboard::EMPTY), |sparse, dense| {
+                let expected = rook_naive(sq, sparse);
+                for occ in [sparse, dense] {
+                    assert_eq!(rook_effect(sq, occ), expected, "sq={sq:?} occ={occ:?}");
+                    assert_eq!(
+                        RookBishopEffects::new(sq, occ).rook(),
+                        expected,
+                        "sq={sq:?} occ={occ:?}"
+                    );
+                }
+                patterns += 1;
+            });
+            assert_eq!(patterns, 1 << 16);
+        }
+    }
+
+    // 通る経路の条件は飛車の全パターンのテストと同じ。
+    #[test]
+    fn bishop_effect_matches_naive_for_every_line_occupancy() {
+        for sq in Square::all() {
+            let line = bishop_naive(sq, Bitboard::EMPTY);
+            let mut patterns = 0;
+            for_each_line_occupancy(line, |sparse, dense| {
+                let expected = bishop_naive(sq, sparse);
+                for occ in [sparse, dense] {
+                    assert_eq!(bishop_effect(sq, occ), expected, "sq={sq:?} occ={occ:?}");
+                    assert_eq!(
+                        RookBishopEffects::new(sq, occ).bishop(),
+                        expected,
+                        "sq={sq:?} occ={occ:?}"
+                    );
+                }
+                patterns += 1;
+            });
+            assert_eq!(patterns, 1 << line.count());
         }
     }
 

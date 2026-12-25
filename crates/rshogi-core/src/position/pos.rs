@@ -12,8 +12,8 @@ use super::state::{
 use super::zobrist::{zobrist_hand, zobrist_pass_rights, zobrist_psq, zobrist_side};
 use crate::bitboard::{
     BISHOP_STEP, Bitboard, GOLD_EFFECT, KNIGHT_EFFECT, PAWN_EFFECT, RANK_BB, ROOK_STEP,
-    SILVER_EFFECT, SQUARE_BB, bishop_effect, gold_effect, king_effect, knight_effect,
-    lance_step_effect, pawn_effect, rook_effect, silver_effect,
+    RookBishopEffects, SILVER_EFFECT, SQUARE_BB, bishop_effect, gold_effect, king_effect,
+    knight_effect, lance_step_effect, pawn_effect, rook_effect, silver_effect,
 };
 #[cfg(feature = "halfkx-arch")]
 use crate::eval::material::material_needs_board_effects;
@@ -889,10 +889,11 @@ impl Position {
             & self.pieces_c(Color::White);
 
         // 角・馬のスライド利き
-        let bishop = bishop_effect(sq, occupied) & self.bishop_horse_bb;
+        let sliders = RookBishopEffects::new(sq, occupied);
+        let bishop = sliders.bishop() & self.bishop_horse_bb;
 
         // 飛・龍 + 香: rookEffect を再利用して lance_effect の個別計算を省略
-        let rook_eff = rook_effect(sq, occupied);
+        let rook_eff = sliders.rook();
         let rook_lance = rook_eff
             & (self.rook_dragon_bb
                 | (lance_step_effect(Color::White, sq)
@@ -917,13 +918,14 @@ impl Position {
         let them = !us;
         let silver_hdk = self.pieces_pt(PieceType::Silver) | self.hdk_bb;
         let golds_hdk = self.golds_bb | self.hdk_bb;
+        let sliders = RookBishopEffects::new(sq, occupied);
 
         ((pawn_effect(them, sq) & self.pieces_pt(PieceType::Pawn))
             | (knight_effect(them, sq) & self.pieces_pt(PieceType::Knight))
             | (silver_effect(them, sq) & silver_hdk)
             | (gold_effect(them, sq) & golds_hdk)
-            | (bishop_effect(sq, occupied) & self.bishop_horse_bb)
-            | (rook_effect(sq, occupied)
+            | (sliders.bishop() & self.bishop_horse_bb)
+            | (sliders.rook()
                 & (self.rook_dragon_bb
                     | (lance_step_effect(them, sq) & self.pieces_pt(PieceType::Lance)))))
             & self.pieces_c(us)
@@ -1204,8 +1206,9 @@ impl Position {
             return;
         }
         let ksq = kings[them.index()];
-        let rook = rook_effect(ksq, occupied);
-        let bishop = bishop_effect(ksq, occupied);
+        let sliders = RookBishopEffects::new(ksq, occupied);
+        let rook = sliders.rook();
+        let bishop = sliders.bishop();
         let king = king_effect(ksq);
         st.check_squares[CS_IDX_PAWN] = pawn_effect(them, ksq);
         st.check_squares[CS_IDX_LANCE] = rook & lance_steps[them.index()];
