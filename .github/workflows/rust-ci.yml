@@ -333,6 +333,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           cargo test -p rshogi-usi --features "$OPT_IN_FEATURES" --test integration usi_flow::
+      - name: Test fixed search parameters
+        # 焼き込んだ値と起動時の適用が一致することは、この feature の build でしか確かめられない。
+        if: ${{ !cancelled() }}
+        env:
+          RSHOGI_EMBED_SPSA_PARAMS: ${{ github.workspace }}/crates/rshogi-core/tests/fixtures/fixed_search_params.params
+        run: |
+          cargo test -p rshogi-core --lib --features fixed-search-params tune
+          cargo test -p rshogi-usi --bin rshogi-usi --features fixed-search-params -- spsa fixed_search_params
       - name: Test search without lazy evaluation
         if: ${{ !cancelled() }}
         run: >-
