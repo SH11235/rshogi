@@ -1088,7 +1088,8 @@ impl DynamicLayerStacksNetwork {
             }
         };
         let bucket = &self.buckets[bucket_index];
-        bucket.l1.propagate(&stack.transformed, &mut stack.l1_out);
+        // QA=127 は 127² >> 7、QA=255 は 255² >> 9 が上限。パディングはゼロ。
+        bucket.l1.propagate_7bit(&stack.transformed, &mut stack.l1_out);
         let main_dim = self.spec.l2 - 1;
         let skip = stack.l1_out[main_dim];
         stack.l2_input.fill(0);
@@ -1097,7 +1098,7 @@ impl DynamicLayerStacksNetwork {
             stack.l2_input[i] = (((i64::from(v) * i64::from(v)) >> 19).clamp(0, 127)) as u8;
             stack.l2_input[main_dim + i] = (v >> 6).clamp(0, 127) as u8;
         }
-        bucket.l2.propagate(&stack.l2_input, &mut stack.l2_out);
+        bucket.l2.propagate_7bit(&stack.l2_input, &mut stack.l2_out);
         stack.l3_input.fill(0);
         for (dst, &v) in stack.l3_input.iter_mut().zip(stack.l2_out.iter()) {
             *dst = (v >> 6).clamp(0, 127) as u8;

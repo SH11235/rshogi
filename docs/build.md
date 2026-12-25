@@ -593,6 +593,10 @@ host の `target-cpu=native` などが混入しないよう、それらを unset
 空の global flags は build 子プロセスから除き、target 専用 flags は変更せず Cargo に渡します。
 この検査は環境変数だけが対象です。ユーザー側の Cargo config にある `build.rustflags` 等は検査しません。
 SIMD128 は target 専用 flags の `-C target-feature=+simd128` / `-C target-feature=-simd128` で切り替えます。
+Relaxed SIMD 対応環境で NNUE の 7bit 入力向け内積を使うには、
+target 専用 flags に `-C target-feature=+simd128,+relaxed-simd` を指定してください。
+命令を含むモジュールは非対応環境でロードできないため、両方に配信するときは
+通常の SIMD128 版も別名で保存し、ロード前に対応状況を確認してください。
 同じ edition・追加 features・target の成果物は SIMD flags が違っても上書きされます。
 manifest は rustflags の完全な記録を持ちません。
 
