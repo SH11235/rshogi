@@ -266,6 +266,7 @@ impl DynamicLayerStacksNetwork {
         }
         let threat_dimensions =
             validate_layer_stacks_architecture_header(arch).map_err(invalid)?.unwrap_or(0);
+        let header_threat_profile = super::spec::parse_threat_profile(arch).map_err(invalid)?;
         if super::spec::parse_threat_width(arch, l1).map_err(invalid)? != l1 {
             return Err(invalid("partial Threat width requires a matching static Threat edition"));
         }
@@ -375,9 +376,11 @@ impl DynamicLayerStacksNetwork {
         #[cfg(not(feature = "prepacked-nnue"))]
         let psqt_weights = read_psqt_weights()?;
 
-        if arch.contains("ThreatProfile=") {
+        if let Some(header) = header_threat_profile {
             reader.read_exact(&mut buf4)?;
-            if u32::from_le_bytes(buf4) != 0 {
+            let stored = u32::from_le_bytes(buf4);
+            super::spec::check_stored_threat_profile(header, stored).map_err(invalid)?;
+            if stored != 0 {
                 return Err(invalid(
                     "runtime threat profiles other than profile 0 are not yet supported",
                 ));
@@ -1860,6 +1863,20 @@ mod tests {
         assert_eq!(network.threat_weights.len(), threat_dimensions * 2);
         assert_eq!(network.buckets.len(), 2);
         assert_eq!(reader.position(), bytes.len() as u64);
+
+        if threat_dimensions != 0 {
+            let mut mismatched = bytes.clone();
+            mismatched[threat_start - 4..threat_start].copy_from_slice(&5u32.to_le_bytes());
+            let error = DynamicLayerStacksNetwork::read_with_source(
+                &mut Cursor::new(mismatched),
+                None,
+                #[cfg(feature = "prepacked-nnue")]
+                None,
+            )
+            .err()
+            .unwrap();
+            assert!(error.to_string().contains("header ThreatProfile=0, stored id=5"), "{error}");
+        }
 
         #[cfg(feature = "prepacked-nnue")]
         {

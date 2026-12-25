@@ -73,7 +73,7 @@
 //! Threat weights の直前に `profile_id` (u32, little-endian) を書き込む。
 //!
 //! 読み込み側の判定:
-//! 1. arch_str に `ThreatProfile=` がある → u32 を読み、engine の profile id と照合
+//! 1. arch_str に `ThreatProfile=` がある → u32 を読み、`ThreatProfile=` の値、engine の profile id と順に照合
 //! 2. arch_str に `ThreatProfile=` がない → 旧モデル (profile 0)。engine が profile 0 でなければエラー
 //!
 //! # 制約: profile は STM/NSTM 対称であること

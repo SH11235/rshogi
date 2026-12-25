@@ -17,6 +17,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - LayerStacks-DenseConcat の固定 edition に、FT 幅 1024 / 1536・Threat 512 の構成を足した。FT は HalfKaHmMerged のほか、HalfKaMerged も選べる。`tools` にも同じ名前の feature がある。
 - Threat の利きの重複を除くモデルのうち、`ThreatProfile` が 5・6・7 のものを読めるようにした。モデルと同じ profile の固定 edition が要る。選び方は `docs/build.md` の「LayerStacks-DenseConcat」を参照。
 - 実行時に次元を決める LayerStacks の読み込みで、Threat の除外規則を選んだビルドが profile 0 の Threat モデルを受け付け、誤った評価値を返していたのを、読み込みエラーにした。
+- ヘッダの `ThreatProfile` の ID と、Threat の重みの直前に書かれた ID が食い違うモデルは、読み込みエラーになるようにした。以前は、後者がエンジンと合えば、ヘッダの食い違いに気づかずに読み込んでいた。
 - `rescore_psv` に `--expand-links` を足した。`--expand-output-dir` で展開した子局面と同じ順に、親の行番号・手のラベル・確率を書き出す。子局面の評価値と合わせて、指し手ごとの値の教師を作れる。既定は無効で、出力は変わらない。
 - `rshogi-usi` が知らせる `USI_Hash` の上限を 4096 MB から 33554432 MB に上げた。上限で値を切り詰める GUI や、`engine_options.txt` でも 4 GB を超える置換表を指定できる。
 - `Stochastic_Ponder` が有効のとき、`ponderhit` の後の探索で置換表の世代を進めないようにした。先読みで書いた内容が、古い探索のものとして上書きされにくくなる。`rshogi-core` の `LimitsType` に `continues_ponder` (既定 `false`) を足した。

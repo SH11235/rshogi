@@ -595,6 +595,10 @@ fn check_models() {
                 4,
                 MODEL_HAS_THREAT,
             );
+            #[cfg(feature = "nnue-threat")]
+            if MODEL_HAS_THREAT && nnue::threat_exclusion::THREAT_PROFILE_ID != 0 {
+                assert_mismatched_threat_profile_is_rejected(&bytes);
+            }
         }
         nnue::init_nnue_from_bytes(&bytes).unwrap();
         let network = get_network().unwrap();
@@ -627,6 +631,7 @@ fn check_models() {
         record_progress(&pos, &mut buckets, &mut progress_values);
         lazy.evaluate(&pos);
         let mut moves = Vec::new();
+        let mut threat_changed = false;
         for (index, usi) in [
             "7g7f", "5a6b", "5i6h", "3c3d", "6h5i", "6b5a", "2g2f", "8c8d", "8h2b+", "3a2b",
             "B*7g", "B*3c", "2f2e", "8d8e", "7f7e",
@@ -642,6 +647,7 @@ fn check_models() {
             lazy.push(dirty);
             legacy.push(dirty);
             compare(&mut eager, &mut legacy, &mut cache, &pos);
+            threat_changed |= snapshot(&eager).threat != original.threat;
             record_progress(&pos, &mut buckets, &mut progress_values);
             if index % 3 == 2 {
                 assert_eq!(lazy.evaluate(&pos), eager.evaluate(&pos));
@@ -654,7 +660,7 @@ fn check_models() {
             assert_ne!(snapshot(&eager).psqt, original.psqt);
         }
         if name == "LayerStacks" && MODEL_HAS_THREAT && !cfg!(feature = "threat-refresh") {
-            assert_ne!(snapshot(&eager).threat, original.threat);
+            assert!(threat_changed);
         }
         // 未評価の子孫からの再準備でも root と cache を無効化する。
         let mut reused = prepared();
@@ -1009,6 +1015,25 @@ fn with_dense_concat_head(mut bytes: Vec<u8>) -> Vec<u8> {
         (arch.len() as u32).to_le_bytes().into_iter().chain(arch.bytes()),
     );
     bytes
+}
+
+/// ヘッダの ID だけを変えたモデルを読み込めないことを確かめる。
+#[cfg(feature = "nnue-threat")]
+fn assert_mismatched_threat_profile_is_rejected(bytes: &[u8]) {
+    let stored = nnue::threat_exclusion::THREAT_PROFILE_ID;
+    let header = stored ^ 1;
+    let (from, to) = (format!("ThreatProfile={stored}"), format!("ThreatProfile={header}"));
+    let arch_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let arch = std::str::from_utf8(&bytes[12..12 + arch_len]).unwrap();
+    let position = 12 + arch.find(&from).expect("ThreatProfile token");
+    assert_eq!(from.len(), to.len());
+    let mut mismatched = bytes.to_vec();
+    mismatched[position..position + to.len()].copy_from_slice(to.as_bytes());
+    let error = nnue::init_nnue_from_bytes(&mismatched).err().unwrap().to_string();
+    assert!(
+        error.contains(&format!("header ThreatProfile={header}, stored id={stored}")),
+        "{error}"
+    );
 }
 
 #[cfg(feature = "nnue-threat")]
