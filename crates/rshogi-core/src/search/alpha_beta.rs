@@ -776,7 +776,8 @@ pub struct SearchWorker {
     /// このワーカーでTT書き込みを許可するか
     pub allow_tt_write: bool,
 
-    /// SPSA向け探索係数
+    /// SPSA向け探索係数。探索中は `search_ref()` を通して読む。直接読むと `fixed-search-params` の
+    /// build で定数にならない。その build の探索は、ここに違う値を入れても焼き込んだ値を使う。
     pub search_tune_params: SearchTuneParams,
 
     /// LMR Reduction テーブル（per-worker）

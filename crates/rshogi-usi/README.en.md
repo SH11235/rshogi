@@ -1,4 +1,4 @@
-<!-- i18n-source: 3b71f4e5602f085c1650061d1d4347edd5c48c3e -->
+<!-- i18n-source: 5cf83508deb6a4d126fd223cdd9ff16e316e6898 -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi-usi
@@ -115,8 +115,8 @@ When `PassRights` is enabled, omitting them uses `InitialPassCount`; when disabl
 | `LS_BUCKET_MODE` | External routing configuration for LayerStacks: `progresskpabs`, `progresskpabsq16`, or `kingrank9` | Unset |
 | `LS_PROGRESS_BUCKETS` | Number of buckets for progress routing (1–64; 0 means unset) | 0 |
 | `LS_PROGRESS_COEFF` | File path for progress coefficients | Unset |
-| `SPSAParamsFile` | File (`.params`) containing SPSA values for search and net. When `<auto>`, reads `spsa.params` in the same folder as the executable. Takes precedence over values baked into the build ([Build Guide](../../docs/build.en.md#embedding-spsa-parameters)) | `<auto>` |
-| `SPSA_*` | For tuning search constants. Not advertised in builds with baked-in values (setting via `setoption` is still accepted) | Default value of each constant |
+| `SPSAParamsFile` | File (`.params`) containing SPSA values for search and net. When `<auto>`, reads `spsa.params` in the same folder as the executable. Takes precedence over values baked into the build ([Build Guide](../../docs/build.en.md#embedding-spsa-parameters)). In builds with `fixed-search-params`, the search values cannot be changed | `<auto>` |
+| `SPSA_*` | For tuning search constants. Not advertised in builds with baked-in values (setting via `setoption` is still accepted, except that builds with [`fixed-search-params`](../../docs/build.en.md#fixing-search-parameters-for-speed-fixed-search-params) do not apply values that differ from the baked-in ones) | Default value of each constant |
 | `SPSA_NET_*` | LayerStacks net coefficient delta advertised by `--spsa-net-spec`. Not advertised in builds with baked-in values | 0 |
 | `TreeSamplePpm` | Advertised only in builds with `--features search-tree-sample`. Probability, in parts per million (0-1000000), of sampling a position whose static evaluation was actually computed during search. Only quiet positions qualify: not in check, at least one quiet legal move, and no capture with positive SEE or promotion with SEE of 0 or more. 0 disables sampling. Only normal searches sample; `go mate` and book moves do not. One `go` keeps at most 65,536 samples and drops later ones first, so use about 300 for a 100-million-node search. Only the main search thread samples | 0 |
 | `TreeSampleOut` | Folder that receives the samples. Each process creates its own `tree-sample-<pid>-<time the file was created>.psv`, so machines sharing one folder never write to the same file. The 40-byte PSV records carry score, move and result 0; label them with [rescore_psv](../tools/docs/rescore_psv.md). Each `go` prints `info string tree_sample written=… drawn=… accepted=… dropped_full=…` before `bestmove`; a non-zero `dropped_full` means `TreeSamplePpm` is too high. A failed write prints a warning, drops the samples and truncates the file back to its last good length; if that also fails it says so, stops writing, and the end of the file needs checking. A mounted network path (NFS, sshfs) works, but a stalled write also stalls `bestmove` and `stop`; writing locally and transferring closed files separately is safer. Nothing is sampled while `TreeSamplePpm` is 0 or this is unset | unset |
@@ -162,6 +162,7 @@ LS_BUCKET_MODE progresskpabsq16
 - Locked options cannot be changed by subsequent `setoption` commands (the engine outputs `info string ... setoption ignored`).
   The file always takes precedence over GUI settings. When `SPSA_*` options are locked, `SPSAParamsFile` and `spsa.params` cannot override them either.
   Builds with baked-in values do not advertise `SPSA_*` / `SPSA_NET_*` in `usi`, but they can still be locked via this file.
+  Builds with `fixed-search-params` do not apply `SPSA_*` values that differ from the baked-in ones and print a warning instead (`SPSA_NET_*` can still be locked).
 - Editing values in the file takes effect on the next `isready`. Even if you remove lines or delete the file, locks remain in effect until the engine is restarted.
 - If the same name appears on multiple lines, the last line is used. Lines whose values do not match the type or range reported by `usi` are skipped with a warning (and are not locked).
 - Relative paths for `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` are resolved

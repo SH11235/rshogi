@@ -1,4 +1,4 @@
-<!-- i18n-source: 3b71f4e5602f085c1650061d1d4347edd5c48c3e -->
+<!-- i18n-source: 5cf83508deb6a4d126fd223cdd9ff16e316e6898 -->
 [日本語](README.md) | [English](README.en.md) | **简体中文** | [繁體中文](README.zh-TW.md)
 
 # rshogi-usi
@@ -123,8 +123,8 @@ SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字�
 | `LS_BUCKET_MODE` | LayerStacks 的外部 routing 设置。可选 `progresskpabs`、`progresskpabsq16`、`kingrank9` | 未设置 |
 | `LS_PROGRESS_BUCKETS` | 进度 routing 的 bucket 数量。1~64，0 表示未设置 | 0 |
 | `LS_PROGRESS_COEFF` | 进度系数文件路径 | 未设置 |
-| `SPSAParamsFile` | 搜索与网络的 SPSA 参数文件（`.params`）。设为 `<auto>` 时，读取与可执行文件同目录下的 `spsa.params`。优先级高于编译时固化到构建中的值（[构建指南](../../docs/build.zh-CN.md#嵌入-spsa-参数值)） | `<auto>` |
-| `SPSA_*` | 用于调整搜索常量。在已嵌入参数值的构建中不会对外通告（但仍接受通过 `setoption` 指定） | 各常量的默认值 |
+| `SPSAParamsFile` | 搜索与网络的 SPSA 参数文件（`.params`）。设为 `<auto>` 时，读取与可执行文件同目录下的 `spsa.params`。优先级高于编译时固化到构建中的值（[构建指南](../../docs/build.zh-CN.md#嵌入-spsa-参数值)）。在启用 `fixed-search-params` 的构建中，搜索参数值无法更改 | `<auto>` |
+| `SPSA_*` | 用于调整搜索常量。在已嵌入参数值的构建中不会对外通告（但仍接受通过 `setoption` 指定；在启用 [`fixed-search-params`](../../docs/build.zh-CN.md#固定搜索参数以提高速度fixed-search-params) 的构建中，与嵌入值不同的指定不会生效） | 各常量的默认值 |
 | `SPSA_NET_*` | 由 `--spsa-net-spec` 通告的 LayerStacks 网络系数增量。在已嵌入参数值的构建中不会对外通告 | 0 |
 | `TreeSamplePpm` | 仅在使用 `--features search-tree-sample` 构建时通告。对搜索树中实际计算过静态评估的局面采样的概率（百万分率，0〜1000000）。只采样安静的局面：不被将军、至少有一步安静的合法着法、且没有 SEE 为正的吃子和 SEE 不小于 0 的升变。0 表示不采样。只对普通搜索采样，`go mate` 和定式着法不采样。一次 `go` 最多保留 65,536 个样本，超出部分从搜索后半段的局面开始丢弃；1 亿节点的搜索建议设为 300 左右。只有搜索的 main 线程会采样 | 0 |
 | `TreeSampleOut` | 保存采样局面的文件夹。每个进程新建自己的 `tree-sample-<pid>-<文件创建时刻>.psv` 写入（多台机器写入同一个文件夹也不会写到同一个文件）。PSV（40 字节）中的评估值、着法、胜负均为 0，评估值请用 [rescore_psv](../tools/docs/rescore_psv.md) 添加。每次 `go` 会在 `bestmove` 之前输出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不为 0 说明 `TreeSamplePpm` 过高。写入失败时输出警告并丢弃样本，文件恢复到最后一次成功的位置；恢复也失败时会输出警告并不再写入，需要检查文件末尾。可以指定 NFS、sshfs 等挂载路径，但写入卡住时 `bestmove` 和 `stop` 也会卡住（写到本地、再另行传输已关闭的文件更安全）。`TreeSamplePpm` 为 0 或 `TreeSampleOut` 未设置时不采样 | 未设置 |
@@ -169,6 +169,7 @@ LS_BUCKET_MODE progresskpabsq16
 - 已固定的选项不会被后续的 `setoption` 修改（会输出 `info string ... setoption ignored`）。
   文件设置始终优先于 GUI 设置。若固定了 `SPSA_*`，也不会被 `SPSAParamsFile` 或 `spsa.params` 覆盖。
   已嵌入参数值的构建不会在 `usi` 中通告 `SPSA_*` / `SPSA_NET_*`，但仍可通过此文件固定。
+  在启用 `fixed-search-params` 的构建中，与嵌入值不同的 `SPSA_*` 不会生效，并会输出警告（`SPSA_NET_*` 仍可固定）。
 - 修改文件中的值后，会在下一次 `isready` 时生效。即使删除了某一行或整个文件，已固定的状态仍会一直保持，直到重启引擎。
 - 若同一名称出现在多行中，则以最后一行生效。对于值不符合 `usi` 所声明类型或范围的行，引擎会输出警告并跳过（也不会固定）。
 - `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` 的相对路径

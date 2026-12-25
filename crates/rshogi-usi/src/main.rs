@@ -849,7 +849,7 @@ impl UsiEngine {
             } else if let Some(search) = self.search.as_mut()
                 && let Some(result) = search.set_search_tune_option(name, *value)
             {
-                if result.clamped {
+                if result.clamped && !result.rejected {
                     report.clamped += 1;
                 }
                 // 同じ名前の行が後にあれば、有効なのはその行の値
@@ -1066,11 +1066,7 @@ impl UsiEngine {
     /// 有効とは限らないので、探索係数については `None` を返す。
     fn option_fixed_by_file(&self, name: &str) -> Option<&str> {
         let key = name.to_ascii_lowercase();
-        if SearchTuneParams::IS_FIXED
-            && SearchTuneParams::option_specs()
-                .iter()
-                .any(|spec| spec.usi_name.eq_ignore_ascii_case(&key))
-        {
+        if is_fixed_search_param(&key) {
             return None;
         }
         self.fixed_options.get(&key).map(String::as_str)
@@ -1833,7 +1829,10 @@ impl UsiEngine {
         println!("info string read engine options: {}", path.display());
         self.stop_for_option_change();
         for (name, key, value) in changes {
-            println!("info string engine option {name} = {value}");
+            // 固定した探索係数はファイルの値を適用しないので、違う値なら set_option の警告だけを出す
+            if !is_fixed_search_param(&name) {
+                println!("info string engine option {name} = {value}");
+            }
             self.set_option(name, value.clone());
             self.fixed_options.insert(key, value);
         }
@@ -2642,6 +2641,13 @@ struct SpsaApplyReport {
     unknown: Vec<String>,
     /// 探索係数を固定した build で、焼き込んだ値と違うため適用しなかった名前
     rejected: Vec<String>,
+}
+
+fn is_fixed_search_param(name: &str) -> bool {
+    SearchTuneParams::IS_FIXED
+        && SearchTuneParams::option_specs()
+            .iter()
+            .any(|spec| spec.usi_name.eq_ignore_ascii_case(name))
 }
 
 impl SpsaApplyReport {

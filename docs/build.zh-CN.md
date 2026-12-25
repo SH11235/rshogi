@@ -1,4 +1,4 @@
-<!-- i18n-source: e2263f201b4752e355cab3ea4dabef963c85515d -->
+<!-- i18n-source: ff487bc88216e184188e3c3cf0fa9e45a64e2301 -->
 [日本語](build.md) | [English](build.en.md) | **简体中文** | [繁體中文](build.zh-TW.md)
 
 # 构建指南
@@ -196,6 +196,19 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 - 启动时会向标准输出写入 `info string SPSA params embedded: N parameters (clamped: M)`，其中 M 是因超出范围而被截断的值的数量。遇到未知名称的行时会发出警告。如果指定的文件中没有任何参数值行，构建将中止。
 - 由于嵌入的参数值会影响运行结果，`rshogi-usi --source-version` 末尾会附加 `+embedded-spsa-<内容 hash>`（仅在 git 工作树中构建且能获取源码 ID 时生效；若无法获取，则与其他 feature 一样显示为 `unknown`）。
 - 相对路径会以 build script 的工作目录（crate 目录）为基准进行解析，容易与预期不符，因此仅接受绝对路径。
+
+#### 固定搜索参数以提高速度（`fixed-search-params`）
+
+嵌入 SPSA 参数值时加上 `fixed-search-params`，搜索中读取的参数会成为编译期常量。参数值相同时搜索结果不变，速度更快：单线程 NPS 提高了约 2%（在 Ryzen 9 9955HX、AVX-512 上对一种配置的测量）。默认禁用。
+
+```bash
+RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset> --features fixed-search-params
+```
+
+- 必须指定 `RSHOGI_EMBED_SPSA_PARAMS`，否则构建会中止。参数值的解释方式与上一节相同。
+- 启动后无法更改参数。如果通过 `setoption`、`SPSAParamsFile`、同目录下的 `spsa.params` 或 `engine_options.txt` 指定了与嵌入值不同的值，则不会应用，并输出 `info string Warning: ... this build has fixed search parameters`。值相同时不输出任何信息。
+- 不能用于调参（SPSA）或修改参数的对局。`SPSA_NET_*`（评估函数权重的修正）仍可更改。
+- `rshogi-usi --source-version` 中除嵌入值的 hash 外，还会附加 `fixed-search-params`。
 
 #### 更改引擎名称
 
