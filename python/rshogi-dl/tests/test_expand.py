@@ -26,6 +26,7 @@ from .test_token_feature_model import _fixture_tokens
 BASE = ModelConfig(layers=2, width=32, heads=4, ffn_width=64)
 SOURCES = {
     "plain": BASE,
+    "pooled-hands": replace(BASE, hand_token_pool=True),
     "rmsnorm": replace(BASE, norm="rmsnorm"),
     "packed-qkv": replace(BASE, packed_qkv=True),
     "position-options": replace(
@@ -75,6 +76,12 @@ def _outputs(model: SquareTransformer, inputs: torch.Tensor) -> list[torch.Tenso
 
 
 class ExpandOutputTest(unittest.TestCase):
+    def test_ffn_only_is_not_expandable(self) -> None:
+        source = replace(BASE, ffn_only_layers=(0,))
+        for config in (source, BASE):
+            with self.assertRaisesRegex(expand.ExpandError, "ffn_only_layers"):
+                expand.check_expansion(config, replace(source, layers=3))
+
     def test_expanded_model_keeps_outputs_in_float64(self) -> None:
         for source_name, source_config in SOURCES.items():
             source = _randomized(source_config).double()

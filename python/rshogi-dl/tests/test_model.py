@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import random
 import unittest
 from unittest import mock
@@ -61,6 +62,72 @@ class ConfigTest(unittest.TestCase):
             ModelConfig.from_dict({"layers": 1, "width": 32, "heads": 4})
         with self.assertRaisesRegex(ValueError, "soft_policy_head"):
             ModelConfig.from_dict({**TEST_CONFIG.to_dict(), "soft_policy_heads": True})
+
+
+class EncoderShapeTest(unittest.TestCase):
+    def test_config(self) -> None:
+        disabled = replace(TEST_CONFIG, ffn_only_layers=[], hand_token_pool=False)
+        self.assertEqual(disabled.to_dict(), TEST_CONFIG.to_dict())
+        self.assertNotIn("ffn_only_layers", disabled.to_dict())
+        self.assertNotIn("hand_token_pool", disabled.to_dict())
+        config = replace(INITIAL_CONFIG, ffn_only_layers=[0, 3], hand_token_pool=True)
+        self.assertEqual(config.ffn_only_layers, (0, 3))
+        self.assertEqual(config.to_dict()["ffn_only_layers"], [0, 3])
+        self.assertEqual(ModelConfig.from_dict(json.loads(json.dumps(config.to_dict()))), config)
+        for invalid in (None, 1, "1", {1}, [True], [1.0], ["1"], [-1], [2], [0, 0], [1, 0], [0, 1]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "ffn_only_layers"):
+                replace(TEST_CONFIG, ffn_only_layers=invalid)
+        with self.assertRaisesRegex(ValueError, "hand_token_pool"):
+            replace(TEST_CONFIG, hand_token_pool=1)
+        for options in (dict(nested_blocks=2), dict(layers=8, loop_steps=1)):
+            with self.assertRaisesRegex(ValueError, "ffn_only_layers"):
+                replace(TEST_CONFIG, ffn_only_layers=(1,), **options)
+            with self.assertRaisesRegex(ValueError, "hand_token_pool"):
+                replace(TEST_CONFIG, hand_token_pool=True, **options)
+        for name in ("relative_position_bias", "rotary_position_2d", "move_geometry_bias", "smolgen"):
+            with self.assertRaisesRegex(ValueError, name):
+                replace(TEST_CONFIG, hand_token_pool=True, **{name: True})
+
+    def test_ffn_only(self) -> None:
+        tokens = token_batch(3, 2)
+        for options in (dict(packed_qkv=True, relative_position_bias=True, rotary_position_2d=True),
+                        dict(smolgen=True, gated_attention=True, ffn_activation="swiglu")):
+            base = replace(TEST_CONFIG, layers=4, **options)
+            model = build(replace(base, ffn_only_layers=(0, 2, 3)))
+            removed = tuple(f"blocks.{i}.attention" for i in (0, 2, 3))
+            self.assertEqual(list(model.state_dict()), [k for k in build(base).state_dict() if not k.startswith(removed)])
+            self.assertCountEqual([id(p) for group in model.parameter_groups().values() for p in group],
+                                  [id(p) for p in model.parameters()])
+            x = model.token_embedding(tokens) + model.position_embedding
+            for i, block in enumerate(model.blocks):
+                if i == 1:
+                    x = x + block.attention(block.attention_norm(x))
+                x = x + block.ffn(block.ffn_norm(x))
+            torch.testing.assert_close(model(tokens), model._readout(model.final_norm(x)), rtol=0, atol=0)
+
+    def test_hand_sums_and_readouts(self) -> None:
+        tokens = token_batch(5, 3)
+        for backend in ATTENTION_BACKENDS:
+            for packed in (False, True):
+                config = replace(TEST_CONFIG, hand_token_pool=True, packed_qkv=packed, qk_norm=True,
+                                 input_conv_kernel=3, ffn_depthwise_conv_kernel=3,
+                                 moves_left_head=True, game_end_head=True, value_mean_readout=packed)
+                model = SquareTransformer(config, attention_backend=backend)
+                model.load_state_dict(build(replace(config, hand_token_pool=False)).state_dict())
+                perturb_board_options(model)
+                with torch.no_grad():
+                    model.input_conv.weight.normal_(std=0.02)
+                x = model.input_conv(model.token_embedding(tokens) + model.position_embedding)
+                x = torch.cat((x[:, :81], x[:, 81:88].sum(1, True), x[:, 88:95].sum(1, True), x[:, 95:]), 1)
+                self.assertEqual(x.shape, (3, 84, config.width))
+                for block in model.blocks:
+                    x = block(x)
+                x = model.final_norm(x)
+                policy, value, auxiliary = model.forward_with_auxiliary(tokens)
+                torch.testing.assert_close(policy, flatten_policy(model.policy_head(x[:, :81])))
+                torch.testing.assert_close(value, model.value_head(x.mean(1) if packed else x[:, -1]))
+                torch.testing.assert_close(auxiliary["moves_left"], model.moves_left_head(x[:, -1]).squeeze(1))
+                torch.testing.assert_close(auxiliary["game_end"], model.game_end_head(x[:, -1]))
 
 
 class ForwardTest(unittest.TestCase):

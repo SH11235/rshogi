@@ -60,17 +60,25 @@ def compiled_residual_forward(
         residual = model._embed(tokens)
         normalized = None
         for index, block in enumerate(model.blocks):
-            attention_input = block.attention_norm(residual) if normalized is None else normalized
-            attention = (
-                block.attention(attention_input) if run_attention is None else run_attention(block.attention, attention_input)
-            )
-            norm = block.ffn_norm
-            residual, ffn_input = add_normalize(
-                residual, attention, norm.weight, norm.bias, norm.eps,
-            )
+            if block.attention is not None:
+                attention_input = block.attention_norm(residual) if normalized is None else normalized
+                attention = (
+                    block.attention(attention_input) if run_attention is None else run_attention(block.attention, attention_input)
+                )
+                norm = block.ffn_norm
+                residual, ffn_input = add_normalize(
+                    residual, attention, norm.weight, norm.bias, norm.eps,
+                )
+            else:
+                ffn_input = block.ffn_norm(residual) if normalized is None else normalized
+                if cast_output or fuse_attention_residual_norm:
+                    ffn_input = ffn_input.to(torch.bfloat16)
+                elif normalized is not None:
+                    ffn_input = ffn_input.to(residual.dtype)
             update = block.ffn(ffn_input) if run_ffn is None else run_ffn(block.ffn, ffn_input)
             if normalize_ffn is not None and index + 1 < len(model.blocks):
-                norm = model.blocks[index + 1].attention_norm
+                following = model.blocks[index + 1]
+                norm = following.ffn_norm if following.attention is None else following.attention_norm
                 residual, normalized = normalize_ffn(residual, update, norm.weight, norm.bias, norm.eps)
             elif fuse_final_residual_norm and index + 1 == len(model.blocks):
                 norm = model.final_norm

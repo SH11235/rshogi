@@ -141,7 +141,8 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     convolutions = {op: count for op, count in op_counts.items() if "Conv" in op}
     depth = 4 + config.loop_steps * 4 if config.loop_steps else config.layers
     depth *= config.nested_blocks or 1
-    softmax_count = depth + int(config.hl_gauss)
+    attention_count = depth - len(config.ffn_only_layers)
+    softmax_count = attention_count + int(config.hl_gauss)
     convolution_count = (depth if config.ffn_depthwise_conv_kernel else 0) + int(bool(config.input_conv_kernel))
     expected_convolutions = {"Conv": convolution_count} if convolution_count else {}
     if convolutions != expected_convolutions:
@@ -150,7 +151,7 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     # graph に残っていることを確かめる。
     if op_counts.get("Softmax", 0) != softmax_count:
         raise ExportError(f"expected {softmax_count} Softmax nodes, got {op_counts.get('Softmax', 0)}")
-    if op_counts.get("MatMul", 0) < 2 * depth:
+    if op_counts.get("MatMul", 0) < 2 * attention_count:
         raise ExportError("attention MatMul nodes are missing")
 
     metadata = {entry.key: entry.value for entry in model.metadata_props}

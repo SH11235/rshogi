@@ -1033,6 +1033,8 @@ def run_training(
                 f"{head} does not support block compilation or fused forward passes; "
                 "use eager, compile, or plain cuda-graph"
             )
+    if model_config.hand_token_pool and (config.fuse_packed_attention or config.fuse_ffn_expand_bias_gradient):
+        raise TrainingError("hand_token_pool cannot be combined with fuse_packed_attention or fuse_ffn_expand_bias_gradient")
     if config.fuse_packed_attention and (model_config.relative_position_bias or model_config.rotary_position_2d):
         raise TrainingError(
             "fuse_packed_attention and the options that build on it (fuse_packed_attention_backward, "
