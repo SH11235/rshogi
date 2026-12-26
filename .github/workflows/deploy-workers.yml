@@ -138,16 +138,10 @@ jobs:
           # 過去の deploy-trigger commit が見えず、新規 PR を merge しても
           # `DEPLOYED_SHA` が空文字で落ちるため full history を取る。
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: ./.github/actions/setup-rust
         if: steps.check.outputs.can_deploy == 'true'
         with:
-          toolchain: stable
-      - name: Add wasm32 target to pinned toolchain
-        if: steps.check.outputs.can_deploy == 'true'
-        run: |
-          CHANNEL=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          echo "Adding wasm32-unknown-unknown to toolchain $CHANNEL"
-          rustup target add --toolchain "$CHANNEL" wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.check.outputs.can_deploy == 'true'
         with:
@@ -360,16 +354,10 @@ jobs:
             --max-wait-sec "$MAX_WAIT" \
             --poll-interval-sec 30 \
             --require-stable-zero 3
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: ./.github/actions/setup-rust
         if: steps.check.outputs.can_deploy == 'true'
         with:
-          toolchain: stable
-      - name: Add wasm32 target to pinned toolchain
-        if: steps.check.outputs.can_deploy == 'true'
-        run: |
-          CHANNEL=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          echo "Adding wasm32-unknown-unknown to toolchain $CHANNEL"
-          rustup target add --toolchain "$CHANNEL" wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.check.outputs.can_deploy == 'true'
         with:

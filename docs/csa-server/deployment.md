@@ -887,7 +887,7 @@ gh pr create --title "revert: WS_ALLOWED_ORIGINS rollback"
 ### 4.1 deploy フロー
 
 ```
-PR 作成 → CI (rust-ci.yml) で fmt/lint/test/wasm-build 全 pass
+PR 作成 → CI で fmt/lint/test (rust-ci.yml) と wasm build + smoke (workers-smoke.yml) が全 pass
        ↓
 PR merge to main
        ↓
