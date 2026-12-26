@@ -107,11 +107,15 @@ pub(crate) fn columns(row: &[u8]) -> impl Iterator<Item = &[u8]> {
     row.split(u8::is_ascii_whitespace).filter(|column| !column.is_empty())
 }
 
-/// ファイルの終わりまで続く `bytes` の最後の行が、手の値の符号だけを残して切れていないか。
+/// ファイルの終わりまで続く `bytes` の最後の行が、手の値の符号だけを残して切れていないか。符号の後に空白があれば、
+/// 値はそこで終わっているので、切れてはいない。
 ///
 /// `bytes` は行の途中から始まっていてもよいので、最後の行の頭が分からなければ調べない。手の行の前には `sfen` 行が
 /// あり、`bytes` がファイルの全部なら、頭は必ず分かる。
 pub(crate) fn check_last_value(bytes: &[u8]) -> Result<()> {
+    if !bytes.ends_with(b"-") && !bytes.ends_with(b"+") {
+        return Ok(());
+    }
     let Some(newline) = bytes.iter().rposition(|&c| c == b'\n') else {
         return Ok(());
     };

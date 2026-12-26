@@ -466,6 +466,9 @@ fn a_file_cut_right_after_the_sign_of_a_value_is_truncated() {
                 ("5i6h -", 3),
                 ("5i6h none -\n", 3),
                 ("5i6h none -\n ", 3),
+                ("5i6h none - ", 3),
+                ("5i6h none +\t", 3),
+                ("5i6h none -\r", 3),
                 ("# 後 -", 2),
             ] {
                 let (book, text) = open(end);
