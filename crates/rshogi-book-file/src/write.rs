@@ -8,6 +8,7 @@ use std::io::Write;
 
 use crate::book::lines::{
     BOM, Line, bad_sfen, check_last_value, classify, find_newline, find_sfen, has_rows, strip_cr,
+    without_comment,
 };
 use crate::book::{
     DbStyle, Entry, Format, Row, WrittenEntries, YBB_HEADER_BYTES, YBB_MAGIC, YBB_RECORD_BYTES,
@@ -399,13 +400,9 @@ pub(crate) fn patch_db_fields(
 fn push_with_value(out: &mut Vec<u8>, line: &[u8], value: Option<i32>, depth: Option<i32>) {
     let mut pos = 0;
     let mut column = 0;
-    let text_end = line.trim_ascii_end().len();
+    let text_end = without_comment(line).trim_ascii_end().len();
     while pos < text_end {
         let blank = line[pos..text_end].iter().take_while(|c| c.is_ascii_whitespace()).count();
-        // 行の途中から始まるコメントは、列に数えずに残す。
-        if line[pos + blank] == b'#' {
-            break;
-        }
         out.extend_from_slice(&line[pos..pos + blank]);
         pos += blank;
         let width = line[pos..text_end].iter().take_while(|c| !c.is_ascii_whitespace()).count();
@@ -434,7 +431,7 @@ fn push_with_value(out: &mut Vec<u8>, line: &[u8], value: Option<i32>, depth: Op
         out.push(b' ');
         push_number(out, depth.into());
     }
-    out.extend_from_slice(&line[pos..]);
+    out.extend_from_slice(&line[text_end..]);
 }
 
 /// `.db` の最初の `sfen` 行より前の部分 `head` を、`# NOE:` の行の局面数を直して `out` に足す。

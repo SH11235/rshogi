@@ -273,6 +273,7 @@ fn a_position_hidden_in_another_line_is_an_error() {
     let first = KINGS.trim_end();
     for text in [
         format!("{first}{next}"),
+        format!("{first}# {next}"),
         format!("{first}\n\u{feff}{next}"),
         format!("{first}\n {next}"),
         format!("{first}\n{}", next.replacen(' ', "\t", 1)),
@@ -285,7 +286,7 @@ fn a_position_hidden_in_another_line_is_an_error() {
         assert!(read_db(&text.as_bytes()).is_err(), "{text}");
         assert!(sort_db(text.as_bytes()).is_err(), "{text}");
     }
-    // 手の後ろのコメントには何を書いてもよい。
+    // `#` で始まる列から後ろのコメントには何を書いてもよい。
     let text = format!("{first} 1 # {next}");
     assert_eq!(read_all(&BookFile::open(text.into_bytes()).unwrap())[0].rows.len(), 2);
 }
@@ -412,6 +413,7 @@ fn moves_without_a_value_are_told_apart_from_zero() {
         (" none # 7 1", None),
         (" none 0", Some(0)),
         (" none 7 #3 1", Some(7)),
+        (" none 7# 3 1", None),
         (" none -0 3", Some(0)),
         (" none +7 3 1", Some(7)),
     ];
