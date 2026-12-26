@@ -1,5 +1,8 @@
 //! 合法手なしの敗北と、中断時の完了結果の整合性。
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::eval::EvalHash;
 use crate::position::Position;
@@ -119,15 +122,23 @@ fn aspiration_abort_multipv_and_helpers_keep_valid_results() {
                 pos.set_hirate();
                 let mut search = Search::new(1);
                 search.set_num_threads(threads);
+                // ノード数の上限は全スレッドの合計で効くので、補助スレッドだけで使い切ると主スレッドが
+                // 1 反復も終えずに止まる。補助スレッドがあるときは、主スレッドの反復の完了を見て止める。
+                let stop = search.stop_flag();
                 let mut infos = Vec::new();
                 let result = search.go(
                     &mut pos,
                     LimitsType {
-                        nodes: 8_000,
+                        nodes: if threads == 1 { 8_000 } else { 0 },
                         multi_pv,
                         ..Default::default()
                     },
-                    Some(|info: &SearchInfo| infos.push(info.clone())),
+                    Some(|info: &SearchInfo| {
+                        infos.push(info.clone());
+                        if threads > 1 && info.depth == 3 && info.multi_pv == multi_pv {
+                            stop.store(true, Ordering::SeqCst);
+                        }
+                    }),
                 );
                 assert!(result.depth > 0);
                 assert!(result.score.raw().abs() < Value::INFINITE.raw());
