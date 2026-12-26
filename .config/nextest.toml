@@ -6,13 +6,6 @@ fail-fast = false
 # 待つ時間が大半のテストだけを 8 件まで同時に走らせる。
 test-threads = 8
 
-# 2 スレッドで合計 8,000 ノードだけ探索するので、CPU が混むと主スレッドが深さ 1 を終える前に補助
-# スレッドがノード数を使い切り、深さ 0 の結果になって失敗する。最初に単独で走らせる。
-[[profile.ci.overrides]]
-filter = 'binary_id(=rshogi-core) and test(=search::tests::terminal_result::aspiration_abort_multipv_and_helpers_keep_valid_results)'
-priority = 100
-threads-required = "num-test-threads"
-
 # 1 件で数十秒待つテストを含むので、最後に残って CPU が空かないよう先に始める。
 [[profile.ci.overrides]]
 filter = 'binary_id(tools::integration) and test(/^(book_tree_serve|tournament_ponder)::/)'
