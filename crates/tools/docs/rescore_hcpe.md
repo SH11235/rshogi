@@ -27,7 +27,7 @@ cargo run --release -p tools --bin rescore_hcpe -- \
 | `--ls-bucket-mode MODE` | — | `progresskpabs` / `progresskpabsq16` / `kingrank9`。`ls_bucket=` が無い LayerStacks では必須。`kingrank9` はモデルの格納バケット数が 9 の場合のみ選べます |
 | `--ls-progress-buckets N` | — | `ls_bucket=` が無い LayerStacks で `progresskpabs` / `progresskpabsq16` を選ぶ場合は必須（1 以上、モデルの格納数以下）。`kingrank9` では指定しない |
 | `--ls-progress-coeff PATH` | — | 進行度方式の係数。振り分け数が 1 なら省略可、2 以上なら必須。`kingrank9` では指定しない |
-| `--spsa-params PATH` | — | 各局面に適用する探索パラメータ（USI の `SPSAParamsFile` 形式）。省略時はエンジンの既定値 |
+| `--spsa-params PATH` | — | 各局面に適用する探索パラメータ（USI の `SPSAParamsFile` 形式）。省略時はエンジンの既定値。`rshogi-core/fixed-search-params` を付けた[係数を固定したビルド](../../../docs/build.md#探索係数を固定して速くする-fixed-search-params)では、焼き込んだ値と違う係数を警告して無視する |
 | `--depth N` | `15` | 探索の深さ。0 で深さを制限しない場合は正の `--nodes` が必要 |
 | `--nodes N` | `0` | ノード数の上限。深さだけで制限するときは 0（無制限） |
 | `--hash-mb N` | `32` | スレッドごとの置換表（MB）。局面ごとに作り直すので大きくしすぎない |

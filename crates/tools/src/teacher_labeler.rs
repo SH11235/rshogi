@@ -184,8 +184,10 @@ pub fn warn_unapplied_tune_params(params: &[(String, i32)]) {
     let mut applied = 0usize;
     let mut clamped = 0usize;
     let mut unknown: Vec<&str> = Vec::new();
+    let mut rejected: Vec<&str> = Vec::new();
     for (name, value) in params {
         match probe.set_search_tune_option(name, *value) {
+            Some(result) if result.rejected => rejected.push(name),
             Some(result) => {
                 applied += 1;
                 if result.clamped {
@@ -198,6 +200,12 @@ pub fn warn_unapplied_tune_params(params: &[(String, i32)]) {
     eprintln!("SPSA params applied: {applied} (clamped {clamped}, unknown {})", unknown.len());
     if !unknown.is_empty() {
         eprintln!("  warning: unknown SPSA param name(s) ignored: {}", unknown.join(", "));
+    }
+    if !rejected.is_empty() {
+        eprintln!(
+            "  warning: this build has fixed search parameters; ignored: {}",
+            rejected.join(", ")
+        );
     }
 }
 

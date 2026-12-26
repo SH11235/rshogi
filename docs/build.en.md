@@ -1,4 +1,4 @@
-<!-- i18n-source: e2263f201b4752e355cab3ea4dabef963c85515d -->
+<!-- i18n-source: f3920cfeaaacf76b346d0a5811eb671fb8278a23 -->
 [日本語](build.md) | **English** | [简体中文](build.zh-CN.md) | [繁體中文](build.zh-TW.md)
 
 # Build Guide
@@ -271,6 +271,23 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 - Because embedded values change search results, `+embedded-spsa-<content hash>` is appended to the end of `rshogi-usi --source-version`
   (only when built in a git working tree where the source ID can be determined; otherwise it becomes `unknown`, just like other features).
 - Relative paths would resolve from the build script's working directory (the crate directory), diverging from intent, so only absolute paths are accepted.
+
+#### Fixing search parameters for speed (`fixed-search-params`)
+
+Adding `fixed-search-params` when embedding SPSA values turns the parameters read during search into compile-time constants.
+With the same values, search results do not change and the search runs faster: single-thread NPS rose by about 3%
+(measured on a Ryzen 9 9955HX with AVX-512, in one PGO + BOLT configuration). It is disabled by default.
+
+```bash
+RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset> --features fixed-search-params
+```
+
+- `RSHOGI_EMBED_SPSA_PARAMS` is required; the build stops without it. Values are interpreted as described in the section above.
+- The parameters cannot be changed after startup. If `setoption`, `SPSAParamsFile`, an adjacent `spsa.params`, or `engine_options.txt`
+  specifies a value different from the embedded one, it is not applied and
+  `info string Warning: ... this build has fixed search parameters` is printed. Identical values are accepted silently.
+- It cannot be used for tuning (SPSA) or games with modified parameters. `SPSA_NET_*` (evaluation weight corrections) can still be changed.
+- `rshogi-usi --source-version` includes `fixed-search-params` along with the hash of the embedded values.
 
 #### Changing the engine name
 

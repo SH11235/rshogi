@@ -33,7 +33,35 @@ pub struct SearchTuneSetResult {
     pub min: i32,
     /// 最大値（inclusive）
     pub max: i32,
+    /// 探索係数を固定した build (`fixed-search-params`) で、焼き込んだ値と違うため適用しなかったか。
+    /// このとき `applied` は変わらず有効な値。
+    pub rejected: bool,
 }
+
+/// 探索中に係数を読むための参照。[`SearchTuneParams::search_ref`] で作る。
+#[cfg(not(feature = "fixed-search-params"))]
+pub type SearchTuneRef<'a> = &'a SearchTuneParams;
+
+/// 探索中に係数を読むための参照。[`SearchTuneParams::search_ref`] で作る。
+///
+/// `fixed-search-params` の build では、どの参照も焼き込んだ値を定数として返す。
+#[cfg(feature = "fixed-search-params")]
+#[derive(Debug, Clone, Copy)]
+pub struct SearchTuneRef<'a>(std::marker::PhantomData<&'a SearchTuneParams>);
+
+#[cfg(feature = "fixed-search-params")]
+impl std::ops::Deref for SearchTuneRef<'_> {
+    type Target = SearchTuneParams;
+
+    #[inline(always)]
+    fn deref(&self) -> &SearchTuneParams {
+        const { &SearchTuneParams::DEFAULT }
+    }
+}
+
+/// build 時に `RSHOGI_EMBED_SPSA_PARAMS` で指定した `.params` の名前と値。
+#[cfg(feature = "fixed-search-params")]
+const FIXED_ENTRIES: &[(&str, i32)] = include!(concat!(env!("OUT_DIR"), "/fixed_search_params.rs"));
 
 /// 探索係数の集合。
 ///
@@ -1865,8 +1893,18 @@ impl Default for SearchTuneParams {
 }
 
 impl SearchTuneParams {
-    /// 探索・USI 宣言・SPSA 生成で共有する既定値の正本。
-    pub(super) const DEFAULT: Self = Self {
+    /// 探索係数を build 時の値に固定しているか (`fixed-search-params`)。
+    pub const IS_FIXED: bool = cfg!(feature = "fixed-search-params");
+
+    /// 探索・USI 宣言・SPSA 生成で共有する既定値。係数を固定した build では焼き込んだ値になるので、
+    /// ここから作る履歴の初期値・縮約表・時間管理も探索と同じ値を使う。
+    #[cfg(not(feature = "fixed-search-params"))]
+    pub(super) const DEFAULT: Self = Self::SOURCE_DEFAULT;
+    #[cfg(feature = "fixed-search-params")]
+    pub(super) const DEFAULT: Self = Self::SOURCE_DEFAULT.with_entries(FIXED_ENTRIES);
+
+    /// 値を焼き込まないときの既定値の正本。
+    const SOURCE_DEFAULT: Self = Self {
         iir_prior_reduction_threshold_shallow: 3,
         iir_prior_reduction_threshold_deep: 3,
         iir_depth_boundary: 10,
@@ -2096,6 +2134,19 @@ impl SearchTuneParams {
         correction_history_key_pair13_weight: 0,
     };
 
+    /// 探索中に係数を読むための参照を返す。
+    #[inline(always)]
+    pub const fn search_ref(&self) -> SearchTuneRef<'_> {
+        #[cfg(not(feature = "fixed-search-params"))]
+        {
+            self
+        }
+        #[cfg(feature = "fixed-search-params")]
+        {
+            SearchTuneRef(std::marker::PhantomData)
+        }
+    }
+
     /// SPSA向けに公開する USI option 定義を返す。
     pub fn option_specs() -> &'static [SearchTuneOptionSpec] {
         SPSA_OPTION_SPECS
@@ -2104,23 +2155,65 @@ impl SearchTuneParams {
     /// USI option 名と値を受け取り、対応する項目を更新する。
     ///
     /// 不明な option 名の場合は `None` を返す。
+    /// `fixed-search-params` の build では、焼き込んだ値と違う値を適用せず
+    /// [`SearchTuneSetResult::rejected`] で知らせる。
     pub fn set_from_usi_name(&mut self, name: &str, value: i32) -> Option<SearchTuneSetResult> {
+        self.assign(name, value, Self::IS_FIXED)
+    }
+
+    /// `.params` の名前と値を順に適用した値を返す。網の補正 (`SPSA_NET_*`) と未知の名前は飛ばす。
+    #[cfg(any(test, feature = "fixed-search-params"))]
+    const fn with_entries(mut self, entries: &[(&str, i32)]) -> Self {
+        let mut i = 0;
+        while i < entries.len() {
+            let (name, value) = entries[i];
+            if !starts_with(name, crate::nnue::NET_DELTA_OPTION_PREFIX) {
+                self.assign(name, value, false);
+            }
+            i += 1;
+        }
+        self
+    }
+
+    /// 起動時とコンパイル時の両方で使う、USI option 名と欄の対応。
+    const fn assign(
+        &mut self,
+        name: &str,
+        value: i32,
+        locked: bool,
+    ) -> Option<SearchTuneSetResult> {
         macro_rules! try_apply {
             ($name:literal, $field:ident, $min:expr, $max:expr) => {
-                if name == $name {
-                    return Some(apply(&mut self.$field, value, $min, $max));
+                if str_eq(name, $name) {
+                    return Some(apply(&mut self.$field, value, $min, $max, locked));
                 }
             };
         }
 
-        fn apply(dst: &mut i32, value: i32, min: i32, max: i32) -> SearchTuneSetResult {
-            let applied = value.clamp(min, max);
-            *dst = applied;
+        const fn apply(
+            dst: &mut i32,
+            value: i32,
+            min: i32,
+            max: i32,
+            locked: bool,
+        ) -> SearchTuneSetResult {
+            let requested = if value < min {
+                min
+            } else if value > max {
+                max
+            } else {
+                value
+            };
+            let rejected = locked && *dst != requested;
+            if !rejected {
+                *dst = requested;
+            }
             SearchTuneSetResult {
-                applied,
-                clamped: applied != value,
+                applied: *dst,
+                clamped: requested != value,
                 min,
                 max,
+                rejected,
             }
         }
 
@@ -2546,11 +2639,100 @@ impl SearchTuneParams {
     }
 }
 
+/// `==` を const fn で使えないための比較。option 名は先頭が共通なので末尾から見る。
+/// 表の行数だけ展開されると大きいので、呼び出しのまま残す。
+#[inline(never)]
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(test, feature = "fixed-search-params"))]
+const fn starts_with(name: &str, prefix: &str) -> bool {
+    match name.as_bytes().split_at_checked(prefix.len()) {
+        Some((head, _)) => {
+            let prefix = prefix.as_bytes();
+            let mut i = 0;
+            while i < prefix.len() {
+                if head[i] != prefix[i] {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn const_evaluation_matches_startup_application() {
+        const ENTRIES: &[(&str, i32)] = &[
+            ("SPSA_IIR_SHALLOW", 5),
+            ("SPSA_NMP_REDUCTION_DEPTH_DIV", 0),
+            ("SPSA_NET_out_w_b0_0", 7),
+            ("SPSA_NoSuchParam", 1),
+            ("SPSA_DRAW_JITTER_OFFSET", 1000),
+            ("SPSA_IIR_SHALLOW", 4),
+        ];
+        const AT_BUILD: SearchTuneParams = SearchTuneParams::SOURCE_DEFAULT.with_entries(ENTRIES);
+        let mut at_startup = SearchTuneParams::SOURCE_DEFAULT;
+        for &(name, value) in ENTRIES {
+            at_startup.assign(name, value, false);
+        }
+        assert_eq!(AT_BUILD, at_startup);
+        let expected = SearchTuneParams {
+            iir_prior_reduction_threshold_shallow: 4,
+            nmp_reduction_depth_div: 1,
+            draw_jitter_offset: 16,
+            ..SearchTuneParams::SOURCE_DEFAULT
+        };
+        assert_eq!(AT_BUILD, expected);
+    }
+
+    #[cfg(feature = "fixed-search-params")]
+    #[test]
+    fn fixed_values_match_params_file_and_reject_other_values() {
+        let content = std::fs::read_to_string(env!("RSHOGI_EMBED_SPSA_PARAMS")).unwrap();
+        let mut expected = SearchTuneParams::SOURCE_DEFAULT;
+        for (name, value) in crate::search::parse_spsa_params(&content) {
+            expected.assign(&name, value, false);
+        }
+        assert_eq!(SearchTuneParams::default(), expected);
+        assert_eq!(*SearchTuneParams::SOURCE_DEFAULT.search_ref(), expected);
+
+        for spec in SearchTuneParams::option_specs() {
+            let mut params = SearchTuneParams::default();
+            let same = params.set_from_usi_name(spec.usi_name, spec.default).unwrap();
+            assert!(!same.rejected, "{}", spec.usi_name);
+            let other = if spec.default < spec.max {
+                spec.default + 1
+            } else {
+                spec.min
+            };
+            let result = params.set_from_usi_name(spec.usi_name, other).unwrap();
+            assert!(result.rejected, "{}", spec.usi_name);
+            assert_eq!(result.applied, spec.default);
+            assert_eq!(params, expected);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn shogi_correction_weights_are_disabled_by_default_and_set_their_own_fields() {
         let names = [
             "KGS",
@@ -2601,6 +2783,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn each_spec_writes_its_own_field_and_restores_default() {
         let defaults = SearchTuneParams::default();
         let mut params = defaults;
@@ -2625,6 +2808,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn all_specs_support_min_max_clamp() {
         let defaults = SearchTuneParams::default();
         for spec in SearchTuneParams::option_specs() {

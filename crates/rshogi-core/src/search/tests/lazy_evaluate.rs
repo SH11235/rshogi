@@ -71,7 +71,7 @@ fn unadjusted_static_eval(pv_node: bool, tt_eval: Value) -> (Value, Value) {
         max_moves_to_draw: worker.max_moves_to_draw,
         thread_id: worker.thread_id,
         allow_tt_write: worker.allow_tt_write,
-        tune_params: &worker.search_tune_params,
+        tune_params: worker.search_tune_params.search_ref(),
         reductions: &worker.reductions,
         draw_value_table: worker.draw_value_table,
         entering_king_rule: worker.entering_king_rule,

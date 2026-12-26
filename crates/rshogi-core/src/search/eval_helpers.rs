@@ -20,7 +20,7 @@ use super::tt_sanity::{
     maybe_log_invalid_tt_data, maybe_trace_tt_cutoff, maybe_trace_tt_probe, maybe_trace_tt_write,
 };
 use super::tt_sanity::{is_valid_tt_eval, is_valid_tt_stored_value};
-use super::tune_params::SearchTuneParams;
+use super::tune_params::SearchTuneRef;
 use super::types::{ContHistKey, NodeType, value_from_tt, value_to_tt};
 
 // =============================================================================
@@ -31,7 +31,7 @@ use super::types::{ContHistKey, NodeType, value_from_tt, value_to_tt};
 const KEY_PAIRS: [(usize, usize); 4] = [(0, 1), (0, 2), (1, 2), (1, 3)];
 
 #[inline]
-fn shogi_apply_weights(tp: &SearchTuneParams) -> [i32; 8] {
+fn shogi_apply_weights(tp: SearchTuneRef<'_>) -> [i32; 8] {
     [
         tp.correction_value_kgs_weight,
         tp.correction_value_nbr_weight,
@@ -45,7 +45,7 @@ fn shogi_apply_weights(tp: &SearchTuneParams) -> [i32; 8] {
 }
 
 #[inline]
-fn shogi_update_weights(tp: &SearchTuneParams) -> [i32; 8] {
+fn shogi_update_weights(tp: SearchTuneRef<'_>) -> [i32; 8] {
     [
         tp.correction_history_kgs_weight,
         tp.correction_history_nbr_weight,
@@ -92,7 +92,7 @@ fn for_each_shogi_correction(
 
 /// 将棋向けの補正表から求めた補正値 (既存の補正値と同じ尺度)
 #[inline]
-fn shogi_correction_value(shared: &SharedHistories, pos: &Position, tp: &SearchTuneParams) -> i32 {
+fn shogi_correction_value(shared: &SharedHistories, pos: &Position, tp: SearchTuneRef<'_>) -> i32 {
     let weights = shogi_apply_weights(tp);
     if weights.iter().all(|&w| w == 0) {
         return 0;
@@ -110,7 +110,7 @@ fn shogi_correction_value(shared: &SharedHistories, pos: &Position, tp: &SearchT
 fn update_shogi_correction_history(
     shared: &SharedHistories,
     pos: &Position,
-    tp: &SearchTuneParams,
+    tp: SearchTuneRef<'_>,
     bonus: i32,
 ) {
     let weights = shogi_update_weights(tp);

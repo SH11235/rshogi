@@ -43,6 +43,7 @@ fn test_depth_liveness_update_depth_counts_runs_and_enforces_after_activation() 
 }
 
 #[test]
+#[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
 fn test_nmp_verification_restores_depth_liveness_in_production_path() {
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
@@ -94,7 +95,7 @@ fn test_nmp_verification_restores_depth_liveness_in_production_path() {
         max_moves_to_draw: worker.max_moves_to_draw,
         thread_id: worker.thread_id,
         allow_tt_write: worker.allow_tt_write,
-        tune_params: &worker.search_tune_params,
+        tune_params: worker.search_tune_params.search_ref(),
         reductions: &worker.reductions,
         draw_value_table: worker.draw_value_table,
         entering_king_rule: worker.entering_king_rule,
@@ -165,6 +166,7 @@ fn test_nmp_verification_restores_depth_liveness_in_production_path() {
 }
 
 #[test]
+#[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
 fn test_nmp_qsearch_verification_leaves_no_stale_mark() {
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
@@ -211,7 +213,7 @@ fn test_nmp_qsearch_verification_leaves_no_stale_mark() {
         max_moves_to_draw: worker.max_moves_to_draw,
         thread_id: worker.thread_id,
         allow_tt_write: worker.allow_tt_write,
-        tune_params: &worker.search_tune_params,
+        tune_params: worker.search_tune_params.search_ref(),
         reductions: &worker.reductions,
         draw_value_table: worker.draw_value_table,
         entering_king_rule: worker.entering_king_rule,

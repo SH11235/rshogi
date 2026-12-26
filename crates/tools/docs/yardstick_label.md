@@ -39,7 +39,7 @@ cargo run --release -p tools --bin yardstick_label -- \
 | `--depth <i32>` | `12` | 探索深さの上限（0 以下は無制限）。ノード数と同時に無制限にはできない |
 | `--nodes <u64>` | `0` | ノード数の上限（0 は無制限）。深さと先に達した方で停止し、最後に完了した反復の評価値を使う |
 | `--hash-mb <usize>` | `128` | スレッドごとの置換表（MiB）。局面ごとに作り直すので大きくしすぎない |
-| `--spsa-params PATH` | — | 各探索に適用する `.params`（USI の `SPSAParamsFile` と同じ CSV）。省略時はエンジンの既定値 |
+| `--spsa-params PATH` | — | 各探索に適用する `.params`（USI の `SPSAParamsFile` と同じ CSV）。省略時はエンジンの既定値。`rshogi-core/fixed-search-params` を付けた[係数を固定したビルド](../../../docs/build.md#探索係数を固定して速くする-fixed-search-params)では、焼き込んだ値と違う係数を警告して無視する |
 | `--threads <usize>` | `0` | 局面を並列に処理するスレッド数（0 は利用可能な CPU 数） |
 | `--capture-depths LIST` | — | 正の深さをカンマ区切りで指定。最大値で `--depth` を上書き。`--onnx-model` と併用不可 |
 

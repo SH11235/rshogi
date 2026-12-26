@@ -11,6 +11,8 @@
 #   CHECK_JOBS=4 bash scripts/check-feature-builds.sh
 #                                                  # rshogi-usi / rshogi-core の構成を 4 並列で検査
 # 失敗した構成は、表示された `cargo check ...` をそのまま実行すれば再現できる。
+# fixed-search-params の構成だけは、環境変数 RSHOGI_EMBED_SPSA_PARAMS に
+# crates/rshogi-core/tests/fixtures/fixed_search_params.params の絶対パスも要る。
 # CI は RUSTFLAGS に `-D warnings` を足して実行するため、warning による失敗を
 # 再現するときは同じ指定を付ける。
 set -u
@@ -19,6 +21,7 @@ cd "$(dirname "$0")/.." || exit 1
 
 jobs=${CHECK_JOBS:-1}
 target_dir=${CARGO_TARGET_DIR:-target}
+fixed_params=${PWD}/crates/rshogi-core/tests/fixtures/fixed_search_params.params
 engine_configs=()
 tools_configs=()
 work_dir=$(mktemp -d)
@@ -37,8 +40,12 @@ run() {
 # 成功した構成だけ印を残し、途中で止まった構成も失敗として数えられるようにする。
 check() {
   local dir=$1 name=$2 config=$3 args output
+  local -a vars=(CARGO_TARGET_DIR="${dir}")
   read -ra args <<< "${config}"
-  if output=$(CARGO_TARGET_DIR=${dir} cargo check "${args[@]}" 2>&1); then
+  if [[ ${config} == *fixed-search-params* ]]; then
+    vars+=(RSHOGI_EMBED_SPSA_PARAMS="${fixed_params}")
+  fi
+  if output=$(env "${vars[@]}" cargo check "${args[@]}" 2>&1); then
     touch "${work_dir}/${name}.ok"
   else
     output+=$'\n'"::error::失敗: cargo check ${config}"
@@ -68,6 +75,10 @@ for feature in prepacked-nnue search-stats nnue-stats diagnostics allocation-sta
   run -p rshogi-usi --all-targets --features "${feature}"
   run -p rshogi-core --all-targets --features "${feature}"
 done
+
+# 探索係数を焼き込む feature は、値のファイルを check が渡す。
+run -p rshogi-usi --all-targets --features fixed-search-params
+run -p rshogi-core --all-targets --features fixed-search-params
 
 # mode sentinel を使わない atomic 構成の cfg 境界。
 run -p rshogi-core --all-targets --no-default-features --features nnue-progress-diff

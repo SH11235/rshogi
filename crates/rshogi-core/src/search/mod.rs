@@ -27,6 +27,7 @@ mod qsearch;
 mod search_helpers;
 mod shared_history;
 mod skill;
+mod spsa_params;
 mod thread;
 mod time_manager;
 mod time_options;
@@ -54,6 +55,7 @@ pub use movepicker::*;
 pub use numa::NumaPolicy;
 pub use shared_history::SharedHistories;
 pub use skill::*;
+pub use spsa_params::parse_spsa_params;
 #[cfg(feature = "search-stats")]
 pub use stats::SearchStats;
 pub use thread::*;

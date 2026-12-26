@@ -33,7 +33,9 @@ use super::types::{
     ContHistKey, NodeType, PvTable, RootMoves, SEARCHED_MOVES_CAPACITY, STACK_SIZE,
     SearchedMoveList, StackArray, draw_value, init_stack_array, value_from_tt, value_to_tt,
 };
-use super::{LimitsType, MovePicker, SearchTuneParams, SharedHistories, TimeManagement};
+use super::{
+    LimitsType, MovePicker, SearchTuneParams, SearchTuneRef, SharedHistories, TimeManagement,
+};
 
 use super::eval_helpers::{
     compute_eval_context, correction_value, probe_transposition, static_eval_sum, tt_value_exceeds,
@@ -63,7 +65,7 @@ pub const DEFAULT_DRAW_VALUE_BLACK: i32 = -2;
 pub const DEFAULT_DRAW_VALUE_WHITE: i32 = -2;
 
 #[inline]
-pub(super) fn draw_jitter(nodes: u64, tune_params: &SearchTuneParams) -> i32 {
+pub(super) fn draw_jitter(nodes: u64, tune_params: SearchTuneRef<'_>) -> i32 {
     // 千日手盲点を避けるため、VALUE_DRAW(0) を ±1 にばらつかせる。
     let mask = tune_params.draw_jitter_mask.max(0) as u64;
     ((nodes & mask) as i32) + tune_params.draw_jitter_offset
@@ -118,7 +120,7 @@ pub(super) fn to_corrected_static_eval(unadjusted: Value, correction_value: i32)
 fn update_continuation_histories(
     h: &mut HistoryTables,
     stack: &StackArray,
-    tune_params: &SearchTuneParams,
+    tune_params: SearchTuneRef<'_>,
     base_ply: i32,
     in_check: bool,
     pc: Piece,
@@ -167,7 +169,7 @@ fn update_quiet_histories(
     h: &mut HistoryTables,
     shared: &SharedHistories,
     stack: &StackArray,
-    tune_params: &SearchTuneParams,
+    tune_params: SearchTuneRef<'_>,
     pos: &Position,
     ply: i32,
     in_check: bool,
@@ -222,7 +224,7 @@ pub(crate) fn build_reductions(coeff: i32) -> Box<Reductions> {
 #[inline]
 pub(crate) fn reduction(
     reductions: &Reductions,
-    tune_params: &SearchTuneParams,
+    tune_params: SearchTuneRef<'_>,
     imp: bool,
     depth: i32,
     move_count: i32,
@@ -414,7 +416,7 @@ pub struct SearchContext<'a> {
     /// この探索でTT書き込みを許可するか
     pub allow_tt_write: bool,
     /// SPSA向け探索係数
-    pub tune_params: &'a SearchTuneParams,
+    pub tune_params: SearchTuneRef<'a>,
     /// LMR Reduction テーブルへの参照
     pub reductions: &'a Reductions,
     /// 千日手評価値テーブル（DrawValueBlack/DrawValueWhite）
@@ -774,7 +776,8 @@ pub struct SearchWorker {
     /// このワーカーでTT書き込みを許可するか
     pub allow_tt_write: bool,
 
-    /// SPSA向け探索係数
+    /// SPSA向け探索係数。探索中は `search_ref()` を通して読む。直接読むと `fixed-search-params` の
+    /// build で定数にならない。その build の探索は、ここに違う値を入れても焼き込んだ値を使う。
     pub search_tune_params: SearchTuneParams,
 
     /// LMR Reduction テーブル（per-worker）
@@ -839,7 +842,7 @@ impl SearchWorker {
             eval_hash,
             Arc::new(SharedHistories::new_with_pawn_history_init(
                 1,
-                search_tune_params.pawn_history_init as i16,
+                search_tune_params.search_ref().pawn_history_init as i16,
             )),
             max_moves_to_draw,
             thread_id,
@@ -858,7 +861,7 @@ impl SearchWorker {
         thread_id: usize,
         search_tune_params: SearchTuneParams,
     ) -> Box<Self> {
-        let history = HistoryCell::new_boxed_with_params(&search_tune_params);
+        let history = HistoryCell::new_boxed_with_params(search_tune_params.search_ref());
         // HistoryCell経由でsentinelポインタを取得
         // SAFETY: 初期化時のみ使用、他の参照と同時保持しない
         let (cont_history_sentinel, cont_correction_sentinel) = {
@@ -869,7 +872,7 @@ impl SearchWorker {
             )
         };
 
-        let reductions = build_reductions(search_tune_params.lmr_table_coeff);
+        let reductions = build_reductions(search_tune_params.search_ref().lmr_table_coeff);
         let mut worker = Box::new(Self {
             tt,
             eval_hash,
@@ -910,7 +913,7 @@ impl SearchWorker {
             max_moves_to_draw: self.max_moves_to_draw,
             thread_id: self.thread_id,
             allow_tt_write: self.allow_tt_write,
-            tune_params: &self.search_tune_params,
+            tune_params: self.search_tune_params.search_ref(),
             reductions: &self.reductions,
             draw_value_table: self.draw_value_table,
             entering_king_rule: self.entering_king_rule,
@@ -943,7 +946,11 @@ impl SearchWorker {
             #[cfg(feature = "search-pass-rules")]
             let pass_rights_eval = evaluate_pass_rights(pos, pos.game_ply() as u16);
 
-            let decayed = apply_quiet_decay(pos, unadjusted_static_eval, &self.search_tune_params);
+            let decayed = apply_quiet_decay(
+                pos,
+                unadjusted_static_eval,
+                self.search_tune_params.search_ref(),
+            );
             to_corrected_static_eval(decayed, corr) + pass_rights_eval
         };
         self.state.stack[0].static_eval = static_eval;
@@ -1061,8 +1068,10 @@ impl SearchWorker {
     }
 
     pub(super) fn update_search_tune_params(&mut self, params: SearchTuneParams) {
-        if self.search_tune_params.lmr_table_coeff != params.lmr_table_coeff {
-            self.reductions = build_reductions(params.lmr_table_coeff);
+        if self.search_tune_params.search_ref().lmr_table_coeff
+            != params.search_ref().lmr_table_coeff
+        {
+            self.reductions = build_reductions(params.search_ref().lmr_table_coeff);
         }
         self.search_tune_params = params;
     }
@@ -1070,8 +1079,9 @@ impl SearchWorker {
     /// usinewgameで呼び出し：全履歴をクリア
     pub fn clear(&mut self) {
         // SAFETY: 探索開始前の初期化、他の参照と同時保持しない
-        unsafe { self.history.as_mut_unchecked() }.clear_with_params(&self.search_tune_params);
-        self.reductions = build_reductions(self.search_tune_params.lmr_table_coeff);
+        unsafe { self.history.as_mut_unchecked() }
+            .clear_with_params(self.search_tune_params.search_ref());
+        self.reductions = build_reductions(self.search_tune_params.search_ref().lmr_table_coeff);
     }
 
     /// goで呼び出し：探索状態のリセット（履歴はクリアしない）
@@ -1081,8 +1091,8 @@ impl SearchWorker {
         self.state.root_depth = 0;
         self.state.seek_mate = false;
         self.state.depth_liveness = (!limits.has_interrupt_budget()
-            && self.search_tune_params.depth_liveness_node_threshold > 0
-            && self.search_tune_params.depth_liveness_run_threshold > 0)
+            && self.search_tune_params.search_ref().depth_liveness_node_threshold > 0
+            && self.search_tune_params.search_ref().depth_liveness_run_threshold > 0)
             .then(|| Box::new(DepthLivenessState::new()));
         self.state.root_delta = 1;
         let resume = limits.analysis.as_ref().is_some_and(|run| run.resume);
@@ -1108,12 +1118,12 @@ impl SearchWorker {
             let history = unsafe { self.history.as_mut_unchecked() };
             history
                 .low_ply_history
-                .clear_with_init(self.search_tune_params.low_ply_history_init as i16);
+                .clear_with_init(self.search_tune_params.search_ref().low_ply_history_init as i16);
             // 先読みとその続きは 1 回の思考なので、減衰も先読みの開始時の 1 回だけにする
             if !limits.continues_ponder {
                 history
                     .main_history
-                    .decay(self.search_tune_params.main_history_search_decay_num);
+                    .decay(self.search_tune_params.search_ref().main_history_search_decay_num);
             }
         }
         #[cfg(target_os = "linux")]
@@ -1323,7 +1333,7 @@ impl SearchWorker {
         };
 
         // ルートでもTTプローブを行う
-        let key = transposition_key(pos, &self.search_tune_params);
+        let key = transposition_key(pos, self.search_tune_params.search_ref());
         let tt = Arc::clone(&self.tt);
         let tt_result = tt.probe(key, pos);
         let tt_hit = tt_result.found;
@@ -1366,7 +1376,7 @@ impl SearchWorker {
                 max_moves_to_draw: self.max_moves_to_draw,
                 thread_id: self.thread_id,
                 allow_tt_write: self.allow_tt_write,
-                tune_params: &self.search_tune_params,
+                tune_params: self.search_tune_params.search_ref(),
                 reductions: &self.reductions,
                 draw_value_table: self.draw_value_table,
                 entering_king_rule: self.entering_king_rule,
@@ -1398,7 +1408,7 @@ impl SearchWorker {
         // Step 12. A small Probcut idea
         {
             let small_probcut_beta =
-                beta + Value::new(self.search_tune_params.small_probcut_beta_margin);
+                beta + Value::new(self.search_tune_params.search_ref().small_probcut_beta_margin);
             if !self.state.seek_mate
                 && tt_data.bound.is_lower_or_exact()
                 && tt_data.depth >= depth - 4
@@ -1525,7 +1535,8 @@ impl SearchWorker {
                     mv.to(),
                     captured_pt,
                 ) as i32;
-                self.search_tune_params.lmr_step16_capture_stat_scale_num * piece_value(captured)
+                self.search_tune_params.search_ref().lmr_step16_capture_stat_scale_num
+                    * piece_value(captured)
                     / 128
                     + hist
             } else {
@@ -1582,7 +1593,7 @@ impl SearchWorker {
                 // depth >= 2 && moveCount > 1
                 // 第2手以降(depth>=2時): LMR (Step 17) + PV re-search (Step 19)
                 let (d, deeper_base, deeper_mul, shallower_thr) = {
-                    let tune = &self.search_tune_params;
+                    let tune = self.search_tune_params.search_ref();
                     let delta = (beta.raw() - alpha.raw()).abs().max(1);
                     let root_delta = self.state.root_delta.max(1);
                     // improving を使用
@@ -1709,7 +1720,7 @@ impl SearchWorker {
                 // LMR対象外 (depth < 2) — Step 18
                 // rベースの深さ補正を適用してからPVS
                 let step18_depth = {
-                    let tune = &self.search_tune_params;
+                    let tune = self.search_tune_params.search_ref();
                     let delta = (beta.raw() - alpha.raw()).abs().max(1);
                     let root_delta = self.state.root_delta.max(1);
                     let mut r = reduction(
@@ -1883,12 +1894,13 @@ impl SearchWorker {
             if best_move_for_stats.is_some() && !best_move_for_stats.is_pass() {
                 let is_best_capture = pos.capture_stage(best_move_for_stats);
                 let is_tt_move = best_move_for_stats == tt_move_root;
-                let tune = self.search_tune_params;
+                let params = self.search_tune_params;
+                let tune = params.search_ref();
                 let history_depth = depth
                     + tune.hist_surprise_depth_add
                         * (!root_in_check && self.state.stack[0].static_eval <= best_value) as i32;
-                let bonus = stat_bonus(history_depth, is_tt_move, &tune);
-                let malus = stat_malus(history_depth, root_move_count, &tune);
+                let bonus = stat_bonus(history_depth, is_tt_move, tune);
+                let malus = stat_malus(history_depth, root_move_count, tune);
                 let us = pos.side_to_move();
                 let pawn_key_idx = self.shared_histories.pawn_history_index(pos.pawn_key());
 
@@ -1912,13 +1924,13 @@ impl SearchWorker {
                         h.main_history.update(us, best_move_for_stats, scaled_bonus);
 
                         // LowPlyHistory (ply=0 < LOW_PLY_HISTORY_SIZE)
-                        let low_ply_bonus = low_ply_history_bonus(scaled_bonus, &tune);
+                        let low_ply_bonus = low_ply_history_bonus(scaled_bonus, tune);
                         h.low_ply_history.update(0, best_move_for_stats, low_ply_bonus);
 
                         // ContinuationHistory: ply=0では全てスキップ（ply >= ply_back が成立しない）
 
                         // PawnHistory
-                        let pawn_bonus = pawn_history_bonus(scaled_bonus, &tune);
+                        let pawn_bonus = pawn_history_bonus(scaled_bonus, tune);
                         self.shared_histories.update_pawn_history(
                             pawn_key_idx,
                             best_cont_pc,
@@ -1935,7 +1947,7 @@ impl SearchWorker {
                                 actual_malus * tune.update_all_stats_quiet_malus_decay_num / 1024;
                             h.main_history.update(us, m, -actual_malus);
 
-                            let low_ply_malus = low_ply_history_bonus(-actual_malus, &tune);
+                            let low_ply_malus = low_ply_history_bonus(-actual_malus, tune);
                             h.low_ply_history.update(0, m, low_ply_malus);
 
                             // ContinuationHistory: ply=0ではスキップ
@@ -1948,7 +1960,7 @@ impl SearchWorker {
                             };
                             let to = m.to();
 
-                            let pawn_malus = pawn_history_bonus(-actual_malus, &tune);
+                            let pawn_malus = pawn_history_bonus(-actual_malus, tune);
                             self.shared_histories.update_pawn_history(
                                 pawn_key_idx,
                                 cont_pc,
@@ -2028,7 +2040,7 @@ impl SearchWorker {
                 root_unadjusted_static_eval,
                 self.tt.generation(),
             );
-            save_move_order_hint(&self.tt, pos, &self.search_tune_params, best_move);
+            save_move_order_hint(&self.tt, pos, self.search_tune_params.search_ref(), best_move);
         }
 
         // rootでもCorrectionHistoryを更新する
@@ -2051,7 +2063,7 @@ impl SearchWorker {
                     max_moves_to_draw: self.max_moves_to_draw,
                     thread_id: self.thread_id,
                     allow_tt_write: self.allow_tt_write,
-                    tune_params: &self.search_tune_params,
+                    tune_params: self.search_tune_params.search_ref(),
                     reductions: &self.reductions,
                     draw_value_table: self.draw_value_table,
                     entering_king_rule: self.entering_king_rule,
@@ -2128,7 +2140,7 @@ impl SearchWorker {
         };
 
         // rootでもTT probeを行い、ttHit/ttPvを更新
-        let key = transposition_key(pos, &self.search_tune_params);
+        let key = transposition_key(pos, self.search_tune_params.search_ref());
         let tt = Arc::clone(&self.tt);
         let tt_result = tt.probe(key, pos);
         let tt_hit = tt_result.found;
@@ -2213,7 +2225,8 @@ impl SearchWorker {
                     mv.to(),
                     captured_pt,
                 ) as i32;
-                self.search_tune_params.lmr_step16_capture_stat_scale_num * piece_value(captured)
+                self.search_tune_params.search_ref().lmr_step16_capture_stat_scale_num
+                    * piece_value(captured)
                     / 128
                     + hist
             } else {
@@ -2271,7 +2284,7 @@ impl SearchWorker {
             } else if depth >= 2 {
                 // Step 17: LMR (depth >= 2 && moveCount > 1)
                 let (d, deeper_base, deeper_mul, shallower_thr) = {
-                    let tune = &self.search_tune_params;
+                    let tune = self.search_tune_params.search_ref();
                     let delta = (beta.raw() - alpha.raw()).abs().max(1);
                     let root_delta = self.state.root_delta.max(1);
                     // improving を使用
@@ -2391,7 +2404,7 @@ impl SearchWorker {
                 value
             } else {
                 // Step 18: LMR 対象外 (depth < 2)
-                let tune = &self.search_tune_params;
+                let tune = self.search_tune_params.search_ref();
                 let delta = (beta.raw() - alpha.raw()).abs().max(1);
                 let root_delta = self.state.root_delta.max(1);
                 let mut r = reduction(
@@ -2554,7 +2567,7 @@ impl SearchWorker {
             max_moves_to_draw: self.max_moves_to_draw,
             thread_id: self.thread_id,
             allow_tt_write: self.allow_tt_write,
-            tune_params: &self.search_tune_params,
+            tune_params: self.search_tune_params.search_ref(),
             reductions: &self.reductions,
             draw_value_table: self.draw_value_table,
             entering_king_rule: self.entering_king_rule,

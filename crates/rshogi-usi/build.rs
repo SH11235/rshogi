@@ -11,8 +11,9 @@ use std::env;
 use std::path::PathBuf;
 
 include!("build/source_version.rs");
+include!("../rshogi-core/build/embedded_spsa.rs");
 
-#[path = "src/spsa_params.rs"]
+#[path = "../rshogi-core/src/search/spsa_params.rs"]
 mod spsa_params;
 
 fn has_feature(name: &str) -> bool {
@@ -72,39 +73,14 @@ fn engine_name() -> String {
     }
 }
 
-/// `RSHOGI_EMBED_SPSA_PARAMS` (`.params` の絶対パス) の名前と値を `OUT_DIR/embedded_spsa.rs` に
-/// Rust の配列として書く。値をテキストのまま実行ファイルに残さないため、build 時に数値にする。
-/// 指定が無ければ空の配列を書く。焼き込んだ値は結果を変えるので、中身の hash を版の材料として返す。
+/// `RSHOGI_EMBED_SPSA_PARAMS` の名前と値を `OUT_DIR/embedded_spsa.rs` に書く。指定が無ければ空の配列を書く。
+/// 焼き込んだ値は結果を変えるので、中身の hash を版の材料として返す。
 fn embed_spsa_params() -> Option<String> {
-    const VAR: &str = "RSHOGI_EMBED_SPSA_PARAMS";
-    println!("cargo:rerun-if-env-changed={VAR}");
-    println!("cargo:rerun-if-changed=src/spsa_params.rs");
-    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("embedded_spsa.rs");
-    let specified = env::var_os(VAR).is_some_and(|v| !v.is_empty());
-    let content = match env::var_os(VAR).filter(|v| !v.is_empty()) {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            // build script の作業ディレクトリは crate の dir なので、相対パスは呼び出し側の意図とずれる
-            assert!(path.is_absolute(), "{VAR} は絶対パスで指定してください: {}", path.display());
-            println!("cargo:rerun-if-changed={}", path.display());
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("{VAR} を読めません ({}): {e}", path.display()));
-            text.replace("\r\n", "\n")
-        }
-        None => String::new(),
-    };
-    let entries = spsa_params::parse_spsa_params(&content);
-    assert!(
-        !specified || !entries.is_empty(),
-        "{VAR} のファイルに SPSA の値の行がありません"
-    );
-    let mut code = String::from("&[\n");
-    for (name, value) in &entries {
-        code.push_str(&format!("    ({name:?}, {value}),\n"));
-    }
-    code.push_str("]\n");
-    std::fs::write(&out, code).expect("embedded_spsa.rs を書けません");
-    (!entries.is_empty()).then(|| format!("embedded-spsa-{:016x}", fnv1a64(content.as_bytes())))
+    println!("cargo:rerun-if-changed=../rshogi-core/build/embedded_spsa.rs");
+    println!("cargo:rerun-if-changed=../rshogi-core/src/search/spsa_params.rs");
+    let (content, entries) = read_embedded_spsa_params().unzip();
+    write_spsa_entries("embedded_spsa.rs", &entries.unwrap_or_default());
+    content.map(|content| format!("embedded-spsa-{:016x}", fnv1a64(content.as_bytes())))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {

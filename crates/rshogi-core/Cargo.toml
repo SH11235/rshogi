@@ -69,6 +69,9 @@ wasm-threads = ["rayon"]
 # アプリ向け: 長い探索の途中経過（一定間隔の進み具合・currmove・読み筋 1 本ごとの値）を
 # `Search::go_with_updates` のコールバックへ渡す。無効の build には判定のコードを含めない。
 search-updates = []
+# 探索係数を build 時の値に固定し、探索中の読み取りを定数にする。環境変数 `RSHOGI_EMBED_SPSA_PARAMS`
+# (`.params` の絶対パス) が必要。係数は起動後に変えられない。
+fixed-search-params = []
 # アプリ向け指し手特徴量抽出（解説生成等で使用）
 move-features = []
 # TT trace / helper TT write 制御（並列探索デバッグ用）。

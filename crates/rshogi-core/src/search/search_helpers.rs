@@ -14,7 +14,7 @@ use crate::types::{Bound, Color, DEPTH_UNSEARCHED, Move, Piece, Square, Value};
 
 use super::alpha_beta::{SearchContext, SearchState};
 use super::history::CorrectionPieceToHistory;
-use super::tune_params::SearchTuneParams;
+use super::tune_params::SearchTuneRef;
 use super::types::{ContHistKey, STACK_SIZE};
 use super::{LimitsType, TimeManagement};
 
@@ -142,7 +142,7 @@ fn check_abort_slow(
 // =============================================================================
 
 #[inline]
-fn quiet_decay_range(params: &SearchTuneParams) -> Option<(i32, i32)> {
+fn quiet_decay_range(params: SearchTuneRef<'_>) -> Option<(i32, i32)> {
     if params.quiet_decay <= 0 {
         return None;
     }
@@ -152,7 +152,7 @@ fn quiet_decay_range(params: &SearchTuneParams) -> Option<(i32, i32)> {
 }
 
 #[inline]
-pub(super) fn apply_quiet_decay(pos: &Position, value: Value, params: &SearchTuneParams) -> Value {
+pub(super) fn apply_quiet_decay(pos: &Position, value: Value, params: SearchTuneRef<'_>) -> Value {
     let Some((start, end)) = quiet_decay_range(params) else {
         return value;
     };
@@ -164,7 +164,7 @@ pub(super) fn apply_quiet_decay(pos: &Position, value: Value, params: &SearchTun
 }
 
 #[inline]
-pub(super) fn transposition_key(pos: &Position, params: &SearchTuneParams) -> u64 {
+pub(super) fn transposition_key(pos: &Position, params: SearchTuneRef<'_>) -> u64 {
     let Some((start, end)) = quiet_decay_range(params) else {
         return pos.key();
     };
@@ -172,7 +172,7 @@ pub(super) fn transposition_key(pos: &Position, params: &SearchTuneParams) -> u6
     quiet_decay_key(pos, start, end, quiet_ply)
 }
 
-fn quiet_move_key(pos: &Position, params: &SearchTuneParams) -> Option<u64> {
+fn quiet_move_key(pos: &Position, params: SearchTuneRef<'_>) -> Option<u64> {
     let (start, end) = quiet_decay_range(params)?;
     let quiet_ply = i32::from(pos.state().quiet_ply).min(end);
     let bucket = if quiet_ply <= start {
@@ -197,7 +197,7 @@ fn quiet_decay_key(pos: &Position, start: i32, end: i32, tag: i32) -> u64 {
 pub(super) fn move_order_hint(
     tt: &TranspositionTable,
     pos: &Position,
-    params: &SearchTuneParams,
+    params: SearchTuneRef<'_>,
     tt_move: Move,
     captures_only: bool,
 ) -> Move {
@@ -221,7 +221,7 @@ pub(super) fn move_order_hint(
 pub(super) fn save_move_order_hint(
     tt: &TranspositionTable,
     pos: &Position,
-    params: &SearchTuneParams,
+    params: SearchTuneRef<'_>,
     mv: Move,
 ) {
     if mv.is_normal()
@@ -513,8 +513,10 @@ pub(super) fn take_prior_reduction(st: &mut SearchState, ply: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::SearchTuneParams;
 
     #[test]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn quiet_decay_shares_move_hint_but_not_bound_within_bucket() {
         let mut pos = Position::new();
         pos.set_hirate();
@@ -525,8 +527,8 @@ mod tests {
         let tt = TranspositionTable::new(1);
         let mv = pos.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
         pos.state_mut().quiet_ply = 21;
-        let key = transposition_key(&pos, &params);
-        let hint = quiet_move_key(&pos, &params);
+        let key = transposition_key(&pos, params.search_ref());
+        let hint = quiet_move_key(&pos, params.search_ref());
         let _ = tt.probe(key, &pos).write(
             key,
             Value::new(125),
@@ -537,18 +539,18 @@ mod tests {
             Value::new(400),
             tt.generation(),
         );
-        save_move_order_hint(&tt, &pos, &params, mv);
+        save_move_order_hint(&tt, &pos, params.search_ref(), mv);
 
         assert!(tt.probe(key, &pos).data.bound.can_cutoff(Value::new(125), Value::new(100)));
         pos.state_mut().quiet_ply = 24;
-        assert_eq!(quiet_move_key(&pos, &params), hint);
-        let end_key = transposition_key(&pos, &params);
+        assert_eq!(quiet_move_key(&pos, params.search_ref()), hint);
+        let end_key = transposition_key(&pos, params.search_ref());
         assert_ne!(end_key as u16, key as u16);
         assert!(!tt.probe(end_key, &pos).found);
-        assert_eq!(move_order_hint(&tt, &pos, &params, Move::NONE, false), mv);
-        assert_eq!(move_order_hint(&tt, &pos, &params, Move::NONE, true), Move::NONE);
-        assert_eq!(move_order_hint(&tt, &pos, &params, mv, true), mv);
+        assert_eq!(move_order_hint(&tt, &pos, params.search_ref(), Move::NONE, false), mv);
+        assert_eq!(move_order_hint(&tt, &pos, params.search_ref(), Move::NONE, true), Move::NONE);
+        assert_eq!(move_order_hint(&tt, &pos, params.search_ref(), mv, true), mv);
         pos.state_mut().quiet_ply = 25;
-        assert_eq!(transposition_key(&pos, &params), end_key);
+        assert_eq!(transposition_key(&pos, params.search_ref()), end_key);
     }
 }

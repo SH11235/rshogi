@@ -30,7 +30,7 @@ use super::{LimitsType, MovePicker, TimeManagement};
 pub(super) fn lmp_limit(
     depth: Depth,
     improving: bool,
-    tune_params: &super::SearchTuneParams,
+    tune_params: super::SearchTuneRef<'_>,
 ) -> i64 {
     let depth = i64::from(depth);
     let depth_sq_term = depth * depth * i64::from(tune_params.lmp_depth_sq_num) / 1024;
@@ -43,7 +43,7 @@ pub(super) fn lmp_limit(
 #[inline(always)]
 pub(super) fn try_futility_pruning(
     params: FutilityParams,
-    tune_params: &super::SearchTuneParams,
+    tune_params: super::SearchTuneRef<'_>,
 ) -> Option<Value> {
     if !params.tt_pv
         && !params.in_check

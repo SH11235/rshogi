@@ -273,6 +273,23 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
   (git の作業木で build してソースの id が分かるときだけ。分からなければ他の feature と同じく `unknown` になります)。
 - 相対パスは build script の作業ディレクトリ (crate の dir) からになり意図とずれるので、絶対パスだけを受け付けます。
 
+#### 探索係数を固定して速くする (`fixed-search-params`)
+
+SPSA の値を焼き込むときに `fixed-search-params` を付けると、探索中に読む係数がコンパイル時の定数になり、
+同じ値なら探索の結果を変えずに速くなります。1 スレッドの NPS が約 3% 上がりました
+(Ryzen 9 9955HX、AVX-512、PGO + BOLT の 1 つの構成での計測)。既定では無効です。
+
+```bash
+RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset> --features fixed-search-params
+```
+
+- `RSHOGI_EMBED_SPSA_PARAMS` が必須で、指定が無ければ build が止まります。値の読み方は上の節と同じです。
+- 係数は起動後に変えられません。`setoption`・`SPSAParamsFile`・隣の `spsa.params`・`engine_options.txt` で
+  焼き込んだ値と違う値を指定すると、適用せずに `info string Warning: ... this build has fixed search parameters` を
+  出力します。同じ値なら何も出しません。
+- 調整 (SPSA) や、係数を変えた対局には使えません。`SPSA_NET_*` (評価関数の重みの補正) は今までどおり変えられます。
+- `rshogi-usi --source-version` には、焼き込んだ値の hash とともに `fixed-search-params` が付きます。
+
 #### エンジン名を変える
 
 環境変数 `RSHOGI_ENGINE_NAME` を渡して build すると、`usi` に返すエンジン名 (`id name`) を変えられます。

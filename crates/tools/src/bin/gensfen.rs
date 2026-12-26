@@ -2078,6 +2078,13 @@ fn load_search_tune_params(path: &Path) -> Result<(SearchTuneParams, usize, Vec<
                 row.name
             );
         };
+        if result.rejected {
+            bail!(
+                "{}: {}={value} cannot be applied: this build has fixed search parameters",
+                path.display(),
+                row.name
+            );
+        }
         if result.clamped {
             clamped.push(row.name.clone());
         }

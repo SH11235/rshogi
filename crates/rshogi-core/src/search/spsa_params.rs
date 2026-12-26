@@ -1,5 +1,6 @@
 //! `.params` の読み取り。build script (`RSHOGI_EMBED_SPSA_PARAMS` の焼き込み) と
-//! エンジン (`SPSAParamsFile`) で同じ規則を使うため、両方から読み込む。
+//! エンジン (`SPSAParamsFile`) で同じ規則を使うため、rshogi-core・rshogi-usi の build script も
+//! このファイルを読み込む。
 
 /// `.params` (name,type,value,min,max,c_end,r_end [// comment] [[[NOT USED]]]) から名前と値を取り出す。
 pub fn parse_spsa_params(content: &str) -> Vec<(String, i32)> {

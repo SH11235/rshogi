@@ -122,8 +122,8 @@ SFEN の手数は正の整数で、省略時は 1 です。指し手の末尾に
 | `LS_BUCKET_MODE` | LayerStacks の外部 routing 設定。`progresskpabs`、`progresskpabsq16`、`kingrank9` | 未設定 |
 | `LS_PROGRESS_BUCKETS` | 進行度 routing の bucket 数。1〜64、0 は未設定 | 0 |
 | `LS_PROGRESS_COEFF` | 進行度係数のファイルパス | 未設定 |
-| `SPSAParamsFile` | 探索・net の SPSA の値のファイル (`.params`)。`<auto>` なら実行ファイルと同じフォルダの `spsa.params` を読む。build に焼き込んだ値 ([ビルドガイド](../../docs/build.md#spsa-の値を焼き込む)) より優先する | `<auto>` |
-| `SPSA_*` | 探索定数の調整用。値を焼き込んだ build では広告しない (`setoption` での指定は受け付ける) | 各定数の既定値 |
+| `SPSAParamsFile` | 探索・net の SPSA の値のファイル (`.params`)。`<auto>` なら実行ファイルと同じフォルダの `spsa.params` を読む。build に焼き込んだ値 ([ビルドガイド](../../docs/build.md#spsa-の値を焼き込む)) より優先する。`fixed-search-params` の build では、探索の値は変えられない | `<auto>` |
+| `SPSA_*` | 探索定数の調整用。値を焼き込んだ build では広告しない (`setoption` での指定は受け付ける。[`fixed-search-params` の build](../../docs/build.md#探索係数を固定して速くする-fixed-search-params) では、焼き込んだ値と違う指定を適用しない) | 各定数の既定値 |
 | `SPSA_NET_*` | LayerStacks net coefficient delta advertised by `--spsa-net-spec`。値を焼き込んだ build では広告しない | 0 |
 | `TreeSamplePpm` | `--features search-tree-sample` で build したときだけ広告する。探索木で静的評価を実際に計算した局面を採取する確率 (100 万分率、0〜1000000)。採取するのは、王手でなく、静かな合法手があり、SEE が正の取る手と SEE が 0 以上の成る手がない局面だけ。0 なら採取しない。通常の探索だけが対象で、`go mate` と定跡で指した手は採取しない。1 回の `go` で保持できる標本は 65,536 局面までで、超えた分は探索の後半の局面から捨てる。1 億ノードの探索なら 300 前後にする。採取するのは探索の main スレッドだけ | 0 |
 | `TreeSampleOut` | 採取した局面の保存先フォルダ。プロセスごとに `tree-sample-<pid>-<ファイルを作った時刻>.psv` を新しく作って書く (複数のマシンが同じフォルダへ書いても、別のファイルになる)。PSV (40 byte) の評価値・指し手・勝敗は 0 で、評価値は [rescore_psv](../tools/docs/rescore_psv.md) で付ける。`go` ごとに `info string tree_sample written=… drawn=… accepted=… dropped_full=…` を `bestmove` の前に出す。`dropped_full` が 0 でなければ `TreeSamplePpm` が高すぎる。書き込みに失敗したら警告を出して標本を捨て、ファイルは最後に成功した位置まで戻す。戻すことにも失敗したときは、その旨の警告を出して以後は書かないので、ファイルの末尾を確かめること。NFS・sshfs などのマウント先も指定できるが、書き込みが止まると `bestmove` も `stop` も止まる (ローカルに書いて、閉じたファイルを別途転送するほうが安全)。`TreeSamplePpm` が 0 のとき、または `TreeSampleOut` が未設定のときは採取しない | 未設定 |
@@ -169,6 +169,7 @@ LS_BUCKET_MODE progresskpabsq16
 - 固定したオプションは、その後の `setoption` では変わりません (`info string ... setoption ignored` を出す)。
   GUI の設定より常にファイルが優先されます。`SPSA_*` を固定した場合は、`SPSAParamsFile` や `spsa.params` でも変わりません。
   値を焼き込んだ build は `SPSA_*` / `SPSA_NET_*` を `usi` で広告しませんが、このファイルでは固定できます。
+  `fixed-search-params` の build では、焼き込んだ値と違う `SPSA_*` は適用せずに知らせます (`SPSA_NET_*` は固定できます)。
 - ファイルの値を書き換えると、次の `isready` で反映します。行やファイルを消しても、固定はエンジンを起動し直すまで残ります。
 - 同じ名前が複数行にあれば最後の行を使います。値が `usi` で示す型・範囲に合わない行は警告して飛ばします (固定もしない)。
 - `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` の相対パスは、

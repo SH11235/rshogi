@@ -1,4 +1,4 @@
-<!-- i18n-source: 3b71f4e5602f085c1650061d1d4347edd5c48c3e -->
+<!-- i18n-source: 5cf83508deb6a4d126fd223cdd9ff16e316e6898 -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi-usi
@@ -106,8 +106,8 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `LS_BUCKET_MODE` | LayerStacks 的外部 routing 設定。`progresskpabs`、`progresskpabsq16`、`kingrank9` | 未設定 |
 | `LS_PROGRESS_BUCKETS` | 進行度 routing 的 bucket 數。1〜64，0 為未設定 | 0 |
 | `LS_PROGRESS_COEFF` | 進行度係數的檔案路徑 | 未設定 |
-| `SPSAParamsFile` | 搜尋與 net 的 SPSA 參數值檔案（`.params`）。設為 `<auto>` 時，會讀取與執行檔同資料夾中的 `spsa.params`。優先順序高於建置時內嵌的值（[建置指南](../../docs/build.zh-TW.md#內嵌-spsa-數值)） | `<auto>` |
-| `SPSA_*` | 用於調整搜尋常數。在已內嵌數值的建置中不會宣告此選項（但仍可透過 `setoption` 指定） | 各常數的預設值 |
+| `SPSAParamsFile` | 搜尋與 net 的 SPSA 參數值檔案（`.params`）。設為 `<auto>` 時，會讀取與執行檔同資料夾中的 `spsa.params`。優先順序高於建置時內嵌的值（[建置指南](../../docs/build.zh-TW.md#內嵌-spsa-數值)）。在啟用 `fixed-search-params` 的建置中，搜尋參數值無法變更 | `<auto>` |
+| `SPSA_*` | 用於調整搜尋常數。在已內嵌數值的建置中不會宣告此選項（但仍可透過 `setoption` 指定；在啟用 [`fixed-search-params`](../../docs/build.zh-TW.md#固定搜尋參數以提升速度fixed-search-params) 的建置中，與內嵌值不同的指定不會生效） | 各常數的預設值 |
 | `SPSA_NET_*` | 由 `--spsa-net-spec` 宣告的 LayerStacks net 係數差值。在已內嵌數值的建置中不會宣告此選項 | 0 |
 | `TreeSamplePpm` | 僅在使用 `--features search-tree-sample` 建置時宣告。對搜尋樹中實際計算過靜態評估的局面取樣的機率（百萬分率，0〜1000000）。只取樣安靜的局面：未被將軍、至少有一手安靜的合法著手、且沒有 SEE 為正的吃子和 SEE 不小於 0 的升變。0 表示不取樣。只對一般搜尋取樣，`go mate` 和定跡著手不取樣。一次 `go` 最多保留 65,536 個樣本，超出的部分從搜尋後半段的局面開始捨棄；1 億節點的搜尋建議設為 300 左右。只有搜尋的 main 執行緒會取樣 | 0 |
 | `TreeSampleOut` | 儲存取樣局面的資料夾。每個程序新建自己的 `tree-sample-<pid>-<檔案建立時刻>.psv` 寫入（多台機器寫入同一個資料夾也不會寫到同一個檔案）。PSV（40 位元組）中的評估值、著手、勝負皆為 0，評估值請用 [rescore_psv](../tools/docs/rescore_psv.md) 加上。每次 `go` 會在 `bestmove` 之前輸出 `info string tree_sample written=… drawn=… accepted=… dropped_full=…`，`dropped_full` 不為 0 表示 `TreeSamplePpm` 過高。寫入失敗時輸出警告並捨棄樣本，檔案還原到最後一次成功的位置；還原也失敗時會輸出警告並不再寫入，需要檢查檔案末端。可以指定 NFS、sshfs 等掛載路徑，但寫入卡住時 `bestmove` 和 `stop` 也會卡住（寫到本機、再另行傳輸已關閉的檔案較安全）。`TreeSamplePpm` 為 0 或 `TreeSampleOut` 未設定時不取樣 | 未設定 |
@@ -142,7 +142,7 @@ FV_SCALE=14
 LS_BUCKET_MODE progresskpabsq16
 ```
 
-- 已固定的選項不會受後續的 `setoption` 影響（會輸出 `info string ... setoption ignored`）。此檔案的優先順序始終高於 GUI 設定。若固定了 `SPSA_*`，也不會被 `SPSAParamsFile` 或 `spsa.params` 覆蓋。已內嵌數值的建置雖然不會在 `usi` 中宣告 `SPSA_*` / `SPSA_NET_*`，但仍可透過此檔案固定。
+- 已固定的選項不會受後續的 `setoption` 影響（會輸出 `info string ... setoption ignored`）。此檔案的優先順序始終高於 GUI 設定。若固定了 `SPSA_*`，也不會被 `SPSAParamsFile` 或 `spsa.params` 覆蓋。已內嵌數值的建置雖然不會在 `usi` 中宣告 `SPSA_*` / `SPSA_NET_*`，但仍可透過此檔案固定。在啟用 `fixed-search-params` 的建置中，與內嵌值不同的 `SPSA_*` 不會生效，並會輸出警告（`SPSA_NET_*` 仍可固定）。
 - 修改檔案中的選項值後，會在下一次 `isready` 時生效。即使刪除該行或整個檔案，固定狀態仍會維持至引擎重新啟動。
 - 若同一名稱出現在多行，會採用最後一行。選項值不符合 `usi` 所宣告型別或範圍的行，會發出警告並略過（也不會固定）。
 - `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` 的相對路徑，會以 `engine_options.txt` 所在的資料夾為基準解析（`BookFile` 則照常以 `BookDir` 為基準）。
