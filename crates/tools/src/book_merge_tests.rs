@@ -726,3 +726,76 @@ fn values_match_backprop_and_survive_perpetual_checks() {
     let enough = tally.perpetual_changed > 20 && (1..tally.books).contains(&tally.draws);
     assert!(range.is_some() || enough, "{tally:?}");
 }
+
+/// 同一局面の競合は指定順で解消してから分割し、独立な編集の順だけを入れ替える。
+/// 同点の優先手は直前の定跡次第なので、全局面の最善値を比較する。
+#[test]
+fn repeated_merges_match_batch_on_checking_books() {
+    use rshogi_book_file::merge::MergeSession;
+    let mut perpetual = false;
+    let mut cycles = 0;
+    for seed in [7, 10, 15, 24, 33, 179, 209, 1499] {
+        let CheckingBook {
+            mut base,
+            layers,
+            draw,
+        } = checking_book(seed);
+        let format = if seed.is_multiple_of(2) { YBB } else { DB };
+        let bytes = write_entries(Vec::new(), format, &mut base).unwrap();
+        let mut all = Layer::new();
+        for layer in &layers {
+            for (k, e) in layer.iter() {
+                all.add(k, e.ply, &e.rows).unwrap();
+            }
+        }
+        let mut parts = [Layer::new(), Layer::new(), Layer::new()];
+        for (i, (k, e)) in all.iter().enumerate() {
+            parts[i % 3].add(k, e.ply, &e.rows).unwrap();
+        }
+        let expected = propagate(&bytes, &all, draw, Method::Full, false).unwrap();
+        let values = best_values(&expected, draw);
+        cycles += certify(&bytes, &all, &expected, draw, true).unwrap();
+        perpetual |= values.values().any(|x| x.abs() == 32000)
+            && base
+                .iter()
+                .flat_map(|e| &e.rows)
+                .chain(all.iter().flat_map(|(_, e)| &e.rows))
+                .all(|r| r.value.abs() != 32000);
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let mut current = bytes.clone();
+            let mut state = None::<Vec<u8>>;
+            for (i, index) in order.into_iter().chain([order[2]]).enumerate() {
+                let book = BookFile::open(&current).unwrap();
+                let mut obs = |_| ControlFlow::Continue(());
+                let session = match &state {
+                    None => MergeSession::new(&book),
+                    Some(raw) => MergeSession::resume(&book, raw, &mut obs).unwrap(),
+                };
+                let mut next = Vec::new();
+                let mut raw = Vec::new();
+                let method = if i == 0 || i == 2 && order[0] == 0 {
+                    Method::Full
+                } else {
+                    Method::Partial { limit: usize::MAX }
+                };
+                let done = session
+                    .merge(&parts[index], draw, method, (&mut next, &mut raw), &mut obs)
+                    .unwrap();
+                assert!(matches!(done, Outcome::Done(_)));
+                if i >= 2 {
+                    // 各行の補正と、選ばれた手をたどって値を保証できることも元値に照らす。
+                    certify(&bytes, &all, &next, draw, true)
+                        .unwrap_or_else(|e| panic!("seed={seed} {order:?} i={i}: {e}"));
+                    assert_eq!(
+                        first_difference(&values, &best_values(&next, draw)),
+                        None,
+                        "seed={seed} {order:?} i={i}"
+                    );
+                }
+                current = next;
+                state = Some(raw);
+            }
+        }
+    }
+    assert!(perpetual && cycles > 0);
+}

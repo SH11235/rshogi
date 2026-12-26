@@ -5,7 +5,7 @@ use rshogi_book_file::{
     book::BookFile,
     error::Error,
     layer::Layer,
-    merge::{Method, Outcome, estimate, merge, partial_limit, sample},
+    merge::{MergeSession, Method, Outcome, estimate, partial_limit, sample},
     source::FileSource,
 };
 use std::{
@@ -36,7 +36,7 @@ struct Args {
     /// 足す定跡 (.db)。複数指定可
     #[arg(long)]
     add: Vec<PathBuf>,
-    /// 出力先 (元と同じ形式)
+    /// 出力先 (元と同じ形式)。隣に元値の .rshogi-state も書く
     #[arg(long, required_unless_present = "dry_run")]
     out: Option<PathBuf>,
     /// 千日手の評価値。部分伝播では、元の定跡を伝播したときと同じ値にする
@@ -48,7 +48,7 @@ struct Args {
     /// 部分伝播で解き直す局面数の上限。auto は超えると全体を解き、省くと定跡の大きさから決める
     #[arg(long)]
     partial_limit: Option<usize>,
-    /// 見積もりと伝播済みかの抜き取りだけを行う
+    /// 元値の検証と見積もりだけを行う
     #[arg(long)]
     dry_run: bool,
 }
@@ -91,6 +91,12 @@ fn temporary(target: &Path) -> Result<NamedTempFile> {
     Ok(tmp)
 }
 
+fn state_path(path: &Path) -> PathBuf {
+    let mut path = path.as_os_str().to_owned();
+    path.push(".rshogi-state");
+    path.into()
+}
+
 fn run(args: Args) -> Result<()> {
     let start = Instant::now();
     let mut obs = |_| {
@@ -110,7 +116,20 @@ fn run(args: Args) -> Result<()> {
         }
     }
     let draw = args.draw_value;
-    let check = sample(&book, draw, 256, &mut obs)?;
+    let source = state_path(&fs::canonicalize(&args.base)?);
+    let state = match FileSource::open(&source) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !source.is_symlink() => None,
+        Err(e) => return Err(e.into()),
+    };
+    let session = match &state {
+        Some(state) => MergeSession::resume(&book, state, &mut obs)?,
+        None => {
+            eprintln!("元値ファイルがないため、入力の値を元値として扱います");
+            MergeSession::new(&book)
+        }
+    };
+    let verified = session.draw_value() == Some(draw);
     let partial = Method::Partial {
         limit: args.partial_limit.unwrap_or(match args.method {
             Mode::Partial => usize::MAX,
@@ -118,25 +137,14 @@ fn run(args: Args) -> Result<()> {
         }),
     };
     let mut method = match args.method {
-        Mode::Auto if !layer.is_empty() && check.inside > 0 && check.matched == check.inside => {
-            partial
-        }
+        Mode::Auto if !layer.is_empty() && verified => partial,
+        Mode::Partial if !verified => bail!("部分伝播には同じ千日手評価値の元値ファイルが必要です"),
         Mode::Partial => partial,
         _ => Method::Full,
     };
-    eprintln!(
-        "sample matched={} inside={} ratio={}",
-        check.matched,
-        check.inside,
-        check.ratio().map_or_else(|| "unknown".to_string(), |x| x.to_string())
-    );
-    if method == partial && check.matched != check.inside {
-        eprintln!("警告: 伝播値が合わない手があります。全体の伝播を推奨します");
-    }
-    if method == partial {
-        eprintln!("元の定跡を、千日手の評価値 {draw} で伝播済みとみなします");
-    }
     if args.dry_run {
+        let check = sample(&book, draw, 256, &mut obs)?;
+        eprintln!("sample matched={} inside={}", check.matched, check.inside);
         for candidate in [Method::Full, partial] {
             let est = estimate(&book, &layer, draw, candidate, check, &mut obs)?;
             eprintln!(
@@ -155,17 +163,43 @@ fn run(args: Args) -> Result<()> {
     }
     let out = args.out.as_deref().ok_or_else(|| anyhow!("--out が必要です"))?;
     let target = output_path(out)?;
-    for path in std::iter::once(&args.base).chain(&args.add) {
+    ensure!(
+        target.extension().is_none_or(|ext| ext != "rshogi-state"),
+        "元値用の拡張子は使えません"
+    );
+    let companion = state_path(&target);
+    ensure!(!companion.is_symlink(), "元値の出力先がリンクです");
+    for path in std::iter::once(&args.base)
+        .chain(&args.add)
+        .chain(state.as_ref().map(|_| &source))
+    {
+        ensure!(fs::canonicalize(path)? != companion, "元値の出力先が入力と同じです");
         ensure!(fs::canonicalize(path)? != target, "入力とは別の出力先を指定してください");
     }
-    let (tmp, summary) = loop {
+    if companion.try_exists()? {
+        // 暗黙に決まる出力先の無関係なファイルを上書きしない。
+        let previous = BookFile::open(FileSource::open(&target)?)?;
+        MergeSession::resume(&previous, &FileSource::open(&companion)?, &mut obs)?;
+    }
+    let (tmp, raw, summary) = loop {
         let mut tmp = temporary(&target)?;
+        let mut raw = temporary(&companion)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = raw.as_file().metadata()?.permissions().mode()
+                & tmp.as_file().metadata()?.permissions().mode();
+            raw.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        let mut state_writer = BufWriter::new(&mut raw);
         let mut writer = BufWriter::new(&mut tmp);
-        match merge(&book, &layer, draw, method, &mut writer, &mut obs) {
+        match session.merge(&layer, draw, method, (&mut writer, &mut state_writer), &mut obs) {
             Ok(Outcome::Done(summary)) => {
                 writer.flush()?;
                 drop(writer);
-                break (tmp, summary);
+                state_writer.flush()?;
+                drop(state_writer);
+                break (tmp, raw, summary);
             }
             Ok(Outcome::TooWide) | Err(Error::NotPropagated(_)) if args.method == Mode::Auto => {
                 eprintln!("部分伝播では解けないため、全体を解きます");
@@ -176,7 +210,29 @@ fn run(args: Args) -> Result<()> {
         }
     };
     ensure!(!INTERRUPTED.load(Ordering::Relaxed), Error::Cancelled);
-    tmp.persist(&target)?;
+    // 中断しても新しい本体だけが元値のない既存形式に見えない順に置く。
+    let backup = if companion.try_exists()? {
+        let dir =
+            tempfile::tempdir_in(target.parent().ok_or_else(|| anyhow!("出力先が不正です"))?)?;
+        fs::hard_link(&companion, dir.path().join("previous"))?;
+        Some(dir)
+    } else {
+        None
+    };
+    raw.persist(&companion)?;
+    if let Err(error) = tmp.persist(&target) {
+        if let Some(dir) = backup {
+            let previous = dir.keep().join("previous");
+            fs::rename(&previous, &companion)
+                .map_err(|e| anyhow!("元値の復旧に失敗しました {previous:?}: {e}"))?;
+            if let Some(parent) = previous.parent() {
+                fs::remove_dir(parent)?;
+            }
+        } else {
+            fs::remove_file(&companion)?;
+        }
+        return Err(error.into());
+    }
     eprintln!(
         "method={} positions={} rows={} solved={} added_positions={} added_rows={} changed_values={} changed_moves={} elapsed={:.3}s",
         name(method),
@@ -222,14 +278,46 @@ mod tests {
         dry.dry_run = true;
         run(dry).unwrap();
         assert!(!out.exists());
+        assert!(!state_path(&out).exists());
         run(args()).unwrap();
         let expected = fs::read_to_string(&out).unwrap();
         assert!(expected.contains("5i4i none -42 5 1"));
-        let mut limited = args();
+        let next = dir.path().join("next.db");
+        let resume = || {
+            let mut a = args();
+            a.base = out.clone();
+            a.out = Some(next.clone());
+            a.method = Mode::Partial;
+            a
+        };
+        let mut mismatch = resume();
+        mismatch.draw_value = 0;
+        assert!(run(mismatch).is_err());
+        assert!(!next.exists());
+        assert!(!state_path(&next).exists());
+        let mut limited = resume();
         limited.method = Mode::Partial;
         limited.partial_limit = Some(0);
         assert!(run(limited).is_err());
+        assert!(!next.exists());
+        run(resume()).unwrap();
+        assert_eq!(fs::read_to_string(&next).unwrap(), expected);
+        let mut changed = resume();
+        changed.method = Mode::Auto;
+        changed.draw_value = 1;
+        run(changed).unwrap();
+        let book = BookFile::open(FileSource::open(&next).unwrap()).unwrap();
+        let raw = FileSource::open(state_path(&next)).unwrap();
+        let session =
+            MergeSession::resume(&book, &raw, &mut |_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(session.draw_value(), Some(1));
         assert_eq!(fs::read_to_string(&out).unwrap(), expected);
+        let mut conflict = args();
+        let other = dir.path().join("other.db");
+        conflict.out = Some(other.clone());
+        fs::write(state_path(&other), "unrelated").unwrap();
+        assert!(run(conflict).is_err());
+        assert_eq!(fs::read_to_string(state_path(&other)).unwrap(), "unrelated");
         let mut same = args();
         same.out = Some(base.clone());
         assert!(run(same).is_err());
@@ -266,6 +354,7 @@ mod tests {
         symlink(&old, &link).unwrap();
         run_to(&link).unwrap();
         assert_eq!((fs::read_to_string(&old).unwrap().as_str(), mode(&old)), (input, 0o640));
+        assert_eq!(mode(&state_path(&old)) & !mode(&old), 0);
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
 
         let same = dir.path().join("same.db");

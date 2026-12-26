@@ -11,7 +11,7 @@ use rshogi_book_file::error::{Error, Phase, Progress, Result};
 use rshogi_book_file::key::{Board, BookMove, Key};
 use rshogi_book_file::layer::{Layer, Overlay};
 use rshogi_book_file::merge::{
-    Method, Outcome, Preview, Sample, Summary, estimate, merge, preview, sample,
+    MergeSession, Method, Outcome, Preview, Sample, Summary, estimate, merge, preview, sample,
 };
 use rshogi_book_file::parents::parents;
 use rshogi_book_file::source::ReadAt;
@@ -929,5 +929,98 @@ fn overlay_with_previewed_values_reads_like_the_written_book() {
         let cut = cutter.finish();
         assert_eq!(cut.entries.len(), written.len() - both_ways / 2);
         cut.entries.into_iter().for_each(|entry| check(entry, false));
+    }
+}
+
+fn edit_book(
+    base: &[u8],
+    state: Option<&Vec<u8>>,
+    add: &Layer,
+    draw: i32,
+    method: Method,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let book = BookFile::open(base)?;
+    let session = match state {
+        Some(s) => MergeSession::resume(&book, s, &mut go_on)?,
+        None => MergeSession::new(&book),
+    };
+    let mut result = (Vec::new(), Vec::new());
+    let outcome = session.merge(add, draw, method, (&mut result.0, &mut result.1), &mut go_on)?;
+    assert!(matches!(outcome, Outcome::Done(_)));
+    Ok(result)
+}
+
+#[test]
+fn repeated_ties_keep_leaf_value_and_previous_winner() {
+    for format in [DB, YBB, Format::Ybb { depth: false }] {
+        // 先頭の葉より後ろの内部辺が優先。子を少しずつ改善しても葉の元値は残る。
+        let base = to_bytes(
+            &[
+                entry(P, &[row("5i4i", 10), row("5i5h", 20)]),
+                entry(U, &[row("5a5b", -10)]),
+            ],
+            format,
+        );
+        let (first, state) = edit_book(&base, None, &Layer::new(), 0, Method::Full).unwrap();
+        let winner = top(&read(&first)[&key(P)]).unwrap();
+        assert_eq!(winner, (10, BookMove::from_usi("5i5h")));
+        assert_eq!(read(&first)[&key(P)].rows[0].value, 9);
+        for method in METHODS {
+            let mut pair = (first.clone(), state.clone());
+            for x in -9..=-5 {
+                let add = layer(&[entry(U, &[row("5a5b", x)])]);
+                pair = edit_book(&pair.0, Some(&pair.1), &add, 0, method).unwrap();
+                assert_eq!(bests(&pair.0), bests(&run(&base, &add, 0, Method::Full).unwrap().1));
+                assert_eq!(read(&pair.0)[&key(P)].rows[0].value, 10);
+                assert_eq!(edit_book(&pair.0, Some(&pair.1), &add, 0, method).unwrap(), pair);
+            }
+        }
+    }
+}
+
+#[test]
+fn session_requires_matching_book_and_draw() {
+    let base = to_bytes(&cycle([-100; 4]), DB);
+    let none = Layer::new();
+    let (book, state) = edit_book(&base, None, &none, 17, Method::Full).unwrap();
+    for bad in [None, Some(&state)] {
+        assert!(matches!(
+            edit_book(&book, bad, &none, -7, PARTIAL),
+            Err(Error::NotPropagated(_))
+        ));
+    }
+    let solved = edit_book(&book, Some(&state), &none, -7, Method::Full).unwrap();
+    assert_eq!(bests(&solved.0)[&key(P)], Some(-7));
+    assert!(edit_book(&solved.0, Some(&state), &none, 17, PARTIAL).is_err());
+    for at in [0, state.len() - 36, state.len() - 1] {
+        let mut corrupt = state.clone();
+        corrupt[at] ^= 1;
+        assert!(edit_book(&book, Some(&corrupt), &none, 17, PARTIAL).is_err());
+    }
+    let opened = BookFile::open(&book).unwrap();
+    let session = MergeSession::resume(&opened, &state, &mut go_on).unwrap();
+    assert!(session.preview(&none, -7, 8, &mut go_on).is_err());
+}
+
+#[test]
+fn changing_draw_restores_edited_value_of_flipped_edge() {
+    let base = to_bytes(&[entry(P, &[row("5i5h", 10)])], DB);
+    let a = entry(P, &[row("5i5h", 42)]);
+    let b = entry(U, &[row("5a5b", 19)]).flipped().unwrap();
+    for edits in [
+        vec![layer(&[a.clone(), b.clone()])],
+        vec![
+            layer(std::slice::from_ref(&a)),
+            layer(std::slice::from_ref(&b)),
+        ],
+        vec![layer(&[b]), layer(&[a])],
+    ] {
+        let mut pair = edit_book(&base, None, &Layer::new(), 0, Method::Full).unwrap();
+        for add in edits {
+            pair = edit_book(&pair.0, Some(&pair.1), &add, 0, PARTIAL).unwrap();
+        }
+        assert_eq!(bests(&pair.0)[&key(P)], Some(-19));
+        let changed = edit_book(&pair.0, Some(&pair.1), &Layer::new(), 1, Method::Full).unwrap();
+        assert_eq!(bests(&changed.0)[&key(P)], Some(42));
     }
 }

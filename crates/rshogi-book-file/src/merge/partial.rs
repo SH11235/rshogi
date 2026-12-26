@@ -32,11 +32,29 @@ pub fn preview<S: ReadAt>(
     limit: usize,
     obs: &mut Observer<'_>,
 ) -> Result<Outcome<Preview>> {
+    preview_session(&MergeSession::new(book), layer, draw, limit, obs)
+}
+
+pub(super) fn preview_session<S: ReadAt>(
+    session: &MergeSession<'_, S>,
+    layer: &Layer,
+    draw: i32,
+    limit: usize,
+    obs: &mut Observer<'_>,
+) -> Result<Outcome<Preview>> {
+    let book = session.book;
     validate(draw, obs)?;
     if layer.len() > limit {
         return Ok(Outcome::TooWide);
     }
-    let edits = Edits::new(book, layer, draw, obs)?;
+    let edits = Edits::prepare(
+        book,
+        session.original.as_ref(),
+        session.original.is_some(),
+        layer,
+        draw,
+        obs,
+    )?;
     let Outcome::Done(p) = build(book, &edits, draw, limit, obs)? else {
         return Ok(Outcome::TooWide);
     };
@@ -239,7 +257,13 @@ impl Region {
         // 足した手の値は、まだ行き先に合わせていない。
         let propagated = old.as_ref().map_or(0, |e| e.rows.len());
         let rows = old.as_ref().map(|e| e.rows.clone());
-        let entry = edits.entries.get(key).cloned().or(old).ok_or_else(inconsistent)?;
+        let entry = if let Some(e) = edits.entries.get(key) {
+            e.clone()
+        } else if let Some(raw) = edits.original {
+            raw.find(key)?.ok_or_else(inconsistent)?
+        } else {
+            old.ok_or_else(inconsistent)?
+        };
         let board = key.board()?;
         let mut links = Links::default();
         let mut exits = Vec::new();
@@ -255,7 +279,7 @@ impl Region {
                 k.board()?.set_position(child_pos)?;
                 let value = best(&child, child_pos, draw).0;
                 if i < propagated {
-                    check_row(*key, r, value)?;
+                    check_row(*key, &rows.as_ref().ok_or_else(inconsistent)?[i], value)?;
                 }
                 exits.push((i as u32, *k, pos.gives_check(mv)));
                 Ok(Some(Link::Leaf(negate(value)?)))
@@ -326,7 +350,7 @@ impl Region {
                     after,
                 })
             }
-            if updated != entry.rows || edits.entries.contains_key(&entry.key) {
+            if old.as_ref() != Some(&updated) || edits.entries.contains_key(&entry.key) {
                 rows.insert(entry.key, updated);
             }
         }
@@ -380,7 +404,8 @@ pub(super) fn build<S: ReadAt>(
             report(obs, Phase::Link, 0, 0)?;
         }
         if let Some(old) = book.find(key)?
-            && region.edit(book, &old, e, draw)?
+            // 元値と伝播値を直接比べて編集を判定できない。編集局面はすべて解く。
+            && (edits.original.is_some() || region.edit(book, &old, e, draw)?)
             && !region.include(*key, limit)
         {
             return Ok(Outcome::TooWide);

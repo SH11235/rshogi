@@ -16,8 +16,10 @@ mod full;
 mod hash;
 mod output;
 mod partial;
+mod state;
 pub use estimate::{Estimate, Sample, estimate, sample};
 pub use partial::{Change, Preview, preview};
+pub use state::MergeSession;
 
 /// 伝播の範囲。部分伝播では、元の定跡が同じ draw で伝播済みであること。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub struct Summary {
     pub solved: usize,
 }
 
+/// 単発用。元値は保存しない。繰り返し編集や伝播条件の検証には [MergeSession] を使う。
 /// 足した分を重ね、元と同じ形式で順に書く。draw は千日手の評価値。エラー時は出力を破棄すること。
 pub fn merge<S: ReadAt>(
     book: &BookFile<S>,
@@ -82,41 +85,88 @@ pub fn merge<S: ReadAt>(
     mut out: impl Write,
     obs: &mut Observer<'_>,
 ) -> Result<Outcome<Summary>> {
-    validate(draw, obs)?;
-    if let Method::Partial { limit } = method
-        && layer.len() > limit
-    {
-        return Ok(Outcome::TooWide);
-    }
-    let edits = Edits::new(book, layer, draw, obs)?;
-    let (plan, counts) = match method {
-        Method::Full => {
-            let counts = counts(book, obs)?;
-            (Plan::Full(full::build(book, &edits, counts, draw, obs)?), counts)
+    MergeSession::new(book).run(layer, draw, method, &mut out, None, obs)
+}
+
+impl<S: ReadAt> MergeSession<'_, S> {
+    fn run(
+        &self,
+        layer: &Layer,
+        draw: i32,
+        method: Method,
+        mut out: &mut dyn Write,
+        state: Option<&mut dyn Write>,
+        obs: &mut Observer<'_>,
+    ) -> Result<Outcome<Summary>> {
+        let book = self.book;
+        validate(draw, obs)?;
+        if let Method::Partial { limit } = method
+            && layer.len() > limit
+        {
+            return Ok(Outcome::TooWide);
         }
-        Method::Partial { limit } => match partial::build(book, &edits, draw, limit, obs)? {
-            Outcome::Done(p) => (Plan::Partial(p), counts(book, obs)?),
-            Outcome::TooWide => return Ok(Outcome::TooWide),
-        },
-    };
-    let mut summary = Summary {
-        method,
-        positions: counts.0 + edits.new.len() as u64,
-        rows: counts.1 + edits.added,
-        added_positions: edits.new.len() as u64,
-        added_rows: edits.added,
-        changed_values: 0,
-        changed_moves: 0,
-        solved: match &plan {
-            Plan::Full(p) => p.solution.value.len(),
-            Plan::Partial(p) => p.solved,
-        },
-    };
-    output::write(book, &edits, &plan, draw, &mut out, &mut summary, obs)?;
-    Ok(Outcome::Done(summary))
+        let edits =
+            Edits::prepare(book, self.original.as_ref(), state.is_some(), layer, draw, obs)?;
+        let (plan, counts) = match method {
+            Method::Full => {
+                let counts = counts(book, obs)?;
+                (Plan::Full(full::build(book, &edits, counts, draw, obs)?), counts)
+            }
+            Method::Partial { limit } => match partial::build(book, &edits, draw, limit, obs)? {
+                Outcome::Done(p) => (Plan::Partial(p), counts(book, obs)?),
+                Outcome::TooWide => return Ok(Outcome::TooWide),
+            },
+        };
+        let mut summary = Summary {
+            method,
+            positions: counts.0 + edits.new.len() as u64,
+            rows: counts.1 + edits.added,
+            added_positions: edits.new.len() as u64,
+            added_rows: edits.added,
+            changed_values: 0,
+            changed_moves: 0,
+            solved: match &plan {
+                Plan::Original => 0,
+                Plan::Full(p) => p.solution.value.len(),
+                Plan::Partial(p) => p.solved,
+            },
+        };
+        if let Some(state) = state {
+            let steps = summary.positions
+                * if matches!(book.format(), Format::Ybb { .. }) {
+                    2
+                } else {
+                    1
+                };
+            let mut before = 0;
+            let mut writer = state::DigestWriter::new(out);
+            let mut raw = state::DigestWriter::new(state);
+            for (part, sink) in [(&plan, &mut writer), (&Plan::Original, &mut raw)] {
+                output::write(
+                    book,
+                    &edits,
+                    part,
+                    draw,
+                    sink,
+                    &mut summary,
+                    &mut |mut progress| {
+                        progress.done += before;
+                        progress.total = 2 * steps;
+                        obs(progress)
+                    },
+                )?;
+                before += steps;
+            }
+            raw.finish(draw, writer.digest())?;
+        } else {
+            output::write(book, &edits, &plan, draw, &mut out, &mut summary, obs)?;
+        }
+        Ok(Outcome::Done(summary))
+    }
 }
 
 enum Plan {
+    Original,
     Full(full::Full),
     Partial(partial::Partial),
 }
@@ -154,15 +204,27 @@ struct Pass {
     total: u64,
 }
 
-struct Edits {
+struct Edits<'a> {
+    original: Option<&'a BookFile<state::Payload<'a>>>,
     entries: BTreeMap<Key, Entry>,
     new: Vec<(u64, Vec<u8>, Key)>,
     added: u64,
 }
 
-impl Edits {
+impl<'a> Edits<'a> {
     fn new<S: ReadAt>(
         book: &BookFile<S>,
+        layer: &Layer,
+        draw: i32,
+        obs: &mut Observer<'_>,
+    ) -> Result<Self> {
+        Self::prepare(book, None, false, layer, draw, obs)
+    }
+
+    fn prepare<S: ReadAt>(
+        book: &BookFile<S>,
+        source: Option<&'a BookFile<state::Payload<'a>>>,
+        save_original: bool,
         layer: &Layer,
         draw: i32,
         obs: &mut Observer<'_>,
@@ -186,6 +248,10 @@ impl Edits {
                     found.entry.flipped()?
                 } else {
                     found.entry
+                };
+                let original = match source {
+                    Some(raw) => raw.find(&original.key)?.ok_or_else(inconsistent)?,
+                    None => original,
                 };
                 kept += original.rows.len() as u64;
                 if let Layout::Ybb(layout) = book.layout() {
@@ -218,11 +284,12 @@ impl Edits {
                 let mut extra = layer.find_either(key)?.ok_or_else(inconsistent)?;
                 fit(&mut extra.entry.rows);
                 let before = e.rows.len();
-                overlay.merge_rows(e, &extra.entry.rows)?;
+                overlay.merge_rows(e, &extra.entry.rows, save_original)?;
                 added += (e.rows.len() - before) as u64;
             }
         }
         Ok(Self {
+            original: source,
             entries,
             new,
             added,
@@ -238,6 +305,8 @@ impl Edits {
     ) -> Result<()> {
         let mut iter = book.entries();
         let mut e = Entry::default();
+        let mut originals = self.original.map(BookFile::entries);
+        let mut original = Entry::default();
         let mut pending = self.new.iter().peekable();
         let mut n = 0;
         let mut on_progress =
@@ -257,7 +326,18 @@ impl Edits {
             if n % 1024 == 0 {
                 on_progress(n)?
             }
-            visit(n, self.entries.get(&e.key).unwrap_or(&e), Some(&e), iter.raw())?;
+            let source = if let Some(it) = &mut originals {
+                if !it.read(&mut original)?
+                    || original.key != e.key
+                    || original.rows.len() != e.rows.len()
+                {
+                    return Err(inconsistent());
+                }
+                &original
+            } else {
+                &e
+            };
+            visit(n, self.entries.get(&e.key).unwrap_or(source), Some(&e), iter.raw())?;
             n += 1;
         }
         on_progress(n)
