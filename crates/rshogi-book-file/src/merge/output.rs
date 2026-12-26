@@ -158,7 +158,7 @@ pub(super) fn write<S: ReadAt>(
                         let a = &old.rows[i];
                         let b = &data[i];
                         (
-                            (a.value != b.value).then_some(b.value),
+                            (a.value != b.value || (b.scored && !a.scored)).then_some(b.value),
                             (a.depth != b.depth).then_some(b.depth),
                         )
                     },

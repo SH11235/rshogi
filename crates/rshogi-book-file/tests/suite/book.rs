@@ -140,13 +140,15 @@ fn loosely_written_db_matches_the_whole_book_reader() {
                 text += &format!("sfen {sfen}{ply}{newline}");
                 for row in entry.rows.iter().skip(i).step_by(plies.len()) {
                     let (mv, value) = (row.mv.usi(), row.value);
-                    text += &match rng.below(8) {
+                    text += &match rng.below(10) {
                         0 => mv,
                         1 => format!("{mv} 3c3d"),
                         2 => format!("{mv}  none\t{value} "),
                         3 => format!("{mv} none x y z"),
                         4 => format!("{mv} none 2147483648 -0 -1"),
                         5 => format!("{mv} none {value} 3 4 extra"),
+                        6 => format!("{mv} # {value} 3 4"),
+                        7 => format!("{mv} none {value} #3 4"),
                         _ => format!("{mv} none {value} 5 6"),
                     };
                     text += newline;
@@ -273,6 +275,7 @@ fn a_position_hidden_in_another_line_is_an_error() {
     let first = KINGS.trim_end();
     for text in [
         format!("{first}{next}"),
+        format!("{first}# {next}"),
         format!("{first}\n\u{feff}{next}"),
         format!("{first}\n {next}"),
         format!("{first}\n{}", next.replacen(' ', "\t", 1)),
@@ -285,7 +288,7 @@ fn a_position_hidden_in_another_line_is_an_error() {
         assert!(read_db(&text.as_bytes()).is_err(), "{text}");
         assert!(sort_db(text.as_bytes()).is_err(), "{text}");
     }
-    // 手の後ろのコメントには何を書いてもよい。
+    // `#` で始まる列から後ろのコメントには何を書いてもよい。
     let text = format!("{first} 1 # {next}");
     assert_eq!(read_all(&BookFile::open(text.into_bytes()).unwrap())[0].rows.len(), 2);
 }
@@ -409,7 +412,10 @@ fn moves_without_a_value_are_told_apart_from_zero() {
         (" none 30.5 2 1", None),
         (" none - 5", None),
         (" none 2147483648", None),
+        (" none # 7 1", None),
         (" none 0", Some(0)),
+        (" none 7 #3 1", Some(7)),
+        (" none 7# 3 1", None),
         (" none -0 3", Some(0)),
         (" none +7 3 1", Some(7)),
     ];
@@ -469,6 +475,8 @@ fn a_file_cut_right_after_the_sign_of_a_value_is_truncated() {
                 ("5i6h none - ", 3),
                 ("5i6h none +\t", 3),
                 ("5i6h none -\r", 3),
+                ("5i6h none - # 後 +", 3),
+                ("5i6h none # -", 3),
                 ("# 後 -", 2),
             ] {
                 let (book, text) = open(end);

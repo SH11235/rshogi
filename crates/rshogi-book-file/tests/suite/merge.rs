@@ -363,17 +363,18 @@ fn blanks() -> (Vec<u8>, Layer) {
     (base, layer)
 }
 
-/// 値の無い手は 0 として解き、変わらなければ元の列を残す。数えるのは定跡の外へ進む手だけ。
+/// 値の無い手は 0 として解く。定跡の中へ進む手には決まった値を書き、外へ進む手は 0 のままなら元の列を残す。数える
+/// のは外へ進む手だけ。
 #[test]
 fn moves_without_a_value_are_solved_as_zero_and_counted() {
     let (base, layer) = blanks();
     assert_eq!(sampled(&base, 0).unscored, 3);
+    let text = String::from_utf8(base.clone()).unwrap().replace("5a4a\n", "5a4a none 0\n");
     let (summary, out) = run(&base, &Layer::new(), 0, Method::Full).unwrap();
-    assert_eq!((summary.unscored, out == base), (3, true));
+    assert_eq!((summary.unscored, String::from_utf8(out).unwrap()), (3, text.clone()));
     let (summary, out) = run(&base, &Layer::new(), 0, PARTIAL).unwrap();
     assert_eq!((summary.unscored, out == base), (0, true));
 
-    let text = String::from_utf8(base.clone()).unwrap();
     let expected = text
         .replace("5i5h none -30", "5i5h none -40")
         .replace("5a6a none 30", "5a6a none 40 1")
@@ -437,6 +438,34 @@ fn previewed_zeros_fill_moves_that_lead_into_the_book() {
         assert_eq!(shown, [(0, true), (30, true)], "{draw}");
         for method in METHODS {
             assert_eq!(run(base.as_bytes(), &layer, draw, method).unwrap().0.unscored, 0);
+        }
+    }
+}
+
+/// 手を足した局面では、解き直さなくても、定跡の中へ進む値の無い手に、決まっている 0 を付ける。重ねた値と書き出した
+/// 値は揃う。
+#[test]
+fn zeros_that_lead_into_the_book_are_written_even_without_solving() {
+    let base = format!(
+        "sfen {P}\n5i5h none  # {P}\n5i4i none 30\n5i6i none none\nsfen {U}\n5a6a none 0\n"
+    );
+    let base = sort_db(base.as_bytes()).unwrap();
+    let book = BookFile::open(&base).unwrap();
+    for (value, solved) in [(10, 0), (40, 1)] {
+        let layer = layer_on(&base, &[entry(P, &[row("5i4h", value)])]);
+        let Outcome::Done(found) = previewed(&base, &layer, 0, usize::MAX) else {
+            panic!("上限超過");
+        };
+        assert_eq!(found.solved, solved);
+        let expected = [(0, true), (30, true), (0, false), (value, true)];
+        let shown = |entry: Entry| -> Vec<_> {
+            entry.rows.iter().map(|row| (row.value, row.scored)).collect()
+        };
+        let overlay = Overlay::new(&book, &layer, 0).with_values(&found.values);
+        assert_eq!(shown(overlay.find_either(&key(P)).unwrap().unwrap().entry), expected);
+        for method in METHODS {
+            let (_, out) = run(&base, &layer, 0, method).unwrap();
+            assert_eq!(shown(read(&out).remove(&key(P)).unwrap()), expected, "{method:?}");
         }
     }
 }
@@ -555,6 +584,11 @@ fn tiny_text_books() {
             format!("sfen {P}\n5i4i none 7 1 9 # x"),
             format!("sfen {P}\n5i4i none 42 1 9 # x"),
         ),
+        (
+            format!("sfen {P}\n5i4i none 7 # 1 {P}"),
+            format!("sfen {P}\n5i4i none 42 1 # 1 {P}"),
+        ),
+        (format!("sfen {P}\n5i4i #{P} "), format!("sfen {P}\n5i4i none 42 1 #{P} ")),
         (format!("sfen {P}\n5i4i 5a5b"), format!("sfen {P}\n5i4i 5a5b 42 1")),
         (format!("sfen {P}\n5i4i"), format!("sfen {P}\n5i4i none 42 1")),
         (
@@ -910,6 +944,12 @@ fn partial_refuses_a_book_whose_values_are_not_propagated() {
     assert!(matches!(run(&base, &added, 0, PARTIAL), Err(Error::NotPropagated(_))));
     let full = bests(&run(&base, &added, 0, Method::Full).unwrap().1);
     assert_eq!([P, U, V].map(|sfen| full[&key(sfen)]), [Some(200), Some(-200), Some(200)]);
+
+    // 値の無いまま残る手も、0 が行き先に合わなければ、0 と決まったことにしない。
+    let base = format!("sfen {P}\n5i5h\n5i4i none 60\nsfen {U}\n5a6a none -50\n");
+    let base = sort_db(base.as_bytes()).unwrap();
+    let added = layer(&[entry(P, &[row("5i4h", 10)])]);
+    assert!(matches!(run(&base, &added, 0, PARTIAL), Err(Error::NotPropagated(_))));
 }
 
 /// 足した手の行き先が、同じ回に解き直しても値の変わらない局面でも、その値が足した手に入る。
