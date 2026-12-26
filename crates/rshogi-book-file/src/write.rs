@@ -155,7 +155,7 @@ impl<W: Write> DbWriter<W> {
         }
         self.last = sort_key;
         self.line.clear();
-        push_db_entry(&mut self.line, key, ply, rows, self.style)?;
+        push_db_entry(&mut self.line, key, ply, rows, self.style, false)?;
         self.written.check(&self.line)?;
         self.out.write_all(&self.line)?;
         Ok(())
@@ -299,22 +299,27 @@ pub(crate) fn push_db_entry(
     ply: u16,
     rows: &[Row],
     style: DbStyle,
+    preserve_missing: bool,
 ) -> Result<()> {
     out.extend_from_slice(b"sfen ");
     key.board()?.push_sfen(out);
     write!(out, " {ply}")?;
     push_newline(out, style);
     for row in rows {
-        push_db_row(out, row, style);
+        push_db_row(out, row, style, preserve_missing);
     }
     Ok(())
 }
 
 /// `.db` の手の 1 行を `out` に足す。応手は `none`。
-fn push_db_row(out: &mut Vec<u8>, row: &Row, style: DbStyle) {
+fn push_db_row(out: &mut Vec<u8>, row: &Row, style: DbStyle, preserve_missing: bool) {
     row.mv.push_usi(out);
     out.extend_from_slice(b" none ");
-    push_number(out, row.value.into());
+    if preserve_missing && !row.scored {
+        out.extend_from_slice(b"none");
+    } else {
+        push_number(out, row.value.into());
+    }
     out.push(b' ');
     push_number(out, row.depth.into());
     if style.count {
@@ -392,7 +397,7 @@ pub(crate) fn patch_db_fields(
         push_newline(out, style);
     }
     for row in added {
-        push_db_row(out, row, style);
+        push_db_row(out, row, style, false);
     }
     out.extend_from_slice(&comments);
 }

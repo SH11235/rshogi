@@ -11,6 +11,7 @@ keywords = ["shogi", "opening-book", "japanese-chess"]
 categories = ["games"]
 
 [dependencies]
+sha2 = "0.10"
 # 評価関数は使わないので edition は選ばず、単体でビルドするときの既定だけを下の default で足す。
 rshogi-core = { version = "0.11", path = "../rshogi-core", default-features = false }
 

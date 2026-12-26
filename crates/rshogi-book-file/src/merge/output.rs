@@ -97,6 +97,7 @@ pub(super) fn write<S: ReadAt>(
         }
         last = Some(key);
         let (updated, tops) = match plan {
+            Plan::Original => (Some(&e.rows), None),
             Plan::Full(p) => {
                 p.links(e, v, written.1, &mut links)?;
                 let before = old.map(|old| old.rows.as_slice());
@@ -117,7 +118,8 @@ pub(super) fn write<S: ReadAt>(
                 } else {
                     None
                 };
-                (new, tops)
+                // 範囲外は伝播済みの行をそのまま残す。
+                (new.or_else(|| old.map(|e| &e.rows)), tops)
             }
         };
         if let Some((before, after)) = tops {
@@ -147,7 +149,11 @@ pub(super) fn write<S: ReadAt>(
             buf.extend_from_slice(if style.crlf { b"\r\n" } else { b"\n" })
         }
         match old {
-            None => push_db_entry(&mut buf, &e.key, e.ply, data, style)?,
+            // 本体では同点補正や子の値で数値になった行も、元値側では欠損を区別する。
+            _ if matches!(plan, Plan::Original) && data.iter().any(|row| !row.scored) => {
+                push_db_entry(&mut buf, &e.key, e.ply, data, style, true)?
+            }
+            None => push_db_entry(&mut buf, &e.key, e.ply, data, style, false)?,
             Some(old) if *data == old.rows => buf.extend_from_slice(raw),
             Some(old) => {
                 let added = data.get(old.rows.len()..).ok_or_else(inconsistent)?;
