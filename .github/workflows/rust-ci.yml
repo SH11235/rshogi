@@ -439,7 +439,7 @@ jobs:
               --skip search::tests:: --skip search::engine:: --skip mate::dfpn:: || failed+=("$isa")
             echo "::endgroup::"
           done
-          # DenseConcat の AVX2 専用カーネルは、この edition のビルドでしかコンパイルされない。
+          # DenseConcat の AVX2 の評価経路は、この edition のビルドでしかコンパイルされない。
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=haswell"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -hsw --"
           echo "::group::haswell DenseConcat"

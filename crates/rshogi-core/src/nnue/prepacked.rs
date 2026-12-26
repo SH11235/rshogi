@@ -660,16 +660,19 @@ mod tests {
             for (a, b) in original.layer_stacks.buckets.iter().zip(&packed.layer_stacks.buckets) {
                 assert_eq!(a.l1().biases, b.l1().biases);
                 assert_eq!(&*a.l1().weights, &*b.l1().weights);
-                assert_eq!(a.l2.biases, b.l2.biases);
-                assert_eq!(&*a.l2.weights, &*b.l2.weights);
+                assert_eq!(a.l2().biases, b.l2().biases);
+                assert_eq!(&*a.l2().weights, &*b.l2().weights);
                 assert_eq!(a.output.biases, b.output.biases);
                 assert_eq!(&*a.output.weights, &*b.output.weights);
             }
             let peer = Net::load(&fixture.packed).unwrap();
-            let before = peer.layer_stacks.buckets[0].l2.file_weight(0);
-            packed.layer_stacks.buckets[0].l2.apply_file_weight_delta(0, 1);
-            assert_eq!(packed.layer_stacks.buckets[0].l2.file_weight(0), before.saturating_add(1));
-            assert_eq!(peer.layer_stacks.buckets[0].l2.file_weight(0), before);
+            let before = peer.layer_stacks.buckets[0].l2().file_weight(0);
+            packed.layer_stacks.buckets[0].edit_l2(|l2| l2.apply_file_weight_delta(0, 1));
+            assert_eq!(
+                packed.layer_stacks.buckets[0].l2().file_weight(0),
+                before.saturating_add(1)
+            );
+            assert_eq!(peer.layer_stacks.buckets[0].l2().file_weight(0), before);
             drop(peer);
             #[cfg(windows)]
             assert!(OpenOptions::new().write(true).open(&fixture.packed).is_err());

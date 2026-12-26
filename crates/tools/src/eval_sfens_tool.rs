@@ -296,8 +296,8 @@ fn dump_debug_first<
 
         let mut l2_simd = [0i32; LS_L2_OUT];
         let mut l2_scalar = [0i32; LS_L2_OUT];
-        bucket.l2.propagate(&l2_input, &mut l2_simd);
-        affine_scalar(&bucket.l2, &l2_input, &mut l2_scalar);
+        bucket.l2().propagate(&l2_input, &mut l2_simd);
+        affine_scalar(bucket.l2(), &l2_input, &mut l2_scalar);
         compare_i32_slices("LayerStack L2(simd vs scalar)", &l2_simd, &l2_scalar);
         eprintln!("[debug] l2_out first16={:?}", &l2_simd[..16]);
 

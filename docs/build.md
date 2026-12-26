@@ -498,7 +498,10 @@ cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-153
 cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-2304x15x64-threat768 --profile production
 ```
 
-AVX2 以上の環境では、L2 層の出力 32 の専用経路は 32 幅の融合出力 kernel を使う。出力 64 は
+AVX2 が有効で AVX-512 が無効な build では、L1 の出力が 16 の固定サイズは FT 出力の変換と L1 を融合し、
+L1 より後ろの層も中間値をメモリに書き出さずに計算する。
+
+それ以外の AVX2 以上の経路では、L2 層の出力 32 の専用経路は 32 幅の融合出力 kernel を使う。出力 64 は
 活性化と出力層の内積を融合し、AVX512BW が有効なら64要素を一括処理する。VNNI があれば4項積和命令を使う。
 それ以外の AVX2 環境では32要素ずつ処理し、最後に一度だけ水平加算する。評価ごとのヒープ確保は行わない。
 
