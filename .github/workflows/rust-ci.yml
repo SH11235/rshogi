@@ -12,8 +12,11 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - 'clippy.toml'
       - '.cargo/**'
       - '.github/workflows/rust-ci.yml'
+      - '.github/actions/**'
       - 'scripts/check-feature-builds.sh'
       - 'scripts/check_fixed_wasm.mjs'
       - 'scripts/run_wasi.mjs'
@@ -48,31 +51,91 @@ jobs:
     if: github.event_name != 'schedule'
     outputs:
       rust_code: ${{ steps.filter.outputs.rust_code }}
+      # 以下は job がビルドするものの依存に絞った判定。絞るのは PR だけで、main への push と手動実行では
+      # Rust のコードの変更で必ず true にする (絞り込みの漏れを main で検出し、main だけが保存する
+      # cache も更新する)。
+      core: ${{ steps.filter.outputs.core == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
+      engine: ${{ steps.filter.outputs.engine == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
+      workers: ${{ steps.filter.outputs.workers == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
+      dl: ${{ steps.filter.outputs.dl == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
+      windows: ${{ steps.filter.outputs.windows == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
+      macos: ${{ steps.filter.outputs.macos == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          # 既定の some は `!docs/**` を「docs 以外のすべてに一致」と読むため、除外の行があると
+          # 文書だけの変更でも true になる。
+          predicate-quantifier: some-with-excludes
+          # crate の一覧は、job が cargo に渡す package の依存 (`cargo tree -p <package> -e all`) に
+          # 現れる workspace crate。依存を増やしたら、その crate をここにも足す。
+          # tools は bin が多いので、lib と、job がビルドする bin だけを数える。
           filters: |
-            rust_code:
+            workspace: &workspace
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
-              - 'crates/**'
-              - 'python/rshogi-dl/**'
+              - 'clippy.toml'
               - '.cargo/**'
               - '.github/workflows/rust-ci.yml'
+              - '.github/actions/**'
+            # rshogi-core の README.md は doctest として実行されるので除かない。
+            docs: &docs
+              - '!**/README.*.md'
+              - '!crates/!(rshogi-core)/README.md'
+              - '!crates/*/docs/**'
+              - '!python/**/*.md'
+            rust_code:
+              - *workspace
+              - 'rustfmt.toml'
+              - 'crates/**'
               - 'scripts/check-feature-builds.sh'
               - 'scripts/check_fixed_wasm.mjs'
               - 'scripts/run_wasi.mjs'
-              - '!docs/**'
-              - '!runs/**'
-              - '!logs/**'
-              - '!target/**'
-              - '!data/**'
-              - '!memo/**'
-              - '!**/*.md'
-              - '!**/*.mdx'
+              - *docs
+            core:
+              - *workspace
+              - 'crates/rshogi-core/**'
+              - *docs
+            # rshogi-usi と、それをビルドする xtask と scripts。
+            engine:
+              - *workspace
+              - 'crates/{rshogi-core,rshogi-book,rshogi-usi,xtask}/**'
+              - 'scripts/check_fixed_wasm.mjs'
+              - 'scripts/run_wasi.mjs'
+              - *docs
+            workers:
+              - *workspace
+              - 'crates/{rshogi-core,rshogi-csa,rshogi-csa-server,rshogi-csa-server-workers}/**'
+              - *docs
+            tools_lib: &tools_lib
+              - 'crates/{rshogi-core,rshogi-book,rshogi-csa,rshogi-csa-client,rshogi-csa-server,rshogi-dl,rshogi-mcts,rshogi-notation}/**'
+              - 'crates/tools/Cargo.toml'
+              - 'crates/tools/src/*.rs'
+              - 'crates/tools/src/!(bin)/**'
+            dl:
+              - *workspace
+              - *tools_lib
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}.rs'
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}/**'
+              - 'crates/rshogi-dl-usi/**'
+              - 'python/rshogi-dl/**'
+              - *docs
+            windows:
+              - *workspace
+              - *tools_lib
+              # lib のテストが読む fixture。
+              - 'crates/tools/tests/{fixtures,golden}/**'
+              - 'crates/rshogi-dl-usi/**'
+              - *docs
+            macos:
+              - *workspace
+              - *tools_lib
+              - 'crates/tools/src/bin/{tournament,shuffle_psv}.rs'
+              - 'crates/tools/src/bin/{tournament,shuffle_psv}/**'
+              - 'crates/rshogi-usi/**'
+              - *docs
 
   lint:
     name: Format & Clippy
@@ -157,24 +220,24 @@ jobs:
     name: Book tree tests (Windows)
     runs-on: windows-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.windows == 'true'
     timeout-minutes: 45
     env:
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # テストの成否に debuginfo は要らないので、生成と link の時間を省く。
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
           RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # 時間の大半は tools の codegen なので、tools だけ最適化を外す。探索などの重い処理は
+      # 依存 crate 側にあり、そちらは dev の最適化のまま使う。
       - name: Run book tree tests
-        run: cargo test --release -p tools --lib book_tree
+        run: cargo --config 'profile.dev.package.tools.opt-level=0' test -p tools --lib book_tree
       - name: Test DL contracts and MCTS
         run: cargo test -p rshogi-dl -p rshogi-mcts -p rshogi-dl-usi
       - name: Check DL USI
@@ -187,16 +250,16 @@ jobs:
     name: macOS aarch64 Build
     runs-on: macos-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.macos == 'true'
     timeout-minutes: 30
     env:
       # workflow 上位の `-C target-cpu=x86-64-v2` は aarch64 では無効な CPU 名になるため上書きする。
       RUSTFLAGS: ""
+      # build が通ることだけを見るので、debuginfo の生成と link の時間を省く。
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
           RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
@@ -206,8 +269,11 @@ jobs:
           shared-key: macos-aarch64
       - name: Build rshogi-core and rshogi-usi
         run: cargo build -p rshogi-core -p rshogi-usi
+      # aarch64 専用の経路を持つのは依存 crate 側なので、tools 自体は最適化を外して codegen を短くする。
       - name: Build tools (tournament, shuffle_psv)
-        run: cargo build -p tools --no-default-features --features nnue-arch --bin tournament --bin shuffle_psv
+        run: >-
+          cargo --config 'profile.dev.package.tools.opt-level=0' build -p tools --no-default-features
+          --features nnue-arch --bin tournament --bin shuffle_psv
 
   feature-builds:
     # workspace の clippy / test は既定 feature (edition-universal) しかコンパイルしない。
@@ -542,10 +608,11 @@ jobs:
     name: DL Transformer CPU
     needs: changes
     runs-on: ubuntu-latest
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.dl == 'true'
     timeout-minutes: 25
     env:
-      CARGO_BUILD_JOBS: 2
+      # テストの成否に debuginfo は要らないので、生成と link の時間を省く。
+      CARGO_PROFILE_DEV_DEBUG: "0"
       RSHOGI_DL_REQUIRE_INTEGRATION: "1"
       RSHOGI_ENCODE_BIN: ${{ github.workspace }}/target/debug/examples/encode
       OMP_NUM_THREADS: "1"
@@ -559,9 +626,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11.15'
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -570,10 +637,13 @@ jobs:
           python -m pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r python/rshogi-dl/requirements.txt -r python/rshogi-dl/requirements-test.txt
           python -m pip install --no-deps -e python/rshogi-dl
+      # tools の統合テスト (--test) は全 bin のビルドを伴うので使わず、必要な bin だけをビルドして
+      # bin の単体テストから起動する。時間の大半は tools の codegen なので、tools だけ最適化を外す。
       - name: Build Rust encoding and model probes
         run: |
           cargo build -p rshogi-dl --features onnx --examples
           cargo test -p rshogi-dl --features onnx
+          cargo --config 'profile.dev.package.tools.opt-level=0' build -p tools --bin psv_to_hcpe3 --bin psv_to_hcpe3_policy --bin psv_to_dl_rows --bin hcpe3_to_dl_rows
       - name: Check Python model, Rust ONNX connection and PSV policy streams
         env:
           SHOGI_DATA: ${{ runner.temp }}/shogi-data
@@ -586,18 +656,14 @@ jobs:
           export RSHOGI_DL_REGENERATED_PACKED_ONNX="$temp_dir/basic-planes-packed.onnx"
           python python/rshogi-dl/scripts/compact_basic_onnx.py --packed crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_PACKED_ONNX"
           cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
-          cargo test -p tools --test psv_to_hcpe3_policy -- --ignored
-          cargo test -p tools --bin psv_to_dl_rows -- --ignored
+          cargo --config 'profile.dev.package.tools.opt-level=0' test -p tools --bin psv_to_hcpe3_policy --bin psv_to_dl_rows -- --ignored
           python -m unittest discover -s python/rshogi-dl/tests -t python/rshogi-dl -v
-      - name: Check full-reduction policy validation
+      # opt-in feature は互いに独立した分岐を足すだけなので、単独で compile できることは clippy で見て、
+      # テストは全部を同時に有効にした 1 回で済ませる。
+      - name: Check opt-in inference features on CPU
         run: |
-          cargo clippy -p rshogi-dl --features onnx,policy-validation-reduction --all-targets -- -D warnings
           cargo clippy -p rshogi-dl --features onnx,inference-diagnostics --all-targets -- -D warnings
-          cargo clippy -p rshogi-dl-usi --features onnx,policy-validation-reduction --all-targets -- -D warnings
-          cargo test -p rshogi-dl --features onnx,policy-validation-reduction
-      - name: Check CUDA inference features on CPU
-        run: |
-          cargo clippy -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-pinned-output --all-targets -- -D warnings
-          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-pinned-output
-          cargo clippy -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-basic-single-row-session --all-targets -- -D warnings
-          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-basic-single-row-session,cuda-pinned-output
+          for feature in policy-validation-reduction cuda-pinned-output cuda-basic-single-row-session; do
+            cargo clippy -p rshogi-dl -p rshogi-dl-usi --features "onnx,$feature" --all-targets -- -D warnings
+          done
+          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,policy-validation-reduction,cuda-pinned-output,cuda-basic-single-row-session
