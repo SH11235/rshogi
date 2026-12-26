@@ -1009,7 +1009,10 @@ fn changing_draw_restores_edited_value_of_flipped_edge() {
     let b = entry(U, &[row("5a5b", 19)]).flipped().unwrap();
     for edits in [
         vec![layer(&[a.clone(), b.clone()])],
-        vec![layer(&[a.clone()]), layer(&[b.clone()])],
+        vec![
+            layer(std::slice::from_ref(&a)),
+            layer(std::slice::from_ref(&b)),
+        ],
         vec![layer(&[b]), layer(&[a])],
     ] {
         let mut pair = edit_book(&base, None, &Layer::new(), 0, Method::Full).unwrap();

@@ -278,14 +278,45 @@ mod tests {
         dry.dry_run = true;
         run(dry).unwrap();
         assert!(!out.exists());
+        assert!(!state_path(&out).exists());
         run(args()).unwrap();
         let expected = fs::read_to_string(&out).unwrap();
         assert!(expected.contains("5i4i none -42 5 1"));
-        let mut limited = args();
+        let next = dir.path().join("next.db");
+        let resume = || {
+            let mut a = args();
+            a.base = out.clone();
+            a.out = Some(next.clone());
+            a.method = Mode::Partial;
+            a
+        };
+        let mut mismatch = resume();
+        mismatch.draw_value = 0;
+        assert!(run(mismatch).is_err());
+        assert!(!next.exists());
+        assert!(!state_path(&next).exists());
+        let mut limited = resume();
         limited.method = Mode::Partial;
         limited.partial_limit = Some(0);
         assert!(run(limited).is_err());
+        assert!(!next.exists());
+        run(resume()).unwrap();
+        assert_eq!(fs::read_to_string(&next).unwrap(), expected);
+        let mut changed = resume();
+        changed.method = Mode::Auto;
+        changed.draw_value = 1;
+        run(changed).unwrap();
+        let book = BookFile::open(FileSource::open(&next).unwrap()).unwrap();
+        let raw = FileSource::open(state_path(&next)).unwrap();
+        let session = MergeSession::resume(&book, &raw, &mut |_| ControlFlow::Continue(())).unwrap();
+        assert_eq!(session.draw_value(), Some(1));
         assert_eq!(fs::read_to_string(&out).unwrap(), expected);
+        let mut conflict = args();
+        let other = dir.path().join("other.db");
+        conflict.out = Some(other.clone());
+        fs::write(state_path(&other), "unrelated").unwrap();
+        assert!(run(conflict).is_err());
+        assert_eq!(fs::read_to_string(state_path(&other)).unwrap(), "unrelated");
         let mut same = args();
         same.out = Some(base.clone());
         assert!(run(same).is_err());
@@ -322,6 +353,7 @@ mod tests {
         symlink(&old, &link).unwrap();
         run_to(&link).unwrap();
         assert_eq!((fs::read_to_string(&old).unwrap().as_str(), mode(&old)), (input, 0o640));
+        assert_eq!(mode(&state_path(&old)) & !mode(&old), 0);
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
 
         let same = dir.path().join("same.db");
