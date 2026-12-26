@@ -282,6 +282,36 @@ fn a_byte_order_mark_is_skipped_and_rows_before_a_position_are_refused() {
     }
 }
 
+/// `sfen` 行の上限は後ろの空白と改行を含めて 512 バイトで、行が塊のどこから始まっても変わらない。
+#[test]
+fn the_longest_sfen_line_does_not_depend_on_where_it_starts() {
+    let sfen = KINGS_SFEN.replace("4K4", "5K3");
+    let line = format!("sfen {sfen}");
+    for block in [64, 1 << 13] {
+        for start in 2 * block - 2..=2 * block + 2 {
+            let comment = "a".repeat(start - KINGS.len() - 2);
+            for (width, fits) in [(511, true), (512, false)] {
+                let text = format!("{KINGS}#{comment}\n{line:<width$}\n5i5h none 1 1\n");
+                match BookFile::open_with(text.into_bytes(), options(1 << 20, block)) {
+                    Ok(mut book) => {
+                        assert!(fits, "{block} {start}");
+                        assert_eq!(read_all(&book).len(), 2);
+                        assert!(book.find(&key(&sfen)).unwrap().is_some());
+                        book.build_index(&mut go_on).unwrap();
+                        assert_eq!(book.positions(), Some(2));
+                    }
+                    Err(error) => {
+                        assert!(
+                            !fits && matches!(error, Error::Format(_)),
+                            "{block} {start} {error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn files_that_are_not_books_are_rejected() {
     let binary: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8 | 1).collect();

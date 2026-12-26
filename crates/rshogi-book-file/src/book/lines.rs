@@ -16,6 +16,20 @@ pub(crate) enum Line<'a> {
     Row(&'a [u8]),
 }
 
+/// `sfen` 行の長さの上限。後ろの空白と改行も含む。正しい行は 200 byte に届かない。
+///
+/// ファイルのどこにあっても読めるよう、塊を読むときは次の塊の頭もこの長さまで読む。
+pub(crate) const MAX_SFEN_LINE: usize = 512;
+
+/// `sfen` 行 `line` が上限に収まるか。行末の改行は含めずに渡す。
+pub(crate) fn check_sfen_line(line: &[u8]) -> Result<()> {
+    if line.len() < MAX_SFEN_LINE {
+        return Ok(());
+    }
+    let shown = String::from_utf8_lossy(&line[..200]);
+    Err(Error::Format(format!("sfen 行が長すぎます: {}", shown.trim_end())))
+}
+
 /// UTF-8 のファイルの先頭に付くことがある目印。
 pub(crate) const BOM: &[u8] = b"\xef\xbb\xbf";
 
@@ -139,16 +153,19 @@ pub(crate) fn parse_entry<'a>(
             Line::Skip => {}
             Line::Row(row) if with_rows => entry.rows.push(parse_row(row)),
             Line::Row(_) => {}
-            Line::Sfen(sfen) => match head {
-                None => {
-                    let (board, ply) = Board::parse(sfen).ok_or_else(|| bad_sfen(sfen))?;
-                    entry.key = board.key()?;
-                    entry.ply = ply;
-                    head = Some(strip_ply(sfen));
+            Line::Sfen(sfen) => {
+                check_sfen_line(line)?;
+                match head {
+                    None => {
+                        let (board, ply) = Board::parse(sfen).ok_or_else(|| bad_sfen(sfen))?;
+                        entry.key = board.key()?;
+                        entry.ply = ply;
+                        head = Some(strip_ply(sfen));
+                    }
+                    Some(head) if head == strip_ply(sfen) => {}
+                    Some(head) => return Ok(Some((pos, head))),
                 }
-                Some(head) if head == strip_ply(sfen) => {}
-                Some(head) => return Ok(Some((pos, head))),
-            },
+            }
         }
         pos = next;
     }

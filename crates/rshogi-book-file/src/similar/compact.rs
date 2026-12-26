@@ -12,6 +12,7 @@
 //! ```
 
 use std::io::Write;
+use std::ops::Range;
 
 use super::blocks::{Blocks, Edges, Form, for_each_sfen};
 use super::scan::MAX_SFEN;
@@ -23,14 +24,14 @@ const MAGIC: &[u8; 8] = b"RSBKSCN1";
 const FOOTER_BYTES: u64 = 41;
 /// 目次の 1 件のうち、鍵を除いた分。塊の長さ u32、場所 u64、鍵の長さ u8。
 const EDGE_BYTES: usize = 13;
-/// 塊の中の 1 局面の最も短い書き方。`.ybb` の、前の鍵と同じ長さと、違う 1 バイト。
-const MIN_RECORD_BYTES: u64 = 2;
 /// 1 塊の局面数。`.ybb` から作ると 1 塊が 25 KB ほどになる。
 const BLOCK_POSITIONS: u32 = 1489;
 /// 1 塊は 1 度に読むので、大きくなりすぎないようにする。
 const MAX_BLOCK_POSITIONS: u32 = 1 << 16;
 /// 元の定跡を 1 回に読む大きさ。
 const READ_BYTES: u64 = 4 << 20;
+/// 目次を 1 回に読む大きさ。
+const DIRECTORY_BYTES: u64 = 1 << 20;
 /// 開くときに元の定跡と照合する塊の数。
 const OPEN_SAMPLES: usize = 8;
 
@@ -296,23 +297,6 @@ impl<S: ReadAt> CompactIndex<S> {
         if (*kind, book_bytes) != (kind_of(book), book.size()) {
             return Err(other_book());
         }
-        if book.positions().is_some_and(|in_book| in_book != positions) {
-            return Err(other_book());
-        }
-        // 壊れた数のとおりに大きなメモリを取らないよう、先に塊の並びの大きさと照らし合わせる。
-        let packed = directory.checked_sub(MAGIC.len() as u64).ok_or_else(broken)?;
-        let most = blocks.saturating_mul((EDGE_BYTES + MAX_SFEN) as u64);
-        let len = end
-            .checked_sub(directory)
-            .filter(|&len| {
-                blocks <= positions && positions <= packed / MIN_RECORD_BYTES && len <= most
-            })
-            .and_then(|len| usize::try_from(len).ok())
-            .ok_or_else(broken)?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len)?;
-        bytes.resize(len, 0);
-        source.read_at(directory, &mut bytes)?;
         let mut index = Self {
             source,
             starts: vec![MAGIC.len() as u64],
@@ -320,16 +304,39 @@ impl<S: ReadAt> CompactIndex<S> {
             sfen: *kind == 0,
             positions,
         };
-        index.read_directory(&bytes, blocks, directory).ok_or_else(broken)?;
+        index.read_directory(directory..end, blocks)?;
         index.check_samples(book)?;
         Ok(index)
     }
 
-    fn read_directory(&mut self, mut bytes: &[u8], blocks: u64, directory: u64) -> Option<()> {
+    /// 目次を先頭から少しずつ読む。大きさや数が壊れていても、並びが崩れた所で止まるので、大きなメモリは取らない。
+    fn read_directory(&mut self, range: Range<u64>, blocks: u64) -> Result<()> {
+        let mut at = range.start;
+        let mut bytes = Vec::new();
+        while at < range.end {
+            let kept = bytes.len();
+            let step = (range.end - at).min(DIRECTORY_BYTES);
+            bytes.resize(kept + step as usize, 0);
+            self.source.read_at(at, &mut bytes[kept..])?;
+            at += step;
+            let used = bytes.len() - self.push_edges(&bytes).ok_or_else(broken)?.len();
+            bytes.drain(..used);
+        }
+        let whole = bytes.is_empty()
+            && self.edges.len() as u64 == blocks
+            && self.starts.last() == Some(&range.start)
+            && (blocks == 0) == (self.positions == 0);
+        if whole { Ok(()) } else { Err(broken()) }
+    }
+
+    /// 目次の続き `bytes` を読み、途中で切れた最後の 1 件を返す。
+    fn push_edges<'a>(&mut self, mut bytes: &'a [u8]) -> Option<&'a [u8]> {
         while let Some((head, rest)) = bytes.split_first_chunk::<EDGE_BYTES>() {
             let [b0, b1, b2, b3, place @ .., key_len] = *head;
             let place = u64::from_le_bytes(place);
-            let (key, rest) = rest.split_at_checked(usize::from(key_len))?;
+            let Some((key, rest)) = rest.split_at_checked(usize::from(key_len)) else {
+                break;
+            };
             let in_order =
                 self.edges.last().is_none_or(|(last, last_key)| last < place && last_key < key);
             if !in_order {
@@ -341,14 +348,13 @@ impl<S: ReadAt> CompactIndex<S> {
                 .push(start.checked_add(u64::from(u32::from_le_bytes([b0, b1, b2, b3])))?);
             bytes = rest;
         }
-        let whole = bytes.is_empty()
-            && self.edges.len() as u64 == blocks
-            && self.starts.last() == Some(&directory)
-            && (blocks == 0) == (self.positions == 0);
-        whole.then_some(())
+        Some(bytes)
     }
 
     fn check_samples<B: ReadAt>(&self, book: &BookFile<B>) -> Result<()> {
+        if book.positions().is_some_and(|positions| positions != self.positions) {
+            return Err(other_book());
+        }
         let samples = self.edges.len().min(OPEN_SAMPLES);
         for i in 0..samples {
             let block = i * (self.edges.len() - 1) / (samples - 1).max(1);

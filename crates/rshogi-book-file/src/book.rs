@@ -21,7 +21,8 @@ pub use self::entries::Entries;
 use self::cache::{Area, Cache};
 use self::index::Index;
 use self::lines::{
-    BOM, Line, bad_sfen, check_canonical, classify, columns, find_newline, parse_entry, strip_ply,
+    BOM, Line, MAX_SFEN_LINE, bad_sfen, check_canonical, check_sfen_line, classify, columns,
+    find_newline, parse_entry, strip_ply,
 };
 use crate::error::{Error, Observer, Phase, Progress, Result, report};
 use crate::key::{Board, BookMove, Key};
@@ -37,8 +38,6 @@ const DB_BLOCK_BYTES: usize = 64 << 10;
 const ORDER_SAMPLES: u64 = 32;
 /// これより長い 1 局面は、改行の無い別のファイルを読んでいるとみなす。1 回に確保する量の上限も兼ねる。
 pub(crate) const MAX_ENTRY_BYTES: u64 = 64 << 20;
-/// `sfen` 行の長さの上限。正しい行は 200 byte に届かない。
-const MAX_SFEN_BYTES: usize = 512;
 
 /// 定跡の 1 行。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -853,7 +852,7 @@ fn parse_ybb_rows(bytes: &[u8], row_bytes: u64, rows: &mut Vec<Row>) {
 /// `.db` の 1 塊として読む大きさ。塊の境目をまたぐ局面を読み足さずに済むよう、次の塊の頭も読む。
 /// 塊の終わりで始まる `sfen` 行も必ず収まる。
 fn db_page_bytes(block_bytes: usize) -> usize {
-    block_bytes + (block_bytes / 8).max(MAX_SFEN_BYTES)
+    block_bytes + (block_bytes / 8).max(MAX_SFEN_LINE)
 }
 
 /// `.db` の 1 塊。局面は、`sfen` 行の直前の改行がある塊のものとする。
@@ -888,11 +887,8 @@ impl Page<'_> {
             let end = find_newline(rest);
             let line = &rest[..end.unwrap_or(rest.len())];
             if let Line::Sfen(sfen) = classify(line) {
-                return if end.is_some() || self.at_end {
-                    Ok(Some((start, sfen)))
-                } else {
-                    Err(bad_sfen(sfen))
-                };
+                check_sfen_line(line)?;
+                return Ok(Some((start, sfen)));
             }
             match end {
                 Some(end) => start += end + 1,

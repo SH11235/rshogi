@@ -385,7 +385,7 @@ fn a_position_too_long_to_read_back_is_an_error() {
     let added = layer(&[entry(P, &[row("5i4i", 42)])]);
     let head = format!("sfen {P}\n5i5h none 1 1 1\n");
     // 局面の終わりは次の sfen 行で決まるので、その行の後ろの空白まで長さに入る。
-    let line = format!("sfen {}{}\n", P.replace("4K4", "5K3"), " ".repeat(600));
+    let line = format!("sfen {}{}\n", P.replace("4K4", "5K3"), " ".repeat(300));
     for next in [line.as_str(), ""] {
         let longest = (64 << 20) - next.len() - head.len() - "#\n5i4i none 42 1 1\n".len();
         for (comment, fits) in [(longest, true), (longest + 1, false)] {

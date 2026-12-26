@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use super::compact;
-use crate::book::lines::{Line, classify, find_newline, strip_ply};
+use crate::book::lines::{Line, check_sfen_line, classify, find_newline, strip_ply};
 use crate::book::{BookFile, Layout, MAX_ENTRY_BYTES, YBB_HEADER_BYTES, YBB_RECORD_BYTES};
 use crate::error::{Error, Phase, Progress, Result};
 use crate::source::ReadAt;
@@ -179,6 +179,7 @@ pub(super) fn for_each_sfen(
         if rest[0] == b's'
             && let Line::Sfen(sfen) = classify(&rest[..end])
         {
+            check_sfen_line(&rest[..end])?;
             let key = strip_ply(sfen);
             if key < last {
                 return Err(Error::Unsorted);
@@ -341,6 +342,7 @@ fn first_sfen(
             }
             let line_end = line_end.unwrap_or(rest.len());
             if let Line::Sfen(sfen) = classify(&rest[..line_end]) {
+                check_sfen_line(&rest[..line_end])?;
                 return Ok(Some((start + pos as u64, strip_ply(sfen).to_vec())));
             }
             pos += line_end + 1;

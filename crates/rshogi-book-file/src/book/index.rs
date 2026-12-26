@@ -1,9 +1,9 @@
 //! 塊の先頭の鍵を集めた疎な索引。
 
-use super::lines::{Line, bad_sfen, check_canonical, classify, find_newline, strip_ply};
+use super::lines::{Line, check_canonical, check_sfen_line, classify, find_newline, strip_ply};
 use super::{
-    BookFile, Layout, MAX_ENTRY_BYTES, MAX_SFEN_BYTES, YBB_HEADER_BYTES, YBB_RECORD_BYTES,
-    YbbLayout, YbbRecord, entry_bytes,
+    BookFile, Layout, MAX_ENTRY_BYTES, YBB_HEADER_BYTES, YBB_RECORD_BYTES, YbbLayout, YbbRecord,
+    entry_bytes,
 };
 use crate::error::{Error, Result};
 use crate::source::ReadAt;
@@ -151,9 +151,7 @@ fn step_db<S: ReadAt>(book: &BookFile<S>, index: &mut Index, max_bytes: u64) -> 
             Line::Skip => {}
             Line::Row(_) => index.rows += 1,
             Line::Sfen(sfen) => {
-                if sfen.len() > MAX_SFEN_BYTES {
-                    return Err(bad_sfen(sfen));
-                }
+                check_sfen_line(&rest[..end])?;
                 let key = strip_ply(sfen);
                 if index.advance_key(key)? {
                     check_canonical(key)?;

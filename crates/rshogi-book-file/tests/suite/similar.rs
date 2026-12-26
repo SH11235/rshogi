@@ -380,8 +380,11 @@ impl ReadAt for Hollow {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        assert!(buf.len() < 1000, "{} バイトを読もうとしました", buf.len());
-        buf.copy_from_slice(if offset == 0 { &self.0[33..] } else { &self.0 });
+        match offset {
+            0 => buf.copy_from_slice(&self.0[33..]),
+            _ if offset == self.size() - 41 => buf.copy_from_slice(&self.0),
+            _ => assert!(buf.len() <= 1 << 20, "{} バイトを読もうとしました", buf.len()),
+        }
         Ok(())
     }
 }
@@ -416,12 +419,10 @@ fn compact_index_of_another_book_or_a_broken_one_is_rejected() {
         let mut swapped = bytes.clone();
         swapped[start..end].rotate_left(middle - start);
         assert!(CompactIndex::open(swapped, &book).is_err());
-        // 目次の位置や、塊と局面の数が壊れていても、その大きさのメモリは取らない。
+        // 目次の位置と、塊と局面の数がそろって壊れていても、その大きさのメモリは取らない。
         let mut footer = *bytes.last_chunk::<41>().unwrap();
-        footer[..8].copy_from_slice(&8u64.to_le_bytes());
-        assert!(CompactIndex::open(Hollow(footer), &book).is_err());
-        for numbers in [8..16, 16..24] {
-            footer[numbers].copy_from_slice(&(1u64 << 24).to_le_bytes());
+        for (number, broken) in [8 + (32 << 20), 1 << 24, 1 << 24].into_iter().enumerate() {
+            footer[number * 8..][..8].copy_from_slice(&u64::to_le_bytes(broken));
             assert!(CompactIndex::open(Hollow(footer), &book).is_err());
         }
         // どこが壊れても panic しない。
