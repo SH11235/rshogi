@@ -251,13 +251,13 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
 
     /// 足した手まで揃った、書かれた向きの局面に、伝え直した値を重ねる。
     ///
-    /// 値の無い手には、値が 0 から変わったか、行き先が定跡の中なら、値が付く。
+    /// 値の無い手には、行き先が定跡の中のときだけ値が付く。0 として計算した手は、同じ値の手が並んで 1 下がっても
+    /// 値の無いまま。
     pub(crate) fn revalue(&self, entry: &mut Entry) -> Result<()> {
         let Some(values) = self.values.and_then(|values| values.get(&entry.key)) else {
             return Ok(());
         };
         for (row, &value) in entry.rows.iter_mut().zip(values) {
-            row.scored |= row.value != value;
             row.value = value;
         }
         if entry.rows.iter().all(|row| row.scored) {

@@ -379,6 +379,14 @@ fn moves_without_a_value_are_solved_as_zero_and_counted() {
         assert_eq!(String::from_utf8(out).unwrap(), expected);
         assert_eq!(summary.unscored, unscored, "{method:?}");
     }
+
+    // 元の定跡にも値の無い同じ手は、足しても解き直さず、部分伝播では数えない。
+    let base = format!("sfen {P}\n5i5h none none\n5i4i none 30\n");
+    let added = read_db(&format!("sfen {P}\n5i5h none none 5\n").as_bytes()).unwrap();
+    let layer = layer_on(base.as_bytes(), &added);
+    let [full, partial] = METHODS.map(|method| run(base.as_bytes(), &layer, 0, method).unwrap());
+    assert!(full.1 == partial.1);
+    assert_eq!((full.0.unscored, partial.0.unscored, partial.0.solved), (1, 0, 0));
 }
 
 /// 伝え直した値を重ねると、行き先から値の決まった手は値を持ち、0 として計算した手は値の無いまま。
@@ -408,6 +416,31 @@ fn previewed_values_fill_only_moves_that_lead_into_the_book() {
     }
 }
 
+/// 同じ値で並んで 1 下がっても、値の無い手は値の無いまま。書き出す値とは揃える。
+#[test]
+fn previewed_ties_leave_moves_without_a_value_blank() {
+    let base = format!("sfen {P}\n5i5h none none\n5i4i none none\n5i6i none none\n");
+    let added = [
+        entry(U, &[row("5a6a", 50)]),
+        read_db(&format!("sfen {P}\n5i4h\n").as_bytes()).unwrap().remove(0),
+    ];
+    let book = BookFile::open(base.as_bytes()).unwrap();
+    let layer = layer_on(base.as_bytes(), &added);
+    let Outcome::Done(found) = previewed(base.as_bytes(), &layer, 0, usize::MAX) else {
+        panic!("上限超過");
+    };
+    let overlay = Overlay::new(&book, &layer, 0).with_values(&found.values);
+    let rows = overlay.find_either(&key(P)).unwrap().unwrap().entry.rows;
+    let shown: Vec<_> = rows.iter().map(|row| (row.value, row.scored)).collect();
+    assert_eq!(shown, [(-50, true), (0, false), (-1, false), (-1, false)]);
+    for method in METHODS {
+        let (summary, out) = run(base.as_bytes(), &layer, 0, method).unwrap();
+        assert_eq!(summary.unscored, 3, "{method:?}");
+        let written: Vec<_> = read(&out)[&key(P)].rows.iter().map(|row| row.value).collect();
+        assert_eq!(written, [-50, 0, -1, -1], "{method:?}");
+    }
+}
+
 /// 値を `none` に替えた定跡と足す分は、0 と書いたものと同じに解け、0 として計算した手の数だけが違う。
 #[test]
 fn a_book_without_values_is_solved_like_a_book_with_zeros() {
@@ -415,7 +448,7 @@ fn a_book_without_values_is_solved_like_a_book_with_zeros() {
         let text = std::str::from_utf8(bytes).unwrap();
         text.replace(" none 0 ", " none none ").into_bytes()
     };
-    let (mut in_full, mut in_partial) = (0, 0);
+    let (mut in_full, mut in_partial, mut tied) = (0, 0, 0);
     for seed in 0..12 {
         let mut rng = Rng(seed);
         let draw = [0, 25][seed as usize % 2];
@@ -440,12 +473,24 @@ fn a_book_without_values_is_solved_like_a_book_with_zeros() {
         let whole = joined(&blank_base, &blank_added);
         let keys: BTreeSet<Key> = whole.iter().map(|entry| entry.key).collect();
         let has = |board: Board| keys.contains(&board.key().unwrap());
+        let Outcome::Done(found) = previewed(&blank_base, &blank_layer, draw, usize::MAX) else {
+            panic!("上限超過");
+        };
+        let book = BookFile::open(&blank_base).unwrap();
+        let overlay = Overlay::new(&book, &blank_layer, draw).with_values(&found.values);
         let mut leaves = 0;
         for entry in &whole {
             let board = entry.key.board().unwrap();
-            for row in entry.rows.iter().filter(|row| !row.scored) {
+            let shown = overlay.find_either(&entry.key).unwrap().unwrap().entry.rows;
+            assert_eq!(shown.len(), entry.rows.len());
+            for row in &entry.rows {
                 let child = board.play(row.mv).unwrap();
-                leaves += u64::from(!has(child) && !(draw == 0 && has(child.flipped())));
+                if !has(child) && !(draw == 0 && has(child.flipped())) {
+                    let shown = shown.iter().find(|shown| shown.mv == row.mv).unwrap();
+                    assert_eq!(shown.scored, row.scored, "{seed} {shown:?}");
+                    leaves += u64::from(!row.scored);
+                    tied += u64::from(!shown.scored && shown.value == -1);
+                }
             }
         }
         assert_eq!(unscored[0], leaves, "{seed}");
@@ -463,6 +508,7 @@ fn a_book_without_values_is_solved_like_a_book_with_zeros() {
         0 < in_partial && in_partial < in_full && in_full > 100,
         "{in_partial} {in_full}"
     );
+    assert!(tied > 0);
 }
 
 #[test]
