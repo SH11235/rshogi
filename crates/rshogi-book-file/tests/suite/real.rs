@@ -87,8 +87,11 @@ fn real_parents_lead_back_to_sampled_positions() {
                 let board = parent.entry.key.board().unwrap();
                 assert!(parent.mv.legal(&board.position().unwrap()).is_some());
                 assert_eq!(board.play(parent.mv).unwrap().key().unwrap(), *child);
-                let again = overlay.find_either(&parent.entry.key).unwrap().unwrap();
-                assert_eq!((&again.entry, again.flipped), (&parent.entry, parent.flipped));
+                // 両方の向きで載っている局面は、そのままの向きが引ける。
+                if !parent.flipped || book.find(&parent.entry.key).unwrap().is_none() {
+                    let again = overlay.find_either(&parent.entry.key).unwrap().unwrap();
+                    assert_eq!((&again.entry, again.flipped), (&parent.entry, parent.flipped));
+                }
                 found.push((*child, parent.entry.key, parent.mv, parent.flipped));
             }
         }
