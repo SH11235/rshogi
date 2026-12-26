@@ -66,7 +66,7 @@ pub struct LayerStackBucket<
     /// L1層: L1 → LS_L1_OUT
     l1: AffineTransform<L1, LS_L1_OUT>,
     /// L2層: LS_L2_IN → LS_L2_OUT
-    pub l2: AffineTransform<LS_L2_IN, LS_L2_OUT>,
+    l2: AffineTransform<LS_L2_IN, LS_L2_OUT>,
     /// 出力層: LS_L2_OUT → 1
     pub output: AffineTransform<LS_L2_OUT, 1>,
     #[cfg(all(
@@ -81,7 +81,13 @@ pub struct LayerStackBucket<
         target_feature = "avx2",
         not(target_feature = "avx512f")
     ))]
-    l1_safe_blocks: Option<super::ls_l1_kernel::avx2::SafeBlocks>,
+    fused_weights: Option<super::ls_l1_kernel::avx2_fused::FusedWeights<L1>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512f")
+    ))]
+    l2_words: Option<super::tail_avx2::L2Words<LS_L2_OUT>>,
 }
 
 impl<
@@ -99,7 +105,7 @@ impl<
         Self::from_layers(AffineTransform::new(), AffineTransform::new(), AffineTransform::new())
     }
 
-    /// 層から bucket を構築し、対象形状では L1 から導く値 (AVX-512 の融合用重み、AVX2 のブロックごとの可否) も用意する。
+    /// 層から bucket を構築し、対象形状では重みから導く値 (L1 の融合用重み、AVX2 の L2 の初期値) も用意する。
     pub fn from_layers(
         l1: AffineTransform<L1, LS_L1_OUT>,
         l2: AffineTransform<LS_L2_IN, LS_L2_OUT>,
@@ -129,7 +135,13 @@ impl<
             target_feature = "avx2",
             not(target_feature = "avx512f")
         ))]
-        let l1_safe_blocks = super::ls_l1_kernel::avx2::safe_blocks(&l1);
+        let fused_weights = super::ls_l1_kernel::avx2_fused::reorder(&l1);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        let l2_words = super::tail_avx2::l2_words(&l2);
         Self {
             l1,
             l2,
@@ -146,7 +158,13 @@ impl<
                 target_feature = "avx2",
                 not(target_feature = "avx512f")
             ))]
-            l1_safe_blocks,
+            fused_weights,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "avx512f")
+            ))]
+            l2_words,
         }
     }
 
@@ -185,6 +203,29 @@ impl<
                 |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
             );
         }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        if let Some(weights) = &self.fused_weights {
+            let (us, them) = (side as usize, (!side) as usize);
+            #[cfg(feature = "nnue-threat")]
+            let threats: [&[i16]; 2] = if has_threat {
+                [acc.get_threat(us), acc.get_threat(them)]
+            } else {
+                [&[]; 2]
+            };
+            #[cfg(not(feature = "nnue-threat"))]
+            let threats: [&[i16]; 2] = [&[]; 2];
+            let l1_out = super::ls_l1_kernel::avx2_fused::propagate_l1::<L1, LS_L1_OUT, QA, SHIFT>(
+                [acc.get(us), acc.get(them)],
+                threats,
+                &self.l1,
+                weights,
+            );
+            return self.propagate_from_l1(&l1_out);
+        }
         let transformed = super::network_layer_stacks::transform_accumulators::<L1, QA, SHIFT>(
             acc,
             side,
@@ -199,7 +240,7 @@ impl<
         &self.l1
     }
 
-    /// L1 層を編集し、L1 から導く値 (AVX-512 の融合用重み、AVX2 のブロックごとの可否) を再構築する。
+    /// L1 層を編集し、L1 から導く融合用重みを再構築する。
     /// 編集中に unwind した場合も、変更済みの L1 に合わせて再構築する。
     pub fn edit_l1(&mut self, edit: impl FnOnce(&mut AffineTransform<L1, LS_L1_OUT>)) {
         #[cfg(all(
@@ -218,22 +259,7 @@ impl<
             target_feature = "avx2",
             not(target_feature = "avx512f")
         ))]
-        {
-            struct Rebuild<'a, const INPUT: usize, const OUTPUT: usize> {
-                l1: &'a mut AffineTransform<INPUT, OUTPUT>,
-                safe_blocks: &'a mut Option<super::ls_l1_kernel::avx2::SafeBlocks>,
-            }
-            impl<const INPUT: usize, const OUTPUT: usize> Drop for Rebuild<'_, INPUT, OUTPUT> {
-                fn drop(&mut self) {
-                    *self.safe_blocks = super::ls_l1_kernel::avx2::safe_blocks(self.l1);
-                }
-            }
-            let guard = Rebuild {
-                l1: &mut self.l1,
-                safe_blocks: &mut self.l1_safe_blocks,
-            };
-            edit(guard.l1);
-        }
+        super::ls_l1_kernel::avx2_fused::edit_l1(&mut self.l1, &mut self.fused_weights, edit);
         #[cfg(not(any(
             all(
                 target_arch = "x86_64",
@@ -248,6 +274,46 @@ impl<
             )
         )))]
         edit(&mut self.l1);
+    }
+
+    /// L2 層を読み取る。
+    pub fn l2(&self) -> &AffineTransform<LS_L2_IN, LS_L2_OUT> {
+        &self.l2
+    }
+
+    /// L2 層を編集し、L2 から導く AVX2 の初期値を再構築する。
+    /// 編集中に unwind した場合も、変更済みの L2 に合わせて再構築する。
+    pub fn edit_l2<R>(
+        &mut self,
+        edit: impl FnOnce(&mut AffineTransform<LS_L2_IN, LS_L2_OUT>) -> R,
+    ) -> R {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        {
+            struct Rebuild<'a, const INPUT: usize, const OUTPUT: usize> {
+                l2: &'a mut AffineTransform<INPUT, OUTPUT>,
+                words: &'a mut Option<super::tail_avx2::L2Words<OUTPUT>>,
+            }
+            impl<const INPUT: usize, const OUTPUT: usize> Drop for Rebuild<'_, INPUT, OUTPUT> {
+                fn drop(&mut self) {
+                    *self.words = super::tail_avx2::l2_words(self.l2);
+                }
+            }
+            let guard = Rebuild {
+                l2: &mut self.l2,
+                words: &mut self.l2_words,
+            };
+            edit(guard.l2)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        )))]
+        edit(&mut self.l2)
     }
 
     #[cfg(all(
@@ -314,65 +380,27 @@ impl<
     /// 出力: スケーリング前の生スコア (i32)
     pub fn propagate(&self, input: &[u8; L1]) -> i32 {
         let mut l1_out = [0i32; LS_L1_OUT];
-        let mut l2_input = Aligned([0u8; LS_L2_PADDED_INPUT]);
-        let mut l2_out = [0i32; LS_L2_OUT];
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        let mut l2_relu = Aligned([0u8; LS_L2_OUT]);
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        let mut output_arr = [0i32; 1];
+        self.l1.propagate_7bit(input, &mut l1_out);
+        self.propagate_from_l1(&l1_out)
+    }
 
-        // L1: L1 → LS_L1_OUT
+    /// L1 の出力から、skip を足した生スコアを計算する。
+    #[inline]
+    fn propagate_from_l1(&self, l1_out: &[i32; LS_L1_OUT]) -> i32 {
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx2",
             not(target_feature = "avx512f")
         ))]
-        match &self.l1_safe_blocks {
-            Some(safe) => {
-                l1_out = super::ls_l1_kernel::avx2::propagate_l1(input, &self.l1, safe);
-            }
-            None => self.l1.propagate_7bit(input, &mut l1_out),
+        if super::tail_avx2::split_skip_supported::<LS_L1_OUT, LS_L2_OUT>() {
+            let output = super::tail_avx2::propagate_split_skip(
+                l1_out,
+                &self.l2,
+                self.l2_words.as_ref(),
+                &self.output,
+            );
+            return output + l1_out[Self::MAIN_DIM];
         }
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            not(target_feature = "avx512f")
-        )))]
-        self.l1.propagate_7bit(input, &mut l1_out);
-
-        // Split: [main_dim, 1]
-        // l1_skip は最後の 1 要素、残り main_dim 要素を L2 入力へ変換する。
-        let l1_skip = l1_out[Self::MAIN_DIM];
-
-        // main_dim 要素に SqrClippedReLU と ClippedReLU を適用して連結する。
-        // SqrClippedReLU: min(127, (input^2) >> 19)
-        // ClippedReLU:    clamp(input >> 6, 0, 127)
-        l1_sqr_clipped_relu_activation::<LS_L1_OUT, LS_L2_IN>(&l1_out, &mut l2_input.0);
-
-        // L2: LS_L2_IN → LS_L2_OUT
-        self.l2.propagate_7bit(&l2_input.0, &mut l2_out);
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        let output = clipped_relu_affine_to_1(&l2_out, &self.output);
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        let output = {
-            clipped_relu_i32_to_u8(&l2_out, &mut l2_relu.0);
-            self.output.propagate_7bit(&l2_relu.0, &mut output_arr);
-            output_arr[0]
-        };
-
-        // Skip connection
-        output + l1_skip
-    }
-
-    #[cfg(all(
-        any(test, not(ls_dense_concat)),
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
-    ))]
-    #[inline]
-    fn propagate_from_l1(&self, l1_out: &[i32; LS_L1_OUT]) -> i32 {
         let mut l2_input = Aligned([0u8; LS_L2_PADDED_INPUT]);
         let mut l2_out = [0i32; LS_L2_OUT];
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
@@ -1774,6 +1802,100 @@ mod tests {
         let input = [127u8; 1536];
         assert_eq!(bucket.propagate(&input), rebuilt.propagate(&input));
         assert_eq!(bucket.propagate(&input), 127 * 127 * 1536);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        if super::super::ls_l1_kernel::avx2_fused::supported::<1536, 16>() {
+            let acc = [127i16; 1536];
+            let l1_out = super::super::ls_l1_kernel::avx2_fused::propagate_l1::<_, _, 127, 7>(
+                [&acc; 2],
+                [&[]; 2],
+                &bucket.l1,
+                bucket.fused_weights.as_ref().unwrap(),
+            );
+            assert_eq!(l1_out, [126 * 127 * 1536; 16]);
+        }
+    }
+
+    /// 後段をまとめて計算する経路を、層ごとに計算する経路と比べる。
+    fn check_tail_matches_layerwise<const L2: usize>() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(0x7a11);
+        let mut bucket = LayerStackBucket::<64, 16, 30, 32, L2>::new();
+        // 重みの絶対値の上限。32 までは L2 の和が i16 の幅に必ず収まり、127 ではまず収まらない。
+        for limit in [32, 48, 127, 32] {
+            for round in 0..16 {
+                let mut weight = |i: usize| match round {
+                    0..4 if (i / 2 + round).is_multiple_of(2) => limit as i8,
+                    0..4 => -limit as i8,
+                    _ => rng.random_range(-limit..=limit) as i8,
+                };
+                bucket.edit_l2(|l2| {
+                    for (i, value) in l2.weights.make_mut().iter_mut().enumerate() {
+                        *value = weight(i);
+                    }
+                });
+                for (i, value) in bucket.output.weights.make_mut().iter_mut().enumerate() {
+                    *value = weight(i);
+                }
+                bucket.edit_l2(|l2| {
+                    l2.biases.fill_with(|| rng.random_range(-20_000..20_000));
+                });
+                bucket.output.biases[0] = rng.random_range(-20_000..20_000);
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    not(target_feature = "avx512f")
+                ))]
+                if limit != 48 {
+                    assert_eq!(bucket.l2_words.is_some(), limit == 32);
+                }
+                for sample in 0..64 {
+                    let range = [100, 3_000, 10_000, 100_000][sample % 4];
+                    // L1 の重みは 0 なので、バイアスがそのまま L1 の出力になる。
+                    bucket.edit_l1(|l1| match sample {
+                        0 => l1.biases = [i32::MAX / 2; 16],
+                        1 => l1.biases = [i32::MIN / 2; 16],
+                        _ => l1.biases.fill_with(|| rng.random_range(-range..=range)),
+                    });
+                    let expected = bucket.propagate_counting_saturation(
+                        &[0; 64],
+                        &mut LsSaturationCounts::default(),
+                    );
+                    assert_eq!(bucket.propagate(&[0; 64]), expected, "{:?}", bucket.l1.biases);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edit_l2_rebuilds_derived_state_after_unwind() {
+        let mut bucket = LayerStackBucket::<64, 16, 30, 32, 64>::new();
+        bucket.edit_l1(|l1| l1.biases.fill(20_000));
+        bucket.output.weights.make_mut().fill(1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bucket.edit_l2(|l2| {
+                l2.weights.make_mut().fill(127);
+                l2.biases.fill(-500_000);
+                panic!("編集の途中で止める");
+            })
+        }));
+        assert!(result.is_err());
+        // L2 の各出力は 127 * 127 * 30 - 500_000 で負になり、活性は 0。skip だけが残る。
+        assert_eq!(bucket.propagate(&[0; 64]), 20_000);
+        bucket.edit_l2(|l2| l2.biases.fill(-480_000));
+        let mut counts = LsSaturationCounts::default();
+        let expected = bucket.propagate_counting_saturation(&[0; 64], &mut counts);
+        assert_ne!(expected, 20_000);
+        assert_eq!(bucket.propagate(&[0; 64]), expected);
+    }
+
+    #[test]
+    fn tail_matches_layerwise_propagation() {
+        check_tail_matches_layerwise::<32>();
+        check_tail_matches_layerwise::<64>();
     }
 
     #[test]

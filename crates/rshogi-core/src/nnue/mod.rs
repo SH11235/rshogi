@@ -75,6 +75,12 @@ mod progress_q16;
 mod shared_weights;
 pub mod spec;
 pub mod stats;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512f")
+))]
+mod tail_avx2;
 #[cfg(feature = "nnue-threat")]
 pub(crate) mod threat_exclusion;
 #[cfg(feature = "nnue-threat")]

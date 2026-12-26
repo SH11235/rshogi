@@ -804,7 +804,7 @@ impl<
             NetTensorKind::FtBias => i32::from(self.feature_transformer.biases.0[id.index]),
             NetTensorKind::L2Weight => i32::from(
                 self.layer_stacks.buckets[id.bucket.expect("validated bucket")]
-                    .l2
+                    .l2()
                     .file_weight(id.index),
             ),
         }
@@ -833,8 +833,7 @@ impl<
             }
             NetTensorKind::L2Weight => self.layer_stacks.buckets
                 [id.bucket.expect("validated bucket")]
-            .l2
-            .apply_file_weight_delta(id.index, delta),
+            .edit_l2(|l2| l2.apply_file_weight_delta(id.index, delta)),
         }
     }
 
@@ -3723,7 +3722,7 @@ mod tests {
             let mut layers = TestLayerStacks::with_num_buckets(1);
             let bucket = &mut layers.buckets[0];
             bucket.edit_l1(|l1| l1.weights.make_mut().fill(1));
-            bucket.l2.weights.make_mut().fill(1);
+            bucket.edit_l2(|l2| l2.weights.make_mut().fill(1));
             bucket.output.weights.make_mut().fill(8);
             layers
         };

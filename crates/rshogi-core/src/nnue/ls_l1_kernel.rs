@@ -1,4 +1,4 @@
-//! LayerStacks の FT 出力変換と L1（出力16）を融合する AVX-512・AVX2 カーネルと、L1 だけの AVX2 カーネル。
+//! LayerStacks の FT 出力変換と L1（出力16）を融合する AVX-512・AVX2 カーネル。
 
 /// 入力は 127 以下なので、i16 の 1 要素に足し込む重みの正の和・負の和がともにこの値以下なら飽和しない
 /// (127 * 258 = 32766)。
@@ -401,178 +401,8 @@ pub(super) mod avx512 {
     }
 }
 
-/// LayerStacks の L1（出力16）を、`maddubs` の結果を i16 のまま足し合わせて計算する AVX2 カーネル。
+/// FT 出力変換と L1（出力16）を融合する AVX2 カーネル。
 #[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    not(target_feature = "avx512f")
-))]
-pub(super) mod avx2 {
-    use super::super::layers::AffineTransform;
-    use super::MAX_SIDE_SUM;
-    use std::arch::x86_64::*;
-
-    /// 1 ブロックの入力 chunk（4 バイト）の数。
-    const BLOCK_CHUNKS: usize = 8;
-
-    /// 入力 32 バイトのブロックごとに、ブロック内の `maddubs` の結果を i16 のまま全部足してよいか。
-    /// `safe_blocks` だけが構築し、長さは INPUT / 32。
-    #[derive(Clone)]
-    pub(crate) struct SafeBlocks(Box<[bool]>);
-
-    pub(crate) const fn supported<const INPUT: usize, const OUTPUT: usize>() -> bool {
-        OUTPUT == 16 && INPUT.is_multiple_of(32)
-    }
-
-    /// 重みからブロックごとの可否を求める。
-    pub(crate) fn safe_blocks<const INPUT: usize, const OUTPUT: usize>(
-        l1: &AffineTransform<INPUT, OUTPUT>,
-    ) -> Option<SafeBlocks> {
-        // 重みが短い L1 は、積和の側の長さの検証で止める。
-        if !supported::<INPUT, OUTPUT>() || l1.weights.len() < INPUT * OUTPUT {
-            return None;
-        }
-        let safe = l1.weights[..INPUT * OUTPUT]
-            .chunks_exact(BLOCK_CHUNKS * OUTPUT * 4)
-            .map(|block| {
-                (0..OUTPUT * 2).all(|lane| {
-                    let (plus, minus) = block
-                        .chunks_exact(OUTPUT * 4)
-                        .flat_map(|column| &column[lane * 2..lane * 2 + 2])
-                        .fold((0, 0), |(plus, minus), &weight| {
-                            let weight = i32::from(weight);
-                            (plus + weight.max(0), minus + (-weight).max(0))
-                        });
-                    plus <= MAX_SIDE_SUM && minus <= MAX_SIDE_SUM
-                })
-            })
-            .collect();
-        Some(SafeBlocks(safe))
-    }
-
-    /// 入力が `[0, 127]` に収まる L1 の順伝播。`AffineTransform::propagate_7bit` と同じ値を返す。
-    #[inline]
-    pub(crate) fn propagate_l1<const INPUT: usize, const OUTPUT: usize>(
-        input: &[u8; INPUT],
-        l1: &AffineTransform<INPUT, OUTPUT>,
-        safe: &SafeBlocks,
-    ) -> [i32; OUTPUT] {
-        assert!(supported::<INPUT, OUTPUT>());
-        debug_assert!(input.iter().all(|&x| x <= 127));
-        assert!(l1.weights.len() >= INPUT * OUTPUT);
-        assert_eq!(safe.0.len(), INPUT / 32);
-        let mut output = [0i32; OUTPUT];
-        // SAFETY: cfg が AVX2 を保証する。ブロックは INPUT / 32 個で、各ブロックは入力 32 バイトと
-        // 重み 8 chunk × 64 バイト (OUTPUT=16) を読む。重みは 64 バイト整列で長さは上で検証済み。
-        // bias と出力は 16 個の i32 で、非整列の load/store を使う。
-        // 可のブロックでは、どの i16 要素も全 chunk を足して飽和しない (部分和も同じ範囲に収まる)。
-        unsafe {
-            let ones = _mm256_set1_epi16(1);
-            let bias = l1.biases.as_ptr().cast::<__m256i>();
-            let mut acc0 = _mm256_loadu_si256(bias);
-            let mut acc1 = _mm256_loadu_si256(bias.add(1));
-            let input32 = input.as_ptr().cast::<i32>();
-            let weights = l1.weights.as_ptr().cast::<__m256i>();
-            for (block, &safe) in safe.0.iter().enumerate() {
-                let chunk = block * BLOCK_CHUNKS;
-                let product = |index: usize, half: usize| {
-                    let x = _mm256_set1_epi32(input32.add(chunk + index).read_unaligned());
-                    _mm256_maddubs_epi16(
-                        x,
-                        _mm256_load_si256(weights.add((chunk + index) * 2 + half)),
-                    )
-                };
-                if safe {
-                    // 依存の鎖を短くするため、2 chunk ずつ足してから木の形にまとめる。
-                    let sum = |half: usize| {
-                        let a = _mm256_add_epi16(product(0, half), product(1, half));
-                        let b = _mm256_add_epi16(product(2, half), product(3, half));
-                        let c = _mm256_add_epi16(product(4, half), product(5, half));
-                        let d = _mm256_add_epi16(product(6, half), product(7, half));
-                        _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, d))
-                    };
-                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(sum(0), ones));
-                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(sum(1), ones));
-                } else {
-                    for index in 0..BLOCK_CHUNKS {
-                        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(product(index, 0), ones));
-                        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(product(index, 1), ones));
-                    }
-                }
-            }
-            let out = output.as_mut_ptr().cast::<__m256i>();
-            _mm256_storeu_si256(out, acc0);
-            _mm256_storeu_si256(out.add(1), acc1);
-        }
-        output
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use rand::{RngCore, SeedableRng};
-        use rand_xoshiro::Xoshiro256PlusPlus;
-
-        fn check<const INPUT: usize>(
-            weight: impl Fn(&mut Xoshiro256PlusPlus, usize) -> i8,
-            expected_safe: Option<bool>,
-        ) {
-            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x11_5e6);
-            let mut l1 = AffineTransform::<INPUT, 16>::new();
-            for (index, value) in l1.weights.make_mut().iter_mut().enumerate() {
-                *value = weight(&mut rng, index);
-            }
-            for bias in &mut l1.biases {
-                *bias = rng.next_u32() as i32 >> 8;
-            }
-            let safe = safe_blocks(&l1).unwrap();
-            if let Some(expected) = expected_safe {
-                assert!(safe.0.iter().all(|&block| block == expected));
-            } else {
-                assert!(safe.0.contains(&true) && safe.0.contains(&false));
-            }
-            for pattern in 0..4 {
-                let mut input = [0u8; INPUT];
-                for value in &mut input {
-                    *value = match pattern {
-                        0 => 127,
-                        1 => (rng.next_u32() % 128) as u8,
-                        2 if rng.next_u32().is_multiple_of(3) => 127,
-                        _ => 0,
-                    };
-                }
-                let mut expected = [0i32; 16];
-                l1.propagate_7bit(&input, &mut expected);
-                assert_eq!(propagate_l1(&input, &l1, &safe), expected);
-            }
-        }
-
-        #[test]
-        fn matches_dense_propagate_for_safe_and_unsafe_blocks() {
-            check::<2304>(|rng, _| (rng.next_u32() % 9) as i8 - 4, Some(true));
-            check::<1024>(|rng, _| rng.next_u32() as i8, Some(false));
-            // 1 要素に入る 16 個の重みの和がちょうど上限 (258) のブロックは可、1 超えると不可。
-            check::<64>(|_, index| if index % 512 < 2 { 17 } else { 16 }, Some(true));
-            check::<64>(|_, index| if index % 512 < 2 { -17 } else { -16 }, Some(true));
-            check::<64>(|_, index| if index == 0 { 19 } else { 16 }, None);
-            check::<64>(|_, index| if index == 0 { -19 } else { -16 }, None);
-            check::<1536>(
-                |rng, index| {
-                    if index / 512 % 3 == 0 {
-                        rng.next_u32() as i8
-                    } else {
-                        3
-                    }
-                },
-                None,
-            );
-        }
-    }
-}
-
-/// DenseConcat の FT 出力変換と L1（出力16）を融合する AVX2 カーネル。
-#[cfg(all(
-    ls_dense_concat,
     target_arch = "x86_64",
     target_feature = "avx2",
     not(target_feature = "avx512f")
@@ -647,6 +477,25 @@ pub(super) mod avx2_fused {
             weights,
             residuals: residuals.into_boxed_slice(),
         })
+    }
+
+    /// 正常終了と unwind のどちらでも、編集した L1 から融合用重みを再構築する。
+    pub(crate) fn edit_l1<const INPUT: usize, const OUTPUT: usize>(
+        l1: &mut AffineTransform<INPUT, OUTPUT>,
+        weights: &mut Option<FusedWeights<INPUT>>,
+        edit: impl FnOnce(&mut AffineTransform<INPUT, OUTPUT>),
+    ) {
+        struct Rebuild<'a, const INPUT: usize, const OUTPUT: usize> {
+            l1: &'a mut AffineTransform<INPUT, OUTPUT>,
+            weights: &'a mut Option<FusedWeights<INPUT>>,
+        }
+        impl<const INPUT: usize, const OUTPUT: usize> Drop for Rebuild<'_, INPUT, OUTPUT> {
+            fn drop(&mut self) {
+                *self.weights = reorder(self.l1);
+            }
+        }
+        let guard = Rebuild { l1, weights };
+        edit(guard.l1);
     }
 
     /// 残っている chunk の和が飽和し得るとき、超過を最も減らす chunk を返す。
@@ -826,15 +675,14 @@ pub(super) mod avx2_fused {
 
     #[cfg(test)]
     mod tests {
-        use super::super::super::dense_concat::DENSE_CONCAT_FT;
         use super::super::super::layer_stacks::sqr_clipped_relu_new_quantized;
         use super::*;
         use rand::{RngCore, SeedableRng};
         use rand_xoshiro::Xoshiro256PlusPlus;
 
-        const INPUT: usize = DENSE_CONCAT_FT;
-
-        fn layer(mut weight: impl FnMut(usize) -> i8) -> AffineTransform<INPUT, 16> {
+        fn layer<const INPUT: usize>(
+            mut weight: impl FnMut(usize) -> i8,
+        ) -> AffineTransform<INPUT, 16> {
             let mut l1 = AffineTransform::<INPUT, 16>::new();
             for (index, value) in l1.weights.make_mut().iter_mut().enumerate() {
                 *value = weight(index);
@@ -846,7 +694,10 @@ pub(super) mod avx2_fused {
         }
 
         /// 飽和しない整数の積和。
-        fn reference(l1: &AffineTransform<INPUT, 16>, input: &[u8; INPUT]) -> [i32; 16] {
+        fn reference<const INPUT: usize>(
+            l1: &AffineTransform<INPUT, 16>,
+            input: &[u8; INPUT],
+        ) -> [i32; 16] {
             std::array::from_fn(|out| {
                 let sum: i32 = (0..INPUT)
                     .map(|i| {
@@ -857,7 +708,9 @@ pub(super) mod avx2_fused {
             })
         }
 
-        fn check<const QA: i16, const SHIFT: i32>(l1: &AffineTransform<INPUT, 16>) {
+        fn check<const INPUT: usize, const QA: i16, const SHIFT: i32>(
+            l1: &AffineTransform<INPUT, 16>,
+        ) {
             let fused = reorder(l1).unwrap();
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1536);
             let threat_lens = [0, 256, 512, 768, 2816, 3072, INPUT];
@@ -904,8 +757,7 @@ pub(super) mod avx2_fused {
             }
         }
 
-        #[test]
-        fn matches_integer_reference_around_saturation() {
+        fn check_around_saturation<const INPUT: usize>() {
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x11_5e6);
             let layers = [
                 layer(|_| rng.next_u32() as i8),
@@ -916,16 +768,34 @@ pub(super) mod avx2_fused {
                 layer(|index| if index / 64 % 5 == 0 { 127 } else { 2 }),
             ];
             for l1 in &layers {
-                check::<127, 7>(l1);
-                check::<255, 9>(l1);
+                check::<INPUT, 127, 7>(l1);
+                check::<INPUT, 255, 9>(l1);
             }
+        }
+
+        #[cfg(ls_dense_concat)]
+        #[test]
+        fn matches_integer_reference_around_saturation() {
+            check_around_saturation::<{ super::super::super::dense_concat::DENSE_CONCAT_FT }>();
+        }
+
+        #[cfg(not(ls_dense_concat))]
+        #[test]
+        fn matches_integer_reference_around_saturation() {
+            check_around_saturation::<1536>();
+            check_around_saturation::<2304>();
+            check_around_saturation::<3072>();
         }
 
         #[test]
         fn excludes_chunks_only_beyond_the_i16_bound() {
+            #[cfg(ls_dense_concat)]
+            const INPUT: usize = super::super::super::dense_concat::DENSE_CONCAT_FT;
+            #[cfg(not(ls_dense_concat))]
+            const INPUT: usize = 2304;
             // chunk 0, 1, 4, 5 の 8 個の重みの和が、同じ i16 の要素に入る。
             let with_sum = |sum: i32| {
-                layer(move |index| {
+                layer::<INPUT>(move |index| {
                     let (chunk, column) = (index / 64, index % 64);
                     if !matches!(chunk, 0 | 1 | 4 | 5) || column >= 2 {
                         return 0;
@@ -942,8 +812,8 @@ pub(super) mod avx2_fused {
             for (sum, excluded) in [(258, 0), (-258, 0), (259, 1), (-259, 1)] {
                 let l1 = with_sum(sum);
                 assert_eq!(reorder(&l1).unwrap().residuals.len(), excluded, "sum={sum}");
-                check::<127, 7>(&l1);
-                check::<255, 9>(&l1);
+                check::<INPUT, 127, 7>(&l1);
+                check::<INPUT, 255, 9>(&l1);
             }
         }
     }
