@@ -71,9 +71,7 @@ pub fn sort_db(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut entries: Vec<(Vec<u8>, &[u8], &[u8])> = Vec::new();
     while !rest.is_empty() {
         let line = &rest[..find_newline(rest).unwrap_or(rest.len())];
-        let Line::Sfen(sfen) = classify(line) else {
-            return Err(Error::Format("局面の行がありません".to_string()));
-        };
+        let sfen = line.strip_prefix(b"sfen ").ok_or_else(|| bad_sfen(line))?.trim_ascii();
         let board = match Board::parse(sfen) {
             Some((board, _)) => board,
             None if line.len() == rest.len() => {

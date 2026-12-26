@@ -15,7 +15,7 @@ pub(super) struct Edges {
     places: Vec<u64>,
     /// 並び順の鍵。続けて並べ、`ends` に終わりの位置を持つ。
     keys: Vec<u8>,
-    ends: Vec<u32>,
+    ends: Vec<usize>,
 }
 
 impl Edges {
@@ -26,7 +26,7 @@ impl Edges {
     pub(super) fn push(&mut self, place: u64, key: &[u8]) {
         self.places.push(place);
         self.keys.extend_from_slice(key);
-        self.ends.push(self.keys.len() as u32);
+        self.ends.push(self.keys.len());
     }
 
     pub(super) fn place(&self, i: usize) -> u64 {
@@ -34,8 +34,8 @@ impl Edges {
     }
 
     pub(super) fn key(&self, i: usize) -> &[u8] {
-        let start = i.checked_sub(1).map_or(0, |i| self.ends[i] as usize);
-        &self.keys[start..self.ends[i] as usize]
+        let start = i.checked_sub(1).map_or(0, |i| self.ends[i]);
+        &self.keys[start..self.ends[i]]
     }
 
     pub(super) fn last(&self) -> Option<(u64, &[u8])> {

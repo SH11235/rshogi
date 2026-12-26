@@ -10,7 +10,7 @@ use crate::key::{Board, BookMove, is_canonical_sfen};
 pub(crate) enum Line<'a> {
     /// 空行とコメント。
     Skip,
-    /// 局面の行。中身は手数を含む SFEN で、読めるとは限らない。
+    /// 局面の行。中身は手数を含む SFEN で、読めるとは限らない。行の頭は [`check_sfen_line`] で確かめる。
     Sfen(&'a [u8]),
     /// 手の行。
     Row(&'a [u8]),
@@ -21,8 +21,11 @@ pub(crate) enum Line<'a> {
 /// ファイルのどこにあっても読めるよう、塊を読むときは次の塊の頭もこの長さと改行の分まで読む。
 pub(crate) const MAX_SFEN_LINE: usize = 512;
 
-/// `sfen` 行 `line` が上限に収まるか。行末の `\n` は含めずに渡す。
+/// 局面の行 `line` が `sfen ` で始まり、上限に収まるか。行末の `\n` は含めずに渡す。
 pub(crate) fn check_sfen_line(line: &[u8]) -> Result<()> {
+    if !line.starts_with(b"sfen ") {
+        return Err(bad_sfen(line));
+    }
     if strip_cr(line).len() <= MAX_SFEN_LINE {
         return Ok(());
     }
@@ -53,11 +56,11 @@ pub(crate) fn classify(line: &[u8]) -> Line<'_> {
 
 /// 手の行に見える `row` に盤が書かれているか。
 ///
-/// 行の頭の `sfen ` が壊れているか、前の行との間の改行が抜けている。手の行として読むと、続く手が前の局面の
+/// 行の頭の `sfen ` が無いか壊れているか、前の行との間の改行が抜けている。手の行として読むと、続く手が前の局面の
 /// ものになる。
 fn holds_board(row: &[u8]) -> bool {
-    // 盤を含む行はこれより長い。手の行はほとんどがこれより短いので、中を見ずに済む。
-    row.len() > 30 && row.iter().take_while(|&&c| c != b'#').filter(|&&c| c == b'/').count() >= 8
+    // 玉 2 枚だけの盤が 19 バイトで、これより短い盤は無い。手の行の多くは、中を見ずに済む。
+    row.len() >= 19 && row.iter().take_while(|&&c| c != b'#').filter(|&&c| c == b'/').count() >= 8
 }
 
 /// CRLF の行から、`\n` を除いた後に残る `\r` を除く。

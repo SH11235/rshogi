@@ -277,6 +277,8 @@ fn a_position_hidden_in_another_line_is_an_error() {
         format!("{first}\n {next}"),
         format!("{first}\n{}", next.replacen(' ', "\t", 1)),
         format!("{first}\n{}", next.replacen('s', "3", 1)),
+        format!("{first}\n{}", next.replacen("sfen ", "", 1)),
+        format!("{first}\nsfen\tk8/9/9/9/9/9/9/9/8K b -\n9i8i none 900\n"),
     ] {
         let opened = BookFile::open(text.as_bytes());
         assert!(opened.is_err() || opened.unwrap().build_index(&mut go_on).is_err(), "{text}");

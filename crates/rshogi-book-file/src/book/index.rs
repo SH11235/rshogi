@@ -21,7 +21,7 @@ pub(super) struct Index {
     places: Vec<u64>,
     /// 塊の先頭の局面の、並び順の鍵。続けて並べ、`ends` に終わりの位置を持つ。
     keys: Vec<u8>,
-    ends: Vec<u32>,
+    ends: Vec<usize>,
     /// 次に読む所。`.db` はバイト位置、`.ybb` は局面の番号。
     pub(super) next: u64,
     /// 最後に見た局面の鍵。
@@ -37,8 +37,8 @@ impl Index {
     }
 
     pub(super) fn anchor(&self, i: usize) -> (u64, &[u8]) {
-        let start = i.checked_sub(1).map_or(0, |i| self.ends[i] as usize);
-        (self.places[i], &self.keys[start..self.ends[i] as usize])
+        let start = i.checked_sub(1).map_or(0, |i| self.ends[i]);
+        (self.places[i], &self.keys[start..self.ends[i]])
     }
 
     /// 鍵が `target` より小さいものの数。
@@ -58,7 +58,7 @@ impl Index {
     fn push(&mut self, place: u64, key: &[u8]) {
         self.places.push(place);
         self.keys.extend_from_slice(key);
-        self.ends.push(self.keys.len() as u32);
+        self.ends.push(self.keys.len());
     }
 
     /// 次の局面の鍵が並んでいることを確かめて覚える。前と同じ局面なら `false`。
