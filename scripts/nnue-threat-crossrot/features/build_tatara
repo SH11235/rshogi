@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+export TMPDIR="$PWD"
+dep="${TDEP:-../paired/train/target/release/deps}"
+RUSTUP_TOOLCHAIN="${TTOOLCHAIN:-nightly-2026-04-03}" rustc -C opt-level=2 --edition 2024 "$1.rs" -L "dependency=$dep" --extern "shogi_format=$(ls -t "$dep"/libshogi_format-*.rlib |head -1)" --extern "shogi_features=$(ls -t "$dep"/libshogi_features-*.rlib |head -1)" -o "$1"

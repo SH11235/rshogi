@@ -1,0 +1,8 @@
+position startpos
+position startpos moves 5i6h 5a4b 7g7f 3c3d
+position sfen ln1gk2nl/1rs3g2/p2pppspp/2p3p2/1p5P1/2P3P2/PPSPPP2P/3K2SR1/LN1G1G1NL b Bb 1
+position sfen ln1gk2nl/1r4g2/3ppp2p/p4spp1/1ps2N3/2PP1PP2/PPS1P3P/2GK2SR1/LN3G2L w Bb2p 1
+position sfen ln2k1Bnl/4g1S2/3ppp1gp/p4sp2/5N3/2rP1PP2/PP2P3P/1pGK2S2/LN3G2L b SPrb3p 1
+position sfen ln2k2Sl/4g2+B1/1S1pppg1p/p5p2/2rN1P3/2pP2P2/PP1KP3P/1pG3S2/L4G2L w 2NPrbs2p 1
+position sfen ln2k3l/4g1+S+B1/1S2ppg1p/p2N2ps1/3p1P3/3P2P2/PP+rNP3P/1p4S2/LbPK1G2L b RPgn2p 1
+position sfen lng5l/2+S2R+S+B1/3kppg1p/p5ps1/3p1P3/3P2P2/PPnNP3P/1p1G1KS2/LbP2G2L w RPn2p 1

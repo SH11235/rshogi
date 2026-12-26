@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+export TMPDIR="$PWD"
+dep="${DEP:-../../../target/debug/deps}"
+lib="${RLIB:-$(ls -t "$dep"/librshogi_core-*.rlib|head -1)}"
+rustc -C target-cpu=native -C opt-level=3 --edition 2024 "$1.rs" -L "dependency=$dep" --extern "rshogi_core=$lib" -o "$1"
