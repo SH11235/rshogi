@@ -944,6 +944,12 @@ fn partial_refuses_a_book_whose_values_are_not_propagated() {
     assert!(matches!(run(&base, &added, 0, PARTIAL), Err(Error::NotPropagated(_))));
     let full = bests(&run(&base, &added, 0, Method::Full).unwrap().1);
     assert_eq!([P, U, V].map(|sfen| full[&key(sfen)]), [Some(200), Some(-200), Some(200)]);
+
+    // 値の無いまま残る手も、0 が行き先に合わなければ、0 と決まったことにしない。
+    let base = format!("sfen {P}\n5i5h\n5i4i none 60\nsfen {U}\n5a6a none -50\n");
+    let base = sort_db(base.as_bytes()).unwrap();
+    let added = layer(&[entry(P, &[row("5i4h", 10)])]);
+    assert!(matches!(run(&base, &added, 0, PARTIAL), Err(Error::NotPropagated(_))));
 }
 
 /// 足した手の行き先が、同じ回に解き直しても値の変わらない局面でも、その値が足した手に入る。

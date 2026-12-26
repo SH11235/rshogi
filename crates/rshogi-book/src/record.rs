@@ -82,9 +82,9 @@ pub(crate) fn normalize_key(sfen: &str, ignore_ply: bool) -> String {
     }
 }
 
-/// 指し手行 1 行を `RawBookMove` にパースする。`move` フィールドが空なら `None`。
+/// 指し手行 1 行を `RawBookMove` にパースする。`#` で始まる列から後ろはコメント。`move` フィールドが空なら `None`。
 fn parse_move_line(line: &str) -> Option<RawBookMove> {
-    let mut tokens = line.split_whitespace();
+    let mut tokens = line.split_whitespace().take_while(|t| !t.starts_with('#'));
     let move_token = tokens.next()?; // move が無い行は無視
     let move_usi = parse_move_field(move_token);
     // ponder は省略時 "none" 相当(= None)。
@@ -123,5 +123,10 @@ mod tests {
         assert_eq!(bm.value, 55);
         assert_eq!(bm.depth, 0);
         assert_eq!(bm.move_count, 1);
+        // コメントは列に数えない。
+        let bm = parse_move_line("7g7f 3c3d 55 # 8 9").unwrap();
+        assert_eq!((bm.value, bm.depth, bm.move_count), (55, 0, 1));
+        let bm = parse_move_line("7g7f # 55").unwrap();
+        assert_eq!((bm.ponder_usi, bm.value), (None, 0));
     }
 }

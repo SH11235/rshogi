@@ -140,13 +140,15 @@ fn loosely_written_db_matches_the_whole_book_reader() {
                 text += &format!("sfen {sfen}{ply}{newline}");
                 for row in entry.rows.iter().skip(i).step_by(plies.len()) {
                     let (mv, value) = (row.mv.usi(), row.value);
-                    text += &match rng.below(8) {
+                    text += &match rng.below(10) {
                         0 => mv,
                         1 => format!("{mv} 3c3d"),
                         2 => format!("{mv}  none\t{value} "),
                         3 => format!("{mv} none x y z"),
                         4 => format!("{mv} none 2147483648 -0 -1"),
                         5 => format!("{mv} none {value} 3 4 extra"),
+                        6 => format!("{mv} # {value} 3 4"),
+                        7 => format!("{mv} none {value} #3 4"),
                         _ => format!("{mv} none {value} 5 6"),
                     };
                     text += newline;

@@ -85,6 +85,16 @@ struct Node {
     exits: Vec<(u32, Key, bool)>,
 }
 
+/// 足した手が 1 位に届かない既存の局面。
+struct Edited {
+    key: Key,
+    rows: Vec<Row>,
+    /// 値の無い手のうち、行き先を調べていないものの行の番号。
+    unread: Vec<usize>,
+    /// 足した手のうち、値が無く、定跡の外へ進むものの数。
+    unscored: u64,
+}
+
 /// 解き直す範囲。
 ///
 /// 外の局面では、範囲の中へ進む手と足した手がどれも 1 位より低いままなので、元の値が正しい。
@@ -96,8 +106,7 @@ struct Region {
     before: Vec<Option<i32>>,
     nodes: Vec<Node>,
     boundary: Vec<Boundary>,
-    /// 足した手が 1 位に届かない既存の局面と、その行、足した葉のうち値の無い手の数。
-    edited: Vec<(Key, Vec<Row>, u64)>,
+    edited: Vec<Edited>,
     /// 既存の局面に足した手の行き先と、その親・手・親の元の 1 位の値。
     added: BTreeMap<Key, Vec<(Key, BookMove, i32)>>,
 }
@@ -142,10 +151,17 @@ impl Region {
             return Ok(true);
         };
         let mut unscored = 0;
+        let mut unread = Vec::new();
         let mut rows = e.rows.clone();
         for (i, row) in rows.iter_mut().enumerate() {
             let before = old.rows.get(i).map(|r| r.value);
-            if before == Some(row.value) || row.mv.legal(&pos).is_none() {
+            if row.mv.legal(&pos).is_none() {
+                continue;
+            }
+            if before == Some(row.value) {
+                if !row.scored {
+                    unread.push(i);
+                }
                 continue;
             }
             let child = board.play(row.mv).ok_or_else(inconsistent)?;
@@ -171,7 +187,12 @@ impl Region {
                 return Ok(true);
             }
         }
-        self.edited.push((e.key, rows, unscored));
+        self.edited.push(Edited {
+            key: e.key,
+            rows,
+            unread,
+            unscored,
+        });
         Ok(false)
     }
 
@@ -321,26 +342,26 @@ impl Region {
         let solved = self.nodes.len();
         let mut unscored = 0;
         let mut rows = BTreeMap::new();
-        for (key, mut edited, blanks) in self.edited {
-            if self.ids.contains_key(&key) {
+        let mut child_pos = Position::new();
+        for mut edited in self.edited {
+            if self.ids.contains_key(&edited.key) {
                 continue;
             }
-            unscored += blanks;
-            if edited.iter().any(|row| !row.scored) {
-                let board = key.board()?;
-                let pos = board.position()?;
-                for row in edited.iter_mut().filter(|row| !row.scored) {
-                    if row.mv.legal(&pos).is_none() {
-                        continue;
-                    }
-                    let child = board.play(row.mv).ok_or_else(inconsistent)?;
-                    let inside = lookup(&child, draw, |k| {
-                        Ok((self.ids.contains_key(k) || book.contains(k)?).then_some(()))
-                    })?;
-                    row.scored = inside.is_some();
-                }
+            unscored += edited.unscored;
+            for i in edited.unread {
+                let row = &mut edited.rows[i];
+                let next = edited.key.board()?.play(row.mv).ok_or_else(inconsistent)?;
+                let inside = lookup(&next, draw, |k| {
+                    let Some(child) = book.find(k)? else {
+                        return Ok(self.ids.contains_key(k).then_some(()));
+                    };
+                    k.board()?.set_position(&mut child_pos)?;
+                    check_row(edited.key, row, best(&child, &child_pos, draw).0)?;
+                    Ok(Some(()))
+                })?;
+                row.scored = inside.is_some();
             }
-            rows.insert(key, edited);
+            rows.insert(edited.key, edited.rows);
         }
         let mut changes = Vec::new();
         for (v, node) in self.nodes.into_iter().enumerate() {
