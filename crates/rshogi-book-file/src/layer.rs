@@ -220,7 +220,7 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         if let Some(added) = self.layer.find_either(&entry.key)? {
             // 両方の向きで載っていれば、足した向きの局面だけに重ねる。
             if !added.flipped || !self.book.contains(&entry.key.flipped()?)? {
-                self.merge_rows(entry, &added.entry.rows)?;
+                self.merge_rows(entry, &added.entry.rows, false)?;
             }
         }
         self.revalue(entry);
@@ -231,17 +231,29 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
     ///
     /// 同じ手があれば、行き先が定跡の外のときだけ値と深さを替える。行き先が定跡の中なら、値は行き先の局面から
     /// 決まるので替えない。無い手は後ろに足す。反則の手と投了などは、同じものがあれば元の行を残す。
-    pub(crate) fn merge_rows(&self, entry: &mut Entry, added: &[Row]) -> Result<()> {
+    pub(crate) fn merge_rows(
+        &self,
+        entry: &mut Entry,
+        added: &[Row],
+        save_original: bool,
+    ) -> Result<()> {
         let board = entry.key.board()?;
         let position = board.position()?;
         for new in added {
             if !entry.rows.iter().any(|old| old.mv.is_same(new.mv)) {
                 entry.rows.push(*new);
-            } else if new.mv.legal(&position).is_some() && !self.is_inside(&board, new.mv)? {
+            } else if new.mv.legal(&position).is_some() {
+                // 反転した子への手は千日手設定を変えると葉に戻る。編集値は内部辺でも記録する。
+                let inside = self.is_inside(&board, new.mv)?;
+                if inside && !save_original {
+                    continue;
+                }
                 // 手数だけが違う局面を 1 つにまとめると、同じ手が何行もあることがある。
                 for old in entry.rows.iter_mut().filter(|old| old.mv.is_same(new.mv)) {
                     old.value = new.value;
-                    old.depth = new.depth;
+                    if !inside {
+                        old.depth = new.depth;
+                    }
                 }
             }
         }
