@@ -19,6 +19,9 @@ use crate::source::ReadAt;
 const REPORT_INTERVAL: u64 = 256;
 
 /// 切り出す範囲。既定値は、着ける局面の全部。
+///
+/// 反転した局面は同じ局面とみなすので、両方の向きで載っている局面は片方だけが入る。もう片方の値が違うと、
+/// 切り出した定跡の評価値は、解き直すまで手の先と合わない。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Conditions {
     /// 先手番・後手番の局面で広げる手の、最善の手からの点差の上限。`None` なら全部の手を広げる。
@@ -28,7 +31,7 @@ pub struct Conditions {
     /// 始めの局面からの手数の上限。
     pub max_plies: Option<u32>,
     /// 局面数の上限。上限に届いた手数の局面は、そのままの向きで載っているもの、反転した向きで載っているものの
-    /// 順に、それぞれ定跡のファイルで前にあるものから採る。
+    /// 順に、それぞれ定跡のファイルで前にあるものから採る。足した分だけにある局面は、その後になる。
     pub max_positions: Option<usize>,
 }
 

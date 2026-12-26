@@ -101,12 +101,12 @@ impl Graph {
             }
             let len = self.targets.len();
             if len == self.targets.capacity() {
-                estimate_peak_bytes(self.nodes, len + 1)?;
                 // 2 倍に伸ばすと、大きな定跡で使わない領域が増える。
                 self.targets.try_reserve_exact(len / 8 + 1024)?;
             }
             self.targets.push(w | if check { CHECK } else { 0 });
         }
+        estimate_peak_bytes(self.nodes, self.targets.len())?;
         self.white.push(!black);
         self.leaf.push(leaf.unwrap_or(NO_LEAF));
         self.start.push(self.targets.len() as u32);

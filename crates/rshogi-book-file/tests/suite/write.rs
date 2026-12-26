@@ -100,6 +100,8 @@ fn values_outside_ybb_and_wrong_counts_are_errors() {
     for format in [DB, YBB] {
         let mut twice = [entry.clone(), entry.clone()];
         assert!(write_entries(Vec::new(), format, &mut twice).is_err());
+        let mut broken = [Entry::default()];
+        assert!(write_entries(Vec::new(), format, &mut broken).is_err());
     }
 }
 
@@ -121,6 +123,13 @@ fn sorting_rewrites_sfen_and_joins_repeated_positions() {
     let crlf = format!("\u{feff}{text}").replace('\n', "\r\n");
     let sorted = String::from_utf8(sort_db(crlf.as_bytes()).unwrap()).unwrap();
     assert_eq!(sorted, expected.replace('\n', "\r\n"));
+
+    let tab = sort_db(b"sfen 4k4/9/9/9/9/9/9/9/4K4\tb -\t12\n").unwrap();
+    assert_eq!(tab, b"sfen 4k4/9/9/9/9/9/9/9/4K4 b - 12\n");
+    // `sfen` 行の後ろの空白は残さないので、長くても開ける。
+    let blank = format!("sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1{}\r\n5i5h none 2 \r\n", " ".repeat(600));
+    let sorted = String::from_utf8(sort_db(blank.as_bytes()).unwrap()).unwrap();
+    assert_eq!(sorted, "sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1\r\n5i5h none 2 \r\n");
 
     let cut = "sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1\n5i5h none 2\nsfen 4k4/9/9";
     assert!(matches!(sort_db(cut.as_bytes()), Err(Error::Truncated(_))));

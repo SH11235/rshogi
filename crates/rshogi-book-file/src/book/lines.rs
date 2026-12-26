@@ -10,20 +10,20 @@ use crate::key::{Board, BookMove, is_canonical_sfen};
 pub(crate) enum Line<'a> {
     /// 空行とコメント。
     Skip,
-    /// 局面の行。中身は手数を含む SFEN。
+    /// 局面の行。中身は手数を含む SFEN で、読めるとは限らない。
     Sfen(&'a [u8]),
     /// 手の行。
     Row(&'a [u8]),
 }
 
-/// `sfen` 行の長さの上限。後ろの空白と改行も含む。正しい行は 200 byte に届かない。
+/// `sfen` 行の長さの上限。後ろの空白を含み、改行は含まない。正しい行は 200 byte に届かない。
 ///
-/// ファイルのどこにあっても読めるよう、塊を読むときは次の塊の頭もこの長さまで読む。
+/// ファイルのどこにあっても読めるよう、塊を読むときは次の塊の頭もこの長さと改行の分まで読む。
 pub(crate) const MAX_SFEN_LINE: usize = 512;
 
-/// `sfen` 行 `line` が上限に収まるか。行末の改行は含めずに渡す。
+/// `sfen` 行 `line` が上限に収まるか。行末の `\n` は含めずに渡す。
 pub(crate) fn check_sfen_line(line: &[u8]) -> Result<()> {
-    if line.len() < MAX_SFEN_LINE {
+    if strip_cr(line).len() <= MAX_SFEN_LINE {
         return Ok(());
     }
     let shown = String::from_utf8_lossy(&line[..200]);
@@ -44,9 +44,25 @@ pub(crate) fn classify(line: &[u8]) -> Line<'_> {
     let row = line.trim_ascii();
     if row.is_empty() {
         Line::Skip
+    } else if holds_board(row) {
+        Line::Sfen(row)
     } else {
         Line::Row(row)
     }
+}
+
+/// 手の行に見える `row` に盤が書かれているか。
+///
+/// 行の頭の `sfen ` が壊れているか、前の行との間の改行が抜けている。手の行として読むと、続く手が前の局面の
+/// ものになる。
+fn holds_board(row: &[u8]) -> bool {
+    // 盤を含む行はこれより長い。手の行はほとんどがこれより短いので、中を見ずに済む。
+    row.len() > 30 && row.iter().take_while(|&&c| c != b'#').filter(|&&c| c == b'/').count() >= 8
+}
+
+/// CRLF の行から、`\n` を除いた後に残る `\r` を除く。
+pub(crate) fn strip_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 /// 最初の改行の位置。
@@ -61,10 +77,11 @@ pub(crate) fn find_sfen(bytes: &[u8]) -> Option<usize> {
     let mut pos = 0;
     loop {
         let rest = &bytes[pos..];
-        if let Line::Sfen(_) = classify(rest) {
+        let end = find_newline(rest);
+        if let Line::Sfen(_) = classify(&rest[..end.unwrap_or(rest.len())]) {
             return Some(pos);
         }
-        pos += find_newline(rest)? + 1;
+        pos += end? + 1;
     }
 }
 

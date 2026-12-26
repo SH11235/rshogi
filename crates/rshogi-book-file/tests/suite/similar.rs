@@ -419,6 +419,13 @@ fn compact_index_of_another_book_or_a_broken_one_is_rejected() {
         let mut swapped = bytes.clone();
         swapped[start..end].rotate_left(middle - start);
         assert!(CompactIndex::open(swapped, &book).is_err());
+        // 塊の並びに入らない局面数。
+        for positions in [1, 1 << 40] {
+            let mut broken = bytes.clone();
+            let at = bytes.len() - 41 + 16;
+            broken[at..at + 8].copy_from_slice(&u64::to_le_bytes(positions));
+            assert!(CompactIndex::open(broken, &book).is_err());
+        }
         // 目次の位置と、塊と局面の数がそろって壊れていても、その大きさのメモリは取らない。
         let mut footer = *bytes.last_chunk::<41>().unwrap();
         for (number, broken) in [8 + (32 << 20), 1 << 24, 1 << 24].into_iter().enumerate() {

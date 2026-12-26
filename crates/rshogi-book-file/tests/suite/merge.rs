@@ -20,6 +20,7 @@ use rshogi_core::types::{Color, Piece, PieceType};
 
 use crate::common::{
     self, DB, Rng, Watched, YBB, go_on, key, legal_moves, options, read_all, row, to_bytes,
+    ybb_record,
 };
 
 const PARTIAL: Method = Method::Partial { limit: usize::MAX };
@@ -396,6 +397,35 @@ fn a_position_too_long_to_read_back_is_an_error() {
             }
         }
     }
+}
+
+/// 改行の無い最後の `sfen` 行に CRLF を補っても、読める長さに収まる。
+#[test]
+fn a_newline_added_to_the_longest_sfen_line_keeps_it_readable() {
+    let next = P.replace("4K4", "5K3");
+    let line = format!("sfen {next}");
+    let base = format!("sfen {P}\r\n5i5h none 1 1 1\r\n{line:<512}");
+    let added = layer(&[entry(&next, &[row("4i4h", 7)])]);
+    for method in METHODS {
+        let out = run(base.as_bytes(), &added, 0, method).unwrap().1;
+        assert_eq!(bests(&out)[&key(&next)], Some(7), "{method:?}");
+    }
+}
+
+/// 壊れた `.ybb` で多くの局面が同じ手を指していても、ファイルに見合わない数の手を広げない。
+#[test]
+fn positions_sharing_the_same_rows_are_not_expanded() {
+    let entries = kings(&mut Rng(77), 2);
+    let mut bytes = to_bytes(&entries, YBB);
+    let rows = (bytes.len() - ybb_record(entries.len() as u64)) / 6;
+    for n in 0..entries.len() as u64 {
+        let at = ybb_record(n) + 32;
+        bytes[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+        bytes[at + 10..at + 12].copy_from_slice(&(rows as u16).to_le_bytes());
+    }
+    let book = BookFile::open(bytes.as_slice()).unwrap();
+    let result = preview(&book, &layer(&entries), 0, usize::MAX, &mut go_on);
+    assert!(matches!(result, Err(Error::Format(_))));
 }
 
 /// `.ybb` では打つ手に成りの印が付いていることがある。印だけが違う手は同じ手。

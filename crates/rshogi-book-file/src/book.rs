@@ -297,7 +297,8 @@ impl<S: ReadAt> BookFile<S> {
         let block_bytes = options
             .block_bytes
             .unwrap_or(DB_BLOCK_BYTES)
-            .clamp(64, MAX_ENTRY_BYTES as usize);
+            // 塊の終わりから始まる局面を読み足せるよう、1 局面の上限より小さくする。
+            .clamp(64, MAX_ENTRY_BYTES as usize / 4);
         let mut book = Self {
             source,
             size,
@@ -699,7 +700,7 @@ impl<S: ReadAt> BookFile<S> {
 
     /// 読んだ局面の手の数の合計 `rows` が、手の領域に収まるか。同じ手を何度も指すファイルで、大きさに
     /// 見合わない数の手を処理しない。
-    fn check_row_total(&self, layout: YbbLayout, rows: u64) -> Result<()> {
+    pub(crate) fn check_row_total(&self, layout: YbbLayout, rows: u64) -> Result<()> {
         if rows > (self.size - layout.rows_start) / layout.row_bytes {
             return Err(Error::Format("違う局面の手の位置が重なっています".to_string()));
         }
@@ -852,7 +853,7 @@ fn parse_ybb_rows(bytes: &[u8], row_bytes: u64, rows: &mut Vec<Row>) {
 /// `.db` の 1 塊として読む大きさ。塊の境目をまたぐ局面を読み足さずに済むよう、次の塊の頭も読む。
 /// 塊の終わりで始まる `sfen` 行も必ず収まる。
 fn db_page_bytes(block_bytes: usize) -> usize {
-    block_bytes + (block_bytes / 8).max(MAX_SFEN_LINE)
+    block_bytes + (block_bytes / 8).max(MAX_SFEN_LINE + b"\r\n".len())
 }
 
 /// `.db` の 1 塊。局面は、`sfen` 行の直前の改行がある塊のものとする。

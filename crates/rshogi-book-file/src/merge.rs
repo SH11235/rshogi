@@ -1,6 +1,6 @@
 //! 定跡への追加と、千日手を考慮した評価値の伝播。入力は処理が終わるまで変更しない。
 
-use crate::book::{BookFile, Entry, Format, Row};
+use crate::book::{BookFile, Entry, Format, Layout, Row};
 use crate::error::{Error, Observer, Phase, Result, report};
 use crate::key::{Board, BookMove, Key};
 use crate::layer::{Layer, Overlay};
@@ -169,7 +169,7 @@ impl Edits {
     ) -> Result<Self> {
         let mut entries = BTreeMap::new();
         let mut new = Vec::with_capacity(layer.len());
-        let mut added = 0;
+        let (mut added, mut kept) = (0, 0);
         let fit = |rows: &mut [Row]| {
             if matches!(book.format(), Format::Ybb { .. }) {
                 for row in rows {
@@ -187,6 +187,10 @@ impl Edits {
                 } else {
                     found.entry
                 };
+                kept += original.rows.len() as u64;
+                if let Layout::Ybb(layout) = book.layout() {
+                    book.check_row_total(layout, kept)?;
+                }
                 entries.insert(original.key, original);
             } else {
                 new.push((book.locate(key)?.span.start, book.format().sort_key(key)?, *key));

@@ -28,6 +28,8 @@ const EDGE_BYTES: usize = 13;
 const BLOCK_POSITIONS: u32 = 1489;
 /// 1 塊は 1 度に読むので、大きくなりすぎないようにする。
 const MAX_BLOCK_POSITIONS: u32 = 1 << 16;
+/// 塊の中の 1 局面の最も短い書き方。`.ybb` の、前の鍵と共通の長さと、違う 1 バイト。
+const MIN_RECORD_BYTES: u64 = 2;
 /// 元の定跡を 1 回に読む大きさ。
 const READ_BYTES: u64 = 4 << 20;
 /// 目次を 1 回に読む大きさ。
@@ -325,7 +327,8 @@ impl<S: ReadAt> CompactIndex<S> {
         let whole = bytes.is_empty()
             && self.edges.len() as u64 == blocks
             && self.starts.last() == Some(&range.start)
-            && (blocks == 0) == (self.positions == 0);
+            && blocks <= self.positions
+            && self.positions <= (range.start - MAGIC.len() as u64) / MIN_RECORD_BYTES;
         if whole { Ok(()) } else { Err(broken()) }
     }
 

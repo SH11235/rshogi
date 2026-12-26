@@ -7,7 +7,7 @@
 use std::io::Write;
 
 use crate::book::lines::{
-    BOM, Line, bad_sfen, classify, find_newline, find_sfen, has_rows, strip_ply,
+    BOM, Line, bad_sfen, classify, find_newline, find_sfen, has_rows, strip_cr,
 };
 use crate::book::{
     DbStyle, Entry, Format, Row, WrittenEntries, YBB_HEADER_BYTES, YBB_MAGIC, YBB_RECORD_BYTES,
@@ -45,6 +45,7 @@ pub fn sort_entries(entries: &mut [Entry], format: Format) -> Result<()> {
     // 並び順の鍵を先に作り、壊れた鍵をここでエラーにする。
     let mut order = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
+        entry.key.board()?;
         order.push((format.sort_key(&entry.key)?, i));
     }
     order.sort_unstable();
@@ -57,7 +58,7 @@ pub fn sort_entries(entries: &mut [Entry], format: Format) -> Result<()> {
     Ok(())
 }
 
-/// 並びの崩れた `.db` の局面を並べ直し、SFEN の書き方を揃える。局面の中の行は元のまま残す。
+/// 並びの崩れた `.db` の局面を並べ直し、`sfen` 行の書き方を揃える。局面の中のほかの行は元のまま残す。
 ///
 /// 離れて 2 度出た同じ局面は隣り合い、[`BookFile`](crate::book::BookFile) からは 1 つの局面に見える。
 pub fn sort_db(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -83,12 +84,13 @@ pub fn sort_db(bytes: &[u8]) -> Result<Vec<u8>> {
         board.key()?;
         let mut key = Vec::with_capacity(96);
         board.push_sfen(&mut key);
-        let lines = &rest[line.trim_ascii_end().len()..];
+        let lines = &rest[strip_cr(line).len()..];
         let len = match find_newline(lines) {
             Some(end) => find_sfen(&lines[end + 1..]).map_or(lines.len(), |at| end + 1 + at),
             None => lines.len(),
         };
-        entries.push((key, &sfen[strip_ply(sfen).len()..], &lines[..len]));
+        let ply = sfen.split(u8::is_ascii_whitespace).filter(|field| !field.is_empty()).nth(3);
+        entries.push((key, ply.unwrap_or_default(), &lines[..len]));
         rest = &lines[len..];
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -104,7 +106,10 @@ pub fn sort_db(bytes: &[u8]) -> Result<Vec<u8>> {
     for (key, ply, lines) in entries {
         out.extend_from_slice(b"sfen ");
         out.extend_from_slice(&key);
-        out.extend_from_slice(ply);
+        if !ply.is_empty() {
+            out.push(b' ');
+            out.extend_from_slice(ply);
+        }
         out.extend_from_slice(lines);
         if !lines.ends_with(b"\n") {
             out.extend_from_slice(newline);
@@ -192,7 +197,7 @@ impl<W: Write> YbbWriter<W> {
         })
     }
 
-    /// index に 1 局面を書く。鍵の昇順に渡さなければ [`Error::Unsorted`]。
+    /// index に 1 局面を書く。鍵の昇順に渡さなければ [`Error::Unsorted`]。鍵が局面として読めるかは確かめない。
     pub fn record(&mut self, key: &Key, ply: u16, rows: u64) -> Result<()> {
         if self.last.is_some_and(|last| last >= *key) {
             return Err(Error::Unsorted);

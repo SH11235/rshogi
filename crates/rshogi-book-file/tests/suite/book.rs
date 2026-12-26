@@ -8,9 +8,10 @@ use rshogi_book::Book;
 use rshogi_book_file::book::{BookFile, DbStyle, Entry, Format, Layout};
 use rshogi_book_file::error::Error;
 use rshogi_book_file::key::Key;
+use rshogi_book_file::layer::Layer;
 use rshogi_book_file::similar::CompactBuilder;
 use rshogi_book_file::source::ReadAt;
-use rshogi_book_file::write::sort_entries;
+use rshogi_book_file::write::{sort_db, sort_entries};
 
 use crate::common::{
     DB, Rng, Watched, YBB, go_on, key, options, random_entries, random_positions, read_all,
@@ -265,6 +266,28 @@ fn comments_longer_than_a_block_are_skipped() {
     }
 }
 
+/// 局面の行の頭が壊れているか、前の行とつながっていれば、続く手を前の局面のものにしない。
+#[test]
+fn a_position_hidden_in_another_line_is_an_error() {
+    let next = "sfen 4k4/9/9/9/9/9/9/9/4K4 b P 1\n5i4h none 900\n";
+    let first = KINGS.trim_end();
+    for text in [
+        format!("{first}{next}"),
+        format!("{first}\n\u{feff}{next}"),
+        format!("{first}\n {next}"),
+        format!("{first}\n{}", next.replacen(' ', "\t", 1)),
+        format!("{first}\n{}", next.replacen('s', "3", 1)),
+    ] {
+        let opened = BookFile::open(text.as_bytes());
+        assert!(opened.is_err() || opened.unwrap().build_index(&mut go_on).is_err(), "{text}");
+        assert!(Layer::read_db(&text.as_bytes()).is_err(), "{text}");
+        assert!(sort_db(text.as_bytes()).is_err(), "{text}");
+    }
+    // 手の後ろのコメントには何を書いてもよい。
+    let text = format!("{first} 1 # {next}");
+    assert_eq!(read_all(&BookFile::open(text.into_bytes()).unwrap())[0].rows.len(), 2);
+}
+
 /// 先頭の BOM は読み飛ばす。どの局面のものか分からない手の行は、黙って捨てない。
 #[test]
 fn a_byte_order_mark_is_skipped_and_rows_before_a_position_are_refused() {
@@ -282,16 +305,16 @@ fn a_byte_order_mark_is_skipped_and_rows_before_a_position_are_refused() {
     }
 }
 
-/// `sfen` 行の上限は後ろの空白と改行を含めて 512 バイトで、行が塊のどこから始まっても変わらない。
+/// `sfen` 行の上限は後ろの空白を含めて 512 バイトで、改行の種類や、行が塊のどこから始まるかでは変わらない。
 #[test]
 fn the_longest_sfen_line_does_not_depend_on_where_it_starts() {
     let sfen = KINGS_SFEN.replace("4K4", "5K3");
     let line = format!("sfen {sfen}");
-    for block in [64, 1 << 13] {
+    for (block, end) in [(64, "\n"), (64, "\r\n"), (1 << 13, "\r\n")] {
         for start in 2 * block - 2..=2 * block + 2 {
             let comment = "a".repeat(start - KINGS.len() - 2);
-            for (width, fits) in [(511, true), (512, false)] {
-                let text = format!("{KINGS}#{comment}\n{line:<width$}\n5i5h none 1 1\n");
+            for (width, fits) in [(512, true), (513, false)] {
+                let text = format!("{KINGS}#{comment}\n{line:<width$}{end}5i5h none 1 1{end}");
                 match BookFile::open_with(text.into_bytes(), options(1 << 20, block)) {
                     Ok(mut book) => {
                         assert!(fits, "{block} {start}");
