@@ -24,7 +24,8 @@ const REPORT_INTERVAL: u64 = 256;
 /// 切り出した定跡の評価値は、解き直すまで手の先と合わない。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Conditions {
-    /// 先手番・後手番の局面で広げる手の、最善の手からの点差の上限。`None` なら全部の手を広げる。
+    /// 先手番・後手番の局面で広げる手の、最善の手からの点差の上限。`None` なら全部の手を広げる。値の無い手は 0 と
+    /// して比べる。
     ///
     /// 手番は始めの局面から指し進めたときのもので、定跡に反転した向きで載っている局面でも変わらない。
     pub margins: [Option<u32>; 2],
@@ -229,7 +230,7 @@ impl<'a, S: ReadAt> Cutter<'a, S> {
                             return Ok(());
                         };
                         let mut entry = added.recorded()?;
-                        self.overlay.revalue(&mut entry);
+                        self.overlay.revalue(&mut entry)?;
                         entry
                     }
                 };

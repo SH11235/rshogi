@@ -19,6 +19,7 @@ fn row(usi: &str, value: i32, depth: i32, count: u64) -> Row {
     Row {
         mv: BookMove::from_usi(usi),
         value,
+        scored: true,
         depth,
         count,
     }

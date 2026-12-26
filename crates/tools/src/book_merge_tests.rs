@@ -271,6 +271,7 @@ fn checking_book(seed: u64) -> CheckingBook {
             .map(|m| Row {
                 mv: m.mv,
                 value: value(&mut rng),
+                scored: true,
                 depth: rng.random_range(0..40),
                 count: 1,
             })
@@ -331,6 +332,7 @@ fn checking_book(seed: u64) -> CheckingBook {
             let row = Row {
                 mv,
                 value: 9999,
+                scored: true,
                 depth: 1,
                 count: 1,
             };

@@ -21,8 +21,8 @@ pub use self::entries::Entries;
 use self::cache::{Area, Cache};
 use self::index::Index;
 use self::lines::{
-    BOM, Line, MAX_SFEN_LINE, bad_sfen, check_canonical, check_sfen_line, classify, columns,
-    find_newline, parse_entry, strip_ply,
+    BOM, Line, MAX_SFEN_LINE, bad_sfen, check_canonical, check_last_value, check_sfen_line,
+    classify, columns, find_newline, parse_entry, strip_ply,
 };
 use crate::error::{Error, Observer, Phase, Progress, Result, report};
 use crate::key::{Board, BookMove, Key};
@@ -46,6 +46,10 @@ pub struct Row {
     pub mv: BookMove,
     /// 手番側から見た値。
     pub value: i32,
+    /// 値が書かれているか。`.db` で値の列が無いか、`i32` の整数として読めなければ `false` で、[`Row::value`] は 0。
+    ///
+    /// 値の無い手も、計算では 0 とし、新しく書く行には 0 と書く。
+    pub scored: bool,
     /// 深さ。`.ybb` が持っていなければ 0。
     pub depth: i32,
     /// 採択回数。`.db` で省かれていれば 1、`.ybb` は持たないので 0。
@@ -237,6 +241,8 @@ impl<S: ReadAt> BookFile<S> {
     /// 並んでいなければ [`Error::Unsorted`]、`sfen` 行の書き方が違えば [`Error::NotCanonical`]。抜き取りで
     /// 見つからなかった分は、索引を作るときと [`Entries`] で読むときに見つかる。それまでは、載っている局面を
     /// 引けないことがある。
+    ///
+    /// `.db` が最後の手の値の符号で終わっていれば、途中で切れているので [`Error::Truncated`]。
     pub fn open(source: S) -> Result<Self> {
         Self::open_with(source, Options::default())
     }
@@ -347,6 +353,9 @@ impl<S: ReadAt> BookFile<S> {
             book.index.complete = true;
             return Ok(book);
         }
+        // 塊は次の塊の頭まで読むので、この位置を含む塊はファイルの終わりまで届く。
+        let tail = book.block_of(size.saturating_sub(MAX_SFEN_LINE as u64));
+        check_last_value(&book.page(tail)?.bytes)?;
         book.check_samples()?;
         Ok(book)
     }
@@ -842,6 +851,7 @@ fn parse_ybb_rows(bytes: &[u8], row_bytes: u64, rows: &mut Vec<Row>) {
     rows.extend(bytes.chunks_exact(row_bytes as usize).map(|row| Row {
         mv: BookMove::from_raw(u16::from_le_bytes([row[0], row[1]])),
         value: i32::from(i16::from_le_bytes([row[2], row[3]])),
+        scored: true,
         depth: match row.get(4..6) {
             Some(depth) => i32::from(u16::from_le_bytes([depth[0], depth[1]])),
             None => 0,

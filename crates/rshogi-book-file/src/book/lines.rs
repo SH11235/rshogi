@@ -107,23 +107,38 @@ pub(crate) fn columns(row: &[u8]) -> impl Iterator<Item = &[u8]> {
     row.split(u8::is_ascii_whitespace).filter(|column| !column.is_empty())
 }
 
+/// ファイルの終わりまで続く `bytes` の最後の行が、手の値の符号だけを残して切れていないか。
+///
+/// `bytes` は行の途中から始まっていてもよいので、最後の行の頭が分からなければ調べない。手の行の前には `sfen` 行が
+/// あり、`bytes` がファイルの全部なら、頭は必ず分かる。
+pub(crate) fn check_last_value(bytes: &[u8]) -> Result<()> {
+    let Some(newline) = bytes.iter().rposition(|&c| c == b'\n') else {
+        return Ok(());
+    };
+    match classify(&bytes[newline + 1..]) {
+        Line::Row(row) if [b"-", b"+"].iter().any(|sign| columns(row).skip(2).eq([*sign])) => {
+            Err(Error::Truncated("最後の手の値".to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 手の行を読む。省いた列は value 0・depth 0・count 1、数字でない列は 0。
 pub(crate) fn parse_row(row: &[u8]) -> Row {
     let mut columns = columns(row);
     let mv = columns.next().map_or(BookMove::NONE, BookMove::parse);
     let mut numbers = columns.skip(1).map(parse_number);
     let mut small = || {
-        let (negative, digits) = numbers.next().flatten().unwrap_or_default();
-        i64::try_from(digits)
-            .ok()
-            .and_then(|n| i32::try_from(if negative { -n } else { n }).ok())
-            .unwrap_or(0)
+        let (negative, digits) = numbers.next().flatten()?;
+        let n = i64::try_from(digits).ok()?;
+        i32::try_from(if negative { -n } else { n }).ok()
     };
     let (value, depth) = (small(), small());
     Row {
         mv,
-        value,
-        depth,
+        value: value.unwrap_or(0),
+        scored: value.is_some(),
+        depth: depth.unwrap_or(0),
         count: match numbers.next() {
             None => 1,
             Some(Some((false, count))) => count,

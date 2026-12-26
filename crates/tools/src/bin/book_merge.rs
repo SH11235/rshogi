@@ -188,6 +188,9 @@ fn run(args: Args) -> Result<()> {
         summary.changed_moves,
         start.elapsed().as_secs_f64()
     );
+    if summary.unscored > 0 {
+        eprintln!("評価値の書かれていない手が {} あり、0 として計算しました", summary.unscored);
+    }
     Ok(())
 }
 

@@ -114,6 +114,7 @@ impl Kinds {
 
 pub(super) struct Full {
     pub solution: Solution,
+    pub unscored: u64,
     graph: Graph,
     kinds: Kinds,
 }
@@ -178,6 +179,7 @@ pub(super) fn build<S: ReadAt>(
     if seen != n {
         return Err(inconsistent());
     }
+    let mut unscored = 0;
     let mut pos = Position::new();
     let mut links = Links::default();
     edits.scan(book, pass(Phase::Link), obs, |_, e, old, _| {
@@ -190,6 +192,7 @@ pub(super) fn build<S: ReadAt>(
                 None => Link::Leaf(r.value),
             })
         })?;
+        unscored += links.unscored(&e.rows);
         for link in &links.0 {
             kinds.push(match link {
                 Link::Illegal => ILLEGAL,
@@ -214,6 +217,7 @@ pub(super) fn build<S: ReadAt>(
     };
     Ok(Full {
         solution,
+        unscored,
         graph,
         kinds,
     })

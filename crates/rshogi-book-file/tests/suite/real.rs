@@ -24,6 +24,7 @@ fn real_db_and_ybb_have_the_same_rows() {
     let as_ybb = |entry: Entry| -> Vec<Row> {
         let fit = |row: Row| Row {
             value: row.value.clamp(i16::MIN.into(), i16::MAX.into()),
+            scored: true,
             depth: row.depth.clamp(0, u16::MAX.into()),
             count: 0,
             ..row

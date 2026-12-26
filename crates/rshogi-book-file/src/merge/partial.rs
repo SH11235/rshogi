@@ -54,6 +54,7 @@ pub fn preview<S: ReadAt>(
 
 pub(super) struct Partial {
     pub solved: usize,
+    pub unscored: u64,
     /// 手を足した局面と、値が元と違う局面の行。
     pub rows: BTreeMap<Key, Vec<Row>>,
     changes: Vec<Change>,
@@ -89,8 +90,8 @@ struct Region {
     before: Vec<Option<i32>>,
     nodes: Vec<Node>,
     boundary: Vec<Boundary>,
-    /// 足した手が 1 位に届かない既存の局面と、その行。
-    edited: Vec<(Key, Vec<Row>)>,
+    /// 足した手が 1 位に届かない既存の局面と、その行、足した葉のうち値の無い手の数。
+    edited: Vec<(Key, Vec<Row>, u64)>,
     /// 既存の局面に足した手の行き先と、その親・手・親の元の 1 位の値。
     added: BTreeMap<Key, Vec<(Key, BookMove, i32)>>,
 }
@@ -134,6 +135,7 @@ impl Region {
         let (top, Some(_)) = best(old, &pos, draw) else {
             return Ok(true);
         };
+        let mut unscored = 0;
         let mut rows = e.rows.clone();
         for (i, row) in rows.iter_mut().enumerate() {
             let before = old.rows.get(i).map(|r| r.value);
@@ -155,12 +157,14 @@ impl Region {
                     continue;
                 };
                 row.value = negate(value)?;
+            } else {
+                unscored += u64::from(!row.scored);
             }
             if row.value >= top || before.is_some_and(|x| x >= top) {
                 return Ok(true);
             }
         }
-        self.edited.push((e.key, rows));
+        self.edited.push((e.key, rows, unscored));
         Ok(false)
     }
 
@@ -308,13 +312,24 @@ impl Region {
         obs: &mut Observer<'_>,
     ) -> Result<Partial> {
         let solved = self.nodes.len();
-        let edited = self.edited.into_iter().filter(|(key, _)| !self.ids.contains_key(key));
-        let mut rows: BTreeMap<_, _> = edited.collect();
+        let mut unscored = 0;
+        let mut rows = BTreeMap::new();
+        for (key, edited, blanks) in self.edited {
+            if !self.ids.contains_key(&key) {
+                unscored += blanks;
+                rows.insert(key, edited);
+            }
+        }
         let mut changes = Vec::new();
         for (v, node) in self.nodes.into_iter().enumerate() {
             let Node {
-                entry, old, links, ..
+                entry,
+                old,
+                links,
+                exits,
             } = node;
+            let is_blank = |&&(row, ..): &&(u32, Key, bool)| !entry.rows[row as usize].scored;
+            unscored += links.unscored(&entry.rows) - exits.iter().filter(is_blank).count() as u64;
             let mut updated = Vec::new();
             links.apply(&entry, old.as_deref(), sol, v, draw, &mut updated)?;
             let after =
@@ -355,6 +370,7 @@ impl Region {
         }
         Ok(Partial {
             solved,
+            unscored,
             rows,
             changes,
         })

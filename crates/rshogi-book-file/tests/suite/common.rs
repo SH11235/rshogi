@@ -54,6 +54,7 @@ pub fn row(usi: &str, value: i32) -> Row {
     Row {
         mv: BookMove::from_usi(usi),
         value,
+        scored: true,
         depth: 1,
         count: 1,
     }
@@ -143,6 +144,7 @@ pub fn random_entries(rng: &mut Rng, positions: &[Position]) -> Vec<Entry> {
                 _ => BookMove::NONE,
             },
             value: rng.below(60_001) as i32 - 30_000,
+            scored: true,
             depth: rng.below(65_536) as i32,
             count: 0,
         };

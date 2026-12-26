@@ -9,13 +9,13 @@ use rshogi_book_file::book::{BookFile, DbStyle, Entry, Format, Row};
 use rshogi_book_file::cut::{Conditions, Cutter};
 use rshogi_book_file::error::{Error, Phase, Progress, Result};
 use rshogi_book_file::key::{Board, BookMove, Key};
-use rshogi_book_file::layer::{Layer, Overlay};
+use rshogi_book_file::layer::{Layer, Overlay, read_db};
 use rshogi_book_file::merge::{
     Method, Outcome, Preview, Sample, Summary, estimate, merge, preview, sample,
 };
 use rshogi_book_file::parents::parents;
 use rshogi_book_file::source::ReadAt;
-use rshogi_book_file::write::sort_entries;
+use rshogi_book_file::write::{sort_db, sort_entries};
 use rshogi_core::types::{Color, Piece, PieceType};
 
 use crate::common::{
@@ -338,6 +338,131 @@ fn merged_text_keeps_untouched_lines_and_both_methods_agree() {
     }
     assert!(added_rows > 100 && changed_moves > 20, "{added_rows} {changed_moves}");
     assert!(both_ways > 20, "{both_ways}");
+}
+
+/// 値の無い手を含む定跡と、足す分。U の手は 1 位・葉・Z へ進む手の順。
+const BLANKS: [&str; 5] = [
+    "4k4/9/9/9/9/9/9/9/4K4 b - 1\n5i5h none -30\n5i4i none -20\n5i6i none\n5i5g none\nnone none\n",
+    "4k4/9/9/9/9/9/9/4K4/9 w - 2\n5a6a none 30\n5a5b none 30.5 7\n5a4a\n",
+    "5k3/9/9/9/9/9/9/4K4/9 b - 3\n5h4h none 0\n",
+    "k8/9/9/9/9/9/9/9/4K4 b - 1\n5i4i none none 5 6\n",
+    "8k/9/9/9/9/9/9/9/4K4 b - 1\n5i4i none 50\n",
+];
+const BLANKS_ADDED: &str = "sfen 4k4/9/9/9/9/9/9/4K4/9 w - 2\n5a6a none 40 1 1\n\
+                            sfen 8k/9/9/9/9/9/9/9/4K4 b - 1\n5i6i\n";
+
+fn blanks() -> (Vec<u8>, Layer) {
+    let text = BLANKS.map(|entry| format!("sfen {entry}")).concat();
+    let base = sort_db(text.as_bytes()).unwrap();
+    let layer = layer_on(&base, &read_db(&BLANKS_ADDED.as_bytes()).unwrap());
+    (base, layer)
+}
+
+/// 値の無い手は 0 として解き、変わらなければ元の列を残す。数えるのは定跡の外へ進む手だけ。
+#[test]
+fn moves_without_a_value_are_solved_as_zero_and_counted() {
+    let (base, layer) = blanks();
+    assert_eq!(sampled(&base, 0).unscored, 3);
+    let (summary, out) = run(&base, &Layer::new(), 0, Method::Full).unwrap();
+    assert_eq!((summary.unscored, out == base), (3, true));
+    let (summary, out) = run(&base, &Layer::new(), 0, PARTIAL).unwrap();
+    assert_eq!((summary.unscored, out == base), (0, true));
+
+    let text = String::from_utf8(base.clone()).unwrap();
+    let expected = text
+        .replace("5i5h none -30", "5i5h none -40")
+        .replace("5a6a none 30", "5a6a none 40 1")
+        .replace("5i4i none 50\n", "5i4i none 50\n5i6i none 0 0\n");
+    // 部分伝播が解き直すのは U だけで、U の葉と足した手を数える。
+    for (method, unscored) in [(Method::Full, 4), (PARTIAL, 2)] {
+        let (summary, out) = run(&base, &layer, 0, method).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+        assert_eq!(summary.unscored, unscored, "{method:?}");
+    }
+}
+
+/// 伝え直した値を重ねると、行き先から値の決まった手は値を持ち、0 として計算した手は値の無いまま。
+#[test]
+fn previewed_values_fill_only_moves_that_lead_into_the_book() {
+    let (base, layer) = blanks();
+    let book = BookFile::open(&base).unwrap();
+    let scored = |overlay: &Overlay<'_, _>, key: &Key| {
+        let rows = overlay.find_either(key).unwrap().unwrap().entry.rows;
+        rows.iter().map(|row| (row.value, row.scored)).collect::<Vec<_>>()
+    };
+    let u = [(40, true), (0, false), (0, false)];
+    assert_eq!(scored(&Overlay::new(&book, &layer, 0), &key(U)), u);
+    let Outcome::Done(found) = previewed(&base, &layer, 0, usize::MAX) else {
+        panic!("上限超過");
+    };
+    let overlay = Overlay::new(&book, &layer, 0).with_values(&found.values);
+    let p = [(-40, true), (-20, true), (0, false), (0, false), (0, false)];
+    let u = [(40, true), (0, false), (0, true)];
+    for (sfen, expected) in [
+        (P, &p[..]),
+        (U, &u),
+        ("8k/9/9/9/9/9/9/9/4K4 b - 1", &[(50, true), (0, false)]),
+    ] {
+        assert_eq!(scored(&overlay, &key(sfen)), expected, "{sfen}");
+        assert_eq!(scored(&overlay, &key(sfen).flipped().unwrap()), expected, "{sfen}");
+    }
+}
+
+/// 値を `none` に替えた定跡と足す分は、0 と書いたものと同じに解け、0 として計算した手の数だけが違う。
+#[test]
+fn a_book_without_values_is_solved_like_a_book_with_zeros() {
+    let blank = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).unwrap();
+        text.replace(" none 0 ", " none none ").into_bytes()
+    };
+    let (mut in_full, mut in_partial) = (0, 0);
+    for seed in 0..12 {
+        let mut rng = Rng(seed);
+        let draw = [0, 25][seed as usize % 2];
+        let entries = kings(&mut rng, 8);
+        let (base, added) = split(&mut rng, entries, DB);
+        let base = run(&to_bytes(&base, DB), &Layer::new(), draw, Method::Full).unwrap().1;
+        let blank_base = blank(&base);
+        let blank_added: Vec<Entry> = added
+            .iter()
+            .flat_map(|entry| read_db(&blank(&to_bytes(std::slice::from_ref(entry), DB))).unwrap())
+            .collect();
+        let blank_layer = layer_on(&blank_base, &blank_added);
+        let unscored = METHODS.map(|method| {
+            let expected = run(&base, &layer_on(&base, &added), draw, method).unwrap();
+            assert_eq!(expected.0.unscored, 0);
+            let (summary, out) = run(&blank_base, &blank_layer, draw, method).unwrap();
+            let text = String::from_utf8(out).unwrap().replace(" none none ", " none 0 ");
+            assert!(text.as_bytes() == expected.1, "{seed} {method:?}");
+            summary.unscored
+        });
+
+        let whole = joined(&blank_base, &blank_added);
+        let keys: BTreeSet<Key> = whole.iter().map(|entry| entry.key).collect();
+        let has = |board: Board| keys.contains(&board.key().unwrap());
+        let mut leaves = 0;
+        for entry in &whole {
+            let board = entry.key.board().unwrap();
+            for row in entry.rows.iter().filter(|row| !row.scored) {
+                let child = board.play(row.mv).unwrap();
+                leaves += u64::from(!has(child) && !(draw == 0 && has(child.flipped())));
+            }
+        }
+        assert_eq!(unscored[0], leaves, "{seed}");
+        assert!(unscored[1] <= leaves, "{seed}");
+        in_full += unscored[0];
+        in_partial += unscored[1];
+
+        // 元の定跡の手に値が揃っていれば、部分伝播も同じ数になる。
+        let blank_layer = layer_on(&base, &blank_added);
+        let [full, partial] =
+            METHODS.map(|method| run(&base, &blank_layer, draw, method).unwrap().0.unscored);
+        assert_eq!(full, partial, "{seed}");
+    }
+    assert!(
+        0 < in_partial && in_partial < in_full && in_full > 100,
+        "{in_partial} {in_full}"
+    );
 }
 
 #[test]

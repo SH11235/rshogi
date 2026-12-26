@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use crate::book::lines::{BOM, find_sfen, has_rows, parse_entry};
+use crate::book::lines::{BOM, check_last_value, find_sfen, has_rows, parse_entry};
 use crate::book::{BookFile, DbStyle, Entry, Format, Found, Row, no_position};
 use crate::error::{Error, Result};
 use crate::key::{Board, BookMove, Key};
@@ -147,6 +147,7 @@ pub fn read_db<S: ReadAt>(source: &S) -> Result<Vec<Entry>> {
     if has_rows(head) {
         return Err(no_position());
     }
+    check_last_value(rest)?;
     let mut entries = Vec::new();
     let mut entry = Entry::default();
     while let Some((end, _)) = parse_entry(rest, true, true, &mut entry)? {
@@ -209,7 +210,7 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         // 行き先が反転でしか載っていないかは、元の定跡に書かれた向きで見る。
         let mut entry = found.recorded()?;
         if is_added {
-            self.revalue(&mut entry);
+            self.revalue(&mut entry)?;
         } else {
             self.add_rows(&mut entry)?;
         }
@@ -222,8 +223,7 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         if let Some(added) = self.layer.find_either(self.book, &entry.key)? {
             self.merge_rows(entry, &added.entry.rows)?;
         }
-        self.revalue(entry);
-        Ok(())
+        self.revalue(entry)
     }
 
     /// 元の定跡の局面に、足す行 `added` を重ねる。
@@ -239,6 +239,8 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
             } else if new.mv.legal(&position).is_some() && !self.is_inside(&board, new.mv)? {
                 // 手数だけが違う局面を 1 つにまとめると、同じ手が何行もあることがある。
                 for old in entry.rows.iter_mut().filter(|old| old.mv.is_same(new.mv)) {
+                    // 0 と書かれた値は、値の無い手を重ねても替わらない。
+                    old.scored = new.scored || old.scored && old.value == new.value;
                     old.value = new.value;
                     old.depth = new.depth;
                 }
@@ -248,12 +250,25 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
     }
 
     /// 足した手まで揃った、書かれた向きの局面に、伝え直した値を重ねる。
-    pub(crate) fn revalue(&self, entry: &mut Entry) {
-        if let Some(values) = self.values.and_then(|values| values.get(&entry.key)) {
-            for (row, &value) in entry.rows.iter_mut().zip(values) {
-                row.value = value;
-            }
+    ///
+    /// 値の無い手には、値が 0 から変わったか、行き先が定跡の中なら、値が付く。
+    pub(crate) fn revalue(&self, entry: &mut Entry) -> Result<()> {
+        let Some(values) = self.values.and_then(|values| values.get(&entry.key)) else {
+            return Ok(());
+        };
+        for (row, &value) in entry.rows.iter_mut().zip(values) {
+            row.scored |= row.value != value;
+            row.value = value;
         }
+        if entry.rows.iter().all(|row| row.scored) {
+            return Ok(());
+        }
+        let board = entry.key.board()?;
+        let position = board.position()?;
+        for row in entry.rows.iter_mut().filter(|row| !row.scored) {
+            row.scored = row.mv.legal(&position).is_some() && self.is_inside(&board, row.mv)?;
+        }
+        Ok(())
     }
 
     /// 局面が元の定跡か足した分にあるか。

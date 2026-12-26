@@ -71,6 +71,12 @@ pub struct Summary {
     pub changed_moves: u64,
     /// 解き直した局面。
     pub solved: usize,
+    /// 値が書かれていない ([`Row::scored`]) ので、0 として計算した手。定跡の中へ進む手は、値が行き先の局面から
+    /// 決まるので数えない。
+    ///
+    /// 全体の伝播では、出力の全部の手から数える。部分伝播では、解き直した局面の手と足した手だけから数え、
+    /// 伝播済みとみなして解き直さなかった局面に元からある手は数えない。
+    pub unscored: u64,
 }
 
 /// 足した分を重ね、元と同じ形式で順に書く。draw は千日手の評価値。エラー時は出力を破棄すること。
@@ -99,6 +105,10 @@ pub fn merge<S: ReadAt>(
             Outcome::TooWide => return Ok(Outcome::TooWide),
         },
     };
+    let (solved, unscored) = match &plan {
+        Plan::Full(p) => (p.solution.value.len(), p.unscored),
+        Plan::Partial(p) => (p.solved, p.unscored),
+    };
     let mut summary = Summary {
         method,
         positions: counts.0 + edits.new.len() as u64,
@@ -107,10 +117,8 @@ pub fn merge<S: ReadAt>(
         added_rows: edits.added,
         changed_values: 0,
         changed_moves: 0,
-        solved: match &plan {
-            Plan::Full(p) => p.solution.value.len(),
-            Plan::Partial(p) => p.solved,
-        },
+        solved,
+        unscored,
     };
     output::write(book, &edits, &plan, draw, &mut out, &mut summary, obs)?;
     Ok(Outcome::Done(summary))
@@ -370,6 +378,11 @@ impl Links {
             Some(_) => LEAF,
             None => NO_MOVE,
         })
+    }
+    /// 葉のうち、値の書かれていない手の数。
+    fn unscored(&self, rows: &[Row]) -> u64 {
+        let pairs = self.0.iter().zip(rows);
+        pairs.filter(|(l, r)| matches!(l, Link::Leaf(_)) && !r.scored).count() as u64
     }
     /// 元の行のうち 1 位。手を足しても、元の行の番号は変わらない。
     fn top(&self, old: &[Row]) -> Option<usize> {

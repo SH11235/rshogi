@@ -1,7 +1,7 @@
 use super::*;
 use crate::book::Layout;
 
-/// 抜き取った合法手のうち定跡内に進む手と、伝播値が合う手の数。
+/// 抜き取った合法手のうち、定跡内に進む手、伝播値が合う手、値の無い手の数。
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Sample {
     /// 抜き取った行数。
@@ -10,6 +10,9 @@ pub struct Sample {
     pub inside: u64,
     /// 行き先から求めた値と同じか、1 低い手の数。
     pub matched: u64,
+    /// 値が書かれていない ([`Row::scored`]) ので、0 として計算する手の数。定跡の中へ進む手は、値が行き先の局面から
+    /// 決まるので数えない。
+    pub unscored: u64,
 }
 impl Sample {
     /// 一致率。定跡内に進む手が無ければ判定できない。
@@ -59,6 +62,8 @@ pub fn sample<S: ReadAt>(
                     result.inside += 1;
                     result.matched +=
                         u64::from(matches!(i64::from(x) + i64::from(row.value), 0 | -1));
+                } else {
+                    result.unscored += u64::from(!row.scored);
                 }
             }
         }
