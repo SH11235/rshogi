@@ -1,4 +1,4 @@
-<!-- i18n-source: ff487bc88216e184188e3c3cf0fa9e45a64e2301 -->
+<!-- i18n-source: f3920cfeaaacf76b346d0a5811eb671fb8278a23 -->
 [日本語](build.md) | **English** | [简体中文](build.zh-CN.md) | [繁體中文](build.zh-TW.md)
 
 # Build Guide
@@ -275,8 +275,8 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 #### Fixing search parameters for speed (`fixed-search-params`)
 
 Adding `fixed-search-params` when embedding SPSA values turns the parameters read during search into compile-time constants.
-With the same values, search results do not change and the search runs faster: single-thread NPS rose by about 2%
-(measured on a Ryzen 9 9955HX with AVX-512, in one configuration). It is disabled by default.
+With the same values, search results do not change and the search runs faster: single-thread NPS rose by about 3%
+(measured on a Ryzen 9 9955HX with AVX-512, in one PGO + BOLT configuration). It is disabled by default.
 
 ```bash
 RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset> --features fixed-search-params

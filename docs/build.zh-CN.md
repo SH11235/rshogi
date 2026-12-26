@@ -1,4 +1,4 @@
-<!-- i18n-source: ff487bc88216e184188e3c3cf0fa9e45a64e2301 -->
+<!-- i18n-source: f3920cfeaaacf76b346d0a5811eb671fb8278a23 -->
 [日本語](build.md) | [English](build.en.md) | **简体中文** | [繁體中文](build.zh-TW.md)
 
 # 构建指南
@@ -199,7 +199,7 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 
 #### 固定搜索参数以提高速度（`fixed-search-params`）
 
-嵌入 SPSA 参数值时加上 `fixed-search-params`，搜索中读取的参数会成为编译期常量。参数值相同时搜索结果不变，速度更快：单线程 NPS 提高了约 2%（在 Ryzen 9 9955HX、AVX-512 上对一种配置的测量）。默认禁用。
+嵌入 SPSA 参数值时加上 `fixed-search-params`，搜索中读取的参数会成为编译期常量。参数值相同时搜索结果不变，速度更快：单线程 NPS 提高了约 3%（在 Ryzen 9 9955HX、AVX-512 上对一种 PGO + BOLT 配置的测量）。默认禁用。
 
 ```bash
 RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset> --features fixed-search-params

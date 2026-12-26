@@ -276,8 +276,8 @@ RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <pres
 #### 探索係数を固定して速くする (`fixed-search-params`)
 
 SPSA の値を焼き込むときに `fixed-search-params` を付けると、探索中に読む係数がコンパイル時の定数になり、
-同じ値なら探索の結果を変えずに速くなります。1 スレッドの NPS が約 2% 上がりました
-(Ryzen 9 9955HX、AVX-512、1 つの構成での計測)。既定では無効です。
+同じ値なら探索の結果を変えずに速くなります。1 スレッドの NPS が約 3% 上がりました
+(Ryzen 9 9955HX、AVX-512、PGO + BOLT の 1 つの構成での計測)。既定では無効です。
 
 ```bash
 RSHOGI_EMBED_SPSA_PARAMS=/path/to/tuned.params cargo xtask build --edition <preset> --features fixed-search-params
