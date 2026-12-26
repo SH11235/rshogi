@@ -12,20 +12,64 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 その PR の merge commit から publish する。`vX.Y.Z` タグは engine 全体の release marker
 専用であり、core 単独 publish のためのタグは打たない。
 
-## Unreleased
+## v1.18.0 — 2026-12-27
 
-- LayerStacks-DenseConcat の固定 edition に、FT 幅 1024 / 1536・Threat 512 の構成を足した。FT は HalfKaHmMerged のほか、HalfKaMerged も選べる。`tools` にも同じ名前の feature がある。
-- Threat の利きの重複を除くモデルのうち、`ThreatProfile` が 5・6・7 のものを読めるようにした。モデルと同じ profile の固定 edition が要る。選び方は `docs/build.md` の「LayerStacks-DenseConcat」を参照。
-- 実行時に次元を決める LayerStacks の読み込みで、Threat の除外規則を選んだビルドが profile 0 の Threat モデルを受け付け、誤った評価値を返していたのを、読み込みエラーにした。
-- ヘッダの `ThreatProfile` の ID と、Threat の重みの直前に書かれた ID が食い違うモデルは、読み込みエラーになるようにした。以前は、後者がエンジンと合えば、ヘッダの食い違いに気づかずに読み込んでいた。
-- `rescore_psv` に `--expand-links` を足した。`--expand-output-dir` で展開した子局面と同じ順に、親の行番号・手のラベル・確率を書き出す。子局面の評価値と合わせて、指し手ごとの値の教師を作れる。既定は無効で、出力は変わらない。
-- `rshogi-usi` が知らせる `USI_Hash` の上限を 4096 MB から 33554432 MB に上げた。上限で値を切り詰める GUI や、`engine_options.txt` でも 4 GB を超える置換表を指定できる。
-- `Stochastic_Ponder` が有効のとき、`ponderhit` の後の探索で置換表の世代を進めないようにした。先読みで書いた内容が、古い探索のものとして上書きされにくくなる。`rshogi-core` の `LimitsType` に `continues_ponder` (既定 `false`) を足した。
-- 探索定数の option を 3 つ足した。`SPSA_MAIN_HIST_SEARCH_DECAY` は、探索を始めるたびに静かな手の履歴 (main history) へ掛ける減衰 (/1024)。`SPSA_LMP_BASE` と `SPSA_LMP_DEPTH_SQ_NUM` は、静かな手を打ち切る手数の式の定数。既定値では探索は変わらない。
-- `rshogi-core` の `MovePicker` の公開 API を変えた。`new`・`new_evasions`・`new_probcut` から continuation history の引数をなくし、`next_move` に探索スタック (`&StackArray`) を渡す。採点には、`stack[ply - n].cont_hist_key` (静かな手は `n` = 1・2・3・4・6、王手回避手は `n` = 1) を読む。`ply` より前の段は、手が無いものとして扱う。使われなくなった `Position::generate_quiets` と `Position::generate_evasions_ext` を削除した。`movegen::generate_with_type` を使う。
-- 詰将棋の作品を検証できるようにした。正解手順のほかに詰まし方 (余詰・迂回・手順前後・非限定・最終手余詰) と変同があるかを調べ、完全作かどうかを判定する。`mate_bench --shortest tsume --check-work <王手・応手ごとのノード数>` で使い、`rshogi-core` では `DfpnSolver::check_work` を呼ぶ。詰みを解く探索は変わらない。
-- cargo feature `fixed-search-params` を足した (既定では無効)。`RSHOGI_EMBED_SPSA_PARAMS` で焼き込む探索係数を、探索中の読み取りも含めてコンパイル時の定数にする。同じ値なら探索の結果は変わらず、1 スレッドの NPS が約 3% 上がった (Ryzen 9 9955HX、AVX-512、PGO + BOLT の 1 つの構成での計測)。起動後は係数を変えられず、違う値の指定は適用せずに知らせるので、調整には使えない。`docs/build.md` を参照。
-- `rshogi-core` の `Search::set_search_tune_params` は適用したかを `bool` で返し、`SearchTuneSetResult` に `rejected` を足した。`fixed-search-params` を付けない build では、これまでどおりすべて適用する。
+探索の結果を変えずに、1 局面あたりの計算を減らしたリリース。盤の更新・指し手の生成と並べ替え・1 手詰め・NNUE の差分更新と順伝播を速くし、探索係数をコンパイル時の定数にするビルドを足した。あわせて、詰将棋の作品の検証、大きな定跡ファイルを部分だけ読む道具、重複を除いた Threat 特徴のモデルへの対応を含む。crates.io の `rshogi-core` は今回公開していない (0.10.1 のまま)。
+
+詳細は各 PR を参照。
+
+### 高速化
+
+以下の NPS は、特に書かない限り Ryzen 9 9955HX・1 スレッドで、それぞれの変更を入れる直前の版と比べた値。測った時期と条件が違うので、足し合わせても v1.17.0 からの伸びにはならない。どの変更も、固定深さの探索木は変更前と一致した。
+
+- 着手・王手の判定・合法性の検査で重なっていた計算を削った (#1924)。関数の配置を変えた 3 通りのビルドで +0.6〜1.1%。
+- 指し手の生成・静的駒交換・並べ替え・手のループの重複計算と、予測しにくい分岐を減らした (#1927)。AVX-512 の 3 通りのビルドで +2.3〜2.8%。
+- LayerStacks の Threat の差分を、重ならない 3 組に分けて列挙するようにした (#1932)。3 通りのビルドで、AVX-512 は +0.4〜3.4%、AVX2 は +0.7〜1.8%。
+- 飛・角の利きを AVX-512 で 1 度に求め、129 手以上の並べ替えから quicksort をなくした (#1933)。
+- 1 手詰めの候補を先に絞り込み、着手後のピンと利き、指し手の生成と採点の計算を減らした (#1941)。AVX-512、PGO + BOLT、LayerStacks の 1 構成の 2 組で +8.8〜9.0%。
+- AVX-512 の無い AVX2 のビルドで、LayerStacks-DenseConcat の順伝播を速くした (#1946)。FT 1536 の Threat つきモデルで、PGO + BOLT の 2 組の NPS は、変更ごとに +1.8〜2.0% と +1.1〜1.3% (部分幅の Threat)、合わせて +1.7〜1.8% (全幅の Threat)。
+- cargo feature `fixed-search-params` を足した (既定では無効)。`RSHOGI_EMBED_SPSA_PARAMS` で焼き込む探索係数を、探索中の読み取りも含めてコンパイル時の定数にする。同じ値なら探索の結果は変わらず、1 スレッドの NPS が約 3% 上がった (AVX-512、PGO + BOLT の 1 つの構成での計測)。起動後は係数を変えられず、違う値の指定は適用せずに知らせるので、調整には使えない。`docs/build.md` を参照 (#1940)。
+- Wasm の Relaxed SIMD を有効にしたビルドで、入力が 7 ビットに収まる層の内積を速くした。固定の次元と動的な次元の両方に効く (#1936, #1937)。
+
+### 詰将棋
+
+- 詰将棋の作品を検証できるようにした。正解手順のほかに詰まし方 (余詰・迂回・手順前後・非限定・最終手余詰) と変同があるかを調べ、完全作かどうかを判定する。`mate_bench --shortest tsume --check-work <王手・応手ごとのノード数>` で使い、`rshogi-core` では `DfpnSolver::check_work` を呼ぶ。詰みを解く探索は変わらない (#1925)。
+
+### NNUE
+
+- LayerStacks-DenseConcat の固定 edition に、FT 幅 1024 / 1536・Threat 512 の構成を足した。FT は HalfKaHmMerged のほか、HalfKaMerged も選べる。`tools` にも同じ名前の feature がある (#1926)。
+- Threat の利きの重複を除くモデルのうち、`ThreatProfile` が 5・6・7 のものを読めるようにした。モデルと同じ profile の固定 edition が要る。選び方は `docs/build.md` の「LayerStacks-DenseConcat」を参照 (#1926)。
+- 実行時に次元を決める LayerStacks の読み込みで、Threat の除外規則を選んだビルドが profile 0 の Threat モデルを受け付け、誤った評価値を返していたのを、読み込みエラーにした (#1926)。
+- ヘッダの `ThreatProfile` の ID と、Threat の重みの直前に書かれた ID が食い違うモデルは、読み込みエラーになるようにした。以前は、後者がエンジンと合えば、ヘッダの食い違いに気づかずに読み込んでいた (#1930)。
+
+### USI エンジン (`rshogi-usi`)
+
+- `USI_Hash` の上限として知らせる値を 4096 MB から 33554432 MB に上げた。上限で値を切り詰める GUI や、`engine_options.txt` でも 4 GB を超える置換表を指定できる (#1919)。
+- `Stochastic_Ponder` が有効のとき、`ponderhit` の後の探索で置換表の世代を進めないようにした。先読みで書いた内容が、古い探索のものとして上書きされにくくなる (#1920)。
+- 探索定数の option を 3 つ足した。`SPSA_MAIN_HIST_SEARCH_DECAY` は、探索を始めるたびに静かな手の履歴 (main history) へ掛ける減衰 (/1024)。`SPSA_LMP_BASE` と `SPSA_LMP_DEPTH_SQ_NUM` は、静かな手を打ち切る手数の式の定数。既定値では探索は変わらない (#1921)。
+
+### ツール
+
+- やねうら王形式の大きな定跡 (`.db`・`.ybb`) を、全体を読み込まずに扱う crate `rshogi-book-file` と、並べ替え済みの定跡に別の定跡の手を足して評価値を伝え直す `book_merge` を足した。使い方は `crates/tools/docs/book_merge.md` を参照 (#1943)。
+- `rescore_psv` に `--expand-links` を足した。`--expand-output-dir` で展開した子局面と同じ順に、親の行番号・手のラベル・確率を書き出す。子局面の評価値と合わせて、指し手ごとの値の教師を作れる。既定は無効で、出力は変わらない (#1918)。
+
+### DL エンジン (`python/rshogi-dl`)
+
+- 一部の層で attention を省く `ffn_only_layers` と、持駒の token を自分と相手で別々にまとめる `hand_token_pool` を足した。どちらも既定では無効 (#1928)。
+- `--execution cuda-graph` などを指定した学習で、多くの更新が eager のまま進むとき、開始直後に警告するようにした (#1938)。
+
+### `rshogi-core` の API
+
+crates.io には未公開で、git の依存で使う場合に関係する。
+
+- `MovePicker` の公開 API を変えた。`new`・`new_evasions`・`new_probcut` から continuation history の引数をなくし、`next_move` に探索スタック (`&StackArray`) を渡す。採点には、`stack[ply - n].cont_hist_key` (静かな手は `n` = 1・2・3・4・6、王手回避手は `n` = 1) を読む。`ply` より前の段は、手が無いものとして扱う (#1941)。
+- 使われなくなった `Position::generate_quiets` と `Position::generate_evasions_ext` を削除した。`movegen::generate_with_type` を使う (#1941)。
+- `LimitsType` に `continues_ponder` (既定 `false`) を足した (#1920)。
+- `Search::set_search_tune_params` は適用したかを `bool` で返し、`SearchTuneSetResult` に `rejected` を足した。`fixed-search-params` を付けない build では、これまでどおりすべて適用する (#1940)。
+
+### 開発環境
+
+- Rust を 1.101.0 に上げた (#1935)。
 
 ## v1.17.0 — 2026-12-24
 
