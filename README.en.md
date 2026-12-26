@@ -208,6 +208,7 @@ crates/
 ├── rshogi-core/                # Core engine library (published on crates.io)
 ├── rshogi-usi/                 # USI engine executable binary
 ├── rshogi-book/                # Opening book file loading and probing
+├── rshogi-book-file/           # Partial reading, searching, extraction, and merging of large opening book files
 ├── rshogi-csa/                 # CSA-format game record parsing and conversion to USI
 ├── rshogi-csa-client/          # Client connecting a USI engine to a CSA server
 ├── rshogi-csa-server/          # CSA game server game logic (transport-independent core)

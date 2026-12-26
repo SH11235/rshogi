@@ -1,0 +1,22 @@
+[package]
+name = "rshogi-book-file"
+version = "0.1.0"
+publish = false
+edition = "2024"
+authors = ["SH11235"]
+description = "Partial reading, searching, extraction and merging of large shogi opening book files (.db / .ybb)"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/sh11235/rshogi"
+keywords = ["shogi", "opening-book", "japanese-chess"]
+categories = ["games"]
+
+[dependencies]
+# 評価関数は使わないので edition は選ばず、単体でビルドするときの既定だけを下の default で足す。
+rshogi-core = { version = "0.10", path = "../rshogi-core", default-features = false }
+
+[features]
+default = ["rshogi-core/edition-universal"]
+
+[dev-dependencies]
+# 引いた結果を、全体を読み込む実装と照合する。
+rshogi-book = { path = "../rshogi-book", default-features = false }

@@ -85,6 +85,8 @@ pub mod bench_nnue_eval_tool;
 pub mod book_backprop;
 pub mod book_db;
 pub mod book_fingerprint;
+#[cfg(test)]
+mod book_merge_tests;
 mod book_retrograde;
 pub mod book_tree;
 pub mod common;

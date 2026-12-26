@@ -2632,6 +2632,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rshogi-book-file"
+version = "0.1.0"
+dependencies = [
+ "rshogi-book",
+ "rshogi-core",
+]
+
+[[package]]
 name = "rshogi-core"
 version = "0.10.1"
 dependencies = [
@@ -3634,6 +3642,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rshogi-book",
+ "rshogi-book-file",
  "rshogi-core",
  "rshogi-csa",
  "rshogi-csa-client",
