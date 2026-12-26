@@ -21,6 +21,8 @@ use crate::source::ReadAt;
 
 const MAGIC: &[u8; 8] = b"RSBKSCN1";
 const FOOTER_BYTES: u64 = 41;
+/// 目次の 1 件のうち、鍵を除いた分。塊の長さ u32、場所 u64、鍵の長さ u8。
+const EDGE_BYTES: usize = 13;
 /// 1 塊の局面数。`.ybb` から作ると 1 塊が 25 KB ほどになる。
 const BLOCK_POSITIONS: u32 = 1489;
 /// 1 塊は 1 度に読むので、大きくなりすぎないようにする。
@@ -293,7 +295,13 @@ impl<S: ReadAt> CompactIndex<S> {
             return Err(other_book());
         }
         let len = end.checked_sub(directory).filter(|_| directory >= MAGIC.len() as u64);
-        let mut bytes = vec![0; len.ok_or_else(broken)? as usize];
+        // 壊れた位置のとおりに大きなメモリを取らないよう、先に塊の数と照らし合わせる。
+        let most = blocks.saturating_mul((EDGE_BYTES + MAX_SFEN) as u64);
+        let len = len.filter(|&len| len <= most).and_then(|len| usize::try_from(len).ok());
+        let len = len.ok_or_else(broken)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len)?;
+        bytes.resize(len, 0);
         source.read_at(directory, &mut bytes)?;
         let mut index = Self {
             source,
@@ -308,7 +316,7 @@ impl<S: ReadAt> CompactIndex<S> {
     }
 
     fn read_directory(&mut self, mut bytes: &[u8], blocks: u64, directory: u64) -> Option<()> {
-        while let Some((head, rest)) = bytes.split_first_chunk::<13>() {
+        while let Some((head, rest)) = bytes.split_first_chunk::<EDGE_BYTES>() {
             let [b0, b1, b2, b3, place @ .., key_len] = *head;
             let place = u64::from_le_bytes(place);
             let (key, rest) = rest.split_at_checked(usize::from(key_len))?;

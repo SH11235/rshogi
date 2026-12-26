@@ -140,7 +140,7 @@ impl Full {
 
 /// 表・グラフ・手の種類と、解くときの配列のうち、同時に持つ分の最大 (byte)。
 pub(super) fn estimate_bytes(nodes: usize, edges: usize, rows: u64) -> Result<u64> {
-    let table = (Table::slots(nodes)? * size_of::<Slot>()) as u64;
+    let table = Table::slots(nodes)? as u64 * size_of::<Slot>() as u64;
     // 作る途中のグラフは局面あたり 11 byte。行き先は 1/8 ずつ伸ばすので、写す間は 2 倍と少し要る。
     let linking = table + 11 * nodes as u64 + 9 * edges as u64;
     Ok(linking.max(solve::estimate_peak_bytes(nodes, edges)?) + rows.div_ceil(4))

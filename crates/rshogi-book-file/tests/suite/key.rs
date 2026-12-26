@@ -136,7 +136,7 @@ fn only_the_spelling_made_from_a_key_is_accepted() {
         for _ in 0..25 {
             let mut text = strip_ply(&sfen).as_bytes().to_vec();
             let at = rng.below(text.len() - 1);
-            let letters = b"1234589/+PpLGgBr -";
+            let letters = b"1234589/+PpLGgBr -\t";
             let letter = letters[rng.below(letters.len())];
             match rng.below(4) {
                 0 => text[at] = letter,
@@ -145,7 +145,8 @@ fn only_the_spelling_made_from_a_key_is_accepted() {
                 _ => drop(text.remove(at)),
             }
             let text = String::from_utf8(text).unwrap();
-            let key = Board::from_sfen(&text).and_then(|(board, _)| board.key());
+            let text = text.trim();
+            let key = Board::from_sfen(text).and_then(|(board, _)| board.key());
             let opened = BookFile::open(format!("sfen {text}\n5i5h none 1\n").into_bytes());
             let kind = match key {
                 Err(_) => 0,

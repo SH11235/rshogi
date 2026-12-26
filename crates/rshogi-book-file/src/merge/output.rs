@@ -1,5 +1,6 @@
 use super::*;
-use crate::book::Layout;
+use crate::book::lines::BOM;
+use crate::book::{Layout, check_written_entry};
 use crate::write::{YbbWriter, patch_db_fields, patch_db_head, push_db_entry};
 
 fn header(
@@ -33,7 +34,7 @@ fn header(
         }
         patched.clear();
         patch_db_head(&mut patched, &buf[..split], positions);
-        newline = patched.ends_with(b"\n");
+        newline = patched.ends_with(b"\n") || patched == BOM;
         out.write_all(&patched)?;
         buf.drain(..split);
     }
@@ -165,6 +166,7 @@ pub(super) fn write<S: ReadAt>(
                 );
             }
         }
+        check_written_entry(buf.len())?;
         newline = buf.ends_with(b"\n");
         text.as_mut().ok_or_else(inconsistent)?.write_all(&buf)?;
         Ok(())

@@ -1,6 +1,7 @@
 //! 局面の検索を、全部の局面との近さを 1 つずつ求めた結果と突き合わせる。
 
 use std::collections::BTreeSet;
+use std::io;
 
 use rshogi_book_file::book::{BookFile, Entry, Options};
 use rshogi_book_file::error::Error;
@@ -9,12 +10,13 @@ use rshogi_book_file::similar::{
     Blocks, Cell, CompactBuilder, CompactIndex, Difference, Groups, Hit, Matches, Measure, Metric,
     Nearest, Outline, Placed, Query, SAME_SHAPE, SCALE, find_board, gap,
 };
+use rshogi_book_file::source::ReadAt;
 use rshogi_book_file::write::sort_entries;
 use rshogi_core::types::{Color, Hand, Piece, PieceType};
 
 use crate::common::{
     DB, HIRATE, Rng, YBB, board, canonical, entry, go_on, options, random_positions, row,
-    swap_with_next, to_bytes,
+    swap_with_next, to_bytes, ybb_record,
 };
 
 /// 無作為な局面の定跡。1 つおきに、盤を 180 度回した向きで載せる。
@@ -48,10 +50,14 @@ fn compact(book: &BookFile<Vec<u8>>, block_positions: u32) -> Vec<u8> {
 
 /// 同じ中身の置き場を、形式と作り方を変えて試す。`.db` では、同じ局面の `sfen` 行を並べて塊をまたがせる。
 fn for_each_shelf(entries: &[Entry], mut check: impl FnMut(&str, &BookFile<Vec<u8>>, &Blocks<'_>)) {
-    for (format, name) in [(YBB, ".ybb"), (DB, ".db")] {
+    let bom = ".db that starts with a BOM and a position";
+    for (format, name) in [(YBB, ".ybb"), (DB, ".db"), (DB, bom)] {
         let mut bytes = to_bytes(entries, format);
         if format == DB {
-            let text = String::from_utf8(bytes).unwrap();
+            let mut text = String::from_utf8(bytes).unwrap();
+            if let Some(first) = text.find("sfen ").filter(|_| name == bom) {
+                text.replace_range(..first, "\u{feff}");
+            }
             let lines = text.split_inclusive('\n').enumerate();
             let repeat = |i, line: &str| {
                 if i % 10 == 0 && line.starts_with("sfen ") {
@@ -326,8 +332,15 @@ fn positions_out_of_order_are_reported() {
     for format in [YBB, DB] {
         let clean = to_bytes(&entries, format);
         let mut found_late = 0;
-        for i in (0..298).step_by(7) {
-            let Ok(book) = BookFile::open_with(swap_with_next(&clean, i), small_blocks(300)) else {
+        let swapped = (0..298).step_by(7).map(|i| swap_with_next(&clean, i));
+        // `.db` では、手数だけが違う同じ局面が続いてもよい。
+        let repeated = (0..298).step_by(7).filter(|_| format == YBB).map(|i| {
+            let mut bytes = clean.clone();
+            bytes.copy_within(ybb_record(i)..ybb_record(i) + 32, ybb_record(i + 1));
+            bytes
+        });
+        for (i, bytes) in swapped.chain(repeated).enumerate() {
+            let Ok(book) = BookFile::open_with(bytes, small_blocks(300)) else {
                 continue;
             };
             let mut outline = Outline::with_block_bytes(&book, 700);
@@ -356,6 +369,21 @@ fn an_empty_book_has_no_hits() {
         assert_eq!((progress.done, progress.total, nearest.hits().len()), (0, 0, 0));
         assert!(nearest.is_done() && Matches::new(&measure, 0, blocks).is_done());
     });
+}
+
+/// 索引の先頭と末尾の間に、空の 3 GiB がある。
+struct Hollow([u8; 41]);
+
+impl ReadAt for Hollow {
+    fn size(&self) -> u64 {
+        8 + (3 << 30) + 41
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        assert!(buf.len() < 1000, "{} バイトを読もうとしました", buf.len());
+        buf.copy_from_slice(if offset == 0 { &self.0[33..] } else { &self.0 });
+        Ok(())
+    }
 }
 
 #[test]
@@ -388,6 +416,10 @@ fn compact_index_of_another_book_or_a_broken_one_is_rejected() {
         let mut swapped = bytes.clone();
         swapped[start..end].rotate_left(middle - start);
         assert!(CompactIndex::open(swapped, &book).is_err());
+        // 目次の位置が壊れていても、その大きさのメモリは取らない。
+        let mut footer = *bytes.last_chunk::<41>().unwrap();
+        footer[..8].copy_from_slice(&8u64.to_le_bytes());
+        assert!(CompactIndex::open(Hollow(footer), &book).is_err());
         // どこが壊れても panic しない。
         let measure = Measure::new(&Query::of(&one[7].key.board().unwrap()), Metric::Weighted);
         for at in (0..bytes.len()).step_by(11) {

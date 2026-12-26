@@ -175,6 +175,7 @@ fn run(args: Args) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
+    ensure!(!INTERRUPTED.load(Ordering::Relaxed), Error::Cancelled);
     tmp.persist(&target)?;
     eprintln!(
         "method={} positions={} rows={} solved={} added_positions={} added_rows={} changed_values={} changed_moves={} elapsed={:.3}s",

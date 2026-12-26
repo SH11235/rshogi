@@ -157,7 +157,8 @@ impl Layer {
 /// 元の定跡に、足した分を重ねて引く。
 ///
 /// 値は伝え直さない。定跡の中へ進む手を足したときの値は、[`Overlay::with_values`] を使わなければ、足した
-/// 時点のもののままになる。
+/// 時点のもののままになる。足した手の深さと回数はそのまま見せる。`.ybb` に書き出すと、その形式に入らない
+/// 分は落ちる。
 #[derive(Debug)]
 pub struct Overlay<'a, S> {
     pub(crate) book: &'a BookFile<S>,
@@ -234,15 +235,14 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         let board = entry.key.board()?;
         let position = board.position()?;
         for new in added {
-            match entry.rows.iter_mut().find(|old| old.mv == new.mv) {
-                None => entry.rows.push(*new),
-                Some(old) if new.mv.legal(&position).is_some() => {
-                    if !self.is_inside(&board, new.mv)? {
-                        old.value = new.value;
-                        old.depth = new.depth;
-                    }
+            if entry.rows.iter().all(|old| old.mv != new.mv) {
+                entry.rows.push(*new);
+            } else if new.mv.legal(&position).is_some() && !self.is_inside(&board, new.mv)? {
+                // 手数だけが違う局面を 1 つにまとめると、同じ手が何行もあることがある。
+                for old in entry.rows.iter_mut().filter(|old| old.mv == new.mv) {
+                    old.value = new.value;
+                    old.depth = new.depth;
                 }
-                Some(_) => {}
             }
         }
         Ok(())

@@ -146,24 +146,23 @@ impl Blocks<'_> {
                     on_position(place, key)?;
                     last = key;
                 }
-                check_edge(last, next)
+                if next.is_some_and(|next| last >= next) {
+                    return Err(Error::Unsorted);
+                }
+                Ok(())
             }
             Form::Db { .. } => {
                 let last = for_each_sfen(bytes, |at, key| on_position(first + at as u64, key))?;
-                check_edge(last, next)
+                // 手数だけが違う同じ局面は、塊をまたいで続くことがある。
+                if next.is_some_and(|next| last > next) {
+                    return Err(Error::Unsorted);
+                }
+                Ok(())
             }
             Form::Compact { sfen: false, .. } => compact::unpack_keys(bytes, first, on_position),
             Form::Compact { sfen: true, .. } => compact::unpack_sfens(bytes, first, on_position),
         }
     }
-}
-
-/// 塊の最後の鍵が、次の塊の最初の鍵を越えていないか。
-fn check_edge(last: &[u8], next: Option<&[u8]>) -> Result<()> {
-    if next.is_some_and(|next| last > next) {
-        return Err(Error::Unsorted);
-    }
-    Ok(())
 }
 
 /// 行の先頭から始まる `.db` の断片にある `sfen` 行ごとに、位置と、手数を除いた SFEN を渡し、最後の SFEN を返す。
@@ -268,7 +267,9 @@ impl Outline {
                     book.source().read_at(offset, &mut key)?;
                     Some((self.next, key.to_vec()))
                 }
-                Layout::Db(_) => first_sfen(book.source(), self.next, self.end)?,
+                Layout::Db(_) => {
+                    first_sfen(book.source(), self.next, self.end, self.edges.len() == 0)?
+                }
             };
             let Some((place, key)) = found else {
                 self.next = self.end;
@@ -313,16 +314,21 @@ impl Outline {
 }
 
 /// `.db` の `from` 以降で最初に始まる `sfen` 行の位置と、手数を除いた SFEN。
-/// `from` は最初の局面の位置か、行の途中。
-fn first_sfen(source: &impl ReadAt, from: u64, end: u64) -> Result<Option<(u64, Vec<u8>)>> {
+/// `from` が行の先頭と分かっていなければ (`at_line_start` でなければ)、行の途中かもしれないものとして探す。
+fn first_sfen(
+    source: &impl ReadAt,
+    from: u64,
+    end: u64,
+    at_line_start: bool,
+) -> Result<Option<(u64, Vec<u8>)>> {
     // 直前の改行から読めば、`from` がちょうど行の先頭のときも見落とさない。
-    let start = from.saturating_sub(1);
+    let start = from - u64::from(!at_line_start);
     let mut len = 8 << 10;
     loop {
         let complete = len >= end - start;
         let mut bytes = vec![0; len.min(end - start) as usize];
         source.read_at(start, &mut bytes)?;
-        let mut pos = if from == 0 {
+        let mut pos = if at_line_start {
             0
         } else {
             find_newline(&bytes).map_or(bytes.len(), |newline| newline + 1)

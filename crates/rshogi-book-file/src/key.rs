@@ -682,11 +682,15 @@ const HAND_LETTERS: [&[u8; 7]; 2] = [b"RBGSNLP", b"rbgsnlp"];
 /// 確かめない。
 pub(crate) fn is_canonical_sfen(key: &[u8]) -> bool {
     let mut fields = key.split(|&c| c == b' ');
-    let (Some(squares), Some(_), Some(mut hands), None) =
+    let (Some(squares), Some(b"b" | b"w"), Some(mut hands), None) =
         (fields.next(), fields.next(), fields.next(), fields.next())
     else {
         return false;
     };
+    // 空白の代わりにタブを挟んでも、局面としては読める。
+    if squares.iter().any(u8::is_ascii_whitespace) {
+        return false;
+    }
     // 続く空きは 1 つの数字で書く。
     if squares.windows(2).any(|pair| pair.iter().all(u8::is_ascii_digit)) {
         return false;

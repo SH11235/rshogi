@@ -243,9 +243,7 @@ impl Region {
         let board = key.board()?;
         let mut links = Links::default();
         let mut exits = Vec::new();
-        let mut row = 0;
         links.load(&entry, &board, pos, |i, pos, r, mv| {
-            row = i;
             let next = board.play(r.mv).ok_or_else(inconsistent)?;
             let found = lookup(&next, draw, |k| {
                 if let Some(&w) = self.ids.get(k) {

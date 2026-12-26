@@ -305,6 +305,7 @@ fn tiny_text_books() {
             format!("{head}\r\n# NOE:1\r\n{}", long.replace('\n', "\r\n")),
         ),
         (format!("sfen {P}"), format!("sfen {P}\n5i4i none 42 1 1\n")),
+        (format!("\u{feff}sfen {P}\n"), format!("\u{feff}sfen {P}\n5i4i none 42 1 1\n")),
         (
             format!("sfen {P}\n5i4i none 7 1 9 # x"),
             format!("sfen {P}\n5i4i none 42 1 9 # x"),
@@ -375,6 +376,35 @@ fn long_header_is_copied() {
         let out = run(format!("{head}{body}").as_bytes(), &added, 0, Method::Full).unwrap().1;
         let expected = head.replace("NOE:7", "NOE:1") + &body + "5i4i none 42 1 1\n";
         assert!(out == expected.as_bytes(), "{comment} {len}");
+    }
+}
+
+/// 書き出した定跡は読み直せる。1 局面が読める大きさを越えるなら、書き終えずにエラーにする。
+#[test]
+fn a_position_too_long_to_read_back_is_an_error() {
+    let added = layer(&[entry(P, &[row("5i4i", 42)])]);
+    let head = format!("sfen {P}\n5i5h none 1 1 1\n");
+    let next = format!("sfen {}\n4i5i none 1 1 1\n", P.replace("4K4", "5K3"));
+    // 次の sfen 行のために残す 512 バイトまでちょうど届く長さ。
+    let longest = (64 << 20) - 512 - head.len() - "#\n5i4i none 42 1 1\n".len();
+    for (comment, fits) in [(longest, true), (longest + 1, false)] {
+        let text = format!("{head}#{}\n{next}", "a".repeat(comment));
+        match run(text.as_bytes(), &added, 0, Method::Full) {
+            Ok((_, out)) => assert!(fits && read(&out).len() == 2),
+            Err(error) => assert!(!fits && matches!(error, Error::TooLarge(_)), "{error}"),
+        }
+    }
+}
+
+/// 手数だけが違う局面を 1 つにまとめると、同じ手が何行もあることがある。足した値はその全部に入る。
+#[test]
+fn an_added_value_replaces_every_row_of_the_move() {
+    let kings = P.strip_suffix('1').unwrap();
+    let base = format!("sfen {kings}1\n5i4i none 100\nsfen {kings}3\n5i4i none 99\n");
+    let added = layer(&[entry(P, &[row("5i4i", 10)])]);
+    for method in [Method::Full, Method::Partial { limit: 9 }] {
+        let out = run(base.as_bytes(), &added, 0, method).unwrap().1;
+        assert_eq!(bests(&out).into_values().collect::<Vec<_>>(), [Some(10)], "{method:?}");
     }
 }
 

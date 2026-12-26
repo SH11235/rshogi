@@ -10,7 +10,8 @@ use crate::book::lines::{
     BOM, Line, bad_sfen, classify, find_newline, find_sfen, has_rows, strip_ply,
 };
 use crate::book::{
-    DbStyle, Entry, Format, Row, YBB_HEADER_BYTES, YBB_MAGIC, YBB_RECORD_BYTES, no_position,
+    DbStyle, Entry, Format, Row, YBB_HEADER_BYTES, YBB_MAGIC, YBB_RECORD_BYTES,
+    check_written_entry, no_position,
 };
 use crate::error::{Error, Result};
 use crate::key::{Board, Key};
@@ -148,6 +149,7 @@ impl<W: Write> DbWriter<W> {
         self.last = sort_key;
         self.line.clear();
         push_db_entry(&mut self.line, key, ply, rows, self.style)?;
+        check_written_entry(self.line.len())?;
         self.out.write_all(&self.line)?;
         Ok(())
     }

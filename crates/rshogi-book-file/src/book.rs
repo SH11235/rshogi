@@ -808,6 +808,12 @@ pub(crate) fn entry_bytes(len: u64) -> Result<u64> {
     Ok(len)
 }
 
+/// `.db` の 1 局面を `len` バイトで書いてよいか。局面の終わりは次の `sfen` 行を読むまで決まらないので、
+/// その分も残す。
+pub(crate) fn check_written_entry(len: usize) -> Result<()> {
+    entry_bytes((len + MAX_SFEN_BYTES) as u64).map(drop)
+}
+
 /// 1 局面が `len` バイトに収まらなかったとき、次に読む大きさ。
 pub(crate) fn longer_entry(len: u64) -> Result<u64> {
     entry_bytes(len + 1)?;

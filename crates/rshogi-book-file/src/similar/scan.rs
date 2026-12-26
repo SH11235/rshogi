@@ -231,6 +231,9 @@ impl PackedScan {
         // 鍵はバイトの順に並ぶので、範囲の全部に共通するのは、両端で同じ先頭のバイトまで。
         let next = next.unwrap_or(&[0xff; 32]);
         let same = first.iter().zip(next).take_while(|(a, b)| a == b).count();
+        if same == first.len() {
+            return Err(Error::Unsorted);
+        }
         let floors: u32 = self.floors.iter().sum();
         let kings_of = |byte: u8| (usize::from(byte & 1), usize::from(byte >> 1));
         // 2 バイト目の最上位のビットは、盤の最初の升のもの。
@@ -532,5 +535,10 @@ mod tests {
                 assert!(outcomes[0] > 0 && outcomes[2] > 0, "{outcomes:?}");
             }
         }
+        // 盤の途中で鍵が終わる、同じ局面が続く塊。
+        let mut endless = [0xff; 32];
+        endless[..2].copy_from_slice(&[0x01, 0x24]);
+        let bound = Scan::new(&measure.costs[0], false).bound(&endless, Some(&endless));
+        assert!(matches!(bound, Err(Error::Unsorted)));
     }
 }

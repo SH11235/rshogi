@@ -124,7 +124,9 @@ fn arena(rng: &mut ChaCha8Rng, symmetric: bool) -> Vec<(Key, Vec<Step>)> {
                 .chain(pieces[c].iter().map(|&piece| (0, piece)))
             {
                 let sq = *area[c][class].choose(rng).unwrap();
-                placed &= board.squares[sq].is_none();
+                // 行き所の無い香がある定跡は、部分伝播では扱わない。
+                let stuck = piece == PieceType::Lance && sq % 9 == [0, 8][c];
+                placed &= board.squares[sq].is_none() && !stuck;
                 board.squares[sq] = Piece::new(color, piece);
             }
         }
