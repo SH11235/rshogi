@@ -205,6 +205,32 @@ const fn make_hand_base() -> [[ExtBonaPiece; 16]; 2] {
     table
 }
 
+/// 駒ごとの盤上インデックスの起点。下位 16 ビットが先手視点の升 0、上位 16 ビットが後手視点の升 0
+/// (後手から見て升 80) の値。升を足し引きしても半語間の桁上がり・桁借りはない。
+static BOARD_BASE: [u32; 32] = {
+    use super::bona_piece_halfka_hm_merged::{E_KING, F_KING};
+
+    const fn pack(fb: u16, fw: u16) -> u32 {
+        fb as u32 | (fw as u32 + 80) << 16
+    }
+
+    let mut table = [0; 32];
+    let mut pt = 1;
+    while pt <= PieceType::NUM {
+        if let Some(piece_type) = PieceType::from_u8(pt as u8) {
+            let (friend, enemy) = if matches!(piece_type, PieceType::King) {
+                (F_KING as u16, E_KING as u16)
+            } else {
+                (PIECE_BASE[pt][1], PIECE_BASE[pt][0])
+            };
+            table[Piece::new(Color::Black, piece_type).index()] = pack(friend, enemy);
+            table[Piece::new(Color::White, piece_type).index()] = pack(enemy, friend);
+        }
+        pt += 1;
+    }
+    table
+};
+
 const _: () = assert!(std::mem::size_of::<ExtBonaPiece>() == std::mem::size_of::<u32>());
 
 impl ExtBonaPiece {
@@ -229,36 +255,11 @@ impl ExtBonaPiece {
         if piece.is_none() {
             return Self::ZERO;
         }
-        let pt = piece.piece_type();
-        let color = piece.color();
-
-        if pt == PieceType::King {
-            // King 用 BonaPiece: HalfKaHmMerged の F_KING / E_KING を使用
-            use super::bona_piece_halfka_hm_merged::{E_KING, F_KING};
-            let (fb, fw) = if color == Color::Black {
-                // 先手玉: fb = F_KING + sq, fw = E_KING + sq.inverse()
-                (
-                    BonaPiece::new(F_KING as u16 + sq.index() as u16),
-                    BonaPiece::new(E_KING as u16 + sq.inverse().index() as u16),
-                )
-            } else {
-                // 後手玉: fb = E_KING + sq, fw = F_KING + sq.inverse()
-                (
-                    BonaPiece::new(E_KING as u16 + sq.index() as u16),
-                    BonaPiece::new(F_KING as u16 + sq.inverse().index() as u16),
-                )
-            };
-            return Self { fb, fw };
-        }
-
-        let is_friend_black = (color == Color::Black) as usize;
-        let is_friend_white = (color == Color::White) as usize;
-        let base_fb = PIECE_BASE[pt as usize][is_friend_black];
-        let base_fw = PIECE_BASE[pt as usize][is_friend_white];
-
+        let sq = sq.index() as u32;
+        let packed = BOARD_BASE[piece] + sq - (sq << 16);
         Self {
-            fb: BonaPiece::new(base_fb + sq.index() as u16),
-            fw: BonaPiece::new(base_fw + sq.inverse().index() as u16),
+            fb: BonaPiece::new(packed as u16),
+            fw: BonaPiece::new((packed >> 16) as u16),
         }
     }
 
@@ -541,6 +542,35 @@ mod tests {
         );
 
         bp
+    }
+
+    #[test]
+    fn board_base_matches_both_perspectives() {
+        use super::super::bona_piece_halfka_hm_merged::{E_KING, F_KING};
+
+        assert_eq!(ExtBonaPiece::from_board(Piece::NONE, Square::SQ_55), ExtBonaPiece::ZERO);
+        for color in [Color::Black, Color::White] {
+            for pt in (1..=PieceType::NUM).map(|pt| PieceType::from_u8(pt as u8).unwrap()) {
+                let pc = Piece::new(color, pt);
+                for sq in Square::all() {
+                    let expected = |perspective: Color| {
+                        if pt != PieceType::King {
+                            return BonaPiece::from_piece_square(pc, sq, perspective);
+                        }
+                        let base = if perspective == color { F_KING } else { E_KING };
+                        let sq = if perspective == Color::Black {
+                            sq
+                        } else {
+                            sq.inverse()
+                        };
+                        BonaPiece::new((base + sq.index()) as u16)
+                    };
+                    let bp = ExtBonaPiece::from_board(pc, sq);
+                    assert_eq!(bp.fb, expected(Color::Black), "{pc:?} {sq:?}");
+                    assert_eq!(bp.fw, expected(Color::White), "{pc:?} {sq:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -345,6 +345,86 @@ impl Default for ExtMoveBuffer {
     }
 }
 
+/// `ExtMoveBuffer` の末尾へ続けて書き込む口。
+///
+/// 手数を構造体の中に持ち、`finish` で 1 回だけ書き戻す。1 手ごとにバッファの手数を
+/// 読み書きすると、直前の書き込みを待つ依存が手数ぶん続く。
+pub(in crate::movegen) struct MoveWriter<'a> {
+    buffer: &'a mut ExtMoveBuffer,
+    len: usize,
+}
+
+impl<'a> MoveWriter<'a> {
+    #[inline(always)]
+    pub(in crate::movegen) fn new(buffer: &'a mut ExtMoveBuffer) -> Self {
+        let len = buffer.len;
+        Self { buffer, len }
+    }
+
+    /// 書き込んだ手数をバッファへ反映する。
+    #[inline(always)]
+    pub(in crate::movegen) fn finish(self) {
+        self.buffer.len = self.len;
+    }
+
+    /// 手を追加（value=0）。満杯のときの扱いは `ExtMoveBuffer::push_move` と同じ。
+    #[inline(always)]
+    pub(in crate::movegen) fn push(&mut self, mv: Move) {
+        if let Some(slot) = self.buffer.buf.get_mut(self.len) {
+            slot.write(ExtMove::new(mv, 0));
+            self.len += 1;
+        } else {
+            debug_assert!(false, "ExtMoveBuffer overflow beyond MAX_MOVES ({MAX_MOVES})");
+        }
+    }
+
+    /// `targets` の升の昇順に、各升へ `bases` の移動先を替えた手をこの順で追加する（value=0）。
+    ///
+    /// `bases` は移動先を `Square::SQ_11` にして作る。
+    #[inline(always)]
+    pub(in crate::movegen) fn push_to<const N: usize>(
+        &mut self,
+        targets: Bitboard,
+        bases: [Move; N],
+    ) {
+        // 移動先は 0〜1 升のことが多いので、盤の升の数だけ空きがあれば個数を数えない。
+        if self.len > MAX_MOVES - Square::NUM * N {
+            self.len = push_to_nearly_full(self.buffer, self.len, targets, &bases);
+            return;
+        }
+        let base_ptr = self.buffer.buf.as_mut_ptr();
+        for to in targets.iter() {
+            for base in bases {
+                // SAFETY: 書く手は多くても盤の升の数 × N で、その空きがあることを上で確認済み。
+                unsafe {
+                    base_ptr
+                        .add(self.len)
+                        .write(MaybeUninit::new(ExtMove::new(base.with_target(to), 0)))
+                };
+                self.len += 1;
+            }
+        }
+    }
+}
+
+/// 空きが少ないときの `MoveWriter::push_to`。書き込んだ後の手数を返す。
+#[cold]
+#[inline(never)]
+fn push_to_nearly_full(
+    buffer: &mut ExtMoveBuffer,
+    len: usize,
+    targets: Bitboard,
+    bases: &[Move],
+) -> usize {
+    let mut writer = MoveWriter { buffer, len };
+    for to in targets.iter() {
+        for base in bases {
+            writer.push(base.with_target(to));
+        }
+    }
+    writer.len
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +473,45 @@ mod tests {
             let added: Vec<_> = buffer.iter().skip(prefix).map(|ext| ext.mv.raw32()).collect();
             let expected: Vec<_> = targets.iter().map(|to| base.with_target(to).raw32()).collect();
             assert_eq!(added, expected);
+        }
+    }
+
+    #[test]
+    fn move_writer_matches_pushing_one_by_one() {
+        let targets = Bitboard::from_u64_pair(1 | 1 << 40 | 1 << 62, 1 | 1 << 17);
+        let normal = Move::new_move(Square::SQ_55, Square::SQ_11, false);
+        let promoted = Move::new_move(Square::SQ_55, Square::SQ_11, true);
+        // 個数を数えずに書く経路と、空きが少ないときの経路の境目を通す。
+        for prefix in [
+            0,
+            MAX_MOVES - 2 * Square::NUM,
+            MAX_MOVES - 2 * Square::NUM + 1,
+            MAX_MOVES - 16,
+        ] {
+            let mut expected = ExtMoveBuffer::new();
+            let mut actual = ExtMoveBuffer::new();
+            for buffer in [&mut expected, &mut actual] {
+                for _ in 0..prefix {
+                    buffer.push(ExtMove::new(Move::NULL, 7));
+                }
+            }
+            expected.push_move(Move::PASS);
+            for to in targets.iter() {
+                expected.push_move(promoted.with_target(to));
+                expected.push_move(normal.with_target(to));
+            }
+            for to in targets.iter() {
+                expected.push_move(normal.with_target(to));
+            }
+            let mut writer = MoveWriter::new(&mut actual);
+            writer.push(Move::PASS);
+            writer.push_to(targets, [promoted, normal]);
+            writer.push_to(targets, [normal]);
+            writer.push_to(Bitboard::EMPTY, [normal]);
+            writer.finish();
+            let entries =
+                |b: &ExtMoveBuffer| b.iter().map(|e| (e.mv.raw32(), e.value)).collect::<Vec<_>>();
+            assert_eq!(entries(&actual), entries(&expected), "prefix={prefix}");
         }
     }
 

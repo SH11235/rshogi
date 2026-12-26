@@ -21,25 +21,38 @@ use super::PieceType;
 #[repr(transparent)]
 pub struct Hand(u32);
 
+/// 駒種ごとのビット位置とマスク。手駒にならない駒種は (0, 0)。
+static SHIFT_MASK: [(u8, u8); 16] = {
+    let mut table = [(0, 0); 16];
+    table[PieceType::Pawn as usize] = (Hand::PAWN_SHIFT, Hand::PAWN_MASK);
+    table[PieceType::Lance as usize] = (Hand::LANCE_SHIFT, Hand::LANCE_MASK);
+    table[PieceType::Knight as usize] = (Hand::KNIGHT_SHIFT, Hand::KNIGHT_MASK);
+    table[PieceType::Silver as usize] = (Hand::SILVER_SHIFT, Hand::SILVER_MASK);
+    table[PieceType::Gold as usize] = (Hand::GOLD_SHIFT, Hand::GOLD_MASK);
+    table[PieceType::Bishop as usize] = (Hand::BISHOP_SHIFT, Hand::BISHOP_MASK);
+    table[PieceType::Rook as usize] = (Hand::ROOK_SHIFT, Hand::ROOK_MASK);
+    table
+};
+
 impl Hand {
     /// 空の手駒
     pub const EMPTY: Hand = Hand(0);
 
     // ビットシフト・マスク定数
-    const PAWN_SHIFT: u32 = 0;
-    const PAWN_MASK: u32 = 0x1F; // 5bit (最大18枚)
-    const LANCE_SHIFT: u32 = 5;
-    const LANCE_MASK: u32 = 0x07; // 3bit (最大4枚)
-    const KNIGHT_SHIFT: u32 = 8;
-    const KNIGHT_MASK: u32 = 0x07;
-    const SILVER_SHIFT: u32 = 11;
-    const SILVER_MASK: u32 = 0x07;
-    const GOLD_SHIFT: u32 = 14;
-    const GOLD_MASK: u32 = 0x07;
-    const BISHOP_SHIFT: u32 = 17;
-    const BISHOP_MASK: u32 = 0x03; // 2bit (最大2枚)
-    const ROOK_SHIFT: u32 = 19;
-    const ROOK_MASK: u32 = 0x03;
+    const PAWN_SHIFT: u8 = 0;
+    const PAWN_MASK: u8 = 0x1F; // 5bit (最大18枚)
+    const LANCE_SHIFT: u8 = 5;
+    const LANCE_MASK: u8 = 0x07; // 3bit (最大4枚)
+    const KNIGHT_SHIFT: u8 = 8;
+    const KNIGHT_MASK: u8 = 0x07;
+    const SILVER_SHIFT: u8 = 11;
+    const SILVER_MASK: u8 = 0x07;
+    const GOLD_SHIFT: u8 = 14;
+    const GOLD_MASK: u8 = 0x07;
+    const BISHOP_SHIFT: u8 = 17;
+    const BISHOP_MASK: u8 = 0x03; // 2bit (最大2枚)
+    const ROOK_SHIFT: u8 = 19;
+    const ROOK_MASK: u8 = 0x03;
 
     /// 指定駒種の枚数を取得
     #[inline]
@@ -110,17 +123,11 @@ impl Hand {
     ///
     /// 玉および成駒に対しては (0, 0) を返す（手駒としては扱わない）ため、
     /// 公開メソッドからそれらを渡さないことが前提となる。
+    // 駒種は局面ごとにばらつくので、分岐表の飛び先が当たらない。表引きにして分岐をなくす。
+    #[inline(always)]
     const fn shift_mask(pt: PieceType) -> (u32, u32) {
-        match pt {
-            PieceType::Pawn => (Self::PAWN_SHIFT, Self::PAWN_MASK),
-            PieceType::Lance => (Self::LANCE_SHIFT, Self::LANCE_MASK),
-            PieceType::Knight => (Self::KNIGHT_SHIFT, Self::KNIGHT_MASK),
-            PieceType::Silver => (Self::SILVER_SHIFT, Self::SILVER_MASK),
-            PieceType::Gold => (Self::GOLD_SHIFT, Self::GOLD_MASK),
-            PieceType::Bishop => (Self::BISHOP_SHIFT, Self::BISHOP_MASK),
-            PieceType::Rook => (Self::ROOK_SHIFT, Self::ROOK_MASK),
-            _ => (0, 0), // King, 成駒は手駒にならない
-        }
+        let (shift, mask) = SHIFT_MASK[pt as usize & 15];
+        (shift as u32, mask as u32)
     }
 }
 
@@ -143,5 +150,34 @@ mod tests {
         let hand3 = Hand::EMPTY.add(PieceType::Rook);
         assert!(!hand1.is_superior_or_equal(hand3));
         assert!(!hand3.is_superior_or_equal(hand1));
+    }
+    #[test]
+    fn hand_fields_are_independent_for_every_piece_and_count() {
+        let layout = [
+            (PieceType::Pawn, 0, 18),
+            (PieceType::Lance, 5, 4),
+            (PieceType::Knight, 8, 4),
+            (PieceType::Silver, 11, 4),
+            (PieceType::Gold, 14, 4),
+            (PieceType::Bishop, 17, 2),
+            (PieceType::Rook, 19, 2),
+        ];
+        for (pt, shift, max) in layout {
+            let mut hand = Hand::EMPTY;
+            for count in 0..=max {
+                assert_eq!(hand.raw(), count << shift, "{pt:?}");
+                for (other, _, _) in layout {
+                    assert_eq!(hand.count(other), if other == pt { count } else { 0 });
+                }
+                assert_eq!(Hand::EMPTY.set(pt, count), hand);
+                if count > 0 {
+                    assert_eq!(hand.sub(pt).add(pt), hand);
+                }
+                hand = hand.add(pt);
+            }
+        }
+        for pt in [PieceType::King, PieceType::ProPawn, PieceType::Dragon] {
+            assert_eq!(Hand::from_raw(u32::MAX).count(pt), 0);
+        }
     }
 }

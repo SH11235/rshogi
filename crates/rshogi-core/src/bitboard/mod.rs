@@ -10,6 +10,13 @@
 mod bitboard256;
 mod check_candidate;
 mod core;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512bitalg"
+))]
+mod king_lines_avx512;
 mod sliders;
 #[cfg(all(
     target_arch = "x86_64",
@@ -25,6 +32,13 @@ pub use bitboard256::Bitboard256;
 pub use check_candidate::check_candidate_bb;
 pub use core::Bitboard;
 pub use core::BitboardIter;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512bitalg"
+))]
+pub(crate) use king_lines_avx512::KingLineView;
 pub use sliders::*;
 pub use step_effects::{BISHOP_STEP, ROOK_STEP};
 pub use tables::*;

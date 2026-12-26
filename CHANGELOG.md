@@ -22,6 +22,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - `rshogi-usi` が知らせる `USI_Hash` の上限を 4096 MB から 33554432 MB に上げた。上限で値を切り詰める GUI や、`engine_options.txt` でも 4 GB を超える置換表を指定できる。
 - `Stochastic_Ponder` が有効のとき、`ponderhit` の後の探索で置換表の世代を進めないようにした。先読みで書いた内容が、古い探索のものとして上書きされにくくなる。`rshogi-core` の `LimitsType` に `continues_ponder` (既定 `false`) を足した。
 - 探索定数の option を 3 つ足した。`SPSA_MAIN_HIST_SEARCH_DECAY` は、探索を始めるたびに静かな手の履歴 (main history) へ掛ける減衰 (/1024)。`SPSA_LMP_BASE` と `SPSA_LMP_DEPTH_SQ_NUM` は、静かな手を打ち切る手数の式の定数。既定値では探索は変わらない。
+- `rshogi-core` の `MovePicker` の公開 API を変えた。`new`・`new_evasions`・`new_probcut` から continuation history の引数をなくし、`next_move` に探索スタック (`&StackArray`) を渡す。採点には、`stack[ply - n].cont_hist_key` (静かな手は `n` = 1・2・3・4・6、王手回避手は `n` = 1) を読む。`ply` より前の段は、手が無いものとして扱う。使われなくなった `Position::generate_quiets` と `Position::generate_evasions_ext` を削除した。`movegen::generate_with_type` を使う。
 - 詰将棋の作品を検証できるようにした。正解手順のほかに詰まし方 (余詰・迂回・手順前後・非限定・最終手余詰) と変同があるかを調べ、完全作かどうかを判定する。`mate_bench --shortest tsume --check-work <王手・応手ごとのノード数>` で使い、`rshogi-core` では `DfpnSolver::check_work` を呼ぶ。詰みを解く探索は変わらない。
 - cargo feature `fixed-search-params` を足した (既定では無効)。`RSHOGI_EMBED_SPSA_PARAMS` で焼き込む探索係数を、探索中の読み取りも含めてコンパイル時の定数にする。同じ値なら探索の結果は変わらず、1 スレッドの NPS が約 3% 上がった (Ryzen 9 9955HX、AVX-512、PGO + BOLT の 1 つの構成での計測)。起動後は係数を変えられず、違う値の指定は適用せずに知らせるので、調整には使えない。`docs/build.md` を参照。
 - `rshogi-core` の `Search::set_search_tune_params` は適用したかを `bool` で返し、`SearchTuneSetResult` に `rejected` を足した。`fixed-search-params` を付けない build では、これまでどおりすべて適用する。

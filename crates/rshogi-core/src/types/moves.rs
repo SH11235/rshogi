@@ -169,7 +169,8 @@ impl Move {
     /// 【重要】PASS/WINは bit14=1 だが駒打ちではない
     #[inline]
     pub const fn is_drop(self) -> bool {
-        (self.0 & Self::DROP_FLAG) != 0 && !self.is_pass() && !self.is_win()
+        // 駒打ちに成りは無いので、両方のフラグが立つのは PASS/WIN だけ
+        (self.0 & (Self::DROP_FLAG | Self::PROMOTE_FLAG)) == Self::DROP_FLAG
     }
 
     /// 成りかどうか（PASS/WIN除外）
@@ -177,7 +178,7 @@ impl Move {
     /// 【重要】PASS/WINは bit15=1 だが成りではない
     #[inline]
     pub const fn is_promote(self) -> bool {
-        (self.0 & Self::PROMOTE_FLAG) != 0 && !self.is_pass() && !self.is_win()
+        (self.0 & (Self::DROP_FLAG | Self::PROMOTE_FLAG)) == Self::PROMOTE_FLAG
     }
 
     /// 無効な指し手かどうか
@@ -277,6 +278,9 @@ impl Move {
         }
 
         if (value32 & Self::DROP_FLAG) != 0 {
+            if (value32 & Self::PROMOTE_FLAG) != 0 {
+                return None;
+            }
             let piece = (value32 & Self::FROM_MASK) >> Self::FROM_SHIFT;
             if piece == 0 || piece > PieceType::Gold as u32 {
                 return None;
@@ -443,6 +447,11 @@ mod tests {
         // invalid drop piece type
         let raw = 0x4000 | (8 << 7) | Square::SQ_55.raw() as u16;
         assert_eq!(Move::from_u16_checked(raw), None);
+
+        // 駒打ちと成りの両方のフラグを持つ値は、PASS と WIN だけが有効
+        let raw = 0xC000 | ((PieceType::Pawn as u16) << 7) | Square::SQ_55.raw() as u16;
+        assert_eq!(Move::from_u16_checked(raw), None);
+        assert_eq!(Move::from_u16_checked(Move::WIN.to_u16()), Some(Move::WIN));
 
         // PASS手のu16往復（TT保存/読み出しで使用される）
         let pass_u16 = Move::PASS.to_u16();

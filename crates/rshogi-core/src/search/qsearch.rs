@@ -13,9 +13,9 @@ use super::eval_helpers::correction_value;
 use super::movepicker::Stage;
 use super::movepicker::piece_value;
 use super::search_helpers::{
-    apply_quiet_decay, check_abort, clear_cont_history_for_null, cont_history_keys,
-    do_move_and_push, move_order_hint, nnue_evaluate, nnue_evaluate_cached, nnue_pop,
-    save_move_order_hint, set_cont_history_for_move, transposition_key,
+    apply_quiet_decay, check_abort, clear_cont_history_for_null, do_move_and_push, move_order_hint,
+    nnue_evaluate, nnue_evaluate_cached, nnue_pop, save_move_order_hint, set_cont_history_for_move,
+    transposition_key,
 };
 use super::stats::{inc_stat, inc_stat_by_depth};
 #[cfg(feature = "tt-trace")]
@@ -24,7 +24,7 @@ use super::tt_sanity::{
     maybe_log_invalid_tt_data, maybe_trace_tt_cutoff, maybe_trace_tt_probe, maybe_trace_tt_write,
 };
 use super::tt_sanity::{is_valid_tt_eval, is_valid_tt_stored_value};
-use super::types::{ContHistKey, NodeType, draw_value, value_from_tt, value_to_tt};
+use super::types::{NodeType, draw_value, value_from_tt, value_to_tt};
 use super::{LimitsType, MovePicker, TimeManagement};
 
 /// 静止探索
@@ -408,18 +408,12 @@ pub(super) fn qsearch<const NT: u8>(
         Move::NONE
     };
 
-    // 王手されていない静止探索は capture だけを採点し、continuation history を引かない。
-    let cont_tables = if in_check {
-        cont_history_keys(st, ply)
-    } else {
-        [ContHistKey::null_sentinel(); 6]
-    };
     // 王手されていない静止探索では quiet checks を生成しない。
     let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move, !in_check);
     let mut mp = if in_check {
-        MovePicker::new_evasions(pos, picker_move, ply, cont_tables, ctx.generate_all_legal_moves)
+        MovePicker::new_evasions(pos, picker_move, ply, ctx.generate_all_legal_moves)
     } else {
-        MovePicker::new(pos, picker_move, DEPTH_QS, ply, cont_tables, ctx.generate_all_legal_moves)
+        MovePicker::new(pos, picker_move, DEPTH_QS, ply, ctx.generate_all_legal_moves)
     };
 
     let mut move_count = 0;
@@ -434,7 +428,7 @@ pub(super) fn qsearch<const NT: u8>(
         // next_move の呼び出しを囲むブロックの終わりで破棄され、下の再帰呼び出しの間は生存しない。
         let mv = {
             let h = unsafe { ctx.history.as_ref_unchecked() };
-            mp.next_move(pos, h, ctx.shared)
+            mp.next_move(pos, h, ctx.shared, &st.stack)
         };
         if mv == Move::NONE {
             break;

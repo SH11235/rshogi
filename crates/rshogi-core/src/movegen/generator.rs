@@ -9,7 +9,7 @@ use crate::position::Position;
 use crate::types::{Color, Move, Piece, PieceType, Square};
 
 use super::movelist::MoveList;
-use super::types::ExtMoveBuffer;
+use super::types::{ExtMoveBuffer, MoveWriter};
 
 #[cfg(test)]
 mod equivalence_tests;
@@ -96,13 +96,14 @@ fn pawn_pushes(us: Color, pawns: Bitboard) -> Bitboard {
     }
 }
 
-fn generate_pawn_moves(
+/// 歩の移動による指し手を生成
+#[inline(always)]
+fn generate_pawn_moves<const ALL: bool>(
     pos: &Position,
+    us: Color,
     target: Bitboard,
-    buffer: &mut ExtMoveBuffer,
-    promo_mode: PromotionMode,
+    writer: &mut MoveWriter,
 ) {
-    let us = pos.side_to_move();
     let targets = pawn_pushes(us, pos.pieces(us, PieceType::Pawn)) & target;
     let promo_ranks = enemy_field(us);
     let rank1 = rank1_bb(us);
@@ -112,35 +113,28 @@ fn generate_pawn_moves(
 
     // 一段移動は升番号の大小関係を保つため、移動先順でも移動元順と一致する。
     for to in targets.iter() {
-        let from = Square::from_u8((to.raw() as i16 + from_delta) as u8)
-            .expect("歩の移動先から逆算した移動元は盤内");
-        if promo_ranks.contains(to) {
-            add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-            if matches!(promo_mode, PromotionMode::Both) && !rank1.contains(to) {
-                add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
-            }
-        } else {
-            add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
+        // SAFETY: 移動先は歩を一段進めた升なので、逆算した移動元は盤内。
+        let from = unsafe { Square::from_u8_unchecked((to.raw() as i8 + from_delta) as u8) };
+        let promote = promo_ranks.contains(to);
+        let pc = if promote { promoted_pc } else { moved_pc };
+        writer.push(Move::new_move_with_piece(from, to, promote, pc));
+        if ALL && promote && !rank1.contains(to) {
+            writer.push(Move::new_move_with_piece(from, to, false, moved_pc));
         }
     }
 }
 
 /// 角・飛を統合した bitboard の pop 順（移動元の升の昇順）で生成する。
 /// MovePicker の同点時の順序が探索木とノード数に影響するため、駒種別には分けない。
-fn generate_br_moves(
+#[inline(always)]
+fn generate_br_moves<const ALL: bool>(
     pos: &Position,
+    us: Color,
     target: Bitboard,
-    buffer: &mut ExtMoveBuffer,
-    include_non_promotions: bool,
+    writer: &mut MoveWriter,
 ) {
-    let us = pos.side_to_move();
     let bishops = pos.pieces(us, PieceType::Bishop);
     let pieces = bishops | pos.pieces(us, PieceType::Rook);
-
-    if pieces.is_empty() {
-        return;
-    }
-
     let promo_ranks = enemy_field(us);
     let occupied = pos.occupied();
 
@@ -158,53 +152,39 @@ fn generate_br_moves(
                 Piece::make(us, PieceType::Dragon),
             )
         };
+        let promoted = Move::new_move_with_piece(from, Square::SQ_11, true, promoted_pc);
+        let normal = Move::new_move_with_piece(from, Square::SQ_11, false, pc);
+        // 成れる移動先を先に、残りを後に並べる。移動元が敵陣なら全ての移動先で成れる。
         let attacks = attacks & target;
-        let from_in_promo = promo_ranks.contains(from);
-
-        if from_in_promo {
-            // 移動元が敵陣なら全ての移動先で成れる
-            for to in attacks.iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-                if include_non_promotions {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
-            }
+        let promo_targets = attacks & promotable_targets(promo_ranks, from);
+        if ALL {
+            writer.push_to(promo_targets, [promoted, normal]);
         } else {
-            // 移動元が非敵陣: まず敵陣への移動(成り)、次に非敵陣への移動(不成り)
-            let promo_targets = attacks & promo_ranks;
-            let non_promo_targets = attacks & !promo_ranks;
-
-            for to in promo_targets.iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-                if include_non_promotions {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, pc));
-                }
-            }
-            buffer.push_moves_to(
-                non_promo_targets,
-                Move::new_move_with_piece(from, Square::SQ_11, false, pc),
-            );
+            writer.push_to(promo_targets, [promoted]);
         }
+        writer.push_to(attacks & !promo_targets, [normal]);
     }
 }
 
-fn generate_ghd_moves(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuffer) {
-    generate_gold_major_moves::<false>(pos, target, buffer);
-}
-
-fn generate_ghdk_moves(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuffer) {
-    generate_gold_major_moves::<true>(pos, target, buffer);
+/// `from` から動く駒が成れる移動先
+#[inline(always)]
+fn promotable_targets(promo_ranks: Bitboard, from: Square) -> Bitboard {
+    if promo_ranks.contains(from) {
+        Bitboard::ALL
+    } else {
+        promo_ranks
+    }
 }
 
 /// 金相当・馬・龍と、KING が真なら玉を統合した bitboard の pop 順で生成する。
 /// 同点時の探索順と、固定した perft・bench のノード数を保つため、駒種別には分けない。
-#[inline]
+#[inline(always)]
 fn generate_gold_major_moves<const KING: bool>(
     pos: &Position,
+    us: Color,
     target: Bitboard,
-    buffer: &mut ExtMoveBuffer,
+    writer: &mut MoveWriter,
 ) {
-    let us = pos.side_to_move();
     let occupied = pos.occupied();
     let golds = pos.golds_c(us);
     let horses = pos.pieces(us, PieceType::Horse);
@@ -224,138 +204,135 @@ fn generate_gold_major_moves<const KING: bool>(
         } else {
             (king_effect(from), Piece::make(us, PieceType::King))
         };
-        buffer.push_moves_to(
-            attacks & target,
-            Move::new_move_with_piece(from, Square::SQ_11, false, pc),
-        );
+        writer
+            .push_to(attacks & target, [Move::new_move_with_piece(from, Square::SQ_11, false, pc)]);
     }
 }
 
 /// 香の移動による指し手を生成
-fn generate_lance_moves(
+///
+/// 成る手を先に、成らない手を後に並べる。1 段目への不成は行き場がないため常に除く。
+/// `ALL` が偽でも 3 段目への不成は生成し、2 段目への不成は `ALL` のときだけ生成する。
+#[inline(always)]
+fn generate_lance_moves<const ALL: bool>(
     pos: &Position,
+    us: Color,
     target: Bitboard,
-    buffer: &mut ExtMoveBuffer,
-    include_non_promotions: bool,
+    writer: &mut MoveWriter,
 ) {
-    let us = pos.side_to_move();
-    let lances = pos.pieces(us, PieceType::Lance);
-
-    if lances.is_empty() {
-        return;
-    }
-
     let promo_ranks = enemy_field(us);
-    let rank1 = rank1_bb(us);
     let occupied = pos.occupied();
-
-    // 成り手を先に全列挙、次に不成手を列挙 (2パス)
-    // All=false (include_non_promotions=false) でも3段目(後手なら7段目)不成は生成する
-    // 1段目不成は行き場がないため常に除外、2段目不成は All 時のみ
-    let rank12 = rank12_bb(us);
-    let non_promo_mask = if include_non_promotions {
-        !rank1
-    } else {
-        !rank12
-    };
-
+    let non_promo_mask = if ALL { !rank1_bb(us) } else { !rank12_bb(us) };
     let moved_pc = Piece::make(us, PieceType::Lance);
     let promoted_pc = Piece::make(us, PieceType::ProLance);
 
-    for from in lances.iter() {
+    for from in pos.pieces(us, PieceType::Lance).iter() {
         let attacks = lance_effect(us, from, occupied) & target;
-
-        // Pass 1: 成り手 (敵陣内の移動先)
-        let promo_targets = attacks & promo_ranks;
-        buffer.push_moves_to(
-            promo_targets,
-            Move::new_move_with_piece(from, Square::SQ_11, true, promoted_pc),
+        writer.push_to(
+            attacks & promo_ranks,
+            [Move::new_move_with_piece(
+                from,
+                Square::SQ_11,
+                true,
+                promoted_pc,
+            )],
         );
-
-        // Pass 2: 不成手 (eligible な移動先)
-        let non_promo_targets = attacks & non_promo_mask;
-        buffer.push_moves_to(
-            non_promo_targets,
-            Move::new_move_with_piece(from, Square::SQ_11, false, moved_pc),
+        writer.push_to(
+            attacks & non_promo_mask,
+            [Move::new_move_with_piece(
+                from,
+                Square::SQ_11,
+                false,
+                moved_pc,
+            )],
         );
     }
 }
 
 /// 桂の移動による指し手を生成
-fn generate_knight_moves(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuffer) {
-    let us = pos.side_to_move();
-    let knights = pos.pieces(us, PieceType::Knight);
-
-    if knights.is_empty() {
-        return;
-    }
-
+///
+/// 3 段目への不成は戦術的価値があるため常に生成する。
+#[inline(always)]
+fn generate_knight_moves(pos: &Position, us: Color, target: Bitboard, writer: &mut MoveWriter) {
     let promo_ranks = enemy_field(us);
     let rank12 = rank12_bb(us);
-
     let moved_pc = Piece::make(us, PieceType::Knight);
     let promoted_pc = Piece::make(us, PieceType::ProKnight);
 
-    for from in knights.iter() {
+    for from in pos.pieces(us, PieceType::Knight).iter() {
         let attacks = knight_effect(us, from) & target;
-
-        for to in attacks.iter() {
-            if promo_ranks.contains(to) {
-                // 敵陣内：成る手を生成
-                add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-
-                // 桂馬の3段目不成は戦術的価値があるため常に生成
-                // 1,2段目は行き場がないので不成は生成しない
-                if !rank12.contains(to) {
-                    add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
-                }
-            } else {
-                // 敵陣外：不成のみ（成りは不可能）
-                add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
-            }
+        let promoted = Move::new_move_with_piece(from, Square::SQ_11, true, promoted_pc);
+        let normal = Move::new_move_with_piece(from, Square::SQ_11, false, moved_pc);
+        // 1 枚の桂の移動先はすべて同じ段なので、段の判定は 1 回で済む。
+        if (attacks & promo_ranks).is_empty() {
+            writer.push_to(attacks, [normal]);
+        } else if (attacks & rank12).is_empty() {
+            writer.push_to(attacks, [promoted, normal]);
+        } else {
+            writer.push_to(attacks, [promoted]);
         }
     }
 }
 
 /// 銀の移動による指し手を生成
-fn generate_silver_moves(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuffer) {
-    let us = pos.side_to_move();
-    let silvers = pos.pieces(us, PieceType::Silver);
-
-    if silvers.is_empty() {
-        return;
-    }
-
+#[inline(always)]
+fn generate_silver_moves(pos: &Position, us: Color, target: Bitboard, writer: &mut MoveWriter) {
     let promo_ranks = enemy_field(us);
-
     let moved_pc = Piece::make(us, PieceType::Silver);
     let promoted_pc = Piece::make(us, PieceType::ProSilver);
 
-    for from in silvers.iter() {
+    for from in pos.pieces(us, PieceType::Silver).iter() {
         let attacks = silver_effect(us, from) & target;
-        let from_in_promo = promo_ranks.contains(from);
-
-        if from_in_promo {
-            // 敵陣からなら全ての移動先で成れる
-            for to in attacks.iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-                add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
-            }
-        } else {
-            // 非敵陣: まず敵陣への移動(成り+不成り)、次に非敵陣への移動(不成りのみ)
-            let promo_targets = attacks & promo_ranks;
-            let non_promo_targets = attacks & !promo_ranks;
-
-            for to in promo_targets.iter() {
-                add_move(buffer, Move::new_move_with_piece(from, to, true, promoted_pc));
-                add_move(buffer, Move::new_move_with_piece(from, to, false, moved_pc));
-            }
-            buffer.push_moves_to(
-                non_promo_targets,
-                Move::new_move_with_piece(from, Square::SQ_11, false, moved_pc),
-            );
-        }
+        let promoted = Move::new_move_with_piece(from, Square::SQ_11, true, promoted_pc);
+        let normal = Move::new_move_with_piece(from, Square::SQ_11, false, moved_pc);
+        // 成れる移動先 (成と不成) を先に、残りを後に並べる。
+        let promo_targets = attacks & promotable_targets(promo_ranks, from);
+        writer.push_to(promo_targets, [promoted, normal]);
+        writer.push_to(attacks & !promo_targets, [normal]);
     }
+}
+
+/// 盤上の駒を動かす手を生成する。`KING` が偽なら玉の手を除く。
+///
+/// 手番 (`BLACK`) と不成を含めるか (`ALL`) を定数にして、駒種ごとの関数を 1 つに展開する。
+/// 手番ごとの表・マスクの選択が消え、書き込み位置も駒種をまたいでレジスタに残る。
+#[inline(never)]
+fn generate_board_moves_for<const BLACK: bool, const ALL: bool, const KING: bool>(
+    pos: &Position,
+    buffer: &mut ExtMoveBuffer,
+    target: Bitboard,
+    pawn_target: Bitboard,
+) {
+    let us = if BLACK { Color::Black } else { Color::White };
+    debug_assert_eq!(us, pos.side_to_move());
+    let mut writer = MoveWriter::new(buffer);
+    // MovePicker の同点時と root の手の順を通じて探索木が変わるため、固定した bench のノード数を保つようこの生成順を変えない。
+    generate_pawn_moves::<ALL>(pos, us, pawn_target, &mut writer);
+    generate_lance_moves::<ALL>(pos, us, target, &mut writer);
+    generate_knight_moves(pos, us, target, &mut writer);
+    generate_silver_moves(pos, us, target, &mut writer);
+    // 角+飛: 1つの bitboard にまとめて pop 順で生成
+    generate_br_moves::<ALL>(pos, us, target, &mut writer);
+    // 金相当+馬+龍(+玉): 1つの bitboard にまとめて pop 順で生成
+    generate_gold_major_moves::<KING>(pos, us, target, &mut writer);
+    writer.finish();
+}
+
+#[inline]
+fn generate_board_moves<const KING: bool>(
+    pos: &Position,
+    buffer: &mut ExtMoveBuffer,
+    target: Bitboard,
+    pawn_target: Bitboard,
+    all: bool,
+) {
+    let generate = match (pos.side_to_move(), all) {
+        (Color::Black, false) => generate_board_moves_for::<true, false, KING>,
+        (Color::White, false) => generate_board_moves_for::<false, false, KING>,
+        (Color::Black, true) => generate_board_moves_for::<true, true, KING>,
+        (Color::White, true) => generate_board_moves_for::<false, true, KING>,
+    };
+    generate(pos, buffer, target, pawn_target);
 }
 
 // ============================================================================
@@ -496,24 +473,33 @@ fn generate_non_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMov
 // メイン生成関数
 // ============================================================================
 
+/// 駒を取らず、盤上の駒を動かす手を追記する。王手がかかっていない局面で呼ぶこと。
+///
+/// 続けて `generate_drops` を呼ぶと、`GenType::Quiets` (`all` が真なら `QuietsAll`) と同じ手が同じ順に並ぶ。
+#[inline]
+pub(crate) fn generate_quiet_board_moves(pos: &Position, buffer: &mut ExtMoveBuffer, all: bool) {
+    let empties = !pos.occupied();
+    generate_board_moves::<true>(pos, buffer, empties, empties, all);
+}
+
+/// 空いている升へ持ち駒を打つ手を追記する。王手がかかっていない局面で呼ぶこと。
+#[inline]
+pub(crate) fn generate_drops(pos: &Position, buffer: &mut ExtMoveBuffer) {
+    let empties = !pos.occupied();
+    generate_pawn_drops(pos, empties, buffer);
+    generate_non_pawn_drops(pos, empties, buffer);
+}
+
 /// 王手がかかっていないときの全ての指し手を生成（pseudo-legal）
+#[inline]
 fn generate_non_evasions_core(
     pos: &Position,
     buffer: &mut ExtMoveBuffer,
     targets: GenerateTargets,
-    include_non_promotions: bool,
-    pawn_promo_mode: PromotionMode,
+    all: bool,
     include_drops: bool,
 ) {
-    // MovePicker の同点時と root の手の順を通じて探索木が変わるため、固定した bench のノード数を保つようこの生成順を変えない。
-    generate_pawn_moves(pos, targets.pawn, buffer, pawn_promo_mode);
-    generate_lance_moves(pos, targets.general, buffer, include_non_promotions);
-    generate_knight_moves(pos, targets.general, buffer);
-    generate_silver_moves(pos, targets.general, buffer);
-    // 角+飛: 1つの bitboard にまとめて pop 順で生成
-    generate_br_moves(pos, targets.general, buffer, include_non_promotions);
-    // 金相当+馬+龍+玉: 1つの bitboard にまとめて pop 順で生成
-    generate_ghdk_moves(pos, targets.general, buffer);
+    generate_board_moves::<true>(pos, buffer, targets.general, targets.pawn, all);
 
     if include_drops {
         let drop_target = targets.drop & !pos.occupied();
@@ -526,19 +512,14 @@ fn generate_non_evasions_core(
 pub fn generate_non_evasions(pos: &Position, buffer: &mut ExtMoveBuffer) -> usize {
     let us = pos.side_to_move();
     let targets = GenerateTargets::with_drop(!pos.pieces_c(us), !pos.occupied());
-    generate_non_evasions_core(pos, buffer, targets, false, PromotionMode::PromoteOnly, true);
+    generate_non_evasions_core(pos, buffer, targets, false, true);
     buffer.len()
 }
 
 /// 王手回避手を生成（pseudo-legal）
-fn generate_evasions_with_promos(
-    pos: &Position,
-    buffer: &mut ExtMoveBuffer,
-    include_non_promotions: bool,
-    pawn_promo_mode: PromotionMode,
-) {
+fn generate_evasions_with_promos(pos: &Position, buffer: &mut ExtMoveBuffer, all: bool) {
     generate_king_evasions(pos, buffer);
-    generate_non_king_evasions(pos, buffer, include_non_promotions, pawn_promo_mode);
+    generate_non_king_evasions(pos, buffer, all);
 }
 
 /// 王手回避のうち、玉を動かす候補だけを追記する。
@@ -628,15 +609,10 @@ pub fn generate_non_king_evasions_all(pos: &Position, buffer: &mut ExtMoveBuffer
         }
         return;
     }
-    generate_non_king_evasions(pos, buffer, true, PromotionMode::Both);
+    generate_non_king_evasions(pos, buffer, true);
 }
 
-fn generate_non_king_evasions(
-    pos: &Position,
-    buffer: &mut ExtMoveBuffer,
-    include_non_promotions: bool,
-    pawn_promo_mode: PromotionMode,
-) {
+fn generate_non_king_evasions(pos: &Position, buffer: &mut ExtMoveBuffer, all: bool) {
     let mut checkers = pos.checkers();
     let checker_sq = checkers.pop();
     if !checkers.is_empty() {
@@ -647,15 +623,7 @@ fn generate_non_king_evasions(
     let drop_target = between; // 合駒は間の升
     let move_target = between | Bitboard::from_square(checker_sq); // 移動は間 + 王手駒
 
-    // 同点時の探索順と、固定した bench のノード数を保つため、王手回避でもこの駒種順を固定する。
-    generate_pawn_moves(pos, move_target, buffer, pawn_promo_mode);
-    generate_lance_moves(pos, move_target, buffer, include_non_promotions);
-    generate_knight_moves(pos, move_target, buffer);
-    generate_silver_moves(pos, move_target, buffer);
-    // 角+飛
-    generate_br_moves(pos, move_target, buffer, include_non_promotions);
-    // 金相当+馬+龍（玉なし）
-    generate_ghd_moves(pos, move_target, buffer);
+    generate_board_moves::<false>(pos, buffer, move_target, move_target, all);
 
     // 駒打ち（合駒のみ）
     if !drop_target.is_empty() {
@@ -666,7 +634,7 @@ fn generate_non_king_evasions(
 
 /// 王手回避手を生成（pseudo-legal）
 pub fn generate_evasions(pos: &Position, buffer: &mut ExtMoveBuffer) -> usize {
-    generate_evasions_with_promos(pos, buffer, false, PromotionMode::PromoteOnly);
+    generate_evasions_with_promos(pos, buffer, false);
     buffer.len()
 }
 
@@ -1086,24 +1054,11 @@ fn generate_checks(
     }
 }
 
-fn generate_recaptures(
-    pos: &Position,
-    buffer: &mut ExtMoveBuffer,
-    sq: Square,
-    include_non_promotions: bool,
-    pawn_promo_mode: PromotionMode,
-) {
+fn generate_recaptures(pos: &Position, buffer: &mut ExtMoveBuffer, sq: Square, all: bool) {
     let target = Bitboard::from_square(sq);
     // 取り返し手の生成は移動のみ（駒打ちは含めない）
     let targets = GenerateTargets::new(target);
-    generate_non_evasions_core(
-        pos,
-        buffer,
-        targets,
-        include_non_promotions,
-        pawn_promo_mode,
-        false,
-    );
+    generate_non_evasions_core(pos, buffer, targets, all, false);
 }
 
 /// GenType に応じた指し手生成（pseudo-legal）
@@ -1123,33 +1078,19 @@ pub fn generate_with_type(
         // 通常局面
         NonEvasions => {
             let targets = GenerateTargets::with_drop(!pos.pieces_c(us), empties);
-            generate_non_evasions_core(
-                pos,
-                buffer,
-                targets,
-                false,
-                PromotionMode::PromoteOnly,
-                true,
-            );
+            generate_non_evasions_core(pos, buffer, targets, false, true);
         }
         NonEvasionsAll => {
             let targets = GenerateTargets::with_drop(!pos.pieces_c(us), empties);
-            generate_non_evasions_core(pos, buffer, targets, true, PromotionMode::Both, true);
+            generate_non_evasions_core(pos, buffer, targets, true, true);
         }
         Quiets => {
             let targets = GenerateTargets::with_drop(empties, empties);
-            generate_non_evasions_core(
-                pos,
-                buffer,
-                targets,
-                false,
-                PromotionMode::PromoteOnly,
-                true,
-            );
+            generate_non_evasions_core(pos, buffer, targets, false, true);
         }
         QuietsAll => {
             let targets = GenerateTargets::with_drop(empties, empties);
-            generate_non_evasions_core(pos, buffer, targets, true, PromotionMode::Both, true);
+            generate_non_evasions_core(pos, buffer, targets, true, true);
         }
         QuietsProMinus => {
             // targetPawn = ~enemy_field & empties で歩の敵陣成りを事前除外
@@ -1159,14 +1100,7 @@ pub fn generate_with_type(
                 pawn: pawn_target,
                 drop: empties,
             };
-            generate_non_evasions_core(
-                pos,
-                buffer,
-                targets,
-                false,
-                PromotionMode::PromoteOnly,
-                true,
-            );
+            generate_non_evasions_core(pos, buffer, targets, false, true);
         }
         QuietsProMinusAll => {
             // targetPawn = ~enemy_field & empties で歩の敵陣成りを事前除外
@@ -1176,22 +1110,15 @@ pub fn generate_with_type(
                 pawn: pawn_target,
                 drop: empties,
             };
-            generate_non_evasions_core(pos, buffer, targets, true, PromotionMode::Both, true);
+            generate_non_evasions_core(pos, buffer, targets, true, true);
         }
         Captures => {
             let targets = GenerateTargets::new(enemy);
-            generate_non_evasions_core(
-                pos,
-                buffer,
-                targets,
-                false,
-                PromotionMode::PromoteOnly,
-                false,
-            );
+            generate_non_evasions_core(pos, buffer, targets, false, false);
         }
         CapturesAll => {
             let targets = GenerateTargets::new(enemy);
-            generate_non_evasions_core(pos, buffer, targets, true, PromotionMode::Both, false);
+            generate_non_evasions_core(pos, buffer, targets, true, false);
         }
         CapturesProPlus => {
             // targetPawn = (~pieces(Us) & enemy_field(Us)) | pieces(Them)
@@ -1202,14 +1129,7 @@ pub fn generate_with_type(
                 pawn: pawn_target,
                 drop: enemy,
             };
-            generate_non_evasions_core(
-                pos,
-                buffer,
-                targets,
-                false,
-                PromotionMode::PromoteOnly,
-                false,
-            );
+            generate_non_evasions_core(pos, buffer, targets, false, false);
         }
         CapturesProPlusAll => {
             let pawn_target = (!pos.pieces_c(us) & enemy_field(us)) | enemy;
@@ -1218,41 +1138,29 @@ pub fn generate_with_type(
                 pawn: pawn_target,
                 drop: enemy,
             };
-            generate_non_evasions_core(pos, buffer, targets, true, PromotionMode::Both, false);
+            generate_non_evasions_core(pos, buffer, targets, true, false);
         }
         Recaptures => {
             let sq = recapture_sq.expect("Recaptures requires a target square");
-            generate_recaptures(pos, buffer, sq, false, PromotionMode::PromoteOnly);
+            generate_recaptures(pos, buffer, sq, false);
         }
         RecapturesAll => {
             let sq = recapture_sq.expect("RecapturesAll requires a target square");
-            generate_recaptures(pos, buffer, sq, true, PromotionMode::Both);
+            generate_recaptures(pos, buffer, sq, true);
         }
         Evasions => {
-            generate_evasions_with_promos(pos, buffer, false, PromotionMode::PromoteOnly);
+            generate_evasions_with_promos(pos, buffer, false);
         }
         EvasionsAll => {
-            generate_evasions_with_promos(pos, buffer, true, PromotionMode::Both);
+            generate_evasions_with_promos(pos, buffer, true);
         }
         Legal => {
             let mut temp_buffer = ExtMoveBuffer::new();
             if pos.in_check() {
-                generate_evasions_with_promos(
-                    pos,
-                    &mut temp_buffer,
-                    false,
-                    PromotionMode::PromoteOnly,
-                );
+                generate_evasions_with_promos(pos, &mut temp_buffer, false);
             } else {
                 let targets = GenerateTargets::with_drop(!pos.pieces_c(us), empties);
-                generate_non_evasions_core(
-                    pos,
-                    &mut temp_buffer,
-                    targets,
-                    false,
-                    PromotionMode::PromoteOnly,
-                    true,
-                );
+                generate_non_evasions_core(pos, &mut temp_buffer, targets, false, true);
             };
             for ext in temp_buffer.iter() {
                 if pos.is_legal(ext.mv) {
@@ -1263,17 +1171,10 @@ pub fn generate_with_type(
         LegalAll => {
             let mut temp_buffer = ExtMoveBuffer::new();
             if pos.in_check() {
-                generate_evasions_with_promos(pos, &mut temp_buffer, true, PromotionMode::Both);
+                generate_evasions_with_promos(pos, &mut temp_buffer, true);
             } else {
                 let targets = GenerateTargets::with_drop(!pos.pieces_c(us), empties);
-                generate_non_evasions_core(
-                    pos,
-                    &mut temp_buffer,
-                    targets,
-                    true,
-                    PromotionMode::Both,
-                    true,
-                );
+                generate_non_evasions_core(pos, &mut temp_buffer, targets, true, true);
             };
             for ext in temp_buffer.iter() {
                 if pos.is_legal(ext.mv) {
@@ -1640,7 +1541,6 @@ mod tests {
                             &mut temp,
                             targets,
                             include_non_promo,
-                            pawn_mode,
                             true,
                         );
                         for ext in temp.iter() {

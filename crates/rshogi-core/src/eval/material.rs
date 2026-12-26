@@ -230,7 +230,7 @@ pub fn material_needs_board_effects() -> bool {
 }
 
 /// Material 評価用の駒価値
-pub(crate) fn base_piece_value(pt: PieceType) -> i32 {
+const fn base_piece_value(pt: PieceType) -> i32 {
     match pt {
         PieceType::Pawn => 90,
         PieceType::Lance => 315,
@@ -249,19 +249,29 @@ pub(crate) fn base_piece_value(pt: PieceType) -> i32 {
     }
 }
 
+/// 先手の駒を正、後手の駒を負とした駒価値。`Piece::NONE` は 0。
+static SIGNED_PIECE_VALUE: [i32; 32] = {
+    let mut table = [0; 32];
+    let mut pt = 1;
+    while pt <= PieceType::NUM {
+        if let Some(piece_type) = PieceType::from_u8(pt as u8) {
+            let value = base_piece_value(piece_type);
+            table[Piece::new(Color::Black, piece_type).index()] = value;
+            table[Piece::new(Color::White, piece_type).index()] = -value;
+        }
+        pt += 1;
+    }
+    table
+};
+
 #[inline]
 pub(crate) fn signed_piece_value(pc: Piece) -> i32 {
-    if pc.is_none() {
-        return 0;
-    }
-    let sign = if pc.color() == Color::Black { 1 } else { -1 };
-    sign * base_piece_value(pc.piece_type())
+    SIGNED_PIECE_VALUE[pc]
 }
 
 #[inline]
 pub(crate) fn hand_piece_value(color: Color, pt: PieceType) -> i32 {
-    let sign = if color == Color::Black { 1 } else { -1 };
-    sign * base_piece_value(pt)
+    SIGNED_PIECE_VALUE[Piece::new(color, pt)]
 }
 
 /// material_valueをフル再計算（StateInfoの再初期化用）

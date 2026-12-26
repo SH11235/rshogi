@@ -4,8 +4,8 @@
 //! NNUE 差分更新用の Accumulator/DirtyPiece は AccumulatorStack に移動。
 
 use super::zobrist::zobrist_no_pawns;
-use crate::bitboard::Bitboard;
-use crate::types::{Color, Hand, Move, Piece, PieceType, RepetitionState, Value};
+use crate::bitboard::{Bitboard, SQUARE_BB};
+use crate::types::{Color, Hand, Move, Piece, PieceType, RepetitionState, Square, Value};
 
 /// check_squares の圧縮配列サイズ
 ///
@@ -121,6 +121,30 @@ pub struct StateInfo {
 }
 
 impl StateInfo {
+    /// 手番側が `pt` を `to` に置くと、相手玉に直接利くか
+    #[inline(always)]
+    pub(crate) fn piece_checks_from(&self, pt: PieceType, to: Square) -> bool {
+        // 玉は王手しないので、索引は範囲内の適当な値にして結果を落とす。
+        const INDICES: u64 = {
+            let mut packed = 0;
+            let mut pt = 1;
+            while pt <= PieceType::NUM {
+                let idx = if pt == PieceType::King as usize {
+                    0
+                } else {
+                    CHECK_SQ_INDEX[pt]
+                };
+                packed |= (idx as u64) << (4 * pt);
+                pt += 1;
+            }
+            packed
+        };
+        let idx = ((INDICES >> (4 * pt as u32)) & 0xf) as usize;
+        // SAFETY: INDICES の各 4 bit は CHECK_SQUARES_SIZE 未満。未使用の 0 と 15 番目も 0。
+        let squares = unsafe { self.check_squares.get_unchecked(idx) };
+        (*squares & SQUARE_BB[to]).is_not_empty() && pt != PieceType::King
+    }
+
     /// previous が未設定であることを表す sentinel
     pub const NO_PREVIOUS: usize = usize::MAX;
 

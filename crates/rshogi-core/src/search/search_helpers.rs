@@ -15,7 +15,7 @@ use crate::types::{Bound, Color, DEPTH_UNSEARCHED, Move, Piece, Square, Value};
 use super::alpha_beta::{SearchContext, SearchState};
 use super::history::CorrectionPieceToHistory;
 use super::tune_params::SearchTuneRef;
-use super::types::{ContHistKey, STACK_SIZE};
+use super::types::{ContHistKey, STACK_SIZE, StackArray};
 use super::{LimitsType, TimeManagement};
 
 // =============================================================================
@@ -342,32 +342,50 @@ pub(super) fn prefetch_child_continuation(st: &SearchState, ply: i32, mv: Move) 
 }
 
 /// 合法な通常手の子局面を、着手より前にプリフェッチする。
+///
+/// 計算した (盤面キー, 手駒キー) を返す。同じ手を着手するときに渡すと、計算し直さずに済む。
+/// PASS では何もせず、使われない (0, 0) を返す。
 #[inline]
 pub(super) fn prefetch_child<P: TtPrefetch>(
     pos: &Position,
     mv: Move,
     tt: &P,
     eval_hash: &EvalHash,
-) {
-    if !mv.is_pass() {
-        SearchPrefetch { tt, eval_hash }.prefetch(pos.key_after(mv), !pos.side_to_move());
+) -> (u64, u64) {
+    if mv.is_pass() {
+        return (0, 0);
     }
+    let keys = pos.keys_after(mv);
+    SearchPrefetch { tt, eval_hash }.prefetch(keys.0 ^ keys.1, !pos.side_to_move());
+    keys
 }
 
-/// 子局面を prefetch 済みの手を実行する。PASS は prefetch_child の対象外なので、局面更新後に EvalHash を prefetch する。
+/// 子局面を prefetch 済みの手を、`prefetch_child` が返したキーを使って実行する。PASS は prefetch_child の対象外なので、局面更新後に EvalHash を prefetch する。
 #[inline]
 pub(super) fn do_move_and_push_prefetched(
     st: &mut SearchState,
     pos: &mut Position,
     mv: Move,
     gives_check: bool,
+    keys: (u64, u64),
     eval_hash: &EvalHash,
 ) {
-    let dirty_piece = pos.do_move(mv, gives_check);
-    if mv.is_pass() && eval_hash_enabled() {
+    st.nodes += 1;
+    if mv.is_pass() {
+        return do_pass_and_push(st, pos, eval_hash);
+    }
+    st.evaluator
+        .push_with(|dirty_piece| pos.do_move_with_keys(mv, gives_check, keys, dirty_piece));
+}
+
+#[cold]
+#[inline(never)]
+fn do_pass_and_push(st: &mut SearchState, pos: &mut Position, eval_hash: &EvalHash) {
+    let dirty_piece = pos.do_move(Move::PASS, false);
+    // PASS のキーは着手前に計算しないので、局面を更新した後に先読みする。
+    if eval_hash_enabled() {
         eval_hash.prefetch(pos.key());
     }
-    st.nodes += 1;
     st.evaluator.push(dirty_piece);
 }
 
@@ -385,13 +403,13 @@ pub(super) fn do_move_and_push<P: TtPrefetch>(
         tt: prefetcher,
         eval_hash,
     };
-    let dirty_piece = pos.do_move_with_prefetch(mv, gives_check, &search_prefetch);
-    // PASS は do_move_with_prefetch 内のプリフェッチを経由しない。
-    if mv.is_pass() && eval_hash_enabled() {
-        eval_hash.prefetch(pos.key());
-    }
     st.nodes += 1;
-    st.evaluator.push(dirty_piece);
+    if mv.is_pass() {
+        return do_pass_and_push(st, pos, eval_hash);
+    }
+    st.evaluator.push_with(|dirty_piece| {
+        pos.do_move_into(mv, gives_check, &search_prefetch, dirty_piece);
+    });
 }
 
 /// NNUE push
@@ -427,19 +445,16 @@ pub(super) fn cont_history_ptr(
     }
 }
 
-/// 1〜6 手前の continuation キー。未設定・探索根より前は sentinel を使う。
+/// `back` 手前の continuation キー。未設定・探索根より前は sentinel を使う。
 #[inline]
-pub(super) fn cont_history_keys(st: &SearchState, ply: i32) -> [ContHistKey; 6] {
-    std::array::from_fn(|i| {
-        let back = i as i32 + 1;
-        if ply >= back {
-            st.stack[(ply - back) as usize]
-                .cont_hist_key
-                .unwrap_or_else(ContHistKey::null_sentinel)
-        } else {
-            ContHistKey::null_sentinel()
-        }
-    })
+pub(super) fn cont_history_key(stack: &StackArray, ply: i32, back: i32) -> ContHistKey {
+    if ply >= back {
+        stack[(ply - back) as usize]
+            .cont_hist_key
+            .unwrap_or_else(ContHistKey::null_sentinel)
+    } else {
+        ContHistKey::null_sentinel()
+    }
 }
 
 /// ContinuationHistory を設定

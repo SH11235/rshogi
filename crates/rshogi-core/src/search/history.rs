@@ -149,6 +149,15 @@ impl ButterflyHistory {
         unsafe { self.table.get_unchecked(color.index()).get_unchecked(mv.history_index()).get() }
     }
 
+    /// `pt` を打つ手の値を、打つ升の順に並べた列
+    #[inline]
+    pub(super) fn drop_row(&self, color: Color, pt: PieceType) -> &[StatsEntry<7183>; Square::NUM] {
+        let first = Move::new_drop(pt, Square::SQ_11).history_index();
+        self.table[color.index()][first..]
+            .first_chunk()
+            .expect("移動先は下位 7 bit なので、1 つの駒種の升は表の中で続いている")
+    }
+
     /// 値を更新
     #[inline]
     pub fn update(&mut self, color: Color, mv: Move, bonus: i32) {
@@ -396,6 +405,12 @@ impl PieceToHistory {
     pub fn get(&self, pc: Piece, to: Square) -> i16 {
         // SAFETY: Piece::index() < PIECE_NUM=31、Square::index() < Square::NUM=81。
         unsafe { self.table.get_unchecked(pc.index()).get_unchecked(to.index()).get() }
+    }
+
+    /// `pc` の値を、移動先の升の順に並べた列
+    #[inline]
+    pub(super) fn row(&self, pc: Piece) -> &[StatsEntry<30000>; Square::NUM] {
+        &self.table[pc.index()]
     }
 
     /// 値を更新
