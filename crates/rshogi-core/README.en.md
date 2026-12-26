@@ -9,10 +9,10 @@ A shogi engine library written in Rust. It provides position representation, bit
 
 ```toml
 [dependencies]
-rshogi-core = "0.10"
+rshogi-core = "0.11"
 ```
 
-Rust 1.92 or later is required. When updating from 0.9.x, check "rshogi-core 0.10.0 / Migration for Library Users" in [CHANGELOG](https://github.com/SH11235/rshogi/blob/main/CHANGELOG.md).
+Rust 1.95 or later is required. When updating from 0.10.x, check "rshogi-core 0.11.0 / Migration for Library Users" in [CHANGELOG](https://github.com/SH11235/rshogi/blob/main/CHANGELOG.md).
 
 ## Minimal Search Example
 
