@@ -7,7 +7,7 @@
 use std::io::Write;
 
 use crate::book::lines::{
-    BOM, Line, bad_sfen, classify, find_newline, find_sfen, has_rows, strip_cr,
+    BOM, Line, bad_sfen, check_last_value, classify, find_newline, find_sfen, has_rows, strip_cr,
 };
 use crate::book::{
     DbStyle, Entry, Format, Row, WrittenEntries, YBB_HEADER_BYTES, YBB_MAGIC, YBB_RECORD_BYTES,
@@ -67,6 +67,7 @@ pub fn sort_db(bytes: &[u8]) -> Result<Vec<u8>> {
     if has_rows(head) {
         return Err(no_position());
     }
+    check_last_value(rest)?;
     // 揃えた SFEN と、手数と、改行から後ろ。
     let mut entries: Vec<(Vec<u8>, &[u8], &[u8])> = Vec::new();
     while !rest.is_empty() {

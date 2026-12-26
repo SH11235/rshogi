@@ -24,7 +24,9 @@ const REPORT_INTERVAL: u64 = 256;
 /// 切り出した定跡の評価値は、解き直すまで手の先と合わない。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Conditions {
-    /// 先手番・後手番の局面で広げる手の、最善の手からの点差の上限。`None` なら全部の手を広げる。
+    /// 先手番・後手番の局面で広げる手の、最善の手からの点差の上限。`None` なら全部の手を広げる。値の無い手は
+    /// [`Row::value`](crate::book::Row::value) の値で比べる。定跡のままなら 0 で、伝え直した値を重ねた後は、同じ値の手が
+    /// 並ぶと 1 下がって -1 のことがある。
     ///
     /// 手番は始めの局面から指し進めたときのもので、定跡に反転した向きで載っている局面でも変わらない。
     pub margins: [Option<u32>; 2],
@@ -222,7 +224,8 @@ impl<'a, S: ReadAt> Cutter<'a, S> {
                         if !self.flipped {
                             return self.retry.push(&board.flipped(), reached);
                         }
-                        let Some(added) = self.overlay.layer.find_either(&board.key()?)? else {
+                        let Overlay { book, layer, .. } = *self.overlay;
+                        let Some(added) = layer.find_either(book, &board.key()?)? else {
                             self.nodes[node].state = State::Outside;
                             self.outside += 1;
                             return Ok(());

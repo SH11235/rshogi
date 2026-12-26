@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use crate::book::lines::{BOM, find_sfen, has_rows, parse_entry};
+use crate::book::lines::{BOM, check_last_value, find_sfen, has_rows, parse_entry};
 use crate::book::{BookFile, DbStyle, Entry, Format, Found, Row, no_position};
 use crate::error::{Error, Result};
 use crate::key::{Board, BookMove, Key};
@@ -19,9 +19,10 @@ pub struct LayerEntry {
     pub rows: Vec<Row>,
 }
 
-/// 足した分。局面ごとの手を持つ。
+/// 元の定跡に足す分。局面ごとの手を持つ。
 ///
-/// 盤を 180 度回して先後を入れ替えた局面は同じ局面とみなし、先に足した向きにまとめる。
+/// 盤を 180 度回して先後を入れ替えた局面は同じ局面とみなし、先に足した向きにまとめる。ただし、元の定跡が両方の
+/// 向きを別々に載せている局面は、足す分も向きごとに分ける。重ねるときも、足したときと同じ元の定跡を使う。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Layer {
     entries: BTreeMap<Key, LayerEntry>,
@@ -43,12 +44,16 @@ impl Layer {
         self.entries.is_empty()
     }
 
-    /// 局面に手を足す。すでにある局面なら、同じ手は新しい値に替え、無い手は後ろに足す。
-    pub fn add(&mut self, key: &Key, ply: u16, rows: &[Row]) -> Result<()> {
-        let flipped_key = key.flipped()?;
-        let flipped = !self.entries.contains_key(key) && self.entries.contains_key(&flipped_key);
-        let entry = self.entries.entry(if flipped { flipped_key } else { *key });
-        let entry = entry.or_insert_with(|| LayerEntry {
+    /// `book` の局面に手を足す。すでに足した局面なら、同じ手は新しい値に替え、無い手は後ろに足す。
+    pub fn add<S: ReadAt>(
+        &mut self,
+        book: &BookFile<S>,
+        key: &Key,
+        ply: u16,
+        rows: &[Row],
+    ) -> Result<()> {
+        let (key, flipped) = self.locate(book, key)?.unwrap_or((*key, false));
+        let entry = self.entries.entry(key).or_insert_with(|| LayerEntry {
             ply,
             rows: Vec::new(),
         });
@@ -69,10 +74,15 @@ impl Layer {
         Ok(())
     }
 
-    /// 局面を除く。反転した向きで持っていれば、それを除く。
-    pub fn remove(&mut self, key: &Key) -> Result<Option<LayerEntry>> {
+    /// `key` と同じ局面を持つ向きの鍵と、それが反転した向きか。
+    fn locate<S: ReadAt>(&self, book: &BookFile<S>, key: &Key) -> Result<Option<(Key, bool)>> {
+        if self.entries.contains_key(key) {
+            return Ok(Some((*key, false)));
+        }
         let flipped = key.flipped()?;
-        Ok(self.entries.remove(key).or_else(|| self.entries.remove(&flipped)))
+        let is_same = self.entries.contains_key(&flipped)
+            && !(book.contains(key)? && book.contains(&flipped)?);
+        Ok(is_same.then_some((flipped, true)))
     }
 
     /// そのままの向きの局面。
@@ -81,29 +91,19 @@ impl Layer {
     }
 
     /// 局面を引き、無ければ反転した局面を引く。反転で当たったときの手は、引いた向きに直して返す。
-    pub fn find_either(&self, key: &Key) -> Result<Option<Found>> {
+    ///
+    /// `book` が両方の向きを別々に載せていれば、反転した局面は引かない。
+    pub fn find_either<S: ReadAt>(&self, book: &BookFile<S>, key: &Key) -> Result<Option<Found>> {
         if self.is_empty() {
             return Ok(None);
         }
-        let entry = |key: Key, entry: &LayerEntry| Entry {
-            key,
-            ply: entry.ply,
-            rows: entry.rows.clone(),
-        };
-        if let Some(found) = self.get(key) {
-            return Ok(Some(Found {
-                entry: entry(*key, found),
-                flipped: false,
-            }));
-        }
-        let flipped = key.flipped()?;
-        let Some(found) = self.get(&flipped) else {
+        let Some((key, flipped)) = self.locate(book, key)? else {
             return Ok(None);
         };
-        Ok(Some(Found {
-            entry: entry(flipped, found).flipped()?,
-            flipped: true,
-        }))
+        let LayerEntry { ply, rows } = self.entries[&key].clone();
+        let entry = Entry { key, ply, rows };
+        let entry = if flipped { entry.flipped()? } else { entry };
+        Ok(Some(Found { entry, flipped }))
     }
 
     /// 全局面を鍵の順に返す。
@@ -127,31 +127,35 @@ impl Layer {
         };
         write_entries(out, Format::Db(style), &mut entries)
     }
+}
 
-    /// `.db` を全部読む。局面が並んでいなくてもよく、同じ局面が何度も出れば後の値を採る。
-    pub fn read_db<S: ReadAt>(source: &S) -> Result<Self> {
-        let len = usize::try_from(source.size())
-            .map_err(|_| Error::TooLarge("足す定跡がメモリに収まりません".to_string()))?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len)?;
-        bytes.resize(len, 0);
-        source.read_at(0, &mut bytes)?;
-        if bytes.starts_with(crate::book::YBB_MAGIC) {
-            return Err(Error::Format("足す定跡は .db だけを読めます".to_string()));
-        }
-        let bytes = bytes.strip_prefix(BOM).unwrap_or(&bytes);
-        let (head, mut rest) = bytes.split_at(find_sfen(bytes).unwrap_or(bytes.len()));
-        if has_rows(head) {
-            return Err(no_position());
-        }
-        let mut layer = Self::new();
-        let mut entry = Entry::default();
-        while let Some((end, _)) = parse_entry(rest, true, true, &mut entry)? {
-            layer.add(&entry.key, entry.ply, &entry.rows)?;
-            rest = &rest[end..];
-        }
-        Ok(layer)
+/// 足す定跡の `.db` を全部読み、局面をファイルの順に返す。局面が並んでいなくてもよい。
+///
+/// 向きはそのまま返す。手数のほかは同じ書き方の `sfen` 行が続いたときだけ、手数を先のものにして 1 つにまとめる。
+/// 離れて出た同じ局面、書き方の違う局面、反転した局面をまとめるのは [`Layer::add`]。
+pub fn read_db<S: ReadAt>(source: &S) -> Result<Vec<Entry>> {
+    let len = usize::try_from(source.size())
+        .map_err(|_| Error::TooLarge("足す定跡がメモリに収まりません".to_string()))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len)?;
+    bytes.resize(len, 0);
+    source.read_at(0, &mut bytes)?;
+    if bytes.starts_with(crate::book::YBB_MAGIC) {
+        return Err(Error::Format("足す定跡は .db だけを読めます".to_string()));
     }
+    let bytes = bytes.strip_prefix(BOM).unwrap_or(&bytes);
+    let (head, mut rest) = bytes.split_at(find_sfen(bytes).unwrap_or(bytes.len()));
+    if has_rows(head) {
+        return Err(no_position());
+    }
+    check_last_value(rest)?;
+    let mut entries = Vec::new();
+    let mut entry = Entry::default();
+    while let Some((end, _)) = parse_entry(rest, true, true, &mut entry)? {
+        entries.push(std::mem::take(&mut entry));
+        rest = &rest[end..];
+    }
+    Ok(entries)
 }
 
 /// 元の定跡に、足した分を重ねて引く。
@@ -164,7 +168,7 @@ pub struct Overlay<'a, S> {
     pub(crate) book: &'a BookFile<S>,
     pub(crate) layer: &'a Layer,
     pub(crate) merge_flipped: bool,
-    values: Option<&'a BTreeMap<Key, Vec<i32>>>,
+    values: Option<&'a BTreeMap<Key, Vec<(i32, bool)>>>,
 }
 
 impl<'a, S: ReadAt> Overlay<'a, S> {
@@ -180,7 +184,7 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
     }
 
     /// 同じ足した分を伝え直した値 ([`Preview::values`](crate::merge::Preview::values)) も重ねる。
-    pub fn with_values(self, values: &'a BTreeMap<Key, Vec<i32>>) -> Self {
+    pub fn with_values(self, values: &'a BTreeMap<Key, Vec<(i32, bool)>>) -> Self {
         Self {
             values: Some(values),
             ..self
@@ -195,7 +199,7 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         let is_added = in_book.is_none();
         let found = match in_book {
             Some(found) => found,
-            None => match self.layer.find_either(key)? {
+            None => match self.layer.find_either(self.book, key)? {
                 Some(found) => found,
                 None => return Ok(None),
             },
@@ -217,11 +221,8 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
 
     /// 元の定跡に書かれた向きの局面に、足した手と伝え直した値を重ねる。
     pub(crate) fn add_rows(&self, entry: &mut Entry) -> Result<()> {
-        if let Some(added) = self.layer.find_either(&entry.key)? {
-            // 両方の向きで載っていれば、足した向きの局面だけに重ねる。
-            if !added.flipped || !self.book.contains(&entry.key.flipped()?)? {
-                self.merge_rows(entry, &added.entry.rows)?;
-            }
+        if let Some(added) = self.layer.find_either(self.book, &entry.key)? {
+            self.merge_rows(entry, &added.entry.rows)?;
         }
         self.revalue(entry);
         Ok(())
@@ -240,6 +241,8 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
             } else if new.mv.legal(&position).is_some() && !self.is_inside(&board, new.mv)? {
                 // 手数だけが違う局面を 1 つにまとめると、同じ手が何行もあることがある。
                 for old in entry.rows.iter_mut().filter(|old| old.mv.is_same(new.mv)) {
+                    // 0 と書かれた値は、値の無い手を重ねても替わらない。
+                    old.scored = new.scored || old.scored && old.value == new.value;
                     old.value = new.value;
                     old.depth = new.depth;
                 }
@@ -251,8 +254,9 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
     /// 足した手まで揃った、書かれた向きの局面に、伝え直した値を重ねる。
     pub(crate) fn revalue(&self, entry: &mut Entry) {
         if let Some(values) = self.values.and_then(|values| values.get(&entry.key)) {
-            for (row, &value) in entry.rows.iter_mut().zip(values) {
+            for (row, &(value, scored)) in entry.rows.iter_mut().zip(values) {
                 row.value = value;
+                row.scored = scored;
             }
         }
     }

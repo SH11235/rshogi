@@ -4,7 +4,7 @@ use clap::{Parser, ValueEnum};
 use rshogi_book_file::{
     book::BookFile,
     error::Error,
-    layer::Layer,
+    layer::{Layer, read_db},
     merge::{Method, Outcome, estimate, merge, partial_limit, sample},
     source::FileSource,
 };
@@ -104,9 +104,8 @@ fn run(args: Args) -> Result<()> {
     book.build_index(&mut obs)?;
     let mut layer = Layer::new();
     for path in &args.add {
-        let add = Layer::read_db(&FileSource::open(path)?)?;
-        for (k, e) in add.iter() {
-            layer.add(k, e.ply, &e.rows)?
+        for e in read_db(&FileSource::open(path)?)? {
+            layer.add(&book, &e.key, e.ply, &e.rows)?
         }
     }
     let draw = args.draw_value;
@@ -189,6 +188,9 @@ fn run(args: Args) -> Result<()> {
         summary.changed_moves,
         start.elapsed().as_secs_f64()
     );
+    if summary.unscored > 0 {
+        eprintln!("評価値の書かれていない手が {} あり、0 として計算しました", summary.unscored);
+    }
     Ok(())
 }
 
@@ -234,6 +236,44 @@ mod tests {
         same.out = Some(base.clone());
         assert!(run(same).is_err());
         assert_eq!(fs::read_to_string(base).unwrap(), input);
+    }
+
+    /// 元の定跡が両方の向きで載せている局面には、足す `.db` が分かれていても、向きごとに重ねる。
+    #[test]
+    fn both_sides_of_a_position_are_merged_separately() {
+        let sides = |black, white| {
+            let board = "sfen 4k4/9/9/9/9/9/9/9/4K4";
+            [
+                format!("{board} b - 1\n5i4i none {black} 5 1\n"),
+                format!("{board} w - 1\n5a6a none {white} 5 1\n"),
+            ]
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: String| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let base = write("base.db", sides(30, 10).concat());
+        let [black, white] = sides(80, 110);
+        let together = write("together.db", format!("{white}{black}"));
+        let apart = [write("black.db", black), write("white.db", white)];
+        let out = dir.path().join("out.db");
+        for method in [Mode::Auto, Mode::Partial, Mode::Full] {
+            for add in [vec![together.clone()], apart.to_vec()] {
+                run(Args {
+                    base: base.clone(),
+                    add,
+                    out: Some(out.clone()),
+                    draw_value: 0,
+                    method,
+                    partial_limit: None,
+                    dry_run: false,
+                })
+                .unwrap();
+                assert_eq!(fs::read_to_string(&out).unwrap(), sides(80, 110).concat());
+            }
+        }
     }
 
     #[cfg(unix)]
