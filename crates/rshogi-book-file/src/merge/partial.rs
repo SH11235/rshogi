@@ -18,8 +18,14 @@ pub struct Change {
 pub struct Preview {
     /// 値が変わった局面と新しい局面。
     pub changes: Vec<Change>,
-    /// 手を足した局面と、行の値が元と違う局面の、全部の行の値。既存の行、足した行の順。
-    pub values: BTreeMap<Key, Vec<i32>>,
+    /// 手を足した局面と、行の値か、値があるか ([`Row::scored`]) が元と違う局面の、全部の行の、値と、値があるか。
+    /// 既存の行、足した行の順。
+    ///
+    /// 元と同じ局面が入ることもあるので、値の変わった局面を知るには [`Self::changes`] を見る。
+    ///
+    /// 値の書かれていない手は、行き先の局面から値を決めたときだけ、値がある。0 として計算した手は、同じ値の手が
+    /// 並んで 1 下がっても、値の無いまま。
+    pub values: BTreeMap<Key, Vec<(i32, bool)>>,
     /// 解き直した局面数。
     pub solved: usize,
 }
@@ -61,7 +67,7 @@ pub(super) fn preview_session<S: ReadAt>(
     let values = p
         .rows
         .into_iter()
-        .map(|(key, rows)| (key, rows.into_iter().map(|r| r.value).collect()))
+        .map(|(key, rows)| (key, rows.into_iter().map(|r| (r.value, r.scored)).collect()))
         .collect();
     Ok(Outcome::Done(Preview {
         changes: p.changes,
@@ -72,7 +78,8 @@ pub(super) fn preview_session<S: ReadAt>(
 
 pub(super) struct Partial {
     pub solved: usize,
-    /// 手を足した局面と、値が元と違う局面の行。
+    pub unscored: u64,
+    /// 手を足した局面と、値か、値があるかが元と違う局面の行。
     pub rows: BTreeMap<Key, Vec<Row>>,
     changes: Vec<Change>,
 }
@@ -96,6 +103,16 @@ struct Node {
     exits: Vec<(u32, Key, bool)>,
 }
 
+/// 足した手が 1 位に届かない既存の局面。
+struct Edited {
+    key: Key,
+    rows: Vec<Row>,
+    /// 値の無い手のうち、行き先を調べていないものの行の番号。
+    unread: Vec<usize>,
+    /// 足した手のうち、値が無く、定跡の外へ進むものの数。
+    unscored: u64,
+}
+
 /// 解き直す範囲。
 ///
 /// 外の局面では、範囲の中へ進む手と足した手がどれも 1 位より低いままなので、元の値が正しい。
@@ -107,8 +124,7 @@ struct Region {
     before: Vec<Option<i32>>,
     nodes: Vec<Node>,
     boundary: Vec<Boundary>,
-    /// 足した手が 1 位に届かない既存の局面と、その行。
-    edited: Vec<(Key, Vec<Row>)>,
+    edited: Vec<Edited>,
     /// 既存の局面に足した手の行き先と、その親・手・親の元の 1 位の値。
     added: BTreeMap<Key, Vec<(Key, BookMove, i32)>>,
 }
@@ -152,10 +168,18 @@ impl Region {
         let (top, Some(_)) = best(old, &pos, draw) else {
             return Ok(true);
         };
+        let mut unscored = 0;
+        let mut unread = Vec::new();
         let mut rows = e.rows.clone();
         for (i, row) in rows.iter_mut().enumerate() {
             let before = old.rows.get(i).map(|r| r.value);
-            if before == Some(row.value) || row.mv.legal(&pos).is_none() {
+            if row.mv.legal(&pos).is_none() {
+                continue;
+            }
+            if before == Some(row.value) {
+                if !row.scored {
+                    unread.push(i);
+                }
                 continue;
             }
             let child = board.play(row.mv).ok_or_else(inconsistent)?;
@@ -173,12 +197,20 @@ impl Region {
                     continue;
                 };
                 row.value = negate(value)?;
+                row.scored = true;
+            } else {
+                unscored += u64::from(!row.scored);
             }
             if row.value >= top || before.is_some_and(|x| x >= top) {
                 return Ok(true);
             }
         }
-        self.edited.push((e.key, rows));
+        self.edited.push(Edited {
+            key: e.key,
+            rows,
+            unread,
+            unscored,
+        });
         Ok(false)
     }
 
@@ -332,15 +364,43 @@ impl Region {
         obs: &mut Observer<'_>,
     ) -> Result<Partial> {
         let solved = self.nodes.len();
-        let edited = self.edited.into_iter().filter(|(key, _)| !self.ids.contains_key(key));
-        let mut rows: BTreeMap<_, _> = edited.collect();
+        let mut unscored = 0;
+        let mut rows = BTreeMap::new();
+        let mut child_pos = Position::new();
+        for mut edited in self.edited {
+            if self.ids.contains_key(&edited.key) {
+                continue;
+            }
+            unscored += edited.unscored;
+            for i in edited.unread {
+                let row = &mut edited.rows[i];
+                let next = edited.key.board()?.play(row.mv).ok_or_else(inconsistent)?;
+                let inside = lookup(&next, draw, |k| {
+                    let Some(child) = book.find(k)? else {
+                        return Ok(self.ids.contains_key(k).then_some(()));
+                    };
+                    k.board()?.set_position(&mut child_pos)?;
+                    check_row(edited.key, row, best(&child, &child_pos, draw).0)?;
+                    Ok(Some(()))
+                })?;
+                row.scored = inside.is_some();
+            }
+            rows.insert(edited.key, edited.rows);
+        }
         let mut changes = Vec::new();
         for (v, node) in self.nodes.into_iter().enumerate() {
             let Node {
-                entry, old, links, ..
+                entry,
+                old,
+                links,
+                exits,
             } = node;
             let mut updated = Vec::new();
             links.apply(&entry, old.as_deref(), sol, v, draw, &mut updated)?;
+            for (row, ..) in exits {
+                updated[row as usize].scored = true;
+            }
+            unscored += links.unscored(&updated);
             let after =
                 sol.value[v].checked_add(offset(entry.key, draw)).ok_or_else(inconsistent)?;
             if self.before[v] != Some(after) {
@@ -374,11 +434,13 @@ impl Region {
                 }
             };
             for r in parent.iter_mut().filter(|r| r.mv.parts() == edge.mv.parts()) {
-                r.value = value
+                r.value = value;
+                r.scored = true;
             }
         }
         Ok(Partial {
             solved,
+            unscored,
             rows,
             changes,
         })

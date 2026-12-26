@@ -59,8 +59,9 @@ pub(crate) fn classify(line: &[u8]) -> Line<'_> {
 /// 行の頭の `sfen ` が無いか壊れているか、前の行との間の改行が抜けている。手の行として読むと、続く手が前の局面の
 /// ものになる。
 fn holds_board(row: &[u8]) -> bool {
+    let has_ranks = |row: &[u8]| row.iter().filter(|&&c| c == b'/').count() >= 8;
     // 玉 2 枚だけの盤が 19 バイトで、これより短い盤は無い。手の行の多くは、中を見ずに済む。
-    row.len() >= 19 && row.iter().take_while(|&&c| c != b'#').filter(|&&c| c == b'/').count() >= 8
+    row.len() >= 19 && has_ranks(row) && has_ranks(without_comment(row))
 }
 
 /// CRLF の行から、`\n` を除いた後に残る `\r` を除く。
@@ -102,28 +103,53 @@ pub(crate) fn strip_ply(sfen: &[u8]) -> &[u8] {
     }
 }
 
+/// 手の行 `row` の、`#` で始まる列から後ろのコメントを除いた部分。
+pub(crate) fn without_comment(row: &[u8]) -> &[u8] {
+    let starts = |i: usize| row[i] == b'#' && (i == 0 || row[i - 1].is_ascii_whitespace());
+    &row[..(0..row.len()).find(|&i| starts(i)).unwrap_or(row.len())]
+}
+
 /// 手の行の列。
 pub(crate) fn columns(row: &[u8]) -> impl Iterator<Item = &[u8]> {
     row.split(u8::is_ascii_whitespace).filter(|column| !column.is_empty())
 }
 
+/// ファイルの終わりまで続く `bytes` の最後の行が、手の値の符号だけを残して切れていないか。符号の後に空白があれば、
+/// 値はそこで終わっているので、切れてはいない。
+///
+/// `bytes` は行の途中から始まっていてもよいので、最後の行の頭が分からなければ調べない。手の行の前には `sfen` 行が
+/// あり、`bytes` がファイルの全部なら、頭は必ず分かる。
+pub(crate) fn check_last_value(bytes: &[u8]) -> Result<()> {
+    if !bytes.ends_with(b"-") && !bytes.ends_with(b"+") {
+        return Ok(());
+    }
+    let Some(newline) = bytes.iter().rposition(|&c| c == b'\n') else {
+        return Ok(());
+    };
+    match classify(&bytes[newline + 1..]) {
+        Line::Row(row) if [b"-", b"+"].iter().any(|sign| columns(row).skip(2).eq([*sign])) => {
+            Err(Error::Truncated("最後の手の値".to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// 手の行を読む。省いた列は value 0・depth 0・count 1、数字でない列は 0。
 pub(crate) fn parse_row(row: &[u8]) -> Row {
-    let mut columns = columns(row);
+    let mut columns = columns(row).take_while(|column| !column.starts_with(b"#"));
     let mv = columns.next().map_or(BookMove::NONE, BookMove::parse);
     let mut numbers = columns.skip(1).map(parse_number);
     let mut small = || {
-        let (negative, digits) = numbers.next().flatten().unwrap_or_default();
-        i64::try_from(digits)
-            .ok()
-            .and_then(|n| i32::try_from(if negative { -n } else { n }).ok())
-            .unwrap_or(0)
+        let (negative, digits) = numbers.next().flatten()?;
+        let n = i64::try_from(digits).ok()?;
+        i32::try_from(if negative { -n } else { n }).ok()
     };
     let (value, depth) = (small(), small());
     Row {
         mv,
-        value,
-        depth,
+        value: value.unwrap_or(0),
+        scored: value.is_some(),
+        depth: depth.unwrap_or(0),
         count: match numbers.next() {
             None => 1,
             Some(Some((false, count))) => count,

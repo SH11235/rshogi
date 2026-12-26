@@ -54,6 +54,7 @@ pub fn row(usi: &str, value: i32) -> Row {
     Row {
         mv: BookMove::from_usi(usi),
         value,
+        scored: true,
         depth: 1,
         count: 1,
     }
@@ -143,6 +144,7 @@ pub fn random_entries(rng: &mut Rng, positions: &[Position]) -> Vec<Entry> {
                 _ => BookMove::NONE,
             },
             value: rng.below(60_001) as i32 - 30_000,
+            scored: true,
             depth: rng.below(65_536) as i32,
             count: 0,
         };
@@ -217,23 +219,39 @@ pub fn connected_entries(rng: &mut Rng, boards: &[Board]) -> Vec<Entry> {
     entries.into_values().collect()
 }
 
+/// 定跡 `base` に `entries` を順に足した層。
+pub fn layer_on(base: &[u8], entries: &[Entry]) -> Layer {
+    let book = BookFile::open(base).unwrap();
+    let mut layer = Layer::new();
+    for entry in entries {
+        layer.add(&book, &entry.key, entry.ply, &entry.rows).unwrap();
+    }
+    layer
+}
+
 /// 局面ごとに、元の定跡だけ・足した分だけ・手を両方に分ける、のどれかにする。両方に分けた手は、反転した
-/// 向きで足す。
+/// 向きで足す。両方の向きで載っている局面は、どちらの向きも手を両方に分け、同じ向きで足す。
 pub fn split_in_three(entries: &[Entry]) -> (Vec<Entry>, Layer) {
-    let (mut base, mut layer) = (Vec::new(), Layer::new());
+    let keys: BTreeSet<Key> = entries.iter().map(|entry| entry.key).collect();
+    let (mut base, mut added) = (Vec::new(), Vec::new());
     for (i, entry) in entries.iter().enumerate() {
         let mut kept = entry.clone();
-        if i % 3 == 1 {
-            layer.add(&kept.key, kept.ply, &kept.rows).unwrap();
-            continue;
-        }
-        if i % 3 == 2 {
+        let both_ways = keys.contains(&kept.key.flipped().unwrap());
+        if both_ways || i % 3 == 2 {
             let rows = kept.rows.split_off(kept.rows.len() / 2);
-            let added = Entry { rows, ..kept }.flipped().unwrap();
-            layer.add(&added.key, added.ply, &added.rows).unwrap();
+            let half = Entry { rows, ..kept };
+            added.push(if both_ways {
+                half
+            } else {
+                half.flipped().unwrap()
+            });
+        } else if i % 3 == 1 {
+            added.push(kept);
+            continue;
         }
         base.push(kept);
     }
+    let layer = layer_on(&to_bytes(&base, DB), &added);
     (base, layer)
 }
 

@@ -109,7 +109,10 @@ impl<'a, S: ReadAt> MergeSession<'a, S> {
         }
         let draw = i32::from_le_bytes(footer[8..12].try_into().map_err(|_| invalid())?);
         let mut original = BookFile::open(Payload { source: state, len })?;
-        if original.format() != book.format() {
+        // 先頭行から推定する列数・改行は、元値側で欠損を明記すると変わり得る。
+        if original.format() != book.format()
+            && !matches!((original.format(), book.format()), (Format::Db(_), Format::Db(_)))
+        {
             return Err(invalid());
         }
         original.build_index(obs)?;

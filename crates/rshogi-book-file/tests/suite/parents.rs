@@ -104,7 +104,14 @@ fn parents_match_the_reversed_edges_of_the_whole_book() {
     let mut tried: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, root) in roots.iter().enumerate() {
         let boards = nearby_positions(&mut rng, root, 4, 3);
-        let entries = connected_entries(&mut rng, &boards);
+        let mut entries = connected_entries(&mut rng, &boards);
+        // 一部の局面は、値の違う反転した向きでも載せる。
+        for i in (0..entries.len()).step_by(5) {
+            let mut turned = entries[i].clone().flipped().unwrap();
+            turned.rows.iter_mut().for_each(|row| row.value -= 1);
+            entries.push(turned);
+        }
+        let recorded: BTreeSet<Key> = entries.iter().map(|entry| entry.key).collect();
         let graph = graph(&entries);
         let mut all: BTreeSet<Key> =
             graph.edges.keys().chain(&graph.unreachable).copied().collect();
@@ -145,9 +152,12 @@ fn parents_match_the_reversed_edges_of_the_whole_book() {
                 let edges: BTreeSet<Edge> = parents.iter().map(edge).collect();
                 assert_eq!(edges, expected, "{what} {}", key.sfen().unwrap());
                 assert_eq!(edges.len(), parents.len());
-                for parent in parents.into_iter().take(2) {
-                    let found = overlay.find_either(&parent.entry.key).unwrap().unwrap();
-                    assert_eq!((found.entry, found.flipped), (parent.entry, parent.flipped));
+                for Parent { entry, flipped, .. } in parents.into_iter().take(2) {
+                    // 両方の向きで載っていれば、引いた向きが先に当たる。
+                    if !flipped || !recorded.contains(&entry.key) {
+                        let found = overlay.find_either(&entry.key).unwrap().unwrap();
+                        assert_eq!((found.entry, found.flipped), (entry, flipped));
+                    }
                 }
             }
         }

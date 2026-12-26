@@ -149,7 +149,11 @@ pub(super) fn write<S: ReadAt>(
             buf.extend_from_slice(if style.crlf { b"\r\n" } else { b"\n" })
         }
         match old {
-            None => push_db_entry(&mut buf, &e.key, e.ply, data, style)?,
+            // 本体では同点補正や子の値で数値になった行も、元値側では欠損を区別する。
+            _ if matches!(plan, Plan::Original) && data.iter().any(|row| !row.scored) => {
+                push_db_entry(&mut buf, &e.key, e.ply, data, style, true)?
+            }
+            None => push_db_entry(&mut buf, &e.key, e.ply, data, style, false)?,
             Some(old) if *data == old.rows => buf.extend_from_slice(raw),
             Some(old) => {
                 let added = data.get(old.rows.len()..).ok_or_else(inconsistent)?;
@@ -160,7 +164,7 @@ pub(super) fn write<S: ReadAt>(
                         let a = &old.rows[i];
                         let b = &data[i];
                         (
-                            (a.value != b.value).then_some(b.value),
+                            (a.value != b.value || (b.scored && !a.scored)).then_some(b.value),
                             (a.depth != b.depth).then_some(b.depth),
                         )
                     },

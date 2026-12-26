@@ -73,6 +73,13 @@ pub struct Summary {
     pub changed_moves: u64,
     /// 解き直した局面。
     pub solved: usize,
+    /// 値が書かれていない ([`Row::scored`]) ので、0 として計算した手。定跡の中へ進む手は、値が行き先の局面から
+    /// 決まるので数えない。
+    ///
+    /// 全体の伝播では、出力の全部の手から数える。部分伝播では、解き直した局面の手と、新しく足した手・足して値の
+    /// 替わった手だけから数える。伝播済みとみなして解き直さなかった局面に元からある手は、値の無い同じ手を
+    /// 足しても数えない。
+    pub unscored: u64,
 }
 
 /// 単発用。元値は保存しない。繰り返し編集や伝播条件の検証には [MergeSession] を使う。
@@ -117,6 +124,11 @@ impl<S: ReadAt> MergeSession<'_, S> {
                 Outcome::TooWide => return Ok(Outcome::TooWide),
             },
         };
+        let (solved, unscored) = match &plan {
+            Plan::Full(p) => (p.solution.value.len(), p.unscored),
+            Plan::Partial(p) => (p.solved, p.unscored),
+            Plan::Original => (0, 0),
+        };
         let mut summary = Summary {
             method,
             positions: counts.0 + edits.new.len() as u64,
@@ -125,11 +137,8 @@ impl<S: ReadAt> MergeSession<'_, S> {
             added_rows: edits.added,
             changed_values: 0,
             changed_moves: 0,
-            solved: match &plan {
-                Plan::Original => 0,
-                Plan::Full(p) => p.solution.value.len(),
-                Plan::Partial(p) => p.solved,
-            },
+            solved,
+            unscored,
         };
         if let Some(state) = state {
             let steps = summary.positions
@@ -257,7 +266,9 @@ impl<'a> Edits<'a> {
                 if let Layout::Ybb(layout) = book.layout() {
                     book.check_row_total(layout, kept)?;
                 }
-                entries.insert(original.key, original);
+                if entries.insert(original.key, original).is_some() {
+                    return Err(Error::Format("別の定跡に足した分は重ねられません".into()));
+                }
             } else {
                 new.push((book.locate(key)?.span.start, book.format().sort_key(key)?, *key));
                 added += extra.rows.len() as u64;
@@ -281,7 +292,7 @@ impl<'a> Edits<'a> {
                 report(obs, Phase::Read, 0, 0)?;
             }
             if !inserted.contains(key) {
-                let mut extra = layer.find_either(key)?.ok_or_else(inconsistent)?;
+                let mut extra = layer.find_either(book, key)?.ok_or_else(inconsistent)?;
                 fit(&mut extra.entry.rows);
                 let before = e.rows.len();
                 overlay.merge_rows(e, &extra.entry.rows, save_original)?;
@@ -449,6 +460,11 @@ impl Links {
             None => NO_MOVE,
         })
     }
+    /// 葉のうち、値の書かれていない手の数。
+    fn unscored(&self, rows: &[Row]) -> u64 {
+        let pairs = self.0.iter().zip(rows);
+        pairs.filter(|(l, r)| matches!(l, Link::Leaf(_)) && !r.scored).count() as u64
+    }
     /// 元の行のうち 1 位。手を足しても、元の行の番号は変わらない。
     fn top(&self, old: &[Row]) -> Option<usize> {
         top_row(old, |i, _| self.legal(i))
@@ -476,6 +492,7 @@ impl Links {
                 Link::Leaf(x) => (x, LEAF),
                 Link::Edge(w, _) => {
                     edge += 1;
+                    row.scored = true;
                     (shift.checked_sub(sol.value[w as usize]).ok_or_else(inconsistent)?, edge - 1)
                 }
             };

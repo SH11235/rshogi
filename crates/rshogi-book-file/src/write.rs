@@ -7,7 +7,8 @@
 use std::io::Write;
 
 use crate::book::lines::{
-    BOM, Line, bad_sfen, classify, find_newline, find_sfen, has_rows, strip_cr,
+    BOM, Line, bad_sfen, check_last_value, classify, find_newline, find_sfen, has_rows, strip_cr,
+    without_comment,
 };
 use crate::book::{
     DbStyle, Entry, Format, Row, WrittenEntries, YBB_HEADER_BYTES, YBB_MAGIC, YBB_RECORD_BYTES,
@@ -67,6 +68,7 @@ pub fn sort_db(bytes: &[u8]) -> Result<Vec<u8>> {
     if has_rows(head) {
         return Err(no_position());
     }
+    check_last_value(rest)?;
     // 揃えた SFEN と、手数と、改行から後ろ。
     let mut entries: Vec<(Vec<u8>, &[u8], &[u8])> = Vec::new();
     while !rest.is_empty() {
@@ -153,7 +155,7 @@ impl<W: Write> DbWriter<W> {
         }
         self.last = sort_key;
         self.line.clear();
-        push_db_entry(&mut self.line, key, ply, rows, self.style)?;
+        push_db_entry(&mut self.line, key, ply, rows, self.style, false)?;
         self.written.check(&self.line)?;
         self.out.write_all(&self.line)?;
         Ok(())
@@ -297,22 +299,27 @@ pub(crate) fn push_db_entry(
     ply: u16,
     rows: &[Row],
     style: DbStyle,
+    preserve_missing: bool,
 ) -> Result<()> {
     out.extend_from_slice(b"sfen ");
     key.board()?.push_sfen(out);
     write!(out, " {ply}")?;
     push_newline(out, style);
     for row in rows {
-        push_db_row(out, row, style);
+        push_db_row(out, row, style, preserve_missing);
     }
     Ok(())
 }
 
 /// `.db` の手の 1 行を `out` に足す。応手は `none`。
-fn push_db_row(out: &mut Vec<u8>, row: &Row, style: DbStyle) {
+fn push_db_row(out: &mut Vec<u8>, row: &Row, style: DbStyle, preserve_missing: bool) {
     row.mv.push_usi(out);
     out.extend_from_slice(b" none ");
-    push_number(out, row.value.into());
+    if preserve_missing && !row.scored {
+        out.extend_from_slice(b"none");
+    } else {
+        push_number(out, row.value.into());
+    }
     out.push(b' ');
     push_number(out, row.depth.into());
     if style.count {
@@ -390,7 +397,7 @@ pub(crate) fn patch_db_fields(
         push_newline(out, style);
     }
     for row in added {
-        push_db_row(out, row, style);
+        push_db_row(out, row, style, false);
     }
     out.extend_from_slice(&comments);
 }
@@ -398,7 +405,7 @@ pub(crate) fn patch_db_fields(
 fn push_with_value(out: &mut Vec<u8>, line: &[u8], value: Option<i32>, depth: Option<i32>) {
     let mut pos = 0;
     let mut column = 0;
-    let text_end = line.trim_ascii_end().len();
+    let text_end = without_comment(line).trim_ascii_end().len();
     while pos < text_end {
         let blank = line[pos..text_end].iter().take_while(|c| c.is_ascii_whitespace()).count();
         out.extend_from_slice(&line[pos..pos + blank]);

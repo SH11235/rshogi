@@ -8,7 +8,7 @@ use rshogi_book::Book;
 use rshogi_book_file::book::{BookFile, DbStyle, Entry, Format, Layout};
 use rshogi_book_file::error::Error;
 use rshogi_book_file::key::Key;
-use rshogi_book_file::layer::Layer;
+use rshogi_book_file::layer::read_db;
 use rshogi_book_file::similar::CompactBuilder;
 use rshogi_book_file::source::ReadAt;
 use rshogi_book_file::write::{sort_db, sort_entries};
@@ -140,13 +140,15 @@ fn loosely_written_db_matches_the_whole_book_reader() {
                 text += &format!("sfen {sfen}{ply}{newline}");
                 for row in entry.rows.iter().skip(i).step_by(plies.len()) {
                     let (mv, value) = (row.mv.usi(), row.value);
-                    text += &match rng.below(8) {
+                    text += &match rng.below(10) {
                         0 => mv,
                         1 => format!("{mv} 3c3d"),
                         2 => format!("{mv}  none\t{value} "),
                         3 => format!("{mv} none x y z"),
                         4 => format!("{mv} none 2147483648 -0 -1"),
                         5 => format!("{mv} none {value} 3 4 extra"),
+                        6 => format!("{mv} # {value} 3 4"),
+                        7 => format!("{mv} none {value} #3 4"),
                         _ => format!("{mv} none {value} 5 6"),
                     };
                     text += newline;
@@ -273,6 +275,7 @@ fn a_position_hidden_in_another_line_is_an_error() {
     let first = KINGS.trim_end();
     for text in [
         format!("{first}{next}"),
+        format!("{first}# {next}"),
         format!("{first}\n\u{feff}{next}"),
         format!("{first}\n {next}"),
         format!("{first}\n{}", next.replacen(' ', "\t", 1)),
@@ -282,10 +285,10 @@ fn a_position_hidden_in_another_line_is_an_error() {
     ] {
         let opened = BookFile::open(text.as_bytes());
         assert!(opened.is_err() || opened.unwrap().build_index(&mut go_on).is_err(), "{text}");
-        assert!(Layer::read_db(&text.as_bytes()).is_err(), "{text}");
+        assert!(read_db(&text.as_bytes()).is_err(), "{text}");
         assert!(sort_db(text.as_bytes()).is_err(), "{text}");
     }
-    // 手の後ろのコメントには何を書いてもよい。
+    // `#` で始まる列から後ろのコメントには何を書いてもよい。
     let text = format!("{first} 1 # {next}");
     assert_eq!(read_all(&BookFile::open(text.into_bytes()).unwrap())[0].rows.len(), 2);
 }
@@ -397,6 +400,100 @@ fn truncated_files_never_panic() {
             Err(error) => panic!("{len} {error}"),
         }
     }
+}
+
+/// 値の列が無いか整数として読めない手は、値を 0 とし、0 と書かれた手とは見分けられる。
+#[test]
+fn moves_without_a_value_are_told_apart_from_zero() {
+    let cases = [
+        ("", None),
+        (" 5a5b", None),
+        (" none none", None),
+        (" none 30.5 2 1", None),
+        (" none - 5", None),
+        (" none 2147483648", None),
+        (" none # 7 1", None),
+        (" none 0", Some(0)),
+        (" none 7 #3 1", Some(7)),
+        (" none 7# 3 1", None),
+        (" none -0 3", Some(0)),
+        (" none +7 3 1", Some(7)),
+    ];
+    for eol in ["\n", "\r\n"] {
+        let rows = cases.map(|(columns, _)| format!("5i5h{columns}{eol}")).concat();
+        let text = format!("sfen {KINGS_SFEN}{eol}{rows}");
+        // 改行が無くても、最後の行は途中で切れているとは限らない。
+        for text in [text.as_str(), text.trim_end()] {
+            let book = BookFile::open(text.as_bytes()).unwrap();
+            let entries = read_all(&book);
+            let values = entries[0].rows.iter().map(|row| (row.value, row.scored));
+            let expected = cases.map(|(_, value)| (value.unwrap_or(0), value.is_some()));
+            assert_eq!(values.collect::<Vec<_>>(), expected);
+            assert_eq!(book.find(&key(KINGS_SFEN)).unwrap().as_ref(), entries.first());
+            assert_eq!(read_db(&text.as_bytes()).unwrap(), entries);
+            for format in [DB, YBB] {
+                let written = read_all(&BookFile::open(to_bytes(&entries, format)).unwrap());
+                assert!(written[0].rows.iter().all(|row| row.scored));
+            }
+        }
+    }
+}
+
+/// 値の符号の直後でファイルが終わっていれば、塊の境目がどこにあっても、途中で切れているとみなす。改行の無い最後の
+/// 行が値の無い手や符号で終わるコメントなら、切れてはいない。
+#[test]
+fn a_file_cut_right_after_the_sign_of_a_value_is_truncated() {
+    let head = format!("{KINGS}5i4h none -1");
+    for pad in (0..150).chain([400, 600, 700]) {
+        for (block, eol) in [(64, "\n"), (200, "\r\n"), (1 << 16, "\n")] {
+            let open = |end: &str| {
+                let comment = "a".repeat(pad);
+                let text = format!("{head}\n#{comment}\n{end}").replace('\n', eol);
+                (BookFile::open_with(text.clone().into_bytes(), options(1 << 16, block)), text)
+            };
+            for end in [
+                "5i6h none -",
+                "5i6h none +",
+                " 5i6h\t5a5b  -",
+                "none none -",
+            ] {
+                let (book, text) = open(end);
+                let what = format!("{block} {text:?}");
+                assert!(matches!(book, Err(Error::Truncated(_))), "{what}");
+                assert!(matches!(read_db(&text.as_bytes()), Err(Error::Truncated(_))), "{what}");
+                assert!(matches!(sort_db(text.as_bytes()), Err(Error::Truncated(_))), "{what}");
+            }
+            for (end, rows) in [
+                ("5i6h none", 3),
+                ("5i6h none none", 3),
+                ("5i6h none -5", 3),
+                ("5i6h none - 5", 3),
+                ("5i6h none 5 -", 3),
+                ("5i6h -", 3),
+                ("5i6h none -\n", 3),
+                ("5i6h none -\n ", 3),
+                ("5i6h none - ", 3),
+                ("5i6h none +\t", 3),
+                ("5i6h none -\r", 3),
+                ("5i6h none - # 後 +", 3),
+                ("5i6h none # -", 3),
+                ("# 後 -", 2),
+            ] {
+                let (book, text) = open(end);
+                let what = format!("{block} {text:?}");
+                let mut book = book.unwrap();
+                assert_eq!(read_all(&book)[0].rows.len(), rows, "{what}");
+                assert_eq!(read_all(&book), read_db(&text.as_bytes()).unwrap(), "{what}");
+                book.build_index(&mut go_on).unwrap();
+                assert_eq!(book.rows(), Some(rows as u64), "{what}");
+                assert!(sort_db(text.as_bytes()).is_ok(), "{what}");
+            }
+        }
+    }
+    // 1 塊に収まらない最後の行を途中から見て、手の行と取り違えない。
+    let text = format!("{KINGS}# {} b -", "a".repeat(1000));
+    let book = BookFile::open_with(text.as_bytes(), options(1 << 16, 64)).unwrap();
+    assert_eq!(read_all(&book)[0].rows.len(), 1);
 }
 
 /// 壊れたバイトがあっても、panic せず、終わらない処理にもならない。
