@@ -16,7 +16,7 @@
 
 | ツール | 用途 |
 |---|---|
-| [`gensfen`](gensfen.md) | エンジン対局から PSV・pack・HCPE3 の教師を生成し、必要に応じて探索木からも局面を採取する |
+| [`gensfen`](gensfen.md) | エンジン対局から PSV・pack・HCPE3 の教師を生成し、必要に応じて探索木からも局面を採取する。係数を固定したビルドでは探索定数を変更できない |
 | [`nnue_mcts_gensfen`](nnue_mcts_gensfen.md) | NNUE または ONNX を使った MCTS 自己対局から候補手と訪問数を HCPE3 に記録する |
 | [`nyugyoku_gensfen`](nyugyoku_gensfen.md) | CSA 棋譜から入玉前後の局面を抽出し、`gensfen` の開始局面にする |
 | [`select_disagreement_starts`](select_disagreement_starts.md) | 深い探索と DL モデルの評価値の差が大きい局面を自己対局の開始局面に選ぶ |
