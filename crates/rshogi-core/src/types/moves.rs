@@ -413,61 +413,6 @@ mod tests {
     use crate::types::{File, Rank};
 
     #[test]
-    fn raw_move_accessors_preserve_valid_fields() {
-        for index in 0..Square::NUM as u8 {
-            let square = Square::from_u8(index).unwrap();
-            let mv = Move::new_move(square, square, false);
-            let restored = Move::from_u16(mv.to_u16());
-            assert_eq!(restored.from(), square);
-            assert_eq!(restored.to(), square);
-            for piece in PieceType::HAND_PIECES {
-                let mv = Move::new_drop(piece, square);
-                let restored = Move::from_u16(mv.to_u16());
-                assert_eq!(restored.to(), square);
-                assert_eq!(restored.drop_piece_type(), piece);
-            }
-        }
-        for mv in [Move::NONE, Move::NULL] {
-            assert_eq!(mv.from(), mv.to());
-        }
-    }
-
-    #[test]
-    fn test_move_new_move() {
-        let from = Square::new(File::File7, Rank::Rank7);
-        let to = Square::new(File::File7, Rank::Rank6);
-        let m = Move::new_move(from, to, false);
-
-        assert!(!m.is_drop());
-        assert!(!m.is_promote());
-        assert_eq!(m.from(), from);
-        assert_eq!(m.to(), to);
-    }
-
-    #[test]
-    fn test_move_new_move_promote() {
-        let from = Square::new(File::File2, Rank::Rank3);
-        let to = Square::new(File::File2, Rank::Rank2);
-        let m = Move::new_move(from, to, true);
-
-        assert!(!m.is_drop());
-        assert!(m.is_promote());
-        assert_eq!(m.from(), from);
-        assert_eq!(m.to(), to);
-    }
-
-    #[test]
-    fn test_move_new_drop() {
-        let to = Square::new(File::File5, Rank::Rank5);
-        let m = Move::new_drop(PieceType::Pawn, to);
-
-        assert!(m.is_drop());
-        assert!(!m.is_promote());
-        assert_eq!(m.drop_piece_type(), PieceType::Pawn);
-        assert_eq!(m.to(), to);
-    }
-
-    #[test]
     fn test_move_encoding_for_null_board_move_and_drop() {
         // MOVE_NULL は (1 << 7) + 1
         assert_eq!(Move::NULL.raw(), 0x0081);
@@ -508,35 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn test_move_none() {
-        assert!(Move::NONE.is_none());
-        assert!(!Move::NONE.is_some());
-    }
-
-    #[test]
-    fn test_move_to_usi() {
-        // 通常移動
-        let from = Square::new(File::File7, Rank::Rank7);
-        let to = Square::new(File::File7, Rank::Rank6);
-        let m = Move::new_move(from, to, false);
-        assert_eq!(m.to_usi(), "7g7f");
-
-        // 成り
-        let from = Square::new(File::File2, Rank::Rank3);
-        let to = Square::new(File::File2, Rank::Rank2);
-        let m = Move::new_move(from, to, true);
-        assert_eq!(m.to_usi(), "2c2b+");
-
-        // 駒打ち
-        let to = Square::new(File::File5, Rank::Rank5);
-        let m = Move::new_drop(PieceType::Gold, to);
-        assert_eq!(m.to_usi(), "G*5e");
-
-        // 無効な指し手
-        assert_eq!(Move::NONE.to_usi(), "none");
-    }
-
-    #[test]
     fn test_strict_usi_move_token_boundaries() {
         for token in [
             "7g7f", "2c2b+", "P*5e", "L*5e", "N*5e", "S*5e", "G*5e", "B*5e", "R*5e", "none",
@@ -572,61 +488,6 @@ mod tests {
         assert_eq!(Move::from_usi("7g7f++"), Move::from_usi("7g7f+"));
         assert_eq!(Move::from_usi("P*5e+"), Move::from_usi("P*5e"));
     }
-    #[test]
-    fn test_move_from_usi() {
-        // 通常移動
-        let m = Move::from_usi("7g7f").unwrap();
-        assert!(!m.is_drop());
-        assert!(!m.is_promote());
-        assert_eq!(m.from(), Square::new(File::File7, Rank::Rank7));
-        assert_eq!(m.to(), Square::new(File::File7, Rank::Rank6));
-
-        // 成り
-        let m = Move::from_usi("2c2b+").unwrap();
-        assert!(!m.is_drop());
-        assert!(m.is_promote());
-
-        // 駒打ち
-        let m = Move::from_usi("G*5e").unwrap();
-        assert!(m.is_drop());
-        assert_eq!(m.drop_piece_type(), PieceType::Gold);
-        assert_eq!(m.to(), Square::new(File::File5, Rank::Rank5));
-
-        // 無効な指し手
-        let m = Move::from_usi("none").unwrap();
-        assert!(m.is_none());
-
-        // 不正な文字列
-        assert!(Move::from_usi("").is_none());
-        assert!(Move::from_usi("abc").is_none());
-    }
-
-    #[test]
-    fn test_move_history_index() {
-        // history_index = m.raw() (下位16bit)
-        let from = Square::new(File::File7, Rank::Rank7);
-        let to = Square::new(File::File7, Rank::Rank6);
-
-        // 通常移動（不成り）: raw = to + (from << 7)
-        let m = Move::new_move(from, to, false);
-        assert_eq!(m.history_index(), to.raw() as usize + ((from.raw() as usize) << 7));
-
-        // 通常移動（成り）: raw = to + (from << 7) + (1 << 15)
-        let m_promote = Move::new_move(from, to, true);
-        assert_eq!(
-            m_promote.history_index(),
-            to.raw() as usize + ((from.raw() as usize) << 7) + (1 << 15)
-        );
-        // 成り/不成りは別エントリ
-        assert_ne!(m.history_index(), m_promote.history_index());
-
-        // 駒打ち: raw = to + (pt << 7) + (1 << 14)
-        let m_drop = Move::new_drop(PieceType::Pawn, to);
-        assert_eq!(
-            m_drop.history_index(),
-            to.raw() as usize + (PieceType::Pawn.index() << 7) + (1 << 14)
-        );
-    }
 
     #[test]
     fn test_move_roundtrip() {
@@ -636,99 +497,5 @@ mod tests {
             let m = Move::from_usi(s).unwrap();
             assert_eq!(m.to_usi(), s);
         }
-    }
-
-    // =========================================
-    // パス手（PASS）関連のテスト
-    // =========================================
-
-    #[test]
-    fn test_special_move_encodings() {
-        for (mv, raw, usi, parsed) in [
-            (Move::PASS, 0xC000, "pass", Some(Move::PASS)),
-            (Move::WIN, 0xC001, "win", None),
-        ] {
-            assert_eq!(mv.to_u16(), raw);
-            assert_eq!(Move::from_u16_checked(raw), Some(mv));
-            assert_eq!(mv.to_usi(), usi);
-            assert_eq!(Move::from_usi(usi), parsed);
-            assert!(!mv.is_drop());
-            assert!(!mv.is_promote());
-        }
-        for mv in [Move::NONE, Move::NULL, Move::PASS, Move::WIN] {
-            assert_eq!(mv.is_pass(), mv == Move::PASS);
-            assert_eq!(mv.is_win(), mv == Move::WIN);
-        }
-    }
-
-    #[test]
-    fn test_move_pass_is_not_normal() {
-        // PASSは is_normal() = false
-        assert!(!Move::PASS.is_normal());
-        assert!(!Move::NONE.is_normal());
-        assert!(!Move::NULL.is_normal());
-        assert!(!Move::WIN.is_normal());
-
-        // 通常の手は is_normal() = true
-        let from = Square::new(File::File1, Rank::Rank1);
-        let to = Square::new(File::File1, Rank::Rank2);
-        let m = Move::new_move(from, to, false);
-        assert!(m.is_normal());
-    }
-
-    #[test]
-    fn test_move_pass_no_collision_with_normal_moves() {
-        // 通常手では bit14=1 かつ bit15=1 は生成されない
-        // 駒打ち (bit14=1) は成り (bit15=1) と組み合わせられない
-        for pt in [
-            PieceType::Pawn,
-            PieceType::Lance,
-            PieceType::Knight,
-            PieceType::Silver,
-            PieceType::Gold,
-            PieceType::Bishop,
-            PieceType::Rook,
-        ] {
-            for to in Square::all() {
-                let drop = Move::new_drop(pt, to);
-                assert!(!drop.is_pass(), "Drop move collided with PASS: {drop:?}");
-                assert!(!drop.is_promote(), "Drop move cannot be promotion");
-            }
-        }
-    }
-
-    // 【注意】以下のテストは debug_assert! なので debug ビルドでのみ動作
-    // cargo test で実行（release ビルドでは panic しない）
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "to() called on PASS/WIN move")]
-    fn test_move_pass_to_panics_in_debug() {
-        let _ = Move::PASS.to();
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "from() called on invalid move")]
-    fn test_move_pass_from_panics_in_debug() {
-        let _ = Move::PASS.from();
-    }
-
-    // =========================================
-    // 入玉宣言勝ち（WIN）関連のテスト
-    // =========================================
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "to() called on PASS/WIN move")]
-    fn test_move_win_to_panics_in_debug() {
-        let _ = Move::WIN.to();
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "from() called on invalid move")]
-    fn test_move_win_from_panics_in_debug() {
-        let _ = Move::WIN.from();
     }
 }

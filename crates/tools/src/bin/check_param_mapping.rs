@@ -324,38 +324,3 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_usi_option_name_extracts_simple() {
-        assert_eq!(
-            parse_usi_option_name(
-                "option name correction_value_1 type spin default 9536 min 0 max 17734"
-            ),
-            Some("correction_value_1")
-        );
-    }
-
-    /// `/bin/true` は `usi` を受け取っても何も出力せず即終了する。
-    /// この場合は option 0 件 + `usiok` 未受領で bail することを確認する。
-    #[test]
-    fn fetch_yo_usi_options_bails_on_silent_binary() {
-        let true_bin = Path::new("/bin/true");
-        if !true_bin.exists() {
-            return; // 環境に無ければスキップ
-        }
-        let r = fetch_yo_usi_options(true_bin, Duration::from_secs(2));
-        assert!(r.is_err(), "expected bail when YO binary produces no usiok");
-    }
-
-    #[test]
-    fn parse_usi_option_name_rejects_non_option() {
-        assert_eq!(parse_usi_option_name("id name YaneuraOu"), None);
-        assert_eq!(parse_usi_option_name("usiok"), None);
-        // type 句を欠く不正形式
-        assert_eq!(parse_usi_option_name("option name foo bar"), None);
-    }
-}

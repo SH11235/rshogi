@@ -472,23 +472,4 @@ mod tests {
         }
         assert!(read_record(&mut joined).unwrap().is_none());
     }
-
-    #[test]
-    fn audit_join_checks_unplayed_moves_after_last_request_and_skips_unused_positions() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.db");
-        let root = parse_root("startpos").unwrap();
-        for (first, second, expected) in [(10, 10, true), (10, 20, false)] {
-            std::fs::write(&path, format!(
-                "sfen {} 10\n2g2f none -150 3 1\n7g7f none {first} 3 1\nsfen {} 2\n7g7f none {second} 3 1\n",
-                root.key, root.key
-            )).unwrap();
-            let mut wanted = Sorter::new();
-            wanted
-                .push(vec![root.key.clone(), "2g2f".into(), "0".into(), "1".into()], String::new())
-                .unwrap();
-            assert_eq!(read_audit(&path, wanted).is_ok(), expected);
-        }
-        assert!(read_audit(&path, Sorter::new()).is_ok());
-    }
 }

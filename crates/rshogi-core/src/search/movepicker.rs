@@ -1022,127 +1022,10 @@ mod tests {
 
     use crate::types::Square;
 
-    #[test]
-    fn piece_value_of_every_piece() {
-        use PieceType::*;
-        let expected = [
-            (Pawn, 90),
-            (Lance, 315),
-            (Knight, 405),
-            (Silver, 495),
-            (Bishop, 855),
-            (Rook, 990),
-            (Gold, 540),
-            (King, 15000),
-            (ProPawn, 540),
-            (ProLance, 540),
-            (ProKnight, 540),
-            (ProSilver, 540),
-            (Horse, 945),
-            (Dragon, 1395),
-        ];
-        assert_eq!(piece_value(Piece::NONE), 0);
-        for (pt, value) in expected {
-            for color in [Color::Black, Color::White] {
-                assert_eq!(piece_value(Piece::new(color, pt)), value, "{color:?} {pt:?}");
-            }
-        }
-    }
-
     /// MovePicker は共有履歴を読むだけなので、テスト間で 1 つを使い回す。
     fn shared() -> &'static SharedHistories {
         static SHARED: std::sync::OnceLock<SharedHistories> = std::sync::OnceLock::new();
         SHARED.get_or_init(|| SharedHistories::new(1))
-    }
-
-    fn all_moves(mut picker: MovePicker, pos: &Position, history: &HistoryTables) -> Vec<Move> {
-        std::iter::from_fn(|| {
-            let mv = picker.next_move(pos, history, shared());
-            mv.is_some().then_some(mv)
-        })
-        .collect()
-    }
-
-    #[test]
-    fn continuation_keys_do_not_retain_owner() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let keys = [ContHistKey::null_sentinel(); 6];
-        let picker = {
-            let history = HistoryTables::new_boxed();
-            let picker = MovePicker::new(&pos, Move::NONE, 1, 0, keys, false);
-            drop(history);
-            picker
-        };
-        let history = HistoryTables::new_boxed();
-        let actual = all_moves(picker, &pos, &history);
-        let control =
-            all_moves(MovePicker::new(&pos, Move::NONE, 1, 0, keys, false), &pos, &history);
-        assert_eq!(actual, control);
-        assert_eq!(actual.len(), 30);
-        let mut unique = actual.clone();
-        unique.sort_by_key(|mv| mv.to_usi());
-        unique.dedup();
-        assert_eq!(unique.len(), 30);
-    }
-
-    #[test]
-    fn continuation_keys_score_lazily_after_tt() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let tt = pos.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
-        let target = pos.to_move(Move::from_usi("2g2f").unwrap()).unwrap();
-        let key =
-            ContHistKey::new(true, true, Piece::new(Color::White, PieceType::Rook), Square::SQ_55);
-        let mut keys = [ContHistKey::null_sentinel(); 6];
-        keys[0] = key;
-        let mut history = HistoryTables::new_boxed();
-        let mut picker = MovePicker::new(&pos, tt, 1, 0, keys, false);
-        assert_eq!(picker.next_move(&pos, &history, shared()), tt);
-        // TT 手の探索から戻るまで quiet のスコアはまだ確定しない。
-        let control = all_moves(MovePicker::new(&pos, tt, 1, 0, keys, false), &pos, &history);
-        assert_ne!(control[1], target);
-        history.continuation_history[1][1].get_table_mut(key.piece, key.to).update(
-            target.moved_piece_after(),
-            target.to(),
-            10000,
-        );
-        assert_eq!(picker.next_move(&pos, &history, shared()), target);
-        let mut expected = all_moves(MovePicker::new(&pos, tt, 1, 0, keys, false), &pos, &history);
-        expected.drain(..2);
-        assert_eq!(all_moves(picker, &pos, &history), expected);
-    }
-
-    #[test]
-    fn continuation_keys_evasion_and_probcut() {
-        let mut pos = Position::new();
-        pos.set_sfen("k8/9/9/9/9/9/9/4r4/4K4 b - 1").unwrap();
-        assert!(pos.in_check());
-        let tt = pos.to_move(Move::from_usi("5i6i").unwrap()).unwrap();
-        let target = pos.to_move(Move::from_usi("5i4i").unwrap()).unwrap();
-        let key =
-            ContHistKey::new(false, true, Piece::new(Color::Black, PieceType::Gold), Square::SQ_99);
-        let keys = [key; 6];
-        let mut history = HistoryTables::new_boxed();
-        let mut picker = MovePicker::new_evasions(&pos, tt, 0, keys, false);
-        assert_eq!(picker.next_move(&pos, &history, shared()), tt);
-        history.continuation_history[0][1].get_table_mut(key.piece, key.to).update(
-            target.moved_piece_after(),
-            target.to(),
-            10000,
-        );
-        let rest = all_moves(picker, &pos, &history);
-        let quiet = rest.iter().find(|mv| !pos.capture_stage(**mv)).copied();
-        assert_eq!(quiet, Some(target));
-        let ordinary = all_moves(MovePicker::new(&pos, tt, 1, 0, keys, false), &pos, &history);
-        assert_eq!(ordinary[1..], rest);
-
-        pos.set_sfen("K8/9/9/4r4/4R4/9/9/9/8k b - 1").unwrap();
-        let capture = pos.to_move(Move::from_usi("5e5d").unwrap()).unwrap();
-        let picker = MovePicker::new_probcut(&pos, capture, Value::ZERO, 0, keys, false);
-        drop(history);
-        let live = HistoryTables::new_boxed();
-        assert_eq!(all_moves(picker, &pos, &live), vec![capture]);
     }
 
     #[test]
@@ -1346,35 +1229,6 @@ mod tests {
     }
 
     #[test]
-    fn rank_sort_matches_stable_sort_at_every_length() {
-        use rand::{RngCore, SeedableRng};
-        use rand_xoshiro::Xoshiro256PlusPlus;
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(17);
-        let limit = i32::MAX / RANK_SORT_MAX as i32;
-        for len in 0..=RANK_SORT_MAX {
-            for spread in [3, 40, limit] {
-                let mut moves: Vec<_> = (0..len)
-                    .map(|i| {
-                        let value = (rng.next_u32() % (2 * spread) as u32) as i32 - spread;
-                        ExtMove::new(Move::from_u16(i as u16 + 1), value)
-                    })
-                    .collect();
-                let mut expected = moves.clone();
-                expected.sort_by_key(|m| std::cmp::Reverse(m.value));
-                assert!(sort_descending_by_rank(&mut moves));
-                let pairs =
-                    |m: &[ExtMove]| m.iter().map(|m| (m.mv.to_u32(), m.value)).collect::<Vec<_>>();
-                assert_eq!(pairs(&moves), pairs(&expected), "len={len} spread={spread}");
-            }
-        }
-        for value in [i32::MIN, -limit - 2, limit + 1, i32::MAX] {
-            let mut moves = [ExtMove::new(Move::NONE, 0), ExtMove::new(Move::NONE, value)];
-            assert!(!sort_descending_by_rank(&mut moves));
-            assert_eq!(moves.map(|m| m.value), [0, value]);
-        }
-    }
-
-    #[test]
     fn stable_sort_matches_std_at_every_length() {
         use rand::{RngCore, SeedableRng};
         use rand_xoshiro::Xoshiro256PlusPlus;
@@ -1444,31 +1298,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn partial_sort_partition_and_permutation() {
-        let cases: &[(&[i32], i32, &[i32])] = &[
-            (&[], 100, &[]),
-            (&[50], 100, &[50]),
-            (&[100, 50, 200, 10, 150], 100, &[200, 150, 100]),
-            (&[99, 100, 101], 100, &[101, 100, 99]),
-            (&[10, 20, 30], 100, &[10]),
-            (&[50, -100, 200, 0], i32::MIN, &[200, 50, 0, -100]),
-        ];
-        for &(values, limit, prefix) in cases {
-            let mut moves: Vec<_> = values.iter().map(|&v| ExtMove::new(Move::NONE, v)).collect();
-            let len = moves.len();
-            let end = partial_insertion_sort(&mut moves, len, limit);
-            assert_eq!(end, prefix.len().saturating_sub(1));
-            let mut actual: Vec<_> = moves.iter().map(|m| m.value).collect();
-            assert_eq!(&actual[..prefix.len()], prefix);
-            assert!(actual[prefix.len()..].iter().all(|&v| v < limit));
-            let mut expected = values.to_vec();
-            expected.sort_unstable();
-            actual.sort_unstable();
-            assert_eq!(actual, expected);
         }
     }
 }

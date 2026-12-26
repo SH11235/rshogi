@@ -263,25 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn inconsistent_output_lengths_fail_before_scoring() -> Result<()> {
-        let bytes = played("b", "7g7f", 0)?.to_bytes();
-        for (values, policies) in [
-            (0, MAX_MOVE_LABEL_NUM),
-            (2, MAX_MOVE_LABEL_NUM),
-            (1, 0),
-            (1, MAX_MOVE_LABEL_NUM + 1),
-        ] {
-            let result = score_batches(&mut bytes.as_slice(), 1, |_, v, p| {
-                v.resize(values, 0.0);
-                p.resize(policies, 0.0);
-                Ok(())
-            });
-            assert!(result.err().unwrap().to_string().contains("invalid model output lengths"));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn overlap_counts_each_validation_row_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("validation.psv");

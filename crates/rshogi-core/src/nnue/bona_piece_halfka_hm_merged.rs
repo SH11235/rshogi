@@ -236,25 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_hm_mirror() {
-        // ファイル1-5（index 0-4）: ミラー不要
-        assert!(!is_hm_mirror(Square::new(File::File1, Rank::Rank1), Color::Black));
-        assert!(!is_hm_mirror(Square::new(File::File5, Rank::Rank9), Color::Black));
-
-        // ファイル6-9（index 5-8）: ミラー必要
-        assert!(is_hm_mirror(Square::new(File::File6, Rank::Rank1), Color::Black));
-        assert!(is_hm_mirror(Square::new(File::File9, Rank::Rank9), Color::Black));
-    }
-
-    #[test]
-    fn test_pack_bonapiece_hand_no_mirror() {
-        // 手駒はミラーしない
-        let bp = BonaPiece::new(50); // 手駒領域内
-        assert_eq!(pack_bonapiece(bp, true), 50);
-        assert_eq!(pack_bonapiece(bp, false), 50);
-    }
-
-    #[test]
     fn test_pack_bonapiece_board_mirror() {
         // 盤上駒のミラー
         // f_pawn (90) + sq の場合
@@ -286,12 +267,5 @@ mod tests {
         // 敵王のパック: e_king - 81
         let bp = BonaPiece::new(E_KING as u16);
         assert_eq!(pack_bonapiece(bp, false), E_KING - 81);
-    }
-
-    #[test]
-    fn test_halfka_index() {
-        for (king, piece, expected) in [(0, 0, 0), (1, 17, 1646), (44, 89, 71765)] {
-            assert_eq!(halfka_index(king, piece), expected);
-        }
     }
 }

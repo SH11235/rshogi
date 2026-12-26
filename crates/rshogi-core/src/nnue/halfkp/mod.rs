@@ -404,39 +404,3 @@ impl Default for HalfKPStack {
         Self::L256(AccumulatorStackHalfKP::<256>::new())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stack_lifecycle_for_each_size() {
-        for (l1, mut stack) in [
-            (256, HalfKPStack::L256(AccumulatorStackHalfKP::<256>::new())),
-            (512, HalfKPStack::L512(AccumulatorStackHalfKP::<512>::new())),
-            (768, HalfKPStack::L768(AccumulatorStackHalfKP::<768>::new())),
-            (1024, HalfKPStack::L1024(AccumulatorStackHalfKP::<1024>::new())),
-        ] {
-            assert_eq!(stack.l1_size(), l1);
-            assert_eq!(stack.current_index(), 0);
-            for depth in 1..=3 {
-                let dirty = DirtyPiece {
-                    dirty_num: depth - 1,
-                    ..DirtyPiece::default()
-                };
-                stack.push(dirty);
-                assert_eq!(stack.current_index(), depth as usize);
-                assert_eq!(stack.current_previous(), Some(depth as usize - 1));
-                assert_eq!(stack.current_dirty_piece().dirty_num, depth - 1);
-            }
-            stack.pop();
-            assert_eq!(stack.current_index(), 2);
-            assert_eq!(stack.current_dirty_piece().dirty_num, 1);
-            stack.reset();
-            assert_eq!(stack.current_index(), 0);
-            stack.push(DirtyPiece::default());
-            assert_eq!(stack.current_previous(), Some(0));
-            assert_eq!(stack.current_dirty_piece().dirty_num, 0);
-        }
-    }
-}

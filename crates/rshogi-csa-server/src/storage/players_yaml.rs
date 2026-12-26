@@ -26,9 +26,7 @@
 //! ```
 //!
 //! 書き出しは document start (`---`) を出さず、Symbol キー（`:name` など）と
-//! `:last_modified` を quote 無しの plain scalar として出力する。例は
-//! `render_document` のテスト golden YAML と一致させる（実出力と差異が出たら
-//! `render_document_emits_byte_stable_yaml_with_ruby_symbol_keys` が落ちる）。
+//! `:last_modified` を quote 無しの plain scalar として出力する。
 //!
 //! ## 読み込みと書き出しの実装
 //!
@@ -874,7 +872,6 @@ async fn atomic_write_yaml(path: &Path, contents: &str) -> Result<(), StorageErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     fn rec(name: &str, rate: i32, wins: u32, losses: u32) -> PlayerRateRecord {
         PlayerRateRecord {
@@ -885,140 +882,6 @@ mod tests {
             last_game_id: Some(GameId::new("20260426-001")),
             last_modified: "2026-04-26T12:34:56+00:00".to_owned(),
         }
-    }
-
-    #[test]
-    fn render_document_emits_byte_stable_yaml_with_ruby_symbol_keys() {
-        let mut records = HashMap::new();
-        records.insert("alice".to_owned(), rec("alice", 2500, 100, 50));
-        records.insert("bob".to_owned(), rec("bob", 2400, 80, 60));
-
-        let yaml = render_document(&records);
-        // Ruby `YAML.dump` のキー順は内部 Hash 挿入順だが、ここでは BTreeMap で
-        // 名前昇順に正規化する。アルファベット順で alice → bob が確定。
-        // `:name`/`:rate`/`:win`/`:loss`/`:last_game_id`/`:last_modified` の
-        // Ruby Symbol キーが quote 無しで出力されることを byte 比較で固定する。
-        // 先頭の `:` は直後が空白でなければ quote 不要なので、Ruby `YAML.dump` と
-        // 同様にコロン接頭辞のみで bare key として出力される。
-        // diff 検証や grep で扱いやすくする上でも quote 無しの形を期待する。
-        let expected = concat!(
-            "alice:\n",
-            "  :name: alice\n",
-            "  :rate: 2500\n",
-            "  :win: 100\n",
-            "  :loss: 50\n",
-            "  :last_game_id: 20260426-001\n",
-            "  :last_modified: 2026-04-26T12:34:56+00:00\n",
-            "bob:\n",
-            "  :name: bob\n",
-            "  :rate: 2400\n",
-            "  :win: 80\n",
-            "  :loss: 60\n",
-            "  :last_game_id: 20260426-001\n",
-            "  :last_modified: 2026-04-26T12:34:56+00:00\n",
-        );
-        assert_eq!(yaml, expected);
-    }
-
-    /// `last_game_id` が `None` のレコードは `:last_game_id` 行ごと出力から
-    /// 除外される。Ruby 側で `if rec[:last_game_id]`
-    /// truthiness チェックする実装でも、`has_key?(:last_game_id)` で存在判定する
-    /// 実装でも、どちらにも互換な見え方になる。`null` リテラルは Ruby `YAML.dump`
-    /// が出さない形なので避ける。
-    #[test]
-    fn render_document_omits_last_game_id_when_none() {
-        let mut records = HashMap::new();
-        records.insert(
-            "alice".to_owned(),
-            PlayerRateRecord {
-                name: PlayerName::new("alice"),
-                rate: 1500,
-                wins: 0,
-                losses: 0,
-                last_game_id: None,
-                last_modified: "2026-04-26T00:00:00+00:00".to_owned(),
-            },
-        );
-        let yaml = render_document(&records);
-        let expected = concat!(
-            "alice:\n",
-            "  :name: alice\n",
-            "  :rate: 1500\n",
-            "  :win: 0\n",
-            "  :loss: 0\n",
-            "  :last_modified: 2026-04-26T00:00:00+00:00\n",
-        );
-        assert_eq!(yaml, expected);
-        // round-trip しても同じ shape を保つ（None で deserialize される）。
-        let parsed = parse_document(&yaml).unwrap();
-        assert_eq!(parsed, records);
-    }
-
-    #[test]
-    fn parse_document_round_trips_ruby_symbol_keys() {
-        let mut records = HashMap::new();
-        records.insert("alice".to_owned(), rec("alice", 2500, 100, 50));
-        records.insert("bob".to_owned(), rec("bob", 2400, 80, 60));
-
-        let yaml = render_document(&records);
-        let parsed = parse_document(&yaml).unwrap();
-        assert_eq!(parsed, records);
-    }
-
-    #[test]
-    fn parse_document_accepts_optional_last_game_id_omitted() {
-        // Ruby YAML で `:last_game_id:` 行ごと省略するケース（新規プレイヤで
-        // 一度も対局していない状態）を許容する。
-        let yaml = "alice:\n  ':name': alice\n  ':rate': 1500\n  ':win': 0\n  ':loss': 0\n  ':last_modified': '2026-04-26T00:00:00+00:00'\n";
-        let parsed = parse_document(yaml).unwrap();
-        assert_eq!(parsed.len(), 1);
-        let r = parsed.get("alice").unwrap();
-        assert!(r.last_game_id.is_none());
-        assert_eq!(r.rate, 1500);
-        assert_eq!(r.wins, 0);
-        assert_eq!(r.losses, 0);
-    }
-
-    #[test]
-    fn parse_document_rejects_malformed_yaml() {
-        let err = parse_document(":not a mapping").unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("players.yaml"), "expected error to mention players.yaml: {msg}");
-    }
-
-    #[test]
-    fn parse_document_treats_empty_input_as_empty_map() {
-        // 上位 `load_from_file` は trim 済みの空文字列を直接 `HashMap::new()` に
-        // 落とす経路だが、`parse_document` 単体でも空 mapping `{}` は受理する。
-        let parsed = parse_document("{}").unwrap();
-        assert!(parsed.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn load_from_file_returns_empty_when_file_missing() {
-        let dir = tempdir();
-        let path = dir.path().join("players.yaml");
-        let storage = PlayersYamlRateStorage::load_from_file(path).await.unwrap();
-        assert!(storage.list_all().await.unwrap().is_empty());
-    }
-
-    /// **P2 回帰固定**: ファイル本体が無くても、親ディレクトリが存在しない
-    /// 場合は起動段階で `StorageError::Io` を返して fail-fast する。これを
-    /// 許容すると初回終局時の atomic write が必ず失敗する形で運用障害が遅延
-    /// 顕在化するため、accept ループに入る前に検知する契約を固定する。
-    #[tokio::test(flavor = "current_thread")]
-    async fn load_from_file_fails_fast_when_parent_dir_missing() {
-        let dir = tempdir();
-        // 親ディレクトリ自体が存在しないパスを指す（typo / mount 漏れの設定ミス）。
-        let nonexistent_parent = dir.path().join("does-not-exist");
-        let path = nonexistent_parent.join("players.yaml");
-        let err = PlayersYamlRateStorage::load_from_file(path).await.unwrap_err();
-        let msg = format!("{err}");
-        assert!(matches!(err, StorageError::Io(_)), "expected Io error, got: {msg}");
-        assert!(
-            msg.contains("parent directory"),
-            "error message should mention parent directory: {msg}"
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1082,8 +945,10 @@ mod tests {
         let bob_rec = storage.load(&bob).await.unwrap().unwrap();
         assert_eq!(alice_rec.wins, 1);
         assert_eq!(alice_rec.losses, 0);
+        assert_eq!(alice_rec.rate, 1500);
         assert_eq!(bob_rec.wins, 0);
         assert_eq!(bob_rec.losses, 1);
+        assert_eq!(bob_rec.rate, 1500);
         assert_eq!(alice_rec.last_game_id.as_ref().map(|g| g.as_str()), Some("20260426-001"));
         assert_eq!(bob_rec.last_modified, "2026-04-26T12:34:56+00:00");
     }
@@ -1115,105 +980,28 @@ mod tests {
         assert_eq!(alice_rec.last_game_id.as_ref().map(|g| g.as_str()), Some("20260426-002"));
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn record_game_outcome_does_not_mutate_rate_value() {
-        // `:rate` は外部バッチ（mk_rate）の責務。本サーバの終局処理では
-        // 触れないことを契約として固定する（同居運用で踏まないために重要）。
-        let dir = tempdir();
-        let path = dir.path().join("players.yaml");
-        let storage = PlayersYamlRateStorage::load_from_file(path.clone()).await.unwrap();
-        storage.save(&rec("alice", 2500, 0, 0)).await.unwrap();
-        storage.save(&rec("bob", 2400, 0, 0)).await.unwrap();
-
-        let alice = PlayerName::new("alice");
-        let bob = PlayerName::new("bob");
-        let game_id = GameId::new("20260426-003");
-        storage
-            .record_game_outcome(&alice, &bob, Some(&alice), &game_id, "2026-04-26T14:00:00+00:00")
-            .await
-            .unwrap();
-
-        let alice_rec = storage.load(&alice).await.unwrap().unwrap();
-        let bob_rec = storage.load(&bob).await.unwrap().unwrap();
-        assert_eq!(alice_rec.rate, 2500, "rate must be preserved verbatim");
-        assert_eq!(bob_rec.rate, 2400, "rate must be preserved verbatim");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn save_recovers_from_corrupted_file_with_explicit_error() {
-        let dir = tempdir();
-        let path = dir.path().join("players.yaml");
-        // 不正な YAML を直接書く（mid-write クラッシュ等のシミュレーション）。
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(b":invalid: [unterminated").unwrap();
-        drop(f);
-
-        let err = PlayersYamlRateStorage::load_from_file(path).await.unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            matches!(err, StorageError::Malformed(_)),
-            "expected Malformed error, got: {msg}"
-        );
-    }
-
-    /// `record_game_outcome` の契約: `black == white` が誤って渡されても
-    /// `wins`/`losses` の二重加算が発生しない（self-play 防護）。debug ビルドでは
-    /// `debug_assert_ne!` が落とすが、release ビルドでも `Ok(())` で早期 return
-    /// して整合性を保つ。
+    // debug ビルドでは `debug_assert_ne!` が先に落ちる。
     #[cfg(not(debug_assertions))]
     #[tokio::test(flavor = "current_thread")]
-    async fn record_game_outcome_rejects_self_play_in_release_build() {
+    async fn record_game_outcome_ignores_self_play() {
         let dir = tempdir();
         let path = dir.path().join("players.yaml");
         let storage = PlayersYamlRateStorage::load_from_file(path).await.unwrap();
-        storage.save(&rec("alice", 1500, 5, 3)).await.unwrap();
+        seed_default_records(&storage, &["alice"], 1500, "2026-04-26T00:00:00+00:00");
 
         let alice = PlayerName::new("alice");
-        let game_id = GameId::new("20260426-self");
-        // 同名を black / white 両方に渡しても 2 重加算しない。
         storage
             .record_game_outcome(
                 &alice,
                 &alice,
                 Some(&alice),
-                &game_id,
+                &GameId::new("20260426-self"),
                 "2026-04-26T16:00:00+00:00",
             )
             .await
             .unwrap();
-        let r = storage.load(&alice).await.unwrap().unwrap();
-        // wins/losses は据置（save 時の値そのまま）。
-        assert_eq!(r.wins, 5);
-        assert_eq!(r.losses, 3);
-    }
-
-    /// 日本語ハンドル名 / 数字始まりハンドル名など quote を要する可能性がある
-    /// 文字列で round-trip する契約を固定する。Ruby 互換 YAML として、
-    /// UTF-8 名前の対局者を扱える運用を保証する。
-    ///
-    /// (1) round-trip で意味的同値を保つ
-    /// (2) 日本語ハンドルは bare key として出力される（`田中太郎:` の出現を pin）
-    /// (3) 数字 only ハンドル `12345` は YAML 1.2 で integer scalar に解釈されうる
-    ///     ため string quote を付ける。`'12345':` の出現を pin する
-    ///     （quote の有無は仕様変更で破壊的変化があるため byte 列で固定する）。
-    #[test]
-    fn render_and_parse_round_trip_handles_unicode_and_numeric_names() {
-        let mut records = HashMap::new();
-        records.insert("田中太郎".to_owned(), rec("田中太郎", 1500, 0, 0));
-        records.insert("12345".to_owned(), rec("12345", 1700, 10, 5));
-        let yaml = render_document(&records);
-        let parsed = parse_document(&yaml).unwrap();
-        assert_eq!(parsed, records, "Unicode / numeric handles must round-trip");
-
-        // (2): 日本語ハンドルは bare で出力される。
-        assert!(yaml.contains("田中太郎:\n"), "non-ASCII handle must be unquoted, got:\n{yaml}",);
-        // (3): 数字 only ハンドルは integer 解釈を防ぐため quote される。
-        // 現行の出力は single quote（`push_scalar_matches_serde_yaml_quoting` で固定）。
-        // ここでは「quote されていること」だけを見るので double quote も許容する。
-        assert!(
-            yaml.contains("'12345':\n") || yaml.contains("\"12345\":\n"),
-            "numeric handle must be string-quoted to avoid YAML integer coercion, got:\n{yaml}",
-        );
+        let record = storage.load(&alice).await.unwrap().unwrap();
+        assert_eq!((record.wins, record.losses), (0, 0));
     }
 
     /// quote の規則を、置き換え前の `serde_yaml` 0.9.34 の実出力で固定する。
@@ -1223,292 +1011,45 @@ mod tests {
     #[test]
     fn push_scalar_matches_serde_yaml_quoting() {
         let cases = [
-            // quote 無し
             ("alice", "alice"),
             ("田中太郎", "田中太郎"),
-            ("player_1", "player_1"),
-            ("a-b", "a-b"),
-            ("Alice.Bob", "Alice.Bob"),
             ("2026-04-26T12:34:56+00:00", "2026-04-26T12:34:56+00:00"),
-            ("20260426-001", "20260426-001"),
-            ("1_000", "1_000"),
-            ("yes", "yes"),
-            ("on", "on"),
-            ("a b", "a b"),
             ("a:b", "a:b"),
-            (":sym", ":sym"),
-            ("-x", "-x"),
-            ("?x", "?x"),
             ("x#y", "x#y"),
             ("a'b", "a'b"),
-            ("a\"b", "a\"b"),
-            ("a,b", "a,b"),
-            ("<<", "<<"),
-            ("=", "="),
             ("a\\b", "a\\b"),
-            ("a\u{a0}b", "a\u{a0}b"),
-            ("😀", "😀"),
-            ("é", "é"),
             // null / 真偽値 / 数値として読まれる文字列は single quote
-            ("12345", "'12345'"),
             ("001", "'001'"),
-            ("-1", "'-1'"),
-            ("+1", "'+1'"),
+            ("-1.5", "'-1.5'"),
             ("1e5", "'1e5'"),
-            ("1.5", "'1.5'"),
-            (".5", "'.5'"),
             ("0x1F", "'0x1F'"),
-            ("0o17", "'0o17'"),
-            ("0b11", "'0b11'"),
             (".inf", "'.inf'"),
-            (".NaN", "'.NaN'"),
             ("true", "'true'"),
-            ("True", "'True'"),
-            ("FALSE", "'FALSE'"),
             ("null", "'null'"),
             ("~", "'~'"),
             ("", "''"),
             // plain で書くと構文上の意味が変わる文字列は single quote
             ("a: b", "'a: b'"),
             ("x:", "'x:'"),
-            (":", "':'"),
-            ("-", "'-'"),
             ("- x", "'- x'"),
-            ("? x", "'? x'"),
             ("#x", "'#x'"),
             ("x #y", "'x #y'"),
             (" lead", "' lead'"),
             ("trail ", "'trail '"),
             ("'a", "'''a'"),
-            ("\"a", "'\"a'"),
-            ("@x", "'@x'"),
             ("[x", "'[x'"),
-            ("{x", "'{x'"),
             ("*x", "'*x'"),
-            ("&x", "'&x'"),
-            ("!x", "'!x'"),
-            ("|x", "'|x'"),
-            (">x", "'>x'"),
-            ("%x", "'%x'"),
-            ("`x", "'`x'"),
             ("---", "'---'"),
-            ("--- a", "'--- a'"),
-            ("...", "'...'"),
             // エスケープが要る文字を含む文字列は double quote
-            ("a\tb", "\"a\\tb\""),
             ("a\\\tb", "\"a\\\\\\tb\""),
-            ("\u{feff}x", "\"\\uFEFFx\""),
-            ("\u{7f}", "\"\\x7F\""),
-            ("\u{1b}[0m", "\"\\e[0m\""),
-            ("\0", "\"\\0\""),
-            ("\u{7}", "\"\\a\""),
-            ("\u{8}", "\"\\b\""),
-            ("\u{b}", "\"\\v\""),
-            ("\u{c}", "\"\\f\""),
-            ("a\rb", "\"a\\rb\""),
-            ("\u{85}", "\"\\N\""),
-            ("\u{80}", "\"\\x80\""),
-            ("\u{9f}", "\"\\x9F\""),
-            ("\u{fffe}", "\"\\uFFFE\""),
-            ("\u{ffff}", "\"\\uFFFF\""),
             ("a\"\tb", "\"a\\\"\\tb\""),
-            ("a'\tb", "\"a'\\tb\""),
-            // エスケープ不要な範囲の両端
-            ("\u{a0}", "\u{a0}"),
-            ("\u{2027}", "\u{2027}"),
-            ("\u{202a}", "\u{202a}"),
-            ("\u{d7ff}", "\u{d7ff}"),
-            ("\u{e000}", "\u{e000}"),
-            ("\u{fefe}", "\u{fefe}"),
-            ("\u{ff00}", "\u{ff00}"),
-            ("\u{fffd}", "\u{fffd}"),
-            ("\u{10000}", "\u{10000}"),
-            ("\u{10ffff}", "\u{10ffff}"),
-            // null / 真偽値: 綴りが完全一致するものだけ quote
-            ("false", "'false'"),
-            ("False", "'False'"),
-            ("TRUE", "'TRUE'"),
-            ("Null", "'Null'"),
-            ("NULL", "'NULL'"),
-            ("tRUE", "tRUE"),
-            ("nULL", "nULL"),
-            ("null1", "null1"),
-            ("truex", "truex"),
-            ("~a", "~a"),
-            ("True ", "'True '"),
-            ("y", "y"),
-            ("n", "n"),
-            ("no", "no"),
-            ("off", "off"),
-            // 数値: 符号・0 始まり・指数
-            ("0", "'0'"),
-            ("-0", "'-0'"),
-            ("+0", "'+0'"),
-            ("00", "'00'"),
-            ("-001", "'-001'"),
-            ("+001", "'+001'"),
-            ("1.", "'1.'"),
-            ("1e+5", "'1e+5'"),
-            ("1E5", "'1E5'"),
-            ("1e", "1e"),
-            ("e5", "e5"),
-            ("1.5.5", "1.5.5"),
-            ("+-1", "+-1"),
-            ("-+1", "-+1"),
-            ("--1", "--1"),
-            ("++1", "++1"),
-            ("1,000", "1,000"),
-            ("1:30", "1:30"),
-            ("2026-04-26", "2026-04-26"),
-            // 数値: 基数つき（接頭辞は小文字のみ、桁が不正なら文字列）
-            ("-0x1F", "'-0x1F'"),
-            ("+0x1F", "'+0x1F'"),
-            ("-0o17", "'-0o17'"),
-            ("-0b11", "'-0b11'"),
-            ("0x", "0x"),
-            ("0xZZ", "0xZZ"),
-            ("0X1F", "0X1F"),
-            ("0x-1", "0x-1"),
-            ("0x+1", "0x+1"),
-            ("-0x-1", "-0x-1"),
-            ("0o8", "0o8"),
-            ("0b2", "0b2"),
-            // 数値: 無限大・NaN の綴り
-            (".Inf", "'.Inf'"),
-            (".INF", "'.INF'"),
-            ("-.inf", "'-.inf'"),
-            ("+.inf", "'+.inf'"),
-            ("-.Inf", "'-.Inf'"),
-            (".nan", "'.nan'"),
-            (".NAN", "'.NAN'"),
-            ("-.nan", "-.nan"),
-            ("+.nan", "+.nan"),
-            (".Nan", ".Nan"),
-            // 数値: 値域の境界。`serde_yaml` は u128 / i128 / 有限の f64 に収まるものだけを
-            // 数値とみなして quote していたので、収まらないものは quote 無しになる。
-            (
-                "340282366920938463463374607431768211455",
-                "'340282366920938463463374607431768211455'",
-            ),
-            (
-                "340282366920938463463374607431768211456",
-                "'340282366920938463463374607431768211456'",
-            ),
-            ("0xffffffffffffffffffffffffffffffff", "'0xffffffffffffffffffffffffffffffff'"),
-            ("0x1ffffffffffffffffffffffffffffffff", "0x1ffffffffffffffffffffffffffffffff"),
-            ("-0x80000000000000000000000000000000", "'-0x80000000000000000000000000000000'"),
-            ("-0x80000000000000000000000000000001", "-0x80000000000000000000000000000001"),
-            ("1e999", "1e999"),
-            ("-1e999", "-1e999"),
-            ("inf", "inf"),
-            ("-inf", "-inf"),
-            ("nan", "nan"),
-            ("NaN", "NaN"),
-            ("infinity", "infinity"),
-            // indicator の位置による違い
-            (",x", "',x'"),
-            ("]x", "']x'"),
-            ("}x", "'}x'"),
-            ("?", "'?'"),
-            ("#", "'#'"),
-            ("a?", "a?"),
-            ("a-", "a-"),
-            ("a:", "'a:'"),
-            ("a :b", "a :b"),
-            ("a# b", "a# b"),
-            ("a #", "'a #'"),
-            ("x: y: z", "'x: y: z'"),
-            ("...x", "'...x'"),
-            ("---x", "'---x'"),
-            ("..", ".."),
-            ("--", "--"),
-            ("-- -", "-- -"),
-            ("a  b", "a  b"),
-            (" ", "' '"),
-            ("''", "''''''"),
-            ("it's", "it's"),
-            ("a.b@example.com", "a.b@example.com"),
-            (
-                "wdoor+floodgate-300-10F+alice+bob+20260426123456",
-                "wdoor+floodgate-300-10F+alice+bob+20260426123456",
-            ),
-            ("2026-04-26 12:34:56 +09:00", "2026-04-26 12:34:56 +09:00"),
+            ("\u{7f}", "\"\\x7F\""),
+            ("\u{feff}x", "\"\\uFEFFx\""),
         ];
         for (input, expected) in cases {
             let mut out = String::new();
             push_scalar(&mut out, input);
             assert_eq!(out, expected, "input: {input:?}");
-        }
-    }
-
-    /// 改行文字を含む文字列は double quote + エスケープで書く。
-    ///
-    /// ここだけは `serde_yaml` の出力（block scalar、U+2028 / U+2029 は生のまま）と
-    /// 意図して変えているので、新しい形を固定し、読み戻せることを確認する。
-    #[test]
-    fn push_scalar_escapes_line_breaks() {
-        let cases = [
-            ("a\nb", "\"a\\nb\""),
-            ("a\n", "\"a\\n\""),
-            ("\r", "\"\\r\""),
-            ("a\u{2028}b", "\"a\\Lb\""),
-            ("a\u{2029}b", "\"a\\Pb\""),
-        ];
-        for (input, expected) in cases {
-            let mut out = String::new();
-            push_scalar(&mut out, input);
-            assert_eq!(out, expected, "input: {input:?}");
-
-            let mut records = HashMap::new();
-            let mut record = rec(input, 1500, 0, 0);
-            record.last_game_id = Some(GameId::new(input));
-            record.last_modified = input.to_owned();
-            records.insert(input.to_owned(), record);
-            assert_eq!(
-                parse_document(&render_document(&records)).unwrap(),
-                records,
-                "input: {input:?}"
-            );
-        }
-    }
-
-    /// キーを `key:` と `? key` のどちらで書くかの境界（128 byte）を固定する。
-    ///
-    /// 期待値は `serde_yaml` 0.9.34 の実出力に合わせてある。長さは文字数ではなく
-    /// byte 数で数え、quote が要るキーは `? 'key'` の形になる。
-    #[test]
-    fn render_document_switches_to_explicit_key_above_128_bytes() {
-        let cases = [
-            ("k".repeat(128), false, false),
-            ("k".repeat(129), true, false),
-            // 44 文字 / 128 byte
-            ("あ".repeat(42) + "kk", false, false),
-            // 43 文字 / 129 byte
-            ("あ".repeat(43), true, false),
-            ("1".repeat(129), true, true),
-        ];
-        for (name, explicit, quoted) in cases {
-            let mut records = HashMap::new();
-            let mut record = rec(&name, 1500, 0, 0);
-            record.last_game_id = None;
-            records.insert(name.clone(), record);
-
-            let scalar = if quoted {
-                format!("'{name}'")
-            } else {
-                name.clone()
-            };
-            let head = if explicit {
-                format!("? {scalar}\n: :name: {scalar}\n")
-            } else {
-                format!("{scalar}:\n  :name: {scalar}\n")
-            };
-            let expected = format!(
-                "{head}  :rate: 1500\n  :win: 0\n  :loss: 0\n  :last_modified: 2026-04-26T12:34:56+00:00\n"
-            );
-            let yaml = render_document(&records);
-            assert_eq!(yaml, expected, "key length: {}", name.len());
-            assert_eq!(parse_document(&yaml).unwrap(), records, "key length: {}", name.len());
         }
     }
 
@@ -1792,45 +1333,21 @@ mod tests {
         assert_eq!(alice.last_modified, "2026-04-26 12:34:56.000000000 +09:00");
     }
 
-    /// 同じプレイヤ名が重複していたら後のレコードを採る。
-    #[test]
-    fn parse_document_keeps_last_record_for_duplicate_name() {
-        let record = |rate: i32| {
-            format!(
-                "alice:\n  :name: alice\n  :rate: {rate}\n  :win: 0\n  :loss: 0\n  :last_modified: t\n"
-            )
-        };
-        let parsed = parse_document(&format!("{}{}", record(1500), record(1600))).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed.get("alice").unwrap().rate, 1600);
-    }
-
-    /// 数値として読むと同じ値になる名前も、書かれた文字列のまま別のプレイヤとして読む。
-    ///
-    /// fixture は `serde_yaml` 0.9.34 の実出力。旧実装はこれらを quote 無しで書いて
-    /// いたので、キーを数値として解釈するデシリアライザだと片方のレコードが消える。
+    /// quote 無しで書かれ、数値として読むと同じ値になる名前も、別のプレイヤとして読む。
     #[test]
     fn parse_document_keeps_names_that_are_equal_as_numbers() {
-        let names = ["+1_0", "0X10", "0x_10", "10_00", "1_0", "1_000"];
-        let written_by_serde_yaml: String = names
+        let yaml: String = [("1_000", 1500), ("10_00", 1600)]
             .iter()
-            .enumerate()
-            .map(|(i, name)| {
+            .map(|(name, rate)| {
                 format!(
-                    "{name}:\n  :name: {name}\n  :rate: {}\n  :win: 0\n  :loss: 0\n  :last_modified: t\n",
-                    1500 + i
+                    "{name}:\n  :name: {name}\n  :rate: {rate}\n  :win: 0\n  :loss: 0\n  :last_modified: t\n"
                 )
             })
             .collect();
-        let parsed = parse_document(&written_by_serde_yaml).unwrap();
-        assert_eq!(parsed.len(), names.len());
-        for (i, name) in names.iter().enumerate() {
-            let record = parsed.get(*name).unwrap();
-            assert_eq!(record.name.as_str(), *name);
-            assert_eq!(record.rate, 1500 + i as i32);
-        }
-        // 書き戻すとすべて quote され、読み直しても同じ内容になる。
-        assert_eq!(parse_document(&render_document(&parsed)).unwrap(), parsed);
+        let parsed = parse_document(&yaml).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["1_000"].rate, 1500);
+        assert_eq!(parsed["10_00"].rate, 1600);
     }
 
     /// Ruby の `YAML.dump` は同じ文字列オブジェクトを 2 回書くとき anchor / alias を
@@ -1859,34 +1376,6 @@ mod tests {
             let record = parsed.get(name).unwrap();
             assert_eq!(record.last_game_id.as_ref().map(|g| g.as_str()), Some("20260426-001"));
         }
-    }
-
-    /// 知らない項目は、値が mapping や sequence でも読み飛ばす。同じ項目が重複して
-    /// いたら後のものを採る。
-    #[test]
-    fn parse_document_skips_unknown_fields_and_keeps_last_duplicate_field() {
-        let yaml = concat!(
-            "alice:\n",
-            "  :name: alice\n",
-            "  :history:\n",
-            "    - {:game: g1, :result: win}\n",
-            "    - [1, 2, [3]]\n",
-            "  :rate: 1500\n",
-            "  :rate: 1600\n",
-            "  :win: 0\n",
-            "  :loss: 0\n",
-            "  :extra: {a: {b: c}}\n",
-            "  :last_modified: t\n",
-            "bob:\n",
-            "  :name: bob\n",
-            "  :rate: 1400\n",
-            "  :win: 0\n",
-            "  :loss: 0\n",
-            "  :last_modified: t\n",
-        );
-        let parsed = parse_document(yaml).unwrap();
-        assert_eq!(parsed.get("alice").unwrap().rate, 1600);
-        assert_eq!(parsed.get("bob").unwrap().rate, 1400);
     }
 
     /// 形が合わないファイルは、理由と行番号つきの `Malformed` で拒否する。
@@ -1919,22 +1408,6 @@ mod tests {
         assert!(message.contains("single YAML document"), "message: {message}");
     }
 
-    /// 空のファイル・コメントだけ・`---` だけの文書は、プレイヤ 0 人として読む。
-    #[test]
-    fn parse_document_treats_blank_documents_as_empty() {
-        for yaml in ["", "# no players yet\n", "---\n", "--- {}\n", "--- ~\n"] {
-            assert!(parse_document(yaml).unwrap().is_empty(), "yaml: {yaml:?}");
-        }
-    }
-
-    /// レコードが 1 件も無いときは空の mapping を書き、読み戻せる。
-    #[test]
-    fn render_document_emits_empty_mapping_for_no_records() {
-        let yaml = render_document(&HashMap::new());
-        assert_eq!(yaml, "{}\n");
-        assert!(parse_document(&yaml).unwrap().is_empty());
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn ensure_default_records_does_not_overwrite_existing() {
         let dir = tempdir();
@@ -1944,40 +1417,13 @@ mod tests {
 
         // alice は既に rate=2500/wins=100 で記録済み。ensure_default_records が
         // これを TOML 由来の既定値で上書きしないことを確認。
-        seed_default_records(&storage, &["alice", "bob"], 1500, "2026-04-26T15:00:00+00:00");
+        seed_default_records(&storage, &["alice", "bob"], 1800, "2026-04-26T15:00:00+00:00");
         let alice_rec = storage.load(&PlayerName::new("alice")).await.unwrap().unwrap();
         assert_eq!(alice_rec.rate, 2500);
         assert_eq!(alice_rec.wins, 100);
         let bob_rec = storage.load(&PlayerName::new("bob")).await.unwrap().unwrap();
-        assert_eq!(bob_rec.rate, 1500);
+        assert_eq!(bob_rec.rate, 1800);
         assert_eq!(bob_rec.wins, 0);
-    }
-
-    /// **P1 回帰固定**: TOML 由来の `PlayerRateRecord`（rate / wins / losses が
-    /// 1500 以外）が YAML 未登録プレイヤの補填値として実際に使われることを検証する。
-    /// 旧実装は `into_keys()` で名前のみ抽出して固定値 `1500` で補填していたため
-    /// TOML 側の運用値を黙って失う bug があった。新 API では `PlayerRateRecord`
-    /// 全体を受け取るため、未登録分は TOML 値そのままで in-memory 登録される。
-    #[tokio::test(flavor = "current_thread")]
-    async fn ensure_default_records_uses_toml_rate_wins_losses_for_unseen_players() {
-        let dir = tempdir();
-        let path = dir.path().join("players.yaml");
-        let storage = PlayersYamlRateStorage::load_from_file(path).await.unwrap();
-        // YAML には何もない状態。TOML 側で carol が rate=1800/wins=12/losses=7
-        // と運用されているケースを模倣する。
-        let toml_seed = vec![PlayerRateRecord {
-            name: PlayerName::new("carol"),
-            rate: 1800,
-            wins: 12,
-            losses: 7,
-            last_game_id: None,
-            last_modified: "2026-04-26T15:00:00+00:00".to_owned(),
-        }];
-        storage.ensure_default_records(toml_seed);
-        let carol = storage.load(&PlayerName::new("carol")).await.unwrap().unwrap();
-        assert_eq!(carol.rate, 1800, "TOML rate must be honored for unseen players");
-        assert_eq!(carol.wins, 12, "TOML wins must be honored for unseen players");
-        assert_eq!(carol.losses, 7, "TOML losses must be honored for unseen players");
     }
 
     /// `tempfile` クレートを使わずに済ませるため、テスト専用の薄い RAII

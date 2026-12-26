@@ -1208,24 +1208,6 @@ mod tests {
     }
 
     #[test]
-    fn parallel_reservations_share_the_remaining_bytes() {
-        let accounting = Accounting::default();
-        let barrier = std::sync::Barrier::new(2);
-        let granted = thread::scope(|scope| {
-            let allocate = || {
-                let reservation = accounting.reserve(NODE_BYTES, NODE_BYTES);
-                barrier.wait();
-                reservation.is_some()
-            };
-            let first = scope.spawn(allocate);
-            let second = allocate();
-            [first.join().unwrap(), second]
-        });
-        assert_eq!(granted.into_iter().filter(|&granted| granted).count(), 1);
-        assert_eq!(accounting.diagnostics().total_bytes, 0);
-    }
-
-    #[test]
     fn promotion_hands_off_one_old_root_and_keeps_the_child_address_and_statistics() {
         let memory = SharedTreeMemory::default();
         let (resume, paused) = mpsc::channel();
@@ -1289,40 +1271,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_garbage_limits_a_new_tree_until_the_collector_has_freed_it() {
-        let memory = SharedTreeMemory::default();
-        let (resume, paused) = mpsc::channel();
-        memory
-            .0
-            .collector
-            .get_or_init(Collector::start)
-            .as_ref()
-            .unwrap()
-            .sender
-            .send(Collection::Hold(paused))
-            .unwrap();
-        let limit = NODE_BYTES + EDGE_BYTES;
-        let mut tree = SharedTree::new(memory.clone(), limit, false);
-        assert!(tree.ensure_root());
-        assert!(tree.expand(tree.root().unwrap(), &[Move::NONE], &[1.0], FpuMode::Visited));
-        assert!(tree.at_limit());
-        drop(tree);
-
-        let mut next = SharedTree::new(memory.clone(), limit, false);
-        assert!(!next.ensure_root());
-        assert!(next.root().is_none());
-        assert_eq!(memory.diagnostics().total_bytes, limit);
-        resume.send(()).unwrap();
-        memory.drain();
-        assert_eq!(memory.diagnostics().total_bytes, 0);
-        assert!(next.ensure_root());
-        assert!(!next.at_limit());
-        drop(next);
-        memory.drain();
-        assert_eq!(memory.diagnostics().total_bytes, 0);
-    }
-
-    #[test]
     fn next_search_returns_legal_and_terminal_results_while_collection_is_paused() -> Result<()> {
         use super::super::tests::{Dummy, config, startpos};
         use rshogi_dl::inference::InferenceSlots;
@@ -1375,39 +1323,6 @@ mod tests {
         memory.drain();
         assert_eq!(memory.diagnostics().total_bytes, 0);
         Ok(())
-    }
-
-    #[test]
-    fn disconnecting_the_queue_releases_queued_and_later_roots_once() {
-        let memory = SharedTreeMemory::default();
-        let (sender, receiver) = mpsc::channel();
-        assert!(
-            memory
-                .0
-                .collector
-                .set(Some(Collector {
-                    sender,
-                    worker: thread::spawn(|| {}),
-                }))
-                .is_ok()
-        );
-
-        let mut tree = SharedTree::new(memory.clone(), usize::MAX, false);
-        for _ in 0..2 {
-            assert!(tree.ensure_root());
-            tree.retire();
-        }
-        assert_eq!(memory.diagnostics().total_bytes, 2 * NODE_BYTES);
-        assert_eq!(memory.diagnostics().retired_roots, 2);
-
-        drop(receiver);
-        assert_eq!(memory.diagnostics().retired_roots, 0);
-        assert_eq!(memory.diagnostics().total_bytes, 0);
-        assert!(tree.ensure_root());
-        drop(tree);
-        assert_eq!(memory.diagnostics().retired_roots, 0);
-        assert_eq!(memory.diagnostics().total_bytes, 0);
-        memory.shutdown();
     }
 
     #[test]

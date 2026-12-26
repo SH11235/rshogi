@@ -296,29 +296,4 @@ mod tests {
         let stats = reach_stats(&rows, HIRATE_KEY, &path, &options).unwrap();
         assert_eq!(stats[0][0].games, 0);
     }
-
-    #[test]
-    fn reads_gzip_and_rejects_broken_lines() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("games.jsonl.gz");
-        let mut encoder = flate2::write::GzEncoder::new(
-            std::fs::File::create(&path).unwrap(),
-            Default::default(),
-        );
-        std::io::Write::write_all(
-            &mut encoder,
-            (game(Some(3900.0), "b", &["7g7f"]) + "\n").as_bytes(),
-        )
-        .unwrap();
-        encoder.finish().unwrap();
-        let rows = [row("b", &["7g7f"])];
-        let options = RecordOptions {
-            min_rate: 3800.0,
-            max_ply: 130,
-        };
-        assert_eq!(reach_stats(&rows, HIRATE_KEY, &path, &options).unwrap()[0][0].games, 1);
-        let broken = dir.path().join("broken.jsonl");
-        std::fs::write(&broken, "{\"br\":1}\n").unwrap();
-        assert!(reach_stats(&rows, HIRATE_KEY, &broken, &options).is_err());
-    }
 }

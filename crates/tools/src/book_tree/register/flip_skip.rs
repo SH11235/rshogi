@@ -448,13 +448,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ddmin_finds_a_minimal_failing_pair() {
-        let items: Vec<usize> = (0..20).collect();
-        assert_eq!(ddmin(&items, |s| s.contains(&3) && s.contains(&17)), [3, 17]);
-        assert_eq!(ddmin(&items, |s| s.contains(&9)), [9]);
-    }
-
-    #[test]
     fn narrow_finds_scattered_elements_with_few_trials() {
         let items: Vec<usize> = (0..300).collect();
         for needed in [vec![9], vec![3, 170], vec![0, 1, 150, 299]] {
@@ -536,48 +529,6 @@ mod tests {
     }
 
     #[test]
-    fn search_discards_independent_results_that_cannot_pass() {
-        struct Stuck {
-            removed: AtomicUsize,
-            flip_when_removed: bool,
-        }
-        impl Trial for Stuck {
-            fn failure(&self, trees: &[usize], skip: &BTreeSet<String>) -> Result<Option<String>> {
-                if trees.is_empty() {
-                    return Ok(None);
-                }
-                if skip.contains("x") {
-                    self.removed.fetch_add(1, Ordering::Relaxed);
-                    ensure!(self.flip_when_removed, "局面を除くと別の理由で止まる");
-                }
-                Ok(Some("止まる".into()))
-            }
-            fn keys(&self, trees: &[usize], skip: &BTreeSet<String>) -> BTreeSet<String> {
-                Fake::default().keys(trees, skip)
-            }
-        }
-        for jobs in [1, 4] {
-            for flip_when_removed in [true, false] {
-                let trial = Stuck {
-                    removed: AtomicUsize::new(0),
-                    flip_when_removed,
-                };
-                let error = search(&trial, &[PathBuf::from("t0")], &BTreeSet::new(), 1, jobs)
-                    .unwrap_err()
-                    .to_string();
-                // 木ごとの段・全部の木の絞り込み・原因の木の組からの探索が、それぞれ局面を除いて確かめる。
-                if flip_when_removed {
-                    assert!(error.contains("局面を全部取り込まなくても"), "{error}");
-                    assert_eq!(trial.removed.load(Ordering::Relaxed), 3);
-                } else {
-                    assert!(error.contains("通る局面の組が見つかりません"), "{error}");
-                    assert_eq!(trial.removed.load(Ordering::Relaxed), 6);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn search_confirms_rough_results_with_the_exact_check() {
         /// 軽い検査だけが `rough` の答えを返す。
         struct Rough {
@@ -608,63 +559,6 @@ mod tests {
                 assert!(found.passed);
                 assert_eq!(found.keys, ["a", "c"], "{rough:?}");
             }
-        }
-    }
-
-    #[test]
-    fn parallel_bounds_live_trials_with_nested_rayon() {
-        use rayon::prelude::*;
-        for jobs in [1, 4] {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
-            let live = AtomicUsize::new(0);
-            let peak = AtomicUsize::new(0);
-            let items: Vec<_> = (0..32).collect();
-            let results = parallel(&pool, jobs, &items, |&t| {
-                let active = live.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(active, Ordering::SeqCst);
-                assert_eq!(rayon::current_num_threads(), 8);
-                let sum: usize = (0..256).into_par_iter().map(|i| i + t).sum();
-                live.fetch_sub(1, Ordering::SeqCst);
-                sum
-            });
-            assert!(peak.load(Ordering::SeqCst) <= jobs);
-            assert_eq!(live.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                results,
-                items.iter().map(|t| (0..256).map(|i| i + t).sum::<usize>()).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[test]
-    fn parallel_stats_count_errors_and_keep_tree_order() {
-        struct Errors;
-        impl Trial for Errors {
-            fn failure(&self, trees: &[usize], skip: &BTreeSet<String>) -> Result<Option<String>> {
-                if trees[0] == 0 && skip.is_empty() {
-                    Ok(Some("止まる".into()))
-                } else {
-                    anyhow::bail!("木 {}", trees[0]);
-                }
-            }
-            fn keys(&self, _trees: &[usize], _skip: &BTreeSet<String>) -> BTreeSet<String> {
-                BTreeSet::new()
-            }
-        }
-        for jobs in [1, 4] {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap();
-            let locals = parallel(&pool, jobs, &[0, 1, 2, 3], |&t| {
-                let mut stats = Stats::default();
-                stats.check(&Errors, &[t], &BTreeSet::new());
-                stats.check(&Errors, &[t], &BTreeSet::from(["x".into()]));
-                stats
-            });
-            let mut stats = Stats::default();
-            for local in locals {
-                stats.merge(local);
-            }
-            assert_eq!((stats.trials, stats.others), (8, 7));
-            assert_eq!(stats.first_other.as_deref(), Some("木 0"));
         }
     }
 

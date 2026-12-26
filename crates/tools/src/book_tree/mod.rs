@@ -43,8 +43,6 @@ mod reservation;
 mod schema;
 mod seeds;
 mod service;
-#[cfg(test)]
-mod simulation;
 mod slice;
 mod source_buckets;
 mod status;

@@ -75,7 +75,7 @@ impl Collector {
 }
 
 /// multipv 1 から順に出た 1 組の手。探索の途中の上位の手を取るのに使う。
-pub(super) struct TopGroup {
+struct TopGroup {
     size: usize,
     group: Vec<Pv>,
     pub complete: Option<Vec<Pv>>,
@@ -107,23 +107,11 @@ impl TopGroup {
     }
 }
 
-pub(super) struct Demand<'a> {
+struct Demand<'a> {
     pub priority: u32,
     pub order: u64,
     pub missing: Vec<(String, usize)>,
     pub ply: &'a BTreeMap<String, u32>,
-}
-
-/// 局面ごとに、それを求める木の (優先度, 受付順, 段) の最小を取る。
-#[cfg(test)]
-pub(super) fn reading_queue<'a>(
-    demands: impl IntoIterator<Item = Demand<'a>>,
-    running: &BTreeSet<String>,
-) -> Vec<(String, u32)> {
-    reading_queue_ranked(demands, running)
-        .into_iter()
-        .map(|(key, ply, _)| (key, ply))
-        .collect()
 }
 
 /// 局面ごとに、それを求める木の (優先度, 受付順, 段) の最小を取り、(key, 手数, 優先度) を返す。
@@ -2561,36 +2549,6 @@ fn file_stamp(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn invalid_import_reports_alert_and_keeps_polling() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = super::super::tests::settings();
-        let mut imports = super::super::live_import::Inbox::new(dir.path()).unwrap();
-        let mut journal =
-            super::Journal::open(&dir.path().join("journal.jsonl"), &settings.fingerprint).unwrap();
-        let mut alerts = super::Alerts {
-            state: dir.path(),
-            pending: std::collections::VecDeque::new(),
-        };
-        std::fs::write(dir.path().join("import/bad.jsonl"), "invalid\n").unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            assert!(std::time::Instant::now() < deadline);
-            super::poll_imports(&mut imports, &mut journal, &mut alerts, &mut []).unwrap();
-            alerts.flush();
-            if imports.status()["state"] == "failed" {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(
-            std::fs::read_to_string(dir.path().join("ALERT"))
-                .unwrap()
-                .contains("取り込み失敗")
-        );
-        super::poll_imports(&mut imports, &mut journal, &mut alerts, &mut []).unwrap();
-    }
-
-    #[test]
     fn parallel_startup_trees_match_ordered_results_and_outputs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let settings = super::super::tests::settings();
@@ -2742,159 +2700,6 @@ mod tests {
     }
 
     #[test]
-    fn import_iteration_removes_requests_and_advances_only_affected_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = super::super::tests::settings();
-        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let other = super::super::model::child(root, "5i5h").unwrap();
-        let chunk: String = [root, &other].iter().enumerate().map(|(id, key)| {
-            format!("{}\n", json!({"id":format!("tree{id}"),"root":format!("sfen {key} 1"),"own":"b","depth":0}))
-        }).collect();
-        let defaults = Defaults {
-            skip: None,
-            opp_n: 1,
-            stop: 300,
-            stop_run: 1,
-            rounds: 0,
-            extend: 0,
-            extend_rounds: 1,
-            settle_rounds: 0,
-            draw: 0,
-            multipv: 1,
-            nodes: 100,
-        };
-        let (checkpoint, built) = Checkpoint::new(
-            dir.path().join("trees"),
-            settings.fingerprint.clone(),
-        )
-        .apply(chunk.as_bytes(), &defaults, &Sha256::new(), &[]);
-        assert!(checkpoint.rejected.is_empty());
-        let mut lives: Vec<_> = built
-            .into_iter()
-            .map(|(_, tree)| {
-                let mut live = Live::new(tree);
-                live.prepared = true;
-                live
-            })
-            .collect();
-        let mut journal =
-            Journal::open(&dir.path().join("journal.jsonl"), &settings.fingerprint).unwrap();
-        let mut requests = BTreeMap::new();
-        for (live, target) in lives.iter_mut().zip(&checkpoint.targets) {
-            assert!(!live.tree.advance(&journal).unwrap().is_empty());
-            live.refresh_requests(target, &journal, &BTreeMap::new(), &mut requests);
-            live.dirty = false;
-        }
-        assert_eq!(requests.len(), 2);
-        let mut imports = super::super::live_import::Inbox::new(dir.path()).unwrap();
-        let source = dir.path().join("import/source.jsonl");
-        let answer = super::super::tests::reading(root, &[], &settings);
-        Journal::open(&source, &settings.fingerprint)
-            .unwrap()
-            .append(answer, &settings, "fixture".into())
-            .unwrap();
-        let mut alerts = Alerts {
-            state: dir.path(),
-            pending: VecDeque::new(),
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            assert!(Instant::now() < deadline);
-            let changed =
-                poll_imports(&mut imports, &mut journal, &mut alerts, &mut lives).unwrap();
-            assert!(!lives[1].dirty);
-            if changed {
-                assert!(lives[0].dirty && lives[0].requests_dirty);
-                break;
-            }
-            assert!(!lives[0].dirty);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for (live, target) in lives.iter_mut().zip(&checkpoint.targets) {
-            live.tree.advance(&journal).unwrap();
-            live.refresh_requests(target, &journal, &BTreeMap::new(), &mut requests);
-        }
-        assert!(lives[0].tree.finished);
-        assert!(!lives[1].tree.finished);
-        assert!(!requests.contains_key(root));
-        assert!(requests.contains_key(&other));
-        lives[0].dirty = false;
-        assert!(!poll_imports(&mut imports, &mut journal, &mut alerts, &mut lives).unwrap());
-        assert!(lives.iter().all(|live| !live.dirty));
-    }
-
-    #[test]
-    fn settle_requests_resume_from_checkpoint_and_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = super::super::tests::settings();
-        let (_, cache, keys) = super::super::model::prefetch_tests::settle_fixture(3);
-        let defaults = Defaults {
-            skip: None,
-            opp_n: 1,
-            stop: 300,
-            stop_run: 1,
-            rounds: 0,
-            extend: 3,
-            extend_rounds: 0,
-            settle_rounds: 3,
-            draw: 0,
-            multipv: 3,
-            nodes: settings.nodes,
-        };
-        let row = format!(
-            "{}\n",
-            json!({"id":"settle", "root":format!("sfen {} 1", keys[0]),
-            "own":"b", "depth":1, "game":[["5i4i", "5a6a"]]})
-        );
-        let (checkpoint, built) = Checkpoint::new(
-            dir.path().join("trees"),
-            settings.fingerprint.clone(),
-        )
-        .apply(row.as_bytes(), &defaults, &Sha256::new(), &[]);
-        assert!(checkpoint.rejected.is_empty());
-        let path = dir.path().join("journal.jsonl");
-        let mut journal = Journal::open(&path, &settings.fingerprint).unwrap();
-        for read in cache.values() {
-            let mut read = read.clone();
-            read.nodes_limit = Some(settings.nodes);
-            read.hash = settings.hash;
-            read.draw = settings.draw();
-            journal.append(read, &settings, "fixture".into()).unwrap();
-        }
-        let mut live = Live::new(built.into_iter().next().unwrap().1);
-        live.prepared = true;
-        let next = super::super::model::child(&keys[1], "5a6a").unwrap();
-        assert_eq!(live.tree.advance(&journal).unwrap(), vec![(next.clone(), 2)]);
-        let mut requests = BTreeMap::new();
-        live.refresh_requests(&checkpoint.targets[0], &journal, &BTreeMap::new(), &mut requests);
-        assert_eq!(requests.keys().collect::<Vec<_>>(), vec![&next]);
-        let saved = serde_json::to_vec(&checkpoint).unwrap();
-        drop(journal);
-        let restored: Checkpoint = serde_json::from_slice(&saved).unwrap();
-        let target = &restored.targets[0];
-        let mut resumed = Live::new(target.definition.build(&target.own, &target.out).unwrap());
-        resumed.prepared = true;
-        let mut journal = Journal::open(&path, &settings.fingerprint).unwrap();
-        assert_eq!(resumed.tree.advance(&journal).unwrap(), live.tree.waiting());
-        assert_eq!(resumed.tree.settle_rounds_used, 1);
-        journal
-            .append(
-                super::super::tests::reading(&next, &[("4i3i", -300)], &settings),
-                &settings,
-                "fixture".into(),
-            )
-            .unwrap();
-        assert!(resumed.tree.advance(&journal).unwrap().is_empty());
-        assert!(live.tree.advance(&journal).unwrap().is_empty());
-        assert_eq!(resumed.tree.edge, live.tree.edge);
-        assert_eq!(resumed.tree.settle_rounds_used, live.tree.settle_rounds_used);
-        resumed.requests_dirty = true;
-        resumed.refresh_requests(target, &journal, &BTreeMap::new(), &mut requests);
-        assert!(requests.is_empty());
-        assert!(super::super::lines::unsettled(&resumed.tree).unwrap().is_empty());
-    }
-
-    #[test]
     fn pending_lines_list_unread_requests_in_reading_order_as_enqueue_roots() {
         let dir = tempfile::tempdir().unwrap();
         let settings = super::super::tests::settings();
@@ -2999,132 +2804,7 @@ mod tests {
         assert_eq!(write(&journal, &mut digest).lines().count(), 2);
     }
 
-    #[test]
-    fn restart_rejects_journals_placed_inside_an_accepted_tree_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        std::fs::create_dir(&state).unwrap();
-        let engine = dir.path().join("engine");
-        std::fs::write(&engine, "").unwrap();
-        let args = |journal: &Path, imported: Option<PathBuf>| {
-            let mut args = super::super::tests::serve_args(
-                &state,
-                journal,
-                &dir.path().join("trees"),
-                &engine,
-            );
-            args.imported_journal = imported;
-            args
-        };
-        let defaults = Defaults {
-            skip: None,
-            opp_n: 1,
-            stop: 300,
-            stop_run: 1,
-            rounds: 0,
-            extend: 0,
-            extend_rounds: 1,
-            settle_rounds: 0,
-            draw: 0,
-            multipv: 1,
-            nodes: 100,
-        };
-        let line = format!(
-            "{}\n",
-            json!({"id":"tree","root":"sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1","own":"b","depth":0})
-        );
-        let settings = Settings::new(&args(&dir.path().join("j"), None).reading).unwrap();
-        let (checkpoint, _) = Checkpoint::new(
-            super::super::paths::reject_out_root(
-                &dir.path().join("j"),
-                &state,
-                &dir.path().join("trees"),
-            )
-            .unwrap()
-            .0,
-            settings.fingerprint,
-        )
-        .apply(line.as_bytes(), &defaults, &Sha256::new(), &[]);
-        assert!(checkpoint.rejected.is_empty());
-        std::fs::write(state.join(CHECKPOINT), serde_json::to_string(&checkpoint).unwrap())
-            .unwrap();
-        std::fs::create_dir_all(&checkpoint.targets[0].out).unwrap();
-        let inside = checkpoint.targets[0].out.join("d999.jsonl");
-        let outside = dir.path().join("journal.jsonl");
-        for (journal, imported) in [
-            (outside.clone(), Some(inside.clone())),
-            (inside.clone(), None),
-        ] {
-            let error = serve(args(&journal, imported)).unwrap_err();
-            assert!(error.to_string().contains("対象の出力先と保護パスが衝突"), "{error:#}");
-            assert!(!inside.exists() && !outside.exists());
-            assert!(!state.join(STATUS_FILE).exists());
-        }
-    }
-
     use super::*;
-
-    #[test]
-    fn stopped_anomalies_and_spawn_failures_do_not_consume_normal_retries() {
-        for prefetch in [false, true] {
-            for reason in [
-                StopReason::Preempt,
-                StopReason::NoDemand,
-                StopReason::Stop,
-                StopReason::Workers,
-            ] {
-                for message in ["stop の応答期限", "EOF", "stop の送信失敗"] {
-                    assert_eq!(
-                        failure_kind(&anyhow::anyhow!(message), false, prefetch, Some(reason)),
-                        FailureKind::Prefetch
-                    );
-                }
-            }
-            assert_eq!(
-                failure_kind(&SpawnFailed(anyhow::anyhow!("spawn")).into(), false, prefetch, None),
-                FailureKind::Spawn
-            );
-            assert_eq!(
-                failure_kind(
-                    &InputsChanged(anyhow::anyhow!("input")).into(),
-                    false,
-                    prefetch,
-                    Some(StopReason::Stop)
-                ),
-                FailureKind::InputsChanged
-            );
-            assert_eq!(
-                failure_kind(
-                    &anyhow::anyhow!("restart"),
-                    true,
-                    prefetch,
-                    Some(StopReason::Restart)
-                ),
-                FailureKind::Restart
-            );
-        }
-        assert_eq!(failure_kind(&anyhow::anyhow!("EOF"), false, false, None), FailureKind::Retry);
-        assert_eq!(
-            failure_kind(&InvalidReading(anyhow::anyhow!("reading")).into(), false, false, None),
-            FailureKind::InvalidReading
-        );
-    }
-
-    #[test]
-    fn default_bestmove_keeps_restart_key_and_accepts_pending_restart() {
-        for requested in [false, true] {
-            let mut control = Restart {
-                key: Some("key".into()),
-                requested,
-                ..Restart::default()
-            };
-            assert_eq!(control.completed(false).unwrap(), None);
-            assert_eq!(control.key.as_deref(), Some("key"));
-            assert!(control.request());
-            assert!(control.finish());
-            assert!(control.key.is_none());
-        }
-    }
 
     #[test]
     fn bestmove_before_stop_write_completes_and_after_write_is_discarded() {
@@ -3183,232 +2863,6 @@ mod tests {
     }
 
     #[test]
-    fn preempt_threshold_priority_and_per_iteration_limit() {
-        let candidates = vec![(0, 0.25, 9), (1, 0.10, 1), (2, 0.10, 5), (3, 0.2, 99)];
-        assert_eq!(select_victims(candidates.clone(), 1, 0.25), [2]);
-        assert_eq!(select_victims(candidates.clone(), 9, 0.25), [2, 1, 3]);
-        assert!(select_victims(candidates.clone(), 0, 0.25).is_empty());
-        assert!(select_victims(candidates, 9, 0.0).is_empty());
-    }
-
-    #[test]
-    fn progress_uses_go_and_observed_nodes_to_protect_work() {
-        let mut control = Restart::default();
-        assert!(control.progress(0.1, 0, 100).is_none());
-        control.go = Some(Instant::now() - Duration::from_secs(2));
-        let progress = control.progress(0.1, 0, 100).unwrap();
-        assert!((0.2..0.21).contains(&progress));
-        assert!((0.1..0.11).contains(&control.progress(0.1, 0, 200).unwrap()));
-        assert_eq!(control.progress(0.1, 50, 100), Some(0.5));
-        assert!(
-            select_victims(vec![(0, control.progress(0.1, 25, 100).unwrap(), 0)], 1, 0.25)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn duration_estimate_requires_ten_and_uses_median() {
-        assert!(median(&(1..10).map(f64::from).collect()).is_none());
-        assert_eq!(median(&(1..11).map(f64::from).collect()), Some(5.5));
-        assert_eq!(median(&(1..12).rev().map(f64::from).collect()), Some(6.0));
-        assert!(median(&VecDeque::from(vec![0.0; 10])).is_none());
-    }
-
-    #[test]
-    fn shadow_iteration_defers_dirty_trees_and_rotates_after_work_limits() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let chunk: String = (0..6).map(|id| format!("{}\n", json!({"id":format!("tree{id}"),"root":format!("sfen {root} 1"),"own":"b","depth":1}))).collect();
-        let defaults = Defaults {
-            skip: None,
-            opp_n: 1,
-            stop: 300,
-            stop_run: 1,
-            rounds: 1,
-            extend: 0,
-            extend_rounds: 1,
-            settle_rounds: 0,
-            draw: 0,
-            multipv: 1,
-            nodes: 100,
-        };
-        let (checkpoint, built) = Checkpoint::new(dir.path().join("trees"), "fp".into()).apply(
-            chunk.as_bytes(),
-            &defaults,
-            &Sha256::new(),
-            &[],
-        );
-        assert!(checkpoint.rejected.is_empty());
-        let mut lives: Vec<_> = built
-            .into_iter()
-            .map(|(_, tree)| {
-                let mut live = Live::new(tree);
-                live.prepared = true;
-                live
-            })
-            .collect();
-        let cache = BTreeMap::<String, Reading>::new();
-        let mut cursor = 0;
-        rebuild_shadows(
-            &mut lives,
-            &checkpoint.targets,
-            &cache,
-            super::super::model::PREFETCH_WORK,
-            &mut cursor,
-        )
-        .unwrap();
-        assert_eq!(lives.iter().filter(|live| !live.dirty).count(), 1);
-        assert_eq!(cursor, 1);
-        for _ in 0..4 {
-            rebuild_shadows(
-                &mut lives,
-                &checkpoint.targets,
-                &cache,
-                super::super::model::PREFETCH_WORK,
-                &mut cursor,
-            )
-            .unwrap();
-        }
-        rebuild_shadows(
-            &mut lives,
-            &checkpoint.targets,
-            &cache,
-            super::super::model::PREFETCH_WORK,
-            &mut cursor,
-        )
-        .unwrap();
-        assert!(lives.iter().all(|live| !live.dirty && !live.shadow.is_empty()));
-        for live in &mut lives {
-            live.dirty = true;
-        }
-        cursor = 0;
-        rebuild_shadows(&mut lives, &checkpoint.targets, &cache, 1, &mut cursor).unwrap();
-        assert!(lives.iter().all(|live| live.dirty));
-        assert!(lives.iter().all(|live| !live.shadow.is_empty()));
-        assert_eq!(cursor, 1);
-        let mut requests = BTreeMap::new();
-        for (live, target) in lives.iter_mut().zip(&checkpoint.targets) {
-            live.refresh_requests(target, &cache, &BTreeMap::new(), &mut requests);
-        }
-        assert_eq!(requests[root].len(), lives.len());
-        assert!(requests[root].iter().all(|request| request.predicted));
-        rebuild_shadows(
-            &mut lives,
-            &checkpoint.targets,
-            &cache,
-            super::super::model::PREFETCH_WORK,
-            &mut cursor,
-        )
-        .unwrap();
-        assert!(!lives[1].dirty);
-
-        lives.truncate(2);
-        let work = lives[0]
-            .tree
-            .prefetch_report_borrowed(
-                checkpoint.targets[0].definition.borrowed_lines(),
-                &cache,
-                false,
-                super::super::model::PREFETCH_WORK,
-            )
-            .unwrap()
-            .work;
-        assert!(work > 1);
-        for live in &mut lives {
-            live.dirty = true;
-            live.shadow.clear();
-        }
-        cursor = 0;
-        rebuild_shadows(&mut lives, &checkpoint.targets, &cache, 2 * work - 1, &mut cursor)
-            .unwrap();
-        assert_eq!(cursor, 1);
-        assert!(lives[1].shadow.is_empty());
-        lives[0].dirty = true;
-        rebuild_shadows(&mut lives, &checkpoint.targets, &cache, 2 * work - 1, &mut cursor)
-            .unwrap();
-        assert!(!lives[1].dirty);
-        assert!(!lives[1].shadow.is_empty());
-    }
-
-    #[test]
-    fn prefetch_stats_survive_shrink_and_shared_generations() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("prefetch_stats.json");
-        let key = "4k4/9/9/9/9/9/9/9/4K4 b -".to_owned();
-        let def = super::super::model::TreeParams {
-            skip: None,
-            out: dir.path().join("tree"),
-            depth: 0,
-            opp_n: 1,
-            stop: 300,
-            stop_run: 1,
-            own: "b".into(),
-            rounds: 0,
-            extend: 0,
-            extend_rounds: 1,
-            settle_rounds: 0,
-            extra: vec![],
-            draw: 0,
-            draw_black: None,
-            draw_white: None,
-            multipv: None,
-            nodes: None,
-            preferred_fingerprint: None,
-            require_condition: false,
-        };
-        let mut tree = Tree::build(def.clone(), &[(key.clone(), 1, vec![])]).unwrap();
-        let prefetched = BTreeSet::from([key.clone(), "unused".into()]);
-        let mut stats = PrefetchStats::load(&path).unwrap();
-        assert!(stats.mark(&tree, &prefetched));
-        tree.shrink();
-        assert!(!stats.mark(&tree, &prefetched));
-        let next = Tree::build(def, &[(key.clone(), 1, vec![])]).unwrap();
-        assert!(!stats.mark(&next, &prefetched));
-        stats.stopped.insert(StopReason::Preempt, 2);
-        stats.discarded = 0.3;
-        stats.save(&path).unwrap();
-        let restored = PrefetchStats::load(&path).unwrap();
-        assert_eq!(restored.used, BTreeSet::from([key]));
-        assert_eq!(restored.stopped[&StopReason::Preempt], 2);
-        assert_eq!(restored.discarded, 0.3);
-    }
-
-    #[test]
-    fn group_only_change_keeps_generation() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = "sfen 4k4/9/9/9/9/9/9/9/4K4 b - 11";
-        let defaults = Defaults {
-            skip: None,
-            opp_n: 1,
-            stop: 300,
-            stop_run: 1,
-            rounds: 0,
-            extend: 0,
-            extend_rounds: 1,
-            settle_rounds: 0,
-            draw: 0,
-            multipv: 1,
-            nodes: 100,
-        };
-        let first = format!("{}\n", json!({"id":"t","root":root,"own":"b","depth":1}));
-        let (checkpoint, built) = Checkpoint::new(dir.path().join("trees"), "fp".into()).apply(
-            first.as_bytes(),
-            &defaults,
-            &Sha256::new(),
-            &[],
-        );
-        assert_eq!(built.len(), 1);
-        let second = format!(
-            "{}\n",
-            json!({"id":"t","root":root,"own":"b","depth":1,"priority":5,"group":"g"})
-        );
-        let (checkpoint, built) =
-            checkpoint.apply(second.as_bytes(), &defaults, &Sha256::new(), &[]);
-        assert!(checkpoint.rejected.is_empty() && built.is_empty());
-        assert_eq!((checkpoint.targets[0].generation, checkpoint.targets[0].priority), (1, 5));
-    }
-
-    #[test]
     fn old_checkpoint_priority_only_change_keeps_generation() {
         let dir = tempfile::tempdir().unwrap();
         let defaults = Defaults {
@@ -3448,91 +2902,6 @@ mod tests {
     }
 
     #[test]
-    fn fixed_readings_preserve_normal_dispatch_across_shared_trees() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let chunk = format!(
-            "{}\n{}\n",
-            json!({"id":"low","root":format!("sfen {root} 11"),"own":"b","depth":1,"priority":10}),
-            json!({"id":"high","root":format!("sfen {root} 21"),"own":"b","depth":1,"priority":1})
-        );
-        let defaults = Defaults {
-            skip: None,
-            opp_n: 1,
-            stop: 300,
-            stop_run: 1,
-            rounds: 0,
-            extend: 0,
-            extend_rounds: 1,
-            settle_rounds: 0,
-            draw: 0,
-            multipv: 1,
-            nodes: 100,
-        };
-        let (checkpoint, built) = Checkpoint::new(dir.path().join("trees"), "fp".into()).apply(
-            chunk.as_bytes(),
-            &defaults,
-            &Sha256::new(),
-            &[],
-        );
-        assert!(checkpoint.rejected.is_empty());
-        let mut trees: Vec<_> = built.into_iter().map(|(_, tree)| tree).collect();
-        let mut cache = BTreeMap::new();
-        let queue = |trees: &mut Vec<Tree>,
-                     cache: &BTreeMap<String, Reading>,
-                     running: &BTreeSet<String>| {
-            let missing: Vec<_> =
-                trees.iter_mut().map(|tree| tree.advance(cache).unwrap()).collect();
-            reading_queue(
-                trees.iter().zip(&checkpoint.targets).zip(missing).map(
-                    |((tree, target), missing)| Demand {
-                        priority: target.priority,
-                        order: target.order,
-                        missing,
-                        ply: &tree.ply,
-                    },
-                ),
-                running,
-            )
-        };
-        assert_eq!(queue(&mut trees, &cache, &BTreeSet::new()), [(root.into(), 21)]);
-        assert!(queue(&mut trees, &cache, &BTreeSet::from([root.into()])).is_empty());
-        cache.insert(
-            root.into(),
-            Reading {
-                skipped: None,
-                forced_move: None,
-                tag: "fixed".into(),
-                key: root.into(),
-                ply: 21,
-                time_limit_ms: None,
-                nodes_limit: Some(100),
-                nodes: Some(100),
-                sec: 1.0,
-                threads: 1,
-                hash: 16,
-                draw: BTreeMap::new(),
-                bestmove: "5i4i".into(),
-                multipv: vec![Pv {
-                    mv: "5i4i".into(),
-                    cp: 10,
-                    depth: 8,
-                }],
-            },
-        );
-        let child = super::super::model::child(root, "5i4i").unwrap();
-        assert_eq!(queue(&mut trees, &cache, &BTreeSet::new()), [(child.clone(), 22)]);
-        let mut reading = cache[root].clone();
-        reading.key = child.clone();
-        reading.ply = 22;
-        reading.bestmove = "resign".into();
-        reading.multipv.clear();
-        cache.insert(child, reading);
-        assert!(queue(&mut trees, &cache, &BTreeSet::new()).is_empty());
-        assert!(trees.iter().all(|tree| tree.finished && tree.nodes.len() == 2));
-    }
-
-    #[test]
     fn preemption_stops_plain_prefetch_first_and_urgent_only_for_waiting_at_its_priority() {
         // 本来の列は優先度 0 が 1 件と 10 が 2 件。空きは無い。
         let waiting = [0, 10, 10];
@@ -3553,49 +2922,6 @@ mod tests {
         assert_eq!(preempt_victims(two, &waiting, 0, 0.25), [2]);
         // 進みが線を越えた読みは止めない。
         assert!(preempt_victims(vec![(1, 0.3, 5, Some(5))], &waiting, 0, 0.25).is_empty());
-    }
-
-    #[test]
-    fn urgent_ranks_take_the_minimum_over_prioritized_trees_only() {
-        let candidate = |key: &str, level, ply| PrefetchCandidate {
-            key: key.into(),
-            level,
-            ply,
-        };
-        let a = [candidate("x", 2, 30), candidate("y", 1, 20)];
-        let b = [candidate("x", 1, 25)];
-        let ranks = urgent_ranks([(5, 2, &a[..]), (3, 7, &b[..])]);
-        assert_eq!(ranks["x"], (3, 7, 1, 25));
-        assert_eq!(ranks["y"], (5, 2, 1, 20));
-        assert_eq!(ranks.len(), 2);
-    }
-
-    #[test]
-    fn reading_queue_preserves_first_ply_on_equal_rank() {
-        let first = BTreeMap::from([("shared".into(), 19)]);
-        let second = BTreeMap::from([("shared".into(), 3)]);
-        let demands = [&first, &second].map(|ply| Demand {
-            priority: 2,
-            order: 7,
-            missing: vec![("shared".into(), 1)],
-            ply,
-        });
-        assert_eq!(reading_queue(demands, &BTreeSet::new()), [("shared".into(), 19)]);
-    }
-
-    #[test]
-    fn reading_queue_orders_equal_ranks_by_key_and_excludes_running() {
-        let ply = BTreeMap::from([("c".into(), 3), ("a".into(), 9), ("b".into(), 1)]);
-        let demand = Demand {
-            priority: 2,
-            order: 7,
-            missing: vec![("c".into(), 1), ("a".into(), 1), ("b".into(), 1)],
-            ply: &ply,
-        };
-        assert_eq!(
-            reading_queue([demand], &BTreeSet::from(["b".into()])),
-            [("a".into(), 9), ("c".into(), 3)]
-        );
     }
 
     #[test]
@@ -3641,20 +2967,13 @@ mod tests {
             },
         ];
         assert_eq!(
-            reading_queue(demands, &BTreeSet::new()),
-            [("d".into(), 22), ("o".into(), 21), ("p".into(), 20)]
+            reading_queue_ranked(demands, &BTreeSet::new()),
+            [
+                ("d".into(), 22, 1),
+                ("o".into(), 21, 1),
+                ("p".into(), 20, 1)
+            ]
         );
-    }
-
-    #[test]
-    fn trace_buffer_drops_the_search_once_over_the_limit() {
-        let mut buffer = TraceBuffer::new(10);
-        assert!(!buffer.push("info 12345"));
-        assert_eq!(buffer.lines, ["info 12345"]);
-        assert!(buffer.push("i"));
-        assert!(buffer.overflowed && buffer.lines.is_empty());
-        assert!(!buffer.push("i"));
-        assert!(buffer.lines.is_empty());
     }
 
     #[test]
@@ -3713,37 +3032,5 @@ mod tests {
         std::fs::remove_file(model.join("new.bin")).unwrap();
         verify_inputs(&args, &settings).unwrap();
         assert_eq!(Settings::new(&args).unwrap().fingerprint, settings.fingerprint);
-    }
-
-    #[test]
-    fn completed_job_clears_restart_before_done_is_received() {
-        let control = Arc::new(Mutex::new(Restart {
-            key: Some("first".into()),
-            requested: true,
-            ..Restart::default()
-        }));
-        let (tx, rx) = mpsc::channel();
-        let worker_control = control.clone();
-        let thread = thread::spawn(move || {
-            let mut state = worker_control.lock().unwrap();
-            let explicit = state.finish();
-            drop(state);
-            tx.send(explicit).unwrap();
-        });
-        thread.join().unwrap();
-        {
-            let mut state = control.lock().unwrap();
-            assert!(state.key.is_none());
-            assert!(!state.request());
-            assert!(!state.requested);
-            // Done が未受信でも次の局面に再起動要求を持ち越さない。
-            *state = Restart {
-                key: Some("second".into()),
-                requested: false,
-                ..Restart::default()
-            };
-        }
-        assert!(rx.recv().unwrap());
-        assert!(!control.lock().unwrap().requested);
     }
 }

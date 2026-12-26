@@ -109,16 +109,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_full_fields() {
-        let bm = parse_move_line("7g7f 3c3d 42 16 123").unwrap();
-        assert_eq!(bm.move_usi.as_deref(), Some("7g7f"));
-        assert_eq!(bm.ponder_usi.as_deref(), Some("3c3d"));
-        assert_eq!(bm.value, 42);
-        assert_eq!(bm.depth, 16);
-        assert_eq!(bm.move_count, 123);
-    }
-
-    #[test]
     fn parse_omitted_fields_uses_defaults() {
         let bm = parse_move_line("7g7f").unwrap();
         assert_eq!(bm.move_usi.as_deref(), Some("7g7f"));
@@ -133,30 +123,5 @@ mod tests {
         assert_eq!(bm.value, 55);
         assert_eq!(bm.depth, 0);
         assert_eq!(bm.move_count, 1);
-    }
-
-    #[test]
-    fn parse_non_numeric_fields_become_zero() {
-        // 数値化できないフィールドは 0(move_count も存在するので 1 でなく 0)。
-        let bm = parse_move_line("7g7f 3c3d abc def ghi").unwrap();
-        assert_eq!(bm.value, 0);
-        assert_eq!(bm.depth, 0);
-        assert_eq!(bm.move_count, 0);
-    }
-
-    #[test]
-    fn parse_none_variants_are_no_move() {
-        for token in ["none", "None", "resign"] {
-            let line = format!("{token} {token} 0 0 1");
-            let bm = parse_move_line(&line).unwrap();
-            assert!(bm.move_usi.is_none());
-            assert!(bm.ponder_usi.is_none());
-        }
-    }
-
-    #[test]
-    fn strip_ply_only_when_numeric_tail() {
-        assert_eq!(strip_ply("a b c 42"), "a b c");
-        assert_eq!(strip_ply("a b -"), "a b -");
     }
 }

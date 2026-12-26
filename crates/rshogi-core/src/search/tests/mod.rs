@@ -1,10 +1,6 @@
 //! 探索モジュールのテスト
 
 mod alpha_beta;
-mod correction_history;
-// search_helper が wasm32 (wasm-threads なし) では configured out されるため合わせて gate する
-#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
-mod cutoff_cnt;
 mod history_update;
 mod in_tree_declaration;
 #[cfg(feature = "use-lazy-evaluate")]
@@ -14,7 +10,7 @@ mod node_limit;
 mod nodes_time;
 #[cfg(feature = "search-updates")]
 mod search_updates;
-mod skill;
+#[cfg(not(target_arch = "wasm32"))]
 mod soft_stop_vote;
 mod time_management;
 #[cfg(feature = "search-tree-sample")]

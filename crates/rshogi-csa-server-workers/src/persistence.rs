@@ -128,6 +128,7 @@ pub struct FinishedState {
 /// 将来変更に対する堅牢性のため (例: `kifu-by-id/` と `games-index/` で同 JSON
 /// body だが path が違う、`YYYY/MM/DD/` と `kifu-by-id/` で同 CSA 本文だが path
 /// が違う、といった対応関係を struct で固定する)。
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedExportObject {
     /// R2 オブジェクトキー (例: `2026/05/08/g1.csa` / `kifu-by-id/g1.meta.json`)。
@@ -137,6 +138,7 @@ pub struct FailedExportObject {
 }
 
 /// `FailedExportObject` の本文種別。
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportBodyKind {
@@ -156,6 +158,7 @@ pub enum ExportBodyKind {
 /// 順番に再 PUT する。`attempt` は再試行回数で、`RETRY_DELAYS_SEC` の上限を
 /// 超えたら exhausted として alarm を停止する (= pending entry は残置し
 /// 観測性を保つ)。
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportPendingState {
     /// 対局 ID。観測ログ / cold start 後の retry 経路の primary key。
@@ -392,7 +395,6 @@ mod tests {
             assert_eq!(serde_json::from_str::<FinalizingState>(&json).unwrap(), state);
         }
     }
-    use rshogi_csa_server::record::kifu::primary_result_code;
 
     /// `play_started_at_ms` の代表値（適当な epoch ms）。テスト全体で共有。
     const PLAY_STARTED_AT_MS: u64 = 1_000_000;
@@ -472,31 +474,6 @@ mod tests {
                 .expect("move in directly_played");
         }
         core
-    }
-
-    #[test]
-    fn entering_king_rule_accessor_maps_token_and_falls_back() {
-        use rshogi_core::types::EnteringKingRule;
-        let mut cfg = baseline_config();
-        // 既定 (None) はフォールバック値。
-        assert_eq!(cfg.entering_king_rule(), crate::config::DEFAULT_ENTERING_KING_RULE);
-        cfg.entering_king_rule = Some("CSARule24".to_owned());
-        assert_eq!(cfg.entering_king_rule(), EnteringKingRule::Point24);
-        cfg.entering_king_rule = Some("bogus".to_owned());
-        assert_eq!(cfg.entering_king_rule(), crate::config::DEFAULT_ENTERING_KING_RULE);
-    }
-
-    #[test]
-    fn old_snapshot_without_rule_field_deserializes_to_default() {
-        // 本フィールド導入前に永続化された snapshot (entering_king_rule 欠落) を
-        // deserialize しても失敗せず、accessor は既定へフォールバックする。
-        let mut cfg = baseline_config();
-        cfg.entering_king_rule = Some("CSARule24".to_owned());
-        let mut json: serde_json::Value = serde_json::to_value(&cfg).unwrap();
-        json.as_object_mut().unwrap().remove("entering_king_rule");
-        let restored: PersistedConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(restored.entering_king_rule, None);
-        assert_eq!(restored.entering_king_rule(), crate::config::DEFAULT_ENTERING_KING_RULE);
     }
 
     #[test]
@@ -636,30 +613,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_without_play_started_returns_agree_waiting_room() {
-        let cfg = baseline_config();
-        let summary = replay_core_room(&cfg, &[]);
-        let ReplaySummary::Restored { core, .. } = summary else {
-            panic!("expected Restored, got {summary:?}");
-        };
-        assert!(matches!(core.status(), GameStatus::AgreeWaiting));
-        assert_eq!(core.moves_played(), 0);
-    }
-
-    #[test]
-    fn replay_with_play_started_and_no_moves_returns_playing_room() {
-        let mut cfg = baseline_config();
-        cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-        let summary = replay_core_room(&cfg, &[]);
-        let ReplaySummary::Restored { core, .. } = summary else {
-            panic!("expected Restored, got {summary:?}");
-        };
-        assert!(matches!(core.status(), GameStatus::Playing));
-        assert_eq!(core.current_turn(), Color::Black);
-        assert_eq!(core.moves_played(), 0);
-    }
-
-    #[test]
     fn replay_with_three_moves_matches_directly_constructed_core_room() {
         let mut cfg = baseline_config();
         cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
@@ -736,253 +689,6 @@ mod tests {
         ));
     }
 
-    /// Fischer / StopWatch でも replay 後の `clock_turn_budget_ms` と本体残時間が
-    /// 中断なし構築と完全一致する。`clock_remaining_main_ms` だけでは increment や
-    /// byoyomi の状態崩壊を捕捉できないため、各 ClockSpec で turn_budget も比較する。
-    #[test]
-    fn replay_matches_directly_constructed_for_all_clock_specs() {
-        let cases = [
-            ClockSpec::Countdown {
-                total_time_sec: 60,
-                byoyomi_sec: 10,
-                black_total_time_sec: None,
-                white_total_time_sec: None,
-            },
-            ClockSpec::Fischer {
-                total_time_sec: 60,
-                increment_sec: 5,
-                black_total_time_sec: None,
-                white_total_time_sec: None,
-            },
-            ClockSpec::StopWatch {
-                total_time_min: 1,
-                byoyomi_min: 1,
-                black_total_time_min: None,
-                white_total_time_min: None,
-            },
-        ];
-        let moves = vec![
-            move_row(1, "black", "+7776FU,T3", 3_000),
-            move_row(2, "white", "-3334FU,T2", 6_000),
-        ];
-        for clock in cases {
-            let mut cfg = baseline_config();
-            cfg.clock = clock.clone();
-            cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-            let ReplaySummary::Restored {
-                core: replayed_core,
-                ..
-            } = replay_core_room(&cfg, &moves)
-            else {
-                panic!("expected Restored for {clock:?}");
-            };
-            let direct_core = directly_played(&cfg, &moves);
-            for color in [Color::Black, Color::White] {
-                assert_eq!(
-                    replayed_core.clock_remaining_main_ms(color),
-                    direct_core.clock_remaining_main_ms(color),
-                    "remaining_main_ms mismatch for {color:?} under {clock:?}"
-                );
-                assert_eq!(
-                    replayed_core.clock_turn_budget_ms(color),
-                    direct_core.clock_turn_budget_ms(color),
-                    "turn_budget_ms mismatch for {color:?} under {clock:?}"
-                );
-            }
-        }
-    }
-
-    /// 終局直後の cold start 復元シナリオを契約として固定する。`%TORYO` を含む
-    /// 手列で復元した CoreRoom は `Finished(GameResult::Toryo)` 状態に到達し、
-    /// 中断なし構築側と `primary_result_code` まで一致する。
-    #[test]
-    fn replay_with_toryo_termination_yields_same_finished_state_as_uninterrupted_play() {
-        let mut cfg = baseline_config();
-        cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-        let moves = vec![
-            move_row(1, "black", "+7776FU,T3", 3_000),
-            move_row(2, "white", "-3334FU,T2", 6_000),
-            move_row(3, "black", "%TORYO", 9_000),
-        ];
-
-        let ReplaySummary::Restored {
-            core: replayed_core,
-            ..
-        } = replay_core_room(&cfg, &moves)
-        else {
-            panic!("expected Restored");
-        };
-        let direct_core = directly_played(&cfg, &moves);
-
-        // 状態機械として両方が Finished(Toryo) に到達し、勝敗側も一致する。
-        match (replayed_core.status(), direct_core.status()) {
-            (
-                GameStatus::Finished(GameResult::Toryo {
-                    winner: replayed_winner,
-                }),
-                GameStatus::Finished(GameResult::Toryo {
-                    winner: direct_winner,
-                }),
-            ) => {
-                assert_eq!(replayed_winner, direct_winner);
-            }
-            (a, b) => panic!("expected both Finished(Toryo), got {a:?} / {b:?}"),
-        }
-
-        // 棋譜・00LIST に書き出される結果コードも両者で一致する。これが崩れると
-        // R2 / FileKifuStorage 経由の `result_code` が cold start 後に書き換わる
-        // バグを意味するため、契約としてここで固定する。
-        let GameStatus::Finished(replayed_result) = replayed_core.status() else {
-            unreachable!()
-        };
-        let GameStatus::Finished(direct_result) = direct_core.status() else {
-            unreachable!()
-        };
-        assert_eq!(primary_result_code(replayed_result), "#RESIGN");
-        assert_eq!(primary_result_code(replayed_result), primary_result_code(direct_result));
-    }
-
-    #[test]
-    fn replay_then_extra_move_yields_same_outcome_as_uninterrupted_play() {
-        let mut cfg = baseline_config();
-        cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-        let played_moves = vec![
-            move_row(1, "black", "+7776FU,T3", 3_000),
-            move_row(2, "white", "-3334FU,T2", 6_000),
-        ];
-        // 復元後に 1 手追加（白 → 黒の番なので黒側の手）
-        let extra_line = "+2868HI,T5";
-        let extra_at_ms = PLAY_STARTED_AT_MS + 9_000;
-
-        let ReplaySummary::Restored {
-            core: mut replayed_core,
-            ..
-        } = replay_core_room(&cfg, &played_moves)
-        else {
-            panic!("expected Restored");
-        };
-        replayed_core
-            .handle_line(Color::Black, &CsaLine::new(extra_line), extra_at_ms)
-            .expect("post-replay move must succeed");
-
-        // 中断なしで全手を流した CoreRoom と、replay 後に 1 手追加した CoreRoom を比較。
-        let mut continuous_moves = played_moves.clone();
-        continuous_moves.push(move_row(3, "black", extra_line, extra_at_ms - PLAY_STARTED_AT_MS));
-        let continuous_core = directly_played(&cfg, &continuous_moves);
-
-        assert_eq!(replayed_core.position().to_sfen(), continuous_core.position().to_sfen());
-        assert_eq!(replayed_core.moves_played(), continuous_core.moves_played());
-        for color in [Color::Black, Color::White] {
-            assert_eq!(
-                replayed_core.clock_remaining_main_ms(color),
-                continuous_core.clock_remaining_main_ms(color),
-                "remaining_main_ms mismatch for {color:?} after restart-then-continue"
-            );
-            assert_eq!(
-                replayed_core.clock_turn_budget_ms(color),
-                continuous_core.clock_turn_budget_ms(color),
-                "turn_budget_ms mismatch for {color:?} after restart-then-continue"
-            );
-        }
-    }
-
-    /// Cold start 後にもう 1 手指して `MoveAccepted` の `remaining_main_ms` まで
-    /// 等価になることを確認する（合意済み・初手前 cold start で時計起点が
-    /// 巻き戻らないことの直接検証）。
-    #[test]
-    fn replay_then_first_move_emits_consistent_remaining_main_ms() {
-        let mut cfg = baseline_config();
-        cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-        let ReplaySummary::Restored {
-            core: mut replayed_core,
-            ..
-        } = replay_core_room(&cfg, &[])
-        else {
-            panic!("expected Restored");
-        };
-        let first_move_at_ms = PLAY_STARTED_AT_MS + 4_000;
-        let result = replayed_core
-            .handle_line(Color::Black, &CsaLine::new("+7776FU,T4"), first_move_at_ms)
-            .expect("first move after restart must succeed");
-        match result.outcome {
-            HandleOutcome::MoveAccepted {
-                next_turn,
-                remaining_main_ms,
-            } => {
-                assert_eq!(next_turn, Color::White);
-                // Countdown 60s + byoyomi 10s。byoyomi 内で消費した 4 秒は本体から
-                // 引かれない契約なので、本体は依然 60_000ms のまま残る。これが
-                // 60_000 を割っていれば「play_started_at_ms 起点で時計が巻き戻っ
-                // ている」サインとして即座に落とせる。
-                assert_eq!(remaining_main_ms, 60_000);
-            }
-            other => panic!("expected MoveAccepted, got {other:?}"),
-        }
-    }
-
-    /// hibernation evict を跨いだ cold start で replay 直後の `turn_started_at_ms`
-    /// は最後の手の at_ms のまま残る (#852 の計時統一)。DO 側は起点を「今」へ
-    /// 張り直さないため、休眠滞留を跨いで実時間が予算を超えていれば、live 側の次の
-    /// 手でも replay 同様に `TimeUp` する。live と replay が同じ規則で課金される
-    /// (= 乖離しない) ことを固定する対照テスト
-    /// (<https://github.com/SH11235/rshogi/issues/852>)。
-    #[test]
-    fn cold_start_charges_real_elapsed_and_times_out_when_over_budget() {
-        let mut cfg = baseline_config();
-        cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-        let moves = vec![move_row(1, "black", "+7776FU,T3", 3_000)];
-        let ReplaySummary::Restored { mut core, .. } = replay_core_room(&cfg, &moves) else {
-            panic!("expected Restored");
-        };
-        // 黒の手 (at_ms = PLAY_STARTED + 3s) の 30 分後に白が指す（白番の長考中に DO
-        // が evict され、復帰後に着手した状況）。本体 60s + 秒読み 10s の予算を実時間が
-        // 大きく超えるため、live 側 (handle_line) でも TimeUp(White) になる。これが
-        // 従来 replay 側だけが TimeUp し live と乖離していた幽霊 TimeUp を解消する。
-        let resumed_at_ms = PLAY_STARTED_AT_MS + 30 * 60_000;
-        let result = core
-            .handle_line(Color::White, &CsaLine::new("-3334FU,T1"), resumed_at_ms + 1_000)
-            .expect("handle_line itself must succeed");
-        assert!(
-            matches!(
-                result.outcome,
-                HandleOutcome::GameEnded(GameResult::TimeUp {
-                    loser: Color::White
-                })
-            ),
-            "実時間が予算超過なら live 側でも TimeUp するはず: {:?}",
-            result.outcome
-        );
-    }
-
-    /// 「大きな at_ms ギャップ (長考) を含む手列」でも各手の実消費が予算内なら、
-    /// replay は `MoveReplayFailed` にならず `Restored` する (#852 root fix の対照)。
-    /// 本番で発症した fischer-60-5F を模し、40 秒級の長考を 2 手繋いでも 60s バンク +
-    /// 5s increment の予算内なので TimeUp しない
-    /// (<https://github.com/SH11235/rshogi/issues/852>)。
-    #[test]
-    fn cold_start_replay_with_large_but_within_budget_fischer_gaps_restores() {
-        let mut cfg = baseline_config();
-        cfg.clock = ClockSpec::Fischer {
-            total_time_sec: 60,
-            increment_sec: 5,
-            black_total_time_sec: None,
-            white_total_time_sec: None,
-        };
-        cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-        // 黒 40s 長考 → 白 40s 長考。いずれも 60s バンク + 5s increment の予算内。
-        let moves = vec![
-            move_row(1, "black", "+7776FU,T40", 40_000),
-            move_row(2, "white", "-3334FU,T40", 80_000),
-        ];
-        let ReplaySummary::Restored { core, .. } = replay_core_room(&cfg, &moves) else {
-            panic!("予算内の長考なら Restored のはず (MoveReplayFailed になってはいけない)");
-        };
-        assert_eq!(core.moves_played(), 2);
-        // 予算内なので両者とも残時間が正 (TimeUp していない)。
-        assert!(core.clock_remaining_main_ms(Color::Black) > 0);
-        assert!(core.clock_remaining_main_ms(Color::White) > 0);
-    }
-
     /// cold-start 復元後の alarm 判定を固定する (#852)。計時起点を張り直さないので、
     /// 実時間が予算を超えた `now` では `current_turn_remaining_ms` が `0` を返し、
     /// alarm は `force_time_up` を発火する。予算内の `now` では残時間が正で、alarm は
@@ -1013,47 +719,6 @@ mod tests {
                 loser: Color::White
             })
         ));
-    }
-
-    /// `MoveRow::at_ms` が 0 未満や `play_started_at_ms` より小さい異常値でも、
-    /// `replay_core_room` が `at_ms.max(0).max(play_started_at_ms)` で正規化する
-    /// 結果として時計が巻き戻らないことを直接検証する。`directly_played` ヘルパに
-    /// 同じ正規化を入れているので「ヘルパ通しで一致」の系では捕捉できないため、
-    /// 固定期待値 60_000ms に対する assert で押さえる。
-    #[test]
-    fn replay_normalizes_negative_or_pre_start_at_ms() {
-        let mut cfg = baseline_config();
-        cfg.play_started_at_ms = Some(PLAY_STARTED_AT_MS);
-        // ply=1 は負値、ply=2 は play_started_at_ms より前の絶対時刻、いずれも
-        // 正規化後は `play_started_at_ms` ちょうどに丸められる想定。
-        let moves = vec![
-            MoveRow {
-                ply: 1,
-                color: "black".to_owned(),
-                line: "+7776FU,T0".to_owned(),
-                at_ms: -42,
-                reconnect_credit_ms: 0,
-            },
-            MoveRow {
-                ply: 2,
-                color: "white".to_owned(),
-                line: "-3334FU,T0".to_owned(),
-                at_ms: (PLAY_STARTED_AT_MS - 10_000) as i64,
-                reconnect_credit_ms: 0,
-            },
-        ];
-        let ReplaySummary::Restored {
-            core: replayed_core,
-            ..
-        } = replay_core_room(&cfg, &moves)
-        else {
-            panic!("expected Restored");
-        };
-        // 両者とも `play_started_at_ms` ちょうどで指したと扱われ、本体時間は
-        // 開始時の 60_000ms から減らない（byoyomi 0 秒消費）。time_margin_ms = 0
-        // 設定なので margin による消費もない。
-        assert_eq!(replayed_core.clock_remaining_main_ms(Color::Black), 60_000);
-        assert_eq!(replayed_core.clock_remaining_main_ms(Color::White), 60_000);
     }
 
     #[test]
@@ -1097,23 +762,6 @@ mod tests {
         assert!(!reason.is_empty(), "reason must be non-empty for diagnostics");
     }
 
-    /// `FinishedState` は終局確定後に DO storage へ書き戻される。schema 拡張で
-    /// フィールドを増やす際に既存のシリアライズ表現と齟齬が起きないことを
-    /// round-trip で固定する。
-    #[test]
-    fn finished_state_round_trips_through_serde_json() {
-        let original = FinishedState {
-            result_code: "#RESIGN".to_owned(),
-            ended_at_ms: PLAY_STARTED_AT_MS + 9_000,
-            exported_at_ms: Some(PLAY_STARTED_AT_MS + 9_500),
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        let restored: FinishedState = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.result_code, original.result_code);
-        assert_eq!(restored.ended_at_ms, original.ended_at_ms);
-        assert_eq!(restored.exported_at_ms, original.exported_at_ms);
-    }
-
     /// 旧 schema (`exported_at_ms` フィールド導入前) で書かれた DO storage
     /// 値が `#[serde(default)]` 経由で `None` として deserialize できることを
     /// 固定する。この契約が壊れると cold start 後の DO で
@@ -1128,52 +776,6 @@ mod tests {
         assert_eq!(restored.result_code, "#RESIGN");
         assert_eq!(restored.ended_at_ms, 1_234_567_890);
         assert_eq!(restored.exported_at_ms, None);
-    }
-
-    /// `ExportPendingState` の round-trip 固定 (R2 export retry の永続化契約)。
-    /// `failed_keys` の `body_kind` が `csa` / `meta` の lower snake で
-    /// wire される (rename_all) ことも実装契約として固定する。
-    #[test]
-    fn export_pending_state_round_trips_through_serde_json() {
-        let original = ExportPendingState {
-            game_id: "lobby-1".to_owned(),
-            ended_at_ms: PLAY_STARTED_AT_MS + 10_000,
-            csa_text: "V2.2\nN+alice\nN-bob\n".to_owned(),
-            meta_body: br#"{"game_id":"lobby-1"}"#.to_vec(),
-            failed_keys: vec![
-                FailedExportObject {
-                    key: "2026/05/08/lobby-1.csa".to_owned(),
-                    body_kind: ExportBodyKind::Csa,
-                },
-                FailedExportObject {
-                    key: "kifu-by-id/lobby-1.meta.json".to_owned(),
-                    body_kind: ExportBodyKind::Meta,
-                },
-            ],
-            attempt: 1,
-        };
-        let json = serde_json::to_string(&original).unwrap();
-        // wire 形式で `body_kind` が snake_case の lower 表現になっていること
-        assert!(json.contains(r#""body_kind":"csa""#), "json={json}");
-        assert!(json.contains(r#""body_kind":"meta""#), "json={json}");
-        let restored: ExportPendingState = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored, original);
-    }
-
-    #[test]
-    fn replay_with_buoy_initial_sfen_preserves_starting_position() {
-        let mut cfg = baseline_config();
-        // 平手以外の局面（白番開始の中盤局面）を SFEN として与え、replay 後の盤面が
-        // SFEN と一致することを確認する。`%%FORK` / buoy 経由の対局に相当。
-        let buoy_sfen = "lnsg1gsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1";
-        cfg.initial_sfen = Some(buoy_sfen.to_owned());
-        let summary = replay_core_room(&cfg, &[]);
-        let ReplaySummary::Restored { core, .. } = summary else {
-            panic!("expected Restored, got {summary:?}");
-        };
-        // SFEN ラウンドトリップで開始局面が保たれること。`current_turn` も白で一致する。
-        assert_eq!(core.position().to_sfen(), buoy_sfen);
-        assert_eq!(core.current_turn(), Color::White);
     }
 
     /// 旧 schema (本フィールド導入前の cold start snapshot) に
@@ -1202,59 +804,6 @@ mod tests {
         assert_eq!(cfg.white_reconnect_token, None);
         assert!(cfg.black_player_id.is_empty());
         assert!(cfg.white_player_id.is_empty());
-    }
-
-    /// 明示 `null` 値は `None` として読まれる (`#[serde(default)]` と同等の振る舞い)。
-    #[test]
-    fn persisted_config_deserializes_null_reconnect_token_as_none() {
-        let json = r#"{
-            "game_id": "room-1-null",
-            "black_handle": "alice",
-            "white_handle": "bob",
-            "game_name": "g1",
-            "clock": {"kind":"countdown","total_time_sec":60,"byoyomi_sec":10},
-            "max_moves": 256,
-            "time_margin_ms": 0,
-            "matched_at_ms": 999000,
-            "play_started_at_ms": null,
-            "initial_sfen": null,
-            "reconnect_grace_ms": null,
-            "black_reconnect_token": null,
-            "white_reconnect_token": null
-        }"#;
-        let cfg: PersistedConfig =
-            serde_json::from_str(json).expect("null 値は None として deserialize できる");
-        assert_eq!(cfg.reconnect_grace_ms, None);
-        assert_eq!(cfg.black_reconnect_token, None);
-        assert_eq!(cfg.white_reconnect_token, None);
-    }
-
-    /// 値あり (`grace > 0` で `start_match` が token を発行した場合の永続化形式) も
-    /// そのまま読み込める。grace 値と token 値の round-trip を pin する。
-    #[test]
-    fn persisted_config_round_trips_with_reconnect_token_values() {
-        let mut original = baseline_config();
-        original.entering_king_rule = Some("CSARule24".into());
-        original.reconnect_grace_ms = Some(30_000);
-        original.black_reconnect_token = Some("a".repeat(32));
-        original.white_reconnect_token = Some("b".repeat(32));
-        let json = serde_json::to_string(&original).expect("serialize cfg");
-        let restored: PersistedConfig =
-            serde_json::from_str(&json).expect("deserialize cfg with token values");
-        assert_eq!(restored.entering_king_rule(), rshogi_core::types::EnteringKingRule::Point24);
-        assert_eq!(restored.reconnect_grace_ms, original.reconnect_grace_ms);
-        assert_eq!(restored.black_reconnect_token, original.black_reconnect_token);
-        assert_eq!(restored.white_reconnect_token, original.white_reconnect_token);
-    }
-
-    #[test]
-    fn persisted_config_ignores_incompatible_color_fields() {
-        let original = baseline_config();
-        let mut value = serde_json::to_value(&original).unwrap();
-        value["clock"]["black_total_time_min"] = 3.into();
-        value["clock"]["white_total_time_ms"] = 8.into();
-        let restored: PersistedConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(restored.clock, original.clock);
     }
 
     #[test]

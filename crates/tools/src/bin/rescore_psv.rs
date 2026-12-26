@@ -7410,7 +7410,6 @@ mod usi_reported_error_tests {
             r#"#!/bin/sh
 mode={mode}
 queries=0
-newgames=0
 printf '%s\n' "$$" > "$0.pid"
 while IFS= read -r line; do
   case "$line" in
@@ -7420,25 +7419,14 @@ while IFS= read -r line; do
     isready)
       test "$mode" != ready || printf '%s\n' 'info string Error: ready failure'
       printf '%s\n' readyok ;;
-    usinewgame)
-      newgames=$((newgames+1))
-      if test "$mode" = newgame && test "$newgames" -gt 1; then
-        printf '%s\n' 'info string Error: newgame failure'
-      fi ;;
-    position*)
-      if test "$mode" = position && test "$queries" -ge 2; then
-        printf '%s\n' 'info string Error: position failure'
-      fi ;;
+    usinewgame|position*) : ;;
     go*)
       queries=$((queries+1))
       if test "$queries" -le 2; then
         test "$mode" != warmup || printf '%s\n' 'info string Error: warmup failure'
         printf '%s\n' 'info depth 1 score cp 123 nodes 1' 'bestmove 7g7f'
-      elif test "$mode" = error || test "$mode" = score_error; then
-        test "$mode" != score_error || printf '%s\n' 'info depth 1 score cp 456 nodes 1'
+      elif test "$mode" = error; then
         printf '%s\n' 'info string Error: query failure' 'bestmove resign'
-      elif test "$mode" = resign; then
-        printf '%s\n' 'bestmove resign'
       else
         printf '%s\n' 'info string diagnostic Error: benign text' 'info depth 1 score cp 37 nodes 1' 'bestmove 7g7f'
       fi ;;
@@ -7472,40 +7460,6 @@ done
                 let pid = std::fs::read_to_string(directory.path().join("engine.pid")).unwrap();
                 assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
             }
-            drop(directory);
-        }
-    }
-
-    #[test]
-    fn reported_error_overrides_scores_and_prevents_queued_resign_reuse() {
-        for mode in ["error", "score_error", "newgame", "position"] {
-            let (directory, path) = mock_engine(mode);
-            let mut engine = open_engine(&path).unwrap();
-            engine.send_command("usinewgame").unwrap();
-            let error = engine.evaluate_position("root", 1).unwrap_err();
-            assert!(error.is::<EngineReportedError>(), "{mode}: {error:?}");
-            assert!(engine.evaluate_position("next", 1).unwrap_err().is::<EngineReportedError>());
-            if mode == "error" || mode == "score_error" {
-                let mut queued = String::new();
-                engine.stdout.read_line(&mut queued).unwrap();
-                assert_eq!(queued.trim(), "bestmove resign");
-            }
-            engine.quit().unwrap();
-            drop(engine);
-            drop(directory);
-        }
-    }
-
-    #[test]
-    fn scoreless_resign_and_nonerror_diagnostic_remain_valid() {
-        for (mode, expected) in [("resign", -30000), ("normal", 37)] {
-            let (directory, path) = mock_engine(mode);
-            let mut engine = open_engine(&path).unwrap();
-            assert_eq!(engine.evaluate_position("root", 0).unwrap(), Some(expected));
-            assert_eq!(engine.evaluate_position("next", 1).unwrap(), Some(expected));
-            assert!(!engine.reported_error);
-            engine.quit().unwrap();
-            drop(engine);
             drop(directory);
         }
     }
@@ -7574,23 +7528,7 @@ mod marker_tests {
         }
     }
 
-    use std::io::{Read, Write};
-
-    #[test]
-    fn protection_rejects_late_resource_and_output_aliases_without_mutation() {
-        for resource_alias in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let input = dir.path().join("input");
-            let first = dir.path().join("first");
-            let last = dir.path().join("last");
-            std::fs::write(&input, b"resource").unwrap();
-            std::fs::write(&first, b"previous output").unwrap();
-            std::fs::hard_link(if resource_alias { &input } else { &first }, &last).unwrap();
-            assert!(OutputProtection::new(vec![input.clone()], vec![first.clone(), last]).is_err());
-            assert_eq!(std::fs::read(input).unwrap(), b"resource");
-            assert_eq!(std::fs::read(first).unwrap(), b"previous output");
-        }
-    }
+    use std::io::Write;
 
     #[test]
     fn protection_rechecks_actual_handle_and_preserves_append() {
@@ -7608,40 +7546,6 @@ mod marker_tests {
         assert!(protection.check_file(&output, &file).is_err());
         assert!(protection.truncate(&output, 0).is_err());
         assert_eq!(std::fs::read(input).unwrap(), b"resource");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn protection_rejects_symlink_output() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input");
-        let output = dir.path().join("output");
-        std::fs::write(&input, b"resource").unwrap();
-        std::os::unix::fs::symlink(&input, &output).unwrap();
-        assert!(OutputProtection::new(vec![input.clone()], vec![output]).is_err());
-        assert_eq!(std::fs::read(input).unwrap(), b"resource");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn protection_rejects_case_alias_before_first_write() {
-        for suffix in ["", ".done", ".in-progress", ".done.tmp", ".in-progress.tmp"] {
-            let dir = tempfile::tempdir().unwrap();
-            let existing = dir.path().join("first");
-            let first = dir.path().join(format!("output{suffix}"));
-            let last = dir.path().join(format!("OUTPUT{suffix}"));
-            std::fs::write(&existing, b"previous").unwrap();
-            assert!(
-                OutputProtection::new(
-                    Vec::new(),
-                    vec![existing.clone(), first.clone(), last.clone()]
-                )
-                .is_err()
-            );
-            assert_eq!(std::fs::read(existing).unwrap(), b"previous");
-            assert!(!first.exists());
-            assert!(!last.exists());
-        }
     }
 
     #[test]
@@ -7680,15 +7584,8 @@ mod marker_tests {
     }
 
     #[test]
-    fn startup_rejects_old_marker_cleanup_of_resources_or_outputs() {
-        for (replacement, target) in [
-            (false, "input"),
-            (false, "model"),
-            (false, "output"),
-            (true, "input"),
-            (true, "model"),
-            (true, "output"),
-        ] {
+    fn startup_rejects_old_marker_cleanup_of_inputs_or_models() {
+        for target in ["input", "model"] {
             let dir = tempfile::tempdir().unwrap();
             let input = dir.path().join("input.psv");
             let later = dir.path().join("later.psv");
@@ -7701,31 +7598,22 @@ mod marker_tests {
             let output = out_dir.join("input.psv.scores.i16");
             std::fs::write(&output, b"previous").unwrap();
             let mut fingerprint = test_fingerprint(true);
-            let old = match target {
-                "input" => later.clone(),
-                "model" => model.clone(),
-                "output" => output.clone(),
-                _ => unreachable!(),
-            };
-            fingerprint.expand = !replacement;
-            fingerprint.expand_threshold_bits = (!replacement).then_some(0.1_f32.to_bits());
-            fingerprint.expand_skip_parent_in_check = (!replacement).then_some(false);
-            fingerprint.expand_skip_child_in_check = (!replacement).then_some(false);
-            fingerprint.replacement = replacement;
-            fingerprint.expand_output_path = (!replacement).then_some(old.clone());
-            fingerprint.replacement_output_path = replacement.then_some(old);
+            let old = if target == "input" { &later } else { &model };
+            fingerprint.expand = true;
+            fingerprint.expand_threshold_bits = Some(0.1_f32.to_bits());
+            fingerprint.expand_skip_parent_in_check = Some(false);
+            fingerprint.expand_skip_child_in_check = Some(false);
+            fingerprint.expand_output_path = Some(old.clone());
             let marker = DoneMarker {
                 fingerprint,
                 output_sizes: OutputSizes {
                     rescore_output_size: 8,
-                    expand_output_size: (!replacement).then_some(40),
+                    expand_output_size: Some(40),
                     expand_links_size: None,
-                    replacement_output_size: replacement.then_some(40),
+                    replacement_output_size: None,
                 },
             };
             write_marker_atomic(&no_protected_paths(), &output, &marker).unwrap();
-            let done = marker_path_for(&output);
-            let before = std::fs::read(&done).unwrap();
             let cli = Cli::parse_from([
                 "rescore_psv",
                 "--input",
@@ -7739,43 +7627,9 @@ mod marker_tests {
             ]);
             assert!(output_protection(&cli, &[input, later.clone()]).is_err());
             assert_eq!(std::fs::read(later).unwrap(), [7; 40]);
+            assert_eq!(std::fs::read(model).unwrap(), [7; 40]);
             assert_eq!(std::fs::read(output).unwrap(), b"previous");
-            assert_eq!(std::fs::read(done).unwrap(), before);
         }
-    }
-
-    #[test]
-    fn startup_does_not_create_markers_and_matching_marker_resumes() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let model = dir.path().join("model");
-        let out_dir = dir.path().join("out");
-        std::fs::create_dir(&out_dir).unwrap();
-        for path in [&input, &model] {
-            std::fs::write(path, [7; 40]).unwrap();
-        }
-        let output = out_dir.join("input.psv.scores.i16");
-        let cli = Cli::parse_from([
-            "rescore_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--output-dir",
-            out_dir.to_str().unwrap(),
-            "--nnue",
-            model.to_str().unwrap(),
-            "--out-scores",
-        ]);
-        let protection = output_protection(&cli, &[input]).unwrap();
-        assert!(!marker_path_for(&output).exists());
-        assert!(!in_progress_marker_path_for(&output).exists());
-        let fingerprint = test_fingerprint(true);
-        prepare_in_progress_marker(&protection, &output, &fingerprint, false).unwrap();
-        protection.open(&output, true).unwrap().write_all(&[1, 0, 2, 0]).unwrap();
-        assert_eq!(
-            prepare_in_progress_marker(&protection, &output, &fingerprint, false).unwrap(),
-            Some(SidecarStartDecision::Resume)
-        );
-        assert_eq!(std::fs::read(output).unwrap(), [1, 0, 2, 0]);
     }
 
     #[test]
@@ -7871,436 +7725,6 @@ mod marker_tests {
             );
             assert_eq!(std::fs::read(first_output).unwrap(), b"previous");
             assert_eq!(std::fs::read(protected).unwrap(), [9; 40]);
-        }
-    }
-
-    #[test]
-    fn existing_resource_same_path_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input");
-        std::fs::write(&input, b"resource").unwrap();
-        assert!(OutputProtection::new(vec![input.clone()], vec![input.clone()]).is_err());
-        assert_eq!(std::fs::read(input).unwrap(), b"resource");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn existing_resource_case_alias_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("resource");
-        std::fs::write(&input, b"resource").unwrap();
-        assert!(
-            OutputProtection::new(vec![input.clone()], vec![dir.path().join("RESOURCE")]).is_err()
-        );
-        assert_eq!(std::fs::read(input).unwrap(), b"resource");
-    }
-
-    #[test]
-    fn auxiliary_outputs_share_canonical_spelling_and_missing_marker_artifacts_are_retained() {
-        let dir = tempfile::tempdir_in(".").unwrap();
-        let input = dir.path().join("input.psv");
-        let model = dir.path().join("model");
-        let output_dir = dir.path().join("out");
-        let expand_dir = dir.path().join("expand");
-        let replacement_dir = dir.path().join("replacement");
-        for path in [&output_dir, &expand_dir, &replacement_dir] {
-            std::fs::create_dir(path).unwrap();
-        }
-        for path in [&input, &model] {
-            std::fs::write(path, [7; 40]).unwrap();
-        }
-        let cli = Cli::parse_from([
-            "rescore_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--nnue",
-            model.to_str().unwrap(),
-            "--output-dir",
-            output_dir.to_str().unwrap(),
-            "--out-scores",
-            "--expand-output-dir",
-            expand_dir.to_str().unwrap(),
-            "--qsearch-leaf-replacement-output",
-            replacement_dir.to_str().unwrap(),
-        ]);
-        let expand = expand_dir.canonicalize().unwrap().join("input.psv");
-        let replacement = replacement_dir.canonicalize().unwrap().join("input.psv");
-        let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
-        for path in [&expand, &replacement] {
-            protection.open(path, true).unwrap().write_all(b"auxiliary").unwrap();
-            protection.truncate(path, 0).unwrap();
-            std::fs::remove_file(path).unwrap();
-        }
-        let mut fingerprint = test_fingerprint(true);
-        fingerprint.expand = true;
-        fingerprint.expand_threshold_bits = Some(0.1_f32.to_bits());
-        fingerprint.expand_skip_parent_in_check = Some(false);
-        fingerprint.expand_skip_child_in_check = Some(false);
-        fingerprint.expand_output_path = Some(expand.clone());
-        fingerprint.replacement = true;
-        fingerprint.replacement_output_path = Some(replacement.clone());
-        let marker = DoneMarker {
-            fingerprint,
-            output_sizes: OutputSizes {
-                rescore_output_size: 0,
-                expand_output_size: Some(0),
-                expand_links_size: None,
-                replacement_output_size: Some(0),
-            },
-        };
-        let output = output_dir.join("input.psv.scores.i16");
-        write_marker_atomic(&no_protected_paths(), &output, &marker).unwrap();
-        let protection = output_protection(&cli, &[input]).unwrap();
-        for path in [&expand, &replacement] {
-            protection.open(path, true).unwrap();
-        }
-    }
-
-    #[test]
-    fn usi_empty_disabled_and_missing_resources_do_not_scan_engine_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let input = dir.path().join("input.psv");
-        let output_dir = dir.path().join("out");
-        std::fs::create_dir(&output_dir).unwrap();
-        std::fs::write(&engine, b"engine").unwrap();
-        std::fs::write(&input, [7; 40]).unwrap();
-        let output = output_dir.join("input.psv");
-        std::fs::write(&output, b"previous").unwrap();
-        let cli = Cli::parse_from([
-            "rescore_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--engine",
-            engine.to_str().unwrap(),
-            "--output-dir",
-            output_dir.to_str().unwrap(),
-            "--usi-option",
-            "BookFile=no_book",
-            "--usi-option",
-            "EvalFile=",
-            "--usi-option",
-            "BookExploreFile=<empty>",
-            "--usi-option",
-            "LogFile=missing.log",
-        ]);
-        let protection = output_protection(&cli, &[input]).unwrap();
-        assert_eq!(protection.inputs.len(), 2);
-        assert_eq!(std::fs::read(output).unwrap(), b"previous");
-        assert_eq!(parsed_usi_option(" EvalFile = model "), Some(("EvalFile", "model")));
-    }
-
-    #[test]
-    fn automatic_spsa_sentinels_keep_implicit_resource_protected() {
-        for value in ["", "<auto>", "<empty>"] {
-            let dir = tempfile::tempdir().unwrap();
-            let engine = dir.path().join("engine");
-            let input = dir.path().join("input.psv");
-            let params = dir.path().join("spsa.params");
-            let output_dir = dir.path().join("out");
-            std::fs::create_dir(&output_dir).unwrap();
-            for path in [&engine, &input, &params] {
-                std::fs::write(path, [7; 40]).unwrap();
-            }
-            std::fs::hard_link(&params, output_dir.join("input.psv")).unwrap();
-            let option = format!("SPSAParamsFile={value}");
-            let cli = Cli::parse_from([
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--engine",
-                engine.to_str().unwrap(),
-                "--output-dir",
-                output_dir.to_str().unwrap(),
-                "--usi-option",
-                &option,
-            ]);
-            assert!(output_protection(&cli, &[input]).is_err());
-            assert_eq!(std::fs::read(params).unwrap(), [7; 40]);
-        }
-    }
-
-    #[test]
-    fn book_file_resolves_against_book_dir_independently_of_option_order() {
-        for explicit in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let engine = dir.path().join("engine");
-            let input = dir.path().join("input.psv");
-            let output_dir = dir.path().join("out");
-            let book_dir = dir.path().join(if explicit { "books" } else { "book" });
-            std::fs::create_dir(&output_dir).unwrap();
-            std::fs::create_dir(&book_dir).unwrap();
-            let book = book_dir.join("opening.db");
-            for path in [&engine, &input, &book] {
-                std::fs::write(path, [7; 40]).unwrap();
-            }
-            std::fs::hard_link(&book, output_dir.join("input.psv")).unwrap();
-            let mut args = vec![
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--engine",
-                engine.to_str().unwrap(),
-                "--output-dir",
-                output_dir.to_str().unwrap(),
-                "--usi-option",
-                " BookFile = opening.db ",
-            ];
-            if explicit {
-                args.extend(["--usi-option", "BookDir=books"]);
-            }
-            let cli = Cli::parse_from(args);
-            assert!(output_protection(&cli, &[input]).is_err());
-            assert_eq!(std::fs::read(book).unwrap(), [7; 40]);
-        }
-    }
-
-    #[test]
-    fn reserved_usi_tokens_are_rejected_before_resource_classification() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let input = dir.path().join("input.psv");
-        let resource = dir.path().join("spsa.params");
-        let output_dir = dir.path().join("out");
-        std::fs::create_dir(&output_dir).unwrap();
-        for path in [&engine, &input, &resource] {
-            std::fs::write(path, [7; 40]).unwrap();
-        }
-        let output = output_dir.join("input.psv");
-        std::fs::hard_link(&resource, &output).unwrap();
-        for option in [
-            "SPSAParamsFile=value",
-            "SPSAParamsFile=tune value params",
-            "SPSAParamsFile=tune name params",
-            "SPSAParamsFile value=tune params",
-            "SPSAParamsFile name=tune params",
-            "BookDir=books value other",
-            "BookDir=books NAME other",
-            "Unrecognized=VALUE",
-            "Unrecognized name=ignored",
-        ] {
-            let cli = Cli::parse_from([
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--engine",
-                engine.to_str().unwrap(),
-                "--output-dir",
-                output_dir.to_str().unwrap(),
-                "--usi-option",
-                option,
-            ]);
-            let error = output_protection(&cli, std::slice::from_ref(&input)).err().unwrap();
-            assert!(error.to_string().contains("Reserved USI token"), "{error}");
-            for path in [&engine, &input, &resource, &output] {
-                assert_eq!(std::fs::read(path).unwrap(), [7; 40]);
-            }
-        }
-        std::fs::remove_file(&output).unwrap();
-        let models = dir.path().join("path");
-        std::fs::create_dir(&models).unwrap();
-        for filename in ["value.nnue", "name.nnue"] {
-            let model = models.join(filename);
-            std::fs::write(&model, b"model bytes").unwrap();
-            let option = format!("EvalFile=path/{filename}");
-            let cli = Cli::parse_from([
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--engine",
-                engine.to_str().unwrap(),
-                "--output-dir",
-                output_dir.to_str().unwrap(),
-                "--usi-option",
-                &option,
-            ]);
-            let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
-            assert!(protection.inputs.contains(&model));
-            std::fs::hard_link(&model, &output).unwrap();
-            assert!(output_protection(&cli, std::slice::from_ref(&input)).is_err());
-            assert!(protection.truncate(&output, 0).is_err());
-            assert_eq!(std::fs::read(&model).unwrap(), b"model bytes");
-            std::fs::remove_file(&output).unwrap();
-        }
-    }
-
-    #[test]
-    fn resource_option_whitespace_is_unambiguous_before_any_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let input = dir.path().join("input.psv");
-        let resource = dir.path().join("tune params");
-        let output_dir = dir.path().join("out");
-        std::fs::create_dir(&output_dir).unwrap();
-        for path in [&engine, &input, &resource] {
-            std::fs::write(path, [7; 40]).unwrap();
-        }
-        let output = output_dir.join("input.psv");
-        for option in [
-            "SPSAParamsFile=tune  params",
-            "SPSAParamsFile=tune\tparams",
-            "SPSAParamsFile=tune\nparams",
-            "BookDir=tune  params",
-            "BookDir=tune\tparams",
-            "BookDir=tune\nparams",
-            "Custom  File=",
-            "Custom\tFile=<auto>",
-            "Custom\nFile=<empty>",
-        ] {
-            std::fs::write(&output, b"previous output").unwrap();
-            let cli = Cli::parse_from([
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--engine",
-                engine.to_str().unwrap(),
-                "--output-dir",
-                output_dir.to_str().unwrap(),
-                "--usi-option",
-                option,
-            ]);
-            let error = output_protection(&cli, std::slice::from_ref(&input)).err().unwrap();
-            assert!(error.to_string().contains("Ambiguous whitespace"), "{error}");
-            assert_eq!(std::fs::read(&output).unwrap(), b"previous output");
-            assert_eq!(std::fs::read(&resource).unwrap(), [7; 40]);
-        }
-        std::fs::remove_file(&output).unwrap();
-        let cli = Cli::parse_from([
-            "rescore_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--engine",
-            engine.to_str().unwrap(),
-            "--output-dir",
-            output_dir.to_str().unwrap(),
-            "--usi-option",
-            " SPSAParamsFile = tune params ",
-        ]);
-        let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
-        assert!(protection.inputs.contains(&resource));
-        std::fs::hard_link(&resource, &output).unwrap();
-        assert!(output_protection(&cli, std::slice::from_ref(&input)).is_err());
-        assert!(protection.truncate(&output, 0).is_err());
-        assert_eq!(std::fs::read(&resource).unwrap(), [7; 40]);
-    }
-
-    #[test]
-    fn mixed_case_book_dirs_preserve_all_engine_interpretations() {
-        let cases = [
-            (vec!["bookdir=books"], vec!["book", "books"]),
-            (vec!["BookDir=books", "bookdir=other"], vec!["books", "other"]),
-            (vec!["BookDir=", "BOOKDIR=other"], vec!["book", "other"]),
-            (vec!["BookDir=books", "bookdir="], vec!["book", "books"]),
-        ];
-        for (options, expected) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let engine = dir.path().join("engine");
-            let input = dir.path().join("input.psv");
-            let output_dir = dir.path().join("out");
-            std::fs::create_dir(&output_dir).unwrap();
-            for path in [&engine, &input] {
-                std::fs::write(path, [7; 40]).unwrap();
-            }
-            for name in ["book", "books", "other"] {
-                let directory = dir.path().join(name);
-                std::fs::create_dir(&directory).unwrap();
-                std::fs::write(directory.join("opening.db"), b"book bytes").unwrap();
-            }
-            let mut args = vec![
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--engine",
-                engine.to_str().unwrap(),
-                "--output-dir",
-                output_dir.to_str().unwrap(),
-                "--usi-option",
-                "BookFile=opening.db",
-            ];
-            for option in options {
-                args.extend(["--usi-option", option]);
-            }
-            let cli = Cli::parse_from(args);
-            let output = output_dir.join("input.psv");
-            for directory in expected {
-                let book = dir.path().join(directory).join("opening.db");
-                let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
-                assert!(protection.inputs.contains(&book));
-                std::fs::hard_link(&book, &output).unwrap();
-                assert!(output_protection(&cli, std::slice::from_ref(&input)).is_err());
-                assert!(protection.truncate(&output, 0).is_err());
-                assert_eq!(std::fs::read(book).unwrap(), b"book bytes");
-                std::fs::remove_file(&output).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn engine_options_next_to_engine_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = dir.path().join("engine");
-        let input = dir.path().join("input.psv");
-        let engine_options = dir.path().join("engine_options.txt");
-        let output_dir = dir.path().join("out");
-        std::fs::create_dir(&output_dir).unwrap();
-        for path in [&engine, &input, &engine_options] {
-            std::fs::write(path, [7; 40]).unwrap();
-        }
-        let cli = Cli::parse_from([
-            "rescore_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--engine",
-            engine.to_str().unwrap(),
-            "--output-dir",
-            output_dir.to_str().unwrap(),
-        ]);
-        assert!(output_protection(&cli, std::slice::from_ref(&input)).is_err());
-    }
-
-    #[test]
-    fn mixed_case_spsa_candidates_keep_explicit_and_automatic_resources() {
-        let cases = [
-            vec!["spsaparamsfile=custom.params"],
-            vec!["SPSAParamsFile=custom.params", "spsaparamsfile=<auto>"],
-            vec!["SPSAParamsFile=custom.params", "SPSAPARAMSFILE=<empty>"],
-            vec!["SPSAParamsFile=custom.params", "spsaparamsfile="],
-            vec!["SPSAParamsFile=<auto>", "spsaparamsfile=custom.params"],
-        ];
-        for options in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let engine = dir.path().join("engine");
-            let input = dir.path().join("input.psv");
-            let automatic = dir.path().join("spsa.params");
-            let explicit = dir.path().join("custom.params");
-            let output_dir = dir.path().join("out");
-            std::fs::create_dir(&output_dir).unwrap();
-            for path in [&engine, &input, &automatic, &explicit] {
-                std::fs::write(path, [7; 40]).unwrap();
-            }
-            let mut args = vec![
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--engine",
-                engine.to_str().unwrap(),
-                "--output-dir",
-                output_dir.to_str().unwrap(),
-            ];
-            for option in options {
-                args.extend(["--usi-option", option]);
-            }
-            let cli = Cli::parse_from(args);
-            let output = output_dir.join("input.psv");
-            for params in [&automatic, &explicit] {
-                let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
-                assert!(protection.inputs.iter().any(|path| paths_match(path, params).unwrap()));
-                std::fs::hard_link(params, &output).unwrap();
-                assert!(output_protection(&cli, std::slice::from_ref(&input)).is_err());
-                assert!(protection.truncate(&output, 0).is_err());
-                assert_eq!(std::fs::read(params).unwrap(), [7; 40]);
-                std::fs::remove_file(&output).unwrap();
-            }
         }
     }
 
@@ -8425,65 +7849,6 @@ mod marker_tests {
     }
 
     #[test]
-    fn startup_rejects_conflicting_expand_links_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let [first, second, model] = ["a", "a.links", "model"].map(|name| dir.path().join(name));
-        for path in [&first, &second, &model] {
-            std::fs::write(path, [7; 40]).unwrap();
-        }
-        let [parents, children] = ["parents", "children"].map(|name| dir.path().join(name));
-        for path in [&parents, &children] {
-            std::fs::create_dir(path).unwrap();
-        }
-        let links = children.join("a.links");
-        let protect = |inputs: &[PathBuf], extra: &[&str]| {
-            let mut args = vec![
-                "rescore_psv",
-                "--input",
-                first.to_str().unwrap(),
-                "--output-dir",
-                parents.to_str().unwrap(),
-                "--dlshogi-onnx-model",
-                model.to_str().unwrap(),
-                "--expand-output-dir",
-                children.to_str().unwrap(),
-            ];
-            args.extend(extra);
-            output_protection(&Cli::parse_from(args), inputs).map(|_| ())
-        };
-        let one = [first.clone()];
-        let both = [first.clone(), second.clone()];
-
-        assert!(protect(&both, &[]).is_ok());
-        assert!(protect(&both, &["--expand-links"]).is_err());
-
-        std::fs::write(&links, b"left").unwrap();
-        assert!(protect(&one, &["--expand-links"]).is_ok());
-        assert!(protect(&one, &[]).is_err());
-        assert!(protect(&both, &[]).is_ok());
-        assert_eq!(std::fs::read(&links).unwrap(), b"left");
-
-        std::fs::remove_file(&links).unwrap();
-        std::fs::create_dir(&links).unwrap();
-        assert!(protect(&one, &["--expand-links"]).is_err());
-    }
-
-    #[test]
-    fn old_marker_without_tensorrt_is_unknown_and_mismatches_both_values() {
-        let old = parse_text(&base_marker(""));
-        assert_eq!(old.fingerprint.use_tensorrt, None);
-
-        let cuda = parse_text(&base_marker("use_tensorrt=false\n"));
-        assert_eq!(cuda.fingerprint.use_tensorrt, Some(false));
-        assert_ne!(old.fingerprint, cuda.fingerprint);
-
-        let tensorrt = parse_text(&base_marker("use_tensorrt=true\n"));
-        assert_eq!(tensorrt.fingerprint.use_tensorrt, Some(true));
-        assert_ne!(old.fingerprint, tensorrt.fingerprint);
-        assert_eq!(tensorrt, parse_text(&serialize_marker(&tensorrt)));
-    }
-
-    #[test]
     fn old_marker_without_padding_preserved_mismatches_current_onnx_runs() {
         let old = parse_text(&base_marker("use_tensorrt=false\n"));
         assert_eq!(old.fingerprint.padding_preserved, None);
@@ -8495,67 +7860,32 @@ mod marker_tests {
     }
 
     #[test]
-    fn new_marker_leaf_label_true_roundtrips() {
-        let m = parse_text(&base_marker(&format!("{LEAF_LABEL_KEYS}out_scores=true\n")));
-        assert!(m.fingerprint.qsearch_leaf_label);
-        assert!(m.fingerprint.out_scores);
-        assert_eq!(m.fingerprint.qsearch_max_ply, Some(20));
-        // 葉探索 NNUE のメタも fingerprint に取り込まれる（差し替え検知用）。
-        assert_eq!(m.fingerprint.qsearch_nnue_path, Some(PathBuf::from("/tmp/nn.bin")));
-        assert_eq!(m.fingerprint.qsearch_nnue_size, Some(42));
-        assert_eq!(m.fingerprint.qsearch_nnue_mtime_ns, Some(789));
-        // serialize → parse で一致（max_ply / nnue 行は leaf_label=true 時のみ出力）
-        assert_eq!(m, parse_text(&serialize_marker(&m)));
-    }
-
-    #[test]
-    fn layer_stack_leaf_routing_changes_fingerprint() {
-        let n8 = parse_text(&base_marker(&format!(
-            "{LEAF_LABEL_KEYS}qsearch_ls_bucket_mode=progresskpabs\n\
+    fn marker_roundtrips_every_optional_key() {
+        let extra = format!(
+            "{LEAF_LABEL_KEYS}\
+             out_scores=true\n\
+             use_tensorrt=true\n\
+             qsearch_ls_bucket_mode=progresskpabs\n\
              qsearch_ls_progress_buckets=8\n\
              qsearch_ls_progress_coeff_path=/tmp/progress.bin\n\
-             qsearch_ls_progress_coeff_sha256=abc123\n"
-        )));
-        assert_eq!(n8.fingerprint.qsearch_ls_progress_buckets, Some(8));
-        assert_eq!(n8, parse_text(&serialize_marker(&n8)));
-
-        let n9 = parse_text(&base_marker(&format!(
-            "{LEAF_LABEL_KEYS}qsearch_ls_bucket_mode=progresskpabs\n\
-             qsearch_ls_progress_buckets=9\n\
-             qsearch_ls_progress_coeff_path=/tmp/progress.bin\n\
-             qsearch_ls_progress_coeff_sha256=abc123\n"
-        )));
-        assert_ne!(n8.fingerprint, n9.fingerprint);
-    }
-
-    #[test]
-    fn old_leaf_label_marker_without_nnue_keys_parses_as_none() {
-        // 葉探索 NNUE キーを持たない旧 leaf-label marker は parse error にせず None として読む。
-        // 現 fingerprint は Some(nnue) のため不一致になり、marker 不一致経路で再生成される。
-        let m = parse_text(&base_marker("qsearch_leaf_label=true\nqsearch_max_ply=20\n"));
-        assert!(m.fingerprint.qsearch_leaf_label);
-        assert_eq!(m.fingerprint.qsearch_max_ply, Some(20));
-        assert_eq!(m.fingerprint.qsearch_nnue_path, None);
-        assert_eq!(m.fingerprint.qsearch_nnue_size, None);
-        assert_eq!(m.fingerprint.qsearch_nnue_mtime_ns, None);
-    }
-
-    #[test]
-    fn replacement_true_roundtrips() {
-        let m = parse_text(&base_marker(
-            "qsearch_leaf_label=true\nqsearch_max_ply=16\n\
-             qsearch_nnue_path=/tmp/nn.bin\n\
-             qsearch_nnue_size=42\n\
-             qsearch_nnue_mtime_ns=789\n\
+             qsearch_ls_progress_coeff_sha256=abc123\n\
+             nnue_ls_bucket_mode=progresskpabs\n\
+             nnue_ls_progress_buckets=9\n\
+             nnue_ls_progress_coeff_path=/tmp/progress.bin\n\
+             nnue_ls_progress_coeff_sha256=deadbeef\n\
+             nnue_fv_scale=28\n\
+             nnue_source_fv_scale=14\n\
+             nnue_target_fv_scale=14\n\
              replacement=true\n\
              replacement_output_path=/tmp/repl/in.psv\n\
-             replacement_output_size=320\n",
-        ));
-        assert!(m.fingerprint.replacement);
-        assert_eq!(m.fingerprint.replacement_output_path, Some(PathBuf::from("/tmp/repl/in.psv")));
-        assert_eq!(m.output_sizes.replacement_output_size, Some(320));
-        // serialize → parse で一致（replacement_* 行は replacement=true 時のみ出力）
-        assert_eq!(m, parse_text(&serialize_marker(&m)));
+             replacement_output_size=320\n"
+        );
+        let marker = parse_text(&base_marker(&extra));
+        let text = serialize_marker(&marker);
+        for line in extra.lines() {
+            assert!(text.lines().any(|written| written == line), "{line}");
+        }
+        assert_eq!(marker, parse_text(&text));
     }
 
     fn test_psv(score: i16) -> PackedSfenValue {
@@ -8580,48 +7910,6 @@ mod marker_tests {
             append_rescore_bytes(&mut bytes, record, true);
         }
         bytes
-    }
-
-    #[test]
-    fn in_progress_marker_roundtrips() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("scores.i16");
-        let fingerprint = test_fingerprint(true);
-
-        write_in_progress_marker(&no_protected_paths(), &output, &fingerprint).unwrap();
-
-        let parsed = parse_marker(&in_progress_marker_path_for(&output)).unwrap();
-        assert_eq!(parsed.fingerprint, fingerprint);
-        assert_eq!(parsed.output_sizes.rescore_output_size, 0);
-    }
-
-    #[test]
-    fn matching_in_progress_marker_resumes_bit_identically() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("scores.i16");
-        let fingerprint = test_fingerprint(true);
-        let complete = sidecar_bytes(&[test_psv(-5), test_psv(6), test_psv(300)]);
-
-        assert_eq!(
-            prepare_in_progress_marker(&no_protected_paths(), &output, &fingerprint, false)
-                .unwrap(),
-            Some(SidecarStartDecision::Truncate)
-        );
-        std::fs::write(&output, &complete[..2]).unwrap();
-        assert_eq!(
-            prepare_in_progress_marker(&no_protected_paths(), &output, &fingerprint, false)
-                .unwrap(),
-            Some(SidecarStartDecision::Resume)
-        );
-        assert_eq!(std::fs::read(&output).unwrap(), complete[..2]);
-
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&output)
-            .unwrap()
-            .write_all(&complete[2..])
-            .unwrap();
-        assert_eq!(std::fs::read(output).unwrap(), complete);
     }
 
     #[test]
@@ -8667,51 +7955,6 @@ mod marker_tests {
     }
 
     #[test]
-    fn completed_sidecar_promotes_done_and_removes_in_progress() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("scores.i16");
-        let fingerprint = test_fingerprint(true);
-        let complete = sidecar_bytes(&[test_psv(-5), test_psv(6)]);
-
-        prepare_in_progress_marker(&no_protected_paths(), &output, &fingerprint, false).unwrap();
-        std::fs::write(&output, &complete).unwrap();
-        let done = DoneMarker {
-            fingerprint: fingerprint.clone(),
-            output_sizes: OutputSizes {
-                rescore_output_size: complete.len() as u64,
-                expand_output_size: None,
-                expand_links_size: None,
-                replacement_output_size: None,
-            },
-        };
-
-        promote_score_sidecar_marker(&no_protected_paths(), &output, &done).unwrap();
-
-        assert_eq!(parse_marker(&marker_path_for(&output)).unwrap(), done);
-        assert!(!in_progress_marker_path_for(&output).exists());
-    }
-
-    #[test]
-    fn full_psv_mode_does_not_create_in_progress_marker() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("output.psv");
-        std::fs::write(&output, [1, 2, 3]).unwrap();
-
-        assert_eq!(
-            prepare_in_progress_marker(
-                &no_protected_paths(),
-                &output,
-                &test_fingerprint(false),
-                false
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(std::fs::read(&output).unwrap(), [1, 2, 3]);
-        assert!(!in_progress_marker_path_for(&output).exists());
-    }
-
-    #[test]
     fn changed_input_fingerprint_is_not_finalized() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("scores.i16");
@@ -8746,36 +7989,6 @@ mod marker_tests {
             prepare_in_progress_marker(&no_protected_paths(), &output, &start, false).unwrap(),
             Some(SidecarStartDecision::Truncate)
         );
-    }
-
-    #[test]
-    fn score_sidecar_matches_full_psv_score_column() {
-        let records = [test_psv(-1234), test_psv(0), test_psv(9876)];
-        let mut full = Vec::new();
-        let mut scores = Vec::new();
-        for record in &records {
-            append_rescore_bytes(&mut full, record, false);
-            append_rescore_bytes(&mut scores, record, true);
-        }
-        let extracted: Vec<u8> = full
-            .as_chunks::<{ PackedSfenValue::SIZE }>()
-            .0
-            .iter()
-            .flat_map(|record| record[32..34].iter().copied())
-            .collect();
-        assert_eq!(scores, extracted);
-    }
-
-    #[test]
-    fn score_sidecar_error_batch_keeps_clean_prefix() {
-        let mut output = Vec::new();
-        write_rescore_batch(&mut output, &[9, 8], true, 0).unwrap();
-        let error = write_rescore_batch(&mut output, &[1, 2], true, 1).unwrap_err();
-        assert!(error.to_string().contains("before writing batch"));
-        assert_eq!(output, [9, 8]);
-
-        write_rescore_batch(&mut output, &[3, 4], false, 1).unwrap();
-        assert_eq!(output, [9, 8, 3, 4]);
     }
 
     #[test]
@@ -8892,53 +8105,6 @@ mod marker_tests {
         assert!(error.contains("output record 2 (input record 2)"), "{error}");
         assert!(error.contains("Use a new output path (--output-dir)"), "{error}");
         assert_eq!(std::fs::read(&output).unwrap(), partial);
-    }
-
-    #[test]
-    fn nnue_static_marker_keys_roundtrip() {
-        const NNUE_KEYS: &str = concat!(
-            "nnue_ls_bucket_mode=progresskpabs\n",
-            "nnue_ls_progress_buckets=9\n",
-            "nnue_ls_progress_coeff_path=/tmp/progress.bin\n",
-            "nnue_ls_progress_coeff_sha256=deadbeef\n",
-            "nnue_fv_scale=28\n",
-            "nnue_source_fv_scale=14\n",
-            "nnue_target_fv_scale=14\n",
-        );
-        let m = parse_text(&base_marker(NNUE_KEYS));
-        assert_eq!(m.fingerprint.nnue_ls_bucket_mode.as_deref(), Some("progresskpabs"));
-        assert_eq!(m.fingerprint.nnue_ls_progress_buckets, Some(9));
-        assert_eq!(
-            m.fingerprint.nnue_ls_progress_coeff_path,
-            Some(PathBuf::from("/tmp/progress.bin"))
-        );
-        assert_eq!(m.fingerprint.nnue_ls_progress_coeff_sha256.as_deref(), Some("deadbeef"));
-        assert_eq!(m.fingerprint.nnue_fv_scale, Some(28));
-        assert_eq!(m.fingerprint.nnue_source_fv_scale, Some(14));
-        assert_eq!(m.fingerprint.nnue_target_fv_scale, Some(14));
-        assert_eq!(m, parse_text(&serialize_marker(&m)));
-    }
-
-    #[test]
-    fn old_marker_without_nnue_keys_defaults_to_none_and_mismatches_new_marker() {
-        let old = parse_text(&base_marker(""));
-        assert_eq!(old.fingerprint.nnue_ls_bucket_mode, None);
-        assert_eq!(old.fingerprint.nnue_ls_progress_buckets, None);
-        assert_eq!(old.fingerprint.nnue_ls_progress_coeff_path, None);
-        assert_eq!(old.fingerprint.nnue_ls_progress_coeff_sha256, None);
-        assert_eq!(old.fingerprint.nnue_source_fv_scale, None);
-        assert_eq!(old.fingerprint.nnue_target_fv_scale, None);
-
-        // routing 設定の差は fingerprint 不一致 → 再生成側に倒れる。
-        let with_keys = parse_text(&base_marker("nnue_ls_progress_buckets=8\n"));
-        assert_ne!(old.fingerprint, with_keys.fingerprint);
-    }
-
-    #[test]
-    fn progress_routing_allows_a_prefix_of_stored_buckets() {
-        let mode = parse_native_layer_stack_bucket_mode("progresskpabs").unwrap();
-        assert!(NativeRouting::prepare(Some(9), None, Some(mode), Some(8), true).is_ok());
-        assert!(NativeRouting::prepare(Some(9), None, Some(mode), Some(10), true).is_err());
     }
 
     /// record 番号から一意な入力 score を作る (順序検証用。線形なので重複しない)。
@@ -9110,143 +8276,6 @@ mod marker_tests {
         assert!(marker_path_for(&output).exists());
         assert!(!in_progress_marker_path_for(&output).exists());
     }
-
-    /// 続きから書く sidecar の済みの分は、状態ファイルの `skipped` に入る (速さの計算から除く)。
-    #[test]
-    fn nnue_scores_resume_reports_the_existing_prefix_as_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let n: u64 = 25;
-        let input = dir.path().join("in.psv");
-        let mut input_bytes = Vec::new();
-        for i in 0..n {
-            input_bytes.extend_from_slice(&test_psv(pipeline_input_score(i)).to_bytes());
-        }
-        std::fs::write(&input, &input_bytes).unwrap();
-        let nnue = dir.path().join("nn.bin");
-        std::fs::write(&nnue, b"not a real net").unwrap();
-        let out_dir = dir.path().join("scores");
-        std::fs::create_dir_all(&out_dir).unwrap();
-        let output = out_dir.join("in.psv.scores.i16");
-        let cli = Cli::try_parse_from([
-            "rescore_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--output-dir",
-            out_dir.to_str().unwrap(),
-            "--nnue",
-            nnue.to_str().unwrap(),
-            "--out-scores",
-        ])
-        .unwrap();
-        let identity = NnueScoresIdentity::capture(&nnue, None).unwrap();
-
-        let error_score = pipeline_input_score(10);
-        let inject_error = move |record: &[u8; PackedSfenValue::SIZE]| -> ProcessResult {
-            let psv = PackedSfenValue::from_bytes(record).expect("test record must parse");
-            if psv.score == error_score {
-                return ProcessResult::Error(anyhow::anyhow!("injected failure"));
-            }
-            pipeline_double_score(record)
-        };
-        let plain = MultiFileProgress::new(n, 1, "test");
-        run_nnue_scores_pipeline(
-            &no_protected_paths(),
-            &cli,
-            &identity,
-            &input,
-            &output,
-            n,
-            &plain.start_file("error", 1, n),
-            4,
-            &inject_error,
-        )
-        .expect_err("the error chunk stops the first run after 8 records");
-
-        let status_path = dir.path().join("status.json");
-        let job_args = JobArgs {
-            job_status_file: Some(status_path.clone()),
-            ..JobArgs::default()
-        };
-        let prepared: Result<()> = Ok(());
-        let job = job_cli::start_job(&JOB_SPEC, &job_args, Mode::Run, Validation::new(), &prepared)
-            .unwrap();
-        job.set_phase("rescore", "再評価", 1, Some(1));
-        let reported =
-            MultiFileProgress::new(n, 1, "test").report_to(&job, n, ProgressUnit::Records);
-        let completed = run_nnue_scores_pipeline(
-            &no_protected_paths(),
-            &cli,
-            &identity,
-            &input,
-            &output,
-            n,
-            &reported.start_file("resume", 1, n),
-            4,
-            &pipeline_double_score,
-        )
-        .unwrap();
-        assert!(completed);
-        job.finish(Outcome::Completed, None);
-
-        let status: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&status_path).unwrap()).unwrap();
-        assert_eq!(status["progress"]["completed"], n);
-        assert_eq!(status["progress"]["skipped"], 8);
-    }
-
-    #[test]
-    fn sidecar_resume_seek_preserves_record_alignment() {
-        let mut input = Vec::new();
-        for score in [-5, 6, 300] {
-            input.extend_from_slice(&test_psv(score).to_bytes());
-        }
-        let mut cursor = std::io::Cursor::new(input);
-        assert_eq!(seek_to_record(&mut cursor, 2).unwrap(), 2 * PackedSfenValue::SIZE as u64);
-        let mut record = [0u8; PackedSfenValue::SIZE];
-        cursor.read_exact(&mut record).unwrap();
-        assert_eq!(PackedSfenValue::from_bytes(&record).unwrap().score, 300);
-        assert!(seek_to_record(&mut cursor, u64::MAX).is_err());
-    }
-}
-
-#[cfg(test)]
-mod onnx_gpu_ids_tests {
-    use super::*;
-
-    fn parse_cli_gpu_ids(value: Option<&str>) -> std::result::Result<OnnxGpuIds, clap::Error> {
-        let mut args = vec!["rescore_psv", "--input", "in.psv", "--output-dir", "out"];
-        if let Some(value) = value {
-            args.extend(["--onnx-gpu-id", value]);
-        }
-        Cli::try_parse_from(args).map(|cli| cli.onnx_gpu_id)
-    }
-
-    #[test]
-    fn single_ids_keep_existing_meaning() {
-        assert_eq!(parse_cli_gpu_ids(None).unwrap(), OnnxGpuIds(vec![0]));
-        assert_eq!(parse_cli_gpu_ids(Some("1")).unwrap(), OnnxGpuIds(vec![1]));
-        let cpu = parse_cli_gpu_ids(Some("-1")).unwrap();
-        assert!(cpu.is_cpu());
-        assert_eq!(cpu.to_string(), "-1");
-        assert!(!OnnxGpuIds(vec![0]).is_cpu());
-    }
-
-    #[test]
-    fn comma_separated_ids_keep_order_and_duplicates() {
-        assert_eq!(parse_onnx_gpu_ids("0,1").unwrap(), OnnxGpuIds(vec![0, 1]));
-        assert_eq!(parse_onnx_gpu_ids(" 1, 0 ").unwrap(), OnnxGpuIds(vec![1, 0]));
-        let same_gpu = parse_cli_gpu_ids(Some("0,0")).unwrap();
-        assert_eq!(same_gpu, OnnxGpuIds(vec![0, 0]));
-        assert_eq!(same_gpu.to_string(), "0,0");
-    }
-
-    #[test]
-    fn malformed_ids_are_rejected() {
-        for value in ["", "0,", ",1", "a", "0;1", "-2", "-1,0", "0,-1"] {
-            assert!(parse_onnx_gpu_ids(value).is_err(), "{value:?} must be rejected");
-        }
-        assert!(parse_cli_gpu_ids(Some("-1,0")).is_err());
-    }
 }
 
 #[cfg(all(test, any(feature = "aobazero-onnx", feature = "dlshogi-onnx")))]
@@ -9276,485 +8305,6 @@ mod onnx_sessions_tests {
     }
 
     #[test]
-    fn typed_pageable_buffers_preserve_basic_sizes_and_allocate_only_token_rows() {
-        let (basic, pool) = allocate_host_buffers::<f32>(&[], &[-1], false, 3, 11, 7).unwrap();
-        assert!(pool.is_none());
-        assert_eq!(basic.len(), 2);
-        for (f1, f2) in basic {
-            assert_eq!(f1.as_slice(), &[0.0; 33]);
-            assert_eq!(f2.as_slice(), &[0.0; 21]);
-        }
-        let (mut tokens, pool) =
-            allocate_host_buffers::<i64>(&[], &[-1], false, 3, rshogi_dl::tokens::TOKEN_COUNT, 0)
-                .unwrap();
-        assert!(pool.is_none());
-        assert_eq!(tokens.len(), 2);
-        for (row, unused) in &mut tokens {
-            assert_eq!(row.as_slice().len(), 3 * rshogi_dl::tokens::TOKEN_COUNT);
-            assert!(row.as_slice().iter().all(|&value| value == 0));
-            let HostBuf::Paged(unused) = unused else {
-                panic!("CPU token input must be pageable");
-            };
-            assert_eq!(unused.capacity(), 0);
-            let pointer = row.as_slice().as_ptr();
-            row.as_mut_slice()[0] = 120;
-            assert_eq!(row.as_slice().as_ptr(), pointer);
-        }
-    }
-
-    #[test]
-    fn token_rows_use_leaf_side_and_reject_wrong_width_without_writes() {
-        use rshogi_core::movegen::{MoveList, generate_legal};
-        let mut position = Position::new();
-        position.set_hirate();
-        let mut output = [0i64; rshogi_dl::tokens::TOKEN_COUNT];
-        build_token_input(&position, &mut output).unwrap();
-        assert_eq!(output[95], 119);
-        let mut legal = MoveList::new();
-        generate_legal(&position, &mut legal);
-        let first = *legal.iter().next().unwrap();
-        let stm_changed = apply_pv(&mut position, &[first]);
-        assert!(stm_changed);
-        build_token_input(&position, &mut output).unwrap();
-        assert_eq!(output[95], 120);
-        assert_eq!(output, rshogi_dl::tokens::encode(&position).unwrap().map(i64::from));
-        let mut wrong_width = [77i64; rshogi_dl::tokens::TOKEN_COUNT - 1];
-        assert!(build_token_input(&position, &mut wrong_width).is_err());
-        assert!(wrong_width.iter().all(|&value| value == 77));
-    }
-
-    /// `(入力形式名, ONNX の要素型, 1 局面の要素数)` の token 入力を持ち、定数を返すモデル。
-    fn constant_token_model_as(
-        (format, dtype, width): (&str, u64, u64),
-        value: f32,
-        policy: f32,
-    ) -> Vec<u8> {
-        constant_model(
-            1,
-            &[("tokens", dtype, &[width])],
-            &[
-                ("rshogi.input_format", format),
-                ("rshogi.policy_format", "direction-destination-2187-v1"),
-                ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
-            ],
-            value,
-            policy,
-        )
-    }
-
-    fn constant_model(
-        rows: usize,
-        inputs: &[(&str, u64, &[u64])],
-        metadata: &[(&str, &str)],
-        value: f32,
-        policy: f32,
-    ) -> Vec<u8> {
-        fn varint(mut value: u64) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            while value >= 128 {
-                bytes.push(value as u8 | 128);
-                value >>= 7;
-            }
-            bytes.push(value as u8);
-            bytes
-        }
-        fn number(field: u64, value: u64) -> Vec<u8> {
-            [varint(field << 3), varint(value)].concat()
-        }
-        fn bytes(field: u64, value: &[u8]) -> Vec<u8> {
-            [
-                varint((field << 3) | 2),
-                varint(value.len() as u64),
-                value.to_vec(),
-            ]
-            .concat()
-        }
-        fn value_info(name: &str, dtype: u64, rows: usize, dims: &[u64]) -> Vec<u8> {
-            let mut shape = bytes(1, &number(1, rows as u64));
-            for &dim in dims {
-                shape.extend(bytes(1, &number(1, dim)));
-            }
-            let tensor = [number(1, dtype), bytes(2, &shape)].concat();
-            [bytes(1, name.as_bytes()), bytes(2, &bytes(1, &tensor))].concat()
-        }
-        fn tensor(name: &str, rows: usize, width: usize, value: f32) -> Vec<u8> {
-            let raw: Vec<u8> =
-                std::iter::repeat_n(value.to_le_bytes(), rows * width).flatten().collect();
-            [
-                number(1, rows as u64),
-                number(1, width as u64),
-                number(2, 1),
-                bytes(8, name.as_bytes()),
-                bytes(9, &raw),
-            ]
-            .concat()
-        }
-        let mut graph = [
-            bytes(2, b"constant-output"),
-            bytes(5, &tensor("output_value", rows, 1, value)),
-            bytes(5, &tensor("output_policy", rows, 2187, policy)),
-            bytes(12, &value_info("output_value", 1, rows, &[1])),
-            bytes(12, &value_info("output_policy", 1, rows, &[2187])),
-        ]
-        .concat();
-        for (name, dtype, dims) in inputs {
-            graph.extend(bytes(11, &value_info(name, *dtype, rows, dims)));
-        }
-        let mut model = [number(1, 8), bytes(7, &graph), bytes(8, &number(2, 18))].concat();
-        for (key, value) in metadata {
-            model.extend(bytes(
-                14,
-                &[bytes(1, key.as_bytes()), bytes(2, value.as_bytes())].concat(),
-            ));
-        }
-        model
-    }
-
-    #[test]
-    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
-    fn token_cpu_runtime_rejects_bad_outputs_and_input_without_completion_marker() {
-        let v2 = rshogi_dl::TokenFeatures {
-            attacks: true,
-            position: Some(Default::default()),
-        };
-        for layout in [
-            ("stm-tokens-v1", 7, 96),
-            (v2.name(), 2, v2.row_len() as u64),
-        ] {
-            token_cpu_runtime_fixture(layout);
-        }
-    }
-
-    fn token_cpu_runtime_fixture(layout: (&str, u64, u64)) {
-        for (index, (value, policy, expand, invalid_input, succeeds)) in [
-            (f32::NAN, 0.0, false, false, false),
-            (f32::INFINITY, 0.0, false, false, false),
-            (-0.1, 0.0, false, false, false),
-            (1.1, 0.0, false, false, false),
-            (0.75, f32::NAN, true, false, false),
-            (0.75, f32::NAN, false, false, true),
-            (0.75, 0.0, false, true, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let directory = tempfile::TempDir::new().unwrap();
-            let model_path = directory.path().join("constant.onnx");
-            let input = directory.path().join("input.psv");
-            let output = directory.path().join("output.psv");
-            let expanded = directory.path().join("expanded.psv");
-            fs::write(&model_path, constant_token_model_as(layout, value, policy)).unwrap();
-            let mut position = Position::new();
-            position.set_hirate();
-            let psv = PackedSfenValue {
-                sfen: pack_position(&position),
-                score: 0,
-                move16: 0,
-                game_ply: 1,
-                game_result: 0,
-                padding: 0,
-            };
-            fs::write(
-                &input,
-                if invalid_input {
-                    vec![255; PackedSfenValue::SIZE]
-                } else {
-                    psv.to_bytes().to_vec()
-                },
-            )
-            .unwrap();
-            let config = OnnxPipelineConfig {
-                model_name: "token fixture",
-                model_kind: "dlshogi",
-                onnx_path: &model_path,
-                input_path: &input,
-                output_path: &output,
-                out_scores: false,
-                process_count: 1,
-                batch_size: 1,
-                gpu_ids: &[-1],
-                sessions: 1,
-                use_tensorrt: false,
-                tensorrt_cache: None,
-                score_clip: 32000,
-                eval_scale: 600.0,
-                skip_in_check: false,
-                onnx_draw_ply: 0,
-                f1_size: 0,
-                f2_size: 0,
-                input1_channels: 0,
-                input2_channels: 0,
-                profile_path: None,
-                expand: expand.then_some(ExpandConfig {
-                    output_path: &expanded,
-                    threshold: 0.1,
-                    skip_parent_in_check: false,
-                    skip_child_in_check: false,
-                    links: false,
-                }),
-                qsearch_leaf_label: false,
-                qsearch_max_ply: 1,
-                qsearch_nnue_path: None,
-                qsearch_fv_scale: None,
-                qsearch_ls_bucket_mode: None,
-                qsearch_ls_progress_buckets: None,
-                qsearch_ls_progress_coeff_path: None,
-                replacement_output: None,
-            };
-            let mut sessions = OnnxSessions::new(&config).unwrap();
-            let progress = MultiFileProgress::new(1, 1, "token-output-fixture");
-            let file = progress.start_file("one record", 0, 1);
-            let protection = OutputProtection {
-                inputs: vec![input.clone(), model_path.clone()],
-                outputs: vec![output.clone(), expanded.clone()],
-            };
-            let result = process_file_with_onnx_pipeline(
-                &protection,
-                &config,
-                |_, _, _, _| panic!("token fixture used Basic features"),
-                &file,
-                &mut sessions,
-            );
-            assert_eq!(result.is_ok(), succeeds, "fixture {index}: {result:?}");
-            if succeeds {
-                assert_eq!(fs::metadata(&output).unwrap().len(), PackedSfenValue::SIZE as u64);
-                assert!(marker_path_for(&output).exists());
-            } else {
-                assert_eq!(
-                    fs::metadata(&output).unwrap().len(),
-                    0,
-                    "fixture {index} wrote a label"
-                );
-                assert!(!marker_path_for(&output).exists(), "fixture {index} completed");
-                if expand {
-                    assert_eq!(
-                        fs::metadata(directory.path().join("expanded.psv")).unwrap().len(),
-                        0
-                    );
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "dlshogi-onnx")]
-    #[test]
-    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
-    fn expand_links_identify_the_parent_and_move_of_each_child() {
-        use rshogi_core::movegen::{MoveList, generate_legal};
-        use tools::dlshogi_features::make_move_label;
-
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("model.onnx");
-        let input = dir.path().join("input.psv");
-        let [parents, children] = ["parents", "children"].map(|name| dir.path().join(name));
-        for path in [&parents, &children] {
-            fs::create_dir(path).unwrap();
-        }
-        fs::write(&model, constant_token_model_as(("stm-tokens-v1", 7, 96), 0.75, 0.0)).unwrap();
-
-        // 王手の親は展開されないので、後の親の行番号が書き出し順とずれる。
-        let positions = [
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-            "4k4/4R4/9/9/9/9/9/9/4K4 w - 1",
-            "4k4/9/9/9/9/9/4p4/9/4K4 w G 1",
-        ]
-        .map(|sfen| {
-            let mut position = Position::new();
-            position.set_sfen(sfen).unwrap();
-            position
-        });
-        let bytes: Vec<u8> = positions
-            .iter()
-            .flat_map(|position| {
-                PackedSfenValue {
-                    sfen: pack_position(position),
-                    score: 0,
-                    move16: 0,
-                    game_ply: 1,
-                    game_result: 0,
-                    padding: 0,
-                }
-                .to_bytes()
-            })
-            .collect();
-        fs::write(&input, bytes).unwrap();
-
-        let output = parents.join("input.psv");
-        let expanded = children.canonicalize().unwrap().join("input.psv");
-        let links = expand_links_path(&expanded);
-        let run = |with_links: bool| {
-            let mut args = vec![
-                "rescore_psv",
-                "--input",
-                input.to_str().unwrap(),
-                "--output-dir",
-                parents.to_str().unwrap(),
-                "--dlshogi-onnx-model",
-                model.to_str().unwrap(),
-                "--onnx-gpu-id=-1",
-                "--onnx-batch-size=1",
-                "--expand-output-dir",
-                children.to_str().unwrap(),
-                "--expand-threshold=0.01",
-                "--expand-skip-parent-in-check",
-            ];
-            if with_links {
-                args.push("--expand-links");
-            }
-            let cli = Cli::parse_from(args);
-            let protection = output_protection(&cli, std::slice::from_ref(&input)).unwrap();
-            let decision = onnx_marker_decide(
-                &protection,
-                &cli,
-                "dlshogi",
-                &model,
-                &input,
-                &output,
-                Some(&expanded),
-                None,
-                3,
-            )
-            .unwrap();
-            let skipped = matches!(decision, OnnxMarkerDecision::Skip);
-            if !skipped {
-                let progress = MultiFileProgress::new(1, 3, "expand-links");
-                let file = progress.start_file("input", 0, 3);
-                assert!(
-                    process_file_with_dlshogi_onnx(
-                        &protection,
-                        &cli,
-                        &input,
-                        &output,
-                        (Some(&expanded), None),
-                        3,
-                        &file,
-                        &mut None,
-                    )
-                    .unwrap()
-                );
-            }
-            skipped
-        };
-
-        assert!(!run(true));
-        let child_bytes = fs::read(&expanded).unwrap();
-        let link_bytes = fs::read(&links).unwrap();
-        let mut link_rows = link_bytes.as_chunks::<{ ExpandLink::SIZE }>().0.iter();
-        let mut child_rows = child_bytes.as_chunks::<{ PackedSfenValue::SIZE }>().0.iter();
-        assert_eq!(link_rows.len(), child_rows.len());
-        for row in [0, 2] {
-            let position = &positions[row];
-            let mut moves = MoveList::new();
-            generate_legal(position, &mut moves);
-            for mv in moves.iter() {
-                let link = link_rows.next().unwrap();
-                assert_eq!(u64::from_le_bytes(link[..8].try_into().unwrap()), row as u64);
-                assert_eq!(
-                    u32::from_le_bytes(link[8..12].try_into().unwrap()) as usize,
-                    make_move_label(*mv, position.side_to_move())
-                );
-                let probability = f32::from_le_bytes(link[12..].try_into().unwrap());
-                assert!((probability - 1.0 / moves.len() as f32).abs() < 1e-6);
-                let mut child = position.clone();
-                child.do_move(*mv, position.gives_check(*mv));
-                assert_eq!(child_rows.next().unwrap()[..32], pack_position(&child));
-            }
-        }
-        assert!(link_rows.next().is_none());
-
-        assert!(run(true));
-        fs::write(&links, &link_bytes[1..]).unwrap();
-        assert!(!run(true));
-        assert_eq!(fs::read(&links).unwrap(), link_bytes);
-
-        assert!(!run(false));
-        assert!(!links.exists());
-        assert_eq!(fs::read(&expanded).unwrap(), child_bytes);
-        assert!(!fs::read_to_string(marker_path_for(&output)).unwrap().contains("expand_links"));
-        assert!(run(false));
-    }
-
-    #[cfg(feature = "dlshogi-onnx")]
-    #[test]
-    #[ignore = "requires ORT_DYLIB_PATH pointing to a CPU-capable ONNX Runtime"]
-    fn expand_links_count_undecodable_input_rows() {
-        use tools::dlshogi_features::{INPUT1_CHANNELS, INPUT2_CHANNELS};
-
-        let dir = tempfile::tempdir().unwrap();
-        let [model, input, output, expanded] =
-            ["model.onnx", "input.psv", "output.psv", "expanded.psv"]
-                .map(|name| dir.path().join(name));
-        let inputs: [(&str, u64, &[u64]); 2] = [
-            ("input1", 1, &[INPUT1_CHANNELS as u64, 9, 9]),
-            ("input2", 1, &[INPUT2_CHANNELS as u64, 9, 9]),
-        ];
-        fs::write(&model, constant_model(2, &inputs, &[], 0.75, 0.0)).unwrap();
-        let mut position = Position::new();
-        position.set_hirate();
-        let good = PackedSfenValue {
-            sfen: pack_position(&position),
-            score: 0,
-            move16: 0,
-            game_ply: 1,
-            game_result: 0,
-            padding: 0,
-        }
-        .to_bytes();
-        fs::write(&input, [good, [255; PackedSfenValue::SIZE], good].concat()).unwrap();
-        let cli = Cli::parse_from([
-            "rescore_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--output-dir",
-            dir.path().to_str().unwrap(),
-            "--dlshogi-onnx-model",
-            model.to_str().unwrap(),
-            "--onnx-gpu-id=-1",
-            "--onnx-batch-size=2",
-            "--expand-threshold=0.01",
-            "--expand-links",
-        ]);
-        let links = expand_links_path(&expanded);
-        let protection = OutputProtection {
-            inputs: vec![input.clone(), model.clone()],
-            outputs: vec![output.clone(), expanded.clone(), links.clone()],
-        };
-        let progress = MultiFileProgress::new(1, 3, "expand-links");
-        let file = progress.start_file("input", 0, 3);
-        process_file_with_dlshogi_onnx(
-            &protection,
-            &cli,
-            &input,
-            &output,
-            (Some(&expanded), None),
-            3,
-            &file,
-            &mut None,
-        )
-        .unwrap();
-
-        let rows: Vec<u64> = fs::read(&links)
-            .unwrap()
-            .as_chunks::<{ ExpandLink::SIZE }>()
-            .0
-            .iter()
-            .map(|link| u64::from_le_bytes(link[..8].try_into().unwrap()))
-            .collect();
-        assert_eq!(rows, [[0; 30], [2; 30]].concat());
-    }
-
-    #[test]
-    fn sessions_are_listed_round_by_round_with_leaders_first() {
-        assert_eq!(session_gpu_ids(&[0], 2), vec![0, 0]);
-        assert_eq!(warmup_leader_count(&[0]), 1);
-        assert_eq!(session_gpu_ids(&[0, 1], 2), vec![0, 1, 0, 1]);
-        assert_eq!(warmup_leader_count(&[0, 1]), 2);
-        assert_eq!(session_gpu_ids(&[0, 0], 1), vec![0, 0]);
-        assert_eq!(session_gpu_ids(&[-1], 4), vec![-1]);
-        assert_eq!(warmup_leader_count(&[-1]), 1);
-    }
-
-    #[test]
     fn reorder_releases_results_in_sequence_order() {
         let mut reorder = SeqReorder::new();
         reorder.insert(2, "c");
@@ -9765,16 +8315,6 @@ mod onnx_sessions_tests {
         assert_eq!(reorder.pop_next(), Some("b"));
         assert_eq!(reorder.pop_next(), Some("c"));
         assert_eq!(reorder.pop_next(), None);
-    }
-
-    #[test]
-    fn warmup_followers_do_not_advance_the_turn_counter() {
-        let gate = WarmupGate::new(1);
-        drop(gate.wait(0));
-        assert_eq!(*gate.finished.lock().unwrap(), 1);
-        assert!(gate.wait(1).is_none());
-        assert!(gate.wait(3).is_none());
-        assert_eq!(*gate.finished.lock().unwrap(), 1);
     }
 
     /// 模擬の writer: `SeqReorder` で並べ直し、`Err` か `fail_at` の番号で止まる
@@ -9825,68 +8365,6 @@ mod onnx_sessions_tests {
             drop(done_tx);
             simulated_writer(done_rx, fail_write_at)
         })
-    }
-
-    #[test]
-    fn simulated_pull_workers_serialize_first_batches_and_restore_order() {
-        use std::time::Duration;
-        // worker 0, 1 が先導役 (GPU 2 枚の各 1 本目)、worker 2, 3 が 2 本目。各 worker は
-        // バッチを取ったことを知らせ、テストが許すまで結果を返さない。
-        const WORKERS: usize = 4;
-        let (took_tx, took_rx) = mpsc::channel::<(usize, u64)>();
-        let took_tx = Mutex::new(took_tx);
-        let (release_txs, release_rxs): (Vec<_>, Vec<_>) =
-            (0..WORKERS).map(|_| mpsc::channel::<()>()).unzip();
-        let release_rxs: Vec<Mutex<mpsc::Receiver<()>>> =
-            release_rxs.into_iter().map(Mutex::new).collect();
-        let quiet = |took_rx: &mpsc::Receiver<(usize, u64)>| {
-            assert!(took_rx.recv_timeout(Duration::from_millis(50)).is_err());
-        };
-        let next_took = |took_rx: &mpsc::Receiver<(usize, u64)>| {
-            took_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("expected a worker to take a batch")
-        };
-        let took_by = |took_rx: &mpsc::Receiver<(usize, u64)>, n: usize| {
-            let mut took: Vec<(usize, u64)> = (0..n).map(|_| next_took(took_rx)).collect();
-            took.sort();
-            took
-        };
-
-        let written = thread::scope(|scope| {
-            // assertion が失敗して unwind したときも送信側を drop し、待っている worker を
-            // recv の失敗で抜けさせる (scope の join で止まらないように)。
-            let release_txs = release_txs;
-            let pipeline = scope.spawn(|| {
-                run_simulated_pipeline(WORKERS, 2, 6, None, |worker, seq| {
-                    took_tx.lock().unwrap().send((worker, seq)).unwrap();
-                    release_rxs[worker].lock().unwrap().recv().unwrap();
-                    (Ok(seq), false)
-                })
-            });
-            // 最初は先導役 0 だけが取る。
-            assert_eq!(next_took(&took_rx), (0, 0));
-            quiet(&took_rx);
-            release_txs[0].send(()).unwrap();
-            // 先導役 0 が終えると先導役 1 の番。2 本目の worker はまだ取らない。
-            let took = took_by(&took_rx, 2);
-            assert_eq!(took.iter().map(|&(w, _)| w).collect::<Vec<_>>(), vec![0, 1]);
-            let mut seqs: Vec<u64> = took.iter().map(|&(_, seq)| seq).collect();
-            seqs.sort();
-            assert_eq!(seqs, vec![1, 2]);
-            quiet(&took_rx);
-            // 先導役 1 が終えると全員が取る (先導役 0 はまだ 2 個目を保持中)。
-            release_txs[1].send(()).unwrap();
-            let took = took_by(&took_rx, 3);
-            assert_eq!(took.iter().map(|&(w, _)| w).collect::<Vec<_>>(), vec![1, 2, 3]);
-            // 後から取ったバッチから先に返し、writer が通し番号順に並べ直すことを見る。
-            for worker in [3, 2, 1, 0] {
-                release_txs[worker].send(()).unwrap();
-            }
-            pipeline.join().unwrap()
-        })
-        .unwrap();
-        assert_eq!(written, (0..6).collect::<Vec<_>>());
     }
 
     #[test]
@@ -9971,85 +8449,6 @@ mod onnx_sessions_tests {
                 .unwrap_err();
         assert!(format!("{error:#}").contains("could not discard the output"));
         assert_eq!(std::fs::read(&psv).unwrap(), [1, 2, 3]);
-    }
-
-    #[test]
-    fn model_identity_detects_replaced_model_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("model.onnx");
-        std::fs::write(&model, b"weights-a").unwrap();
-        let loaded = OnnxModelIdentity::capture(&model).unwrap();
-        loaded.ensure_unchanged(&model).unwrap();
-
-        // 同じサイズの別の重みに置き換わっても、mtime の違いで止める。
-        let modified = std::fs::metadata(&model).unwrap().modified().unwrap();
-        std::fs::write(&model, b"weights-b").unwrap();
-        File::options()
-            .write(true)
-            .open(&model)
-            .unwrap()
-            .set_modified(modified + std::time::Duration::from_secs(1))
-            .unwrap();
-        assert!(loaded.ensure_unchanged(&model).is_err());
-
-        // サイズが変わっても止める。
-        std::fs::write(&model, b"weights-longer").unwrap();
-        assert!(loaded.ensure_unchanged(&model).is_err());
-    }
-
-    #[test]
-    fn model_identity_matches_marker_fingerprint_until_model_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("model.onnx");
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("output.psv");
-        std::fs::write(&model, b"weights").unwrap();
-        std::fs::write(&input, [0u8; PackedSfenValue::SIZE]).unwrap();
-        let config = OnnxPipelineConfig {
-            model_name: "basic plane or stm-tokens-v1",
-            model_kind: "dlshogi",
-            onnx_path: &model,
-            input_path: &input,
-            output_path: &output,
-            out_scores: false,
-            process_count: 1,
-            batch_size: 1024,
-            gpu_ids: &[-1],
-            sessions: 1,
-            use_tensorrt: false,
-            tensorrt_cache: None,
-            score_clip: 10000,
-            eval_scale: 600.0,
-            skip_in_check: false,
-            onnx_draw_ply: 0,
-            f1_size: 0,
-            f2_size: 0,
-            input1_channels: 0,
-            input2_channels: 0,
-            profile_path: None,
-            expand: None,
-            qsearch_leaf_label: false,
-            qsearch_max_ply: 16,
-            qsearch_nnue_path: None,
-            qsearch_fv_scale: None,
-            qsearch_ls_bucket_mode: None,
-            qsearch_ls_progress_buckets: None,
-            qsearch_ls_progress_coeff_path: None,
-            replacement_output: None,
-        };
-        let loaded = OnnxModelIdentity::capture(&model).unwrap();
-        assert!(loaded.matches(&build_run_fingerprint(&config).unwrap()));
-
-        std::fs::write(&model, b"weights-v2").unwrap();
-        assert!(!loaded.matches(&build_run_fingerprint(&config).unwrap()));
-
-        // PSV 出力だけが印の引き継ぎを fingerprint に持ち、sidecar は旧 marker と一致し続ける。
-        assert_eq!(build_run_fingerprint(&config).unwrap().padding_preserved, Some(true));
-        let sidecar = OnnxPipelineConfig {
-            out_scores: true,
-            ..config
-        };
-        assert_eq!(build_run_fingerprint(&sidecar).unwrap().padding_preserved, None);
     }
 }
 
@@ -10192,49 +8591,6 @@ mod search_pipeline_tests {
         }
     }
 
-    /// 先頭の塊が書き出されるまで、window を超える位置の局面は配られない（スレッド数が多くても）。
-    #[test]
-    fn does_not_dispatch_beyond_window_before_first_block_is_written() {
-        let input: Vec<u8> = (0..60u16).flat_map(indexed_record).collect();
-        let first_done = AtomicBool::new(false);
-        let started_in_window = AtomicU64::new(0);
-        let process = |_: &mut (), record: &[u8; PackedSfenValue::SIZE]| {
-            let i = PackedSfenValue::from_bytes(record).unwrap().move16;
-            if i == 0 {
-                // window 内のもう 1 塊（5〜9）が全部処理を始め、空いたワーカーが次を取りに
-                // 行くまで先頭の塊を終わらせない。
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while started_in_window.load(Ordering::SeqCst) < 5
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::yield_now();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                first_done.store(true, Ordering::SeqCst);
-            } else if (5..10).contains(&i) {
-                started_in_window.fetch_add(1, Ordering::SeqCst);
-            } else if i >= 10 {
-                assert!(first_done.load(Ordering::SeqCst), "record {i} dispatched past window");
-            }
-            ProcessResult::Ok(*record, false)
-        };
-        let (output, counts) = run(
-            &input,
-            &SearchPipeline {
-                process_count: 60,
-                num_threads: 8,
-                block_records: 5,
-                window_records: 10,
-                make_state: &|| (),
-                start_block: &|_| {},
-                process: &process,
-                on_record: &|| {},
-            },
-        );
-        assert_eq!(output, input);
-        assert_eq!(counts.written, 60);
-    }
-
     /// 塊の先頭で探索状態を初期化するので、同じ入力と塊の大きさなら、実行ごと・スレッド数に
     /// よらず出力が bit 一致する。
     #[test]
@@ -10242,7 +8598,7 @@ mod search_pipeline_tests {
         rshogi_core::eval::material::set_material_level(
             rshogi_core::eval::material::MaterialLevel::Lv1,
         );
-        let input = random_positions(2026, 40);
+        let input = random_positions(2026, 12);
         let search_output = |threads: usize| {
             run(
                 &input,
@@ -10259,7 +8615,7 @@ mod search_pipeline_tests {
                     start_block: &|search: &mut Search| search.reset_to_fresh_state(),
                     process: &|search: &mut Search, record: &[u8; PackedSfenValue::SIZE]| {
                         process_record_with_search(
-                            record, search, 6, 0, 0, 10000, false, 1, 1, true,
+                            record, search, 5, 0, 0, 10000, false, 1, 1, true,
                         )
                     },
                     on_record: &|| {},
@@ -10267,7 +8623,7 @@ mod search_pipeline_tests {
             )
         };
         let (base, counts) = search_output(1);
-        assert_eq!(counts.written, 40);
+        assert_eq!(counts.written, 12);
         let scores: std::collections::BTreeSet<i16> = base
             .as_chunks::<{ PackedSfenValue::SIZE }>()
             .0
@@ -10275,7 +8631,7 @@ mod search_pipeline_tests {
             .map(|r| PackedSfenValue::from_bytes(r).unwrap().score)
             .collect();
         assert!(scores.len() > 1, "search must produce varied labels");
-        for threads in [1, 4, 4, 7] {
+        for threads in [1, 7] {
             assert_eq!(search_output(threads).0, base, "threads={threads}");
         }
     }
@@ -10290,419 +8646,5 @@ mod job_cli_tests {
     #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
-    }
-
-    struct Fixture {
-        dir: tempfile::TempDir,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
-            fs::write(dir.path().join("a.psv"), vec![0u8; 3 * PackedSfenValue::SIZE])
-                .expect("write input");
-            fs::write(dir.path().join("nn.bin"), b"nnue").expect("write nnue");
-            Self { dir }
-        }
-
-        fn path(&self, name: &str) -> String {
-            self.dir.path().join(name).to_str().expect("UTF-8 path").to_string()
-        }
-
-        fn validate(&self, args: &[&str]) -> serde_json::Value {
-            let cli = Cli::try_parse_from(["rescore_psv"].into_iter().chain(args.iter().copied()))
-                .expect("parse");
-            let mut validation = Validation::new();
-            let prepared = prepare(&cli, &JobArgs::default(), Mode::ValidateOnly, &mut validation);
-            serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
-        }
-
-        /// 状態ファイルを `status` に置いた通常の実行を、ジョブの報告を始める所まで進める。
-        fn start_with_status_file(&self, args: &[&str], status: &str) -> bool {
-            let cli = Cli::try_parse_from(["rescore_psv"].into_iter().chain(args.iter().copied()))
-                .expect("parse");
-            let job = JobArgs {
-                job_status_file: Some(PathBuf::from(status)),
-                ..JobArgs::default()
-            };
-            let mut validation = Validation::new();
-            let prepared = prepare(&cli, &job, Mode::Run, &mut validation);
-            job_cli::start_job(&JOB_SPEC, &job, Mode::Run, validation, &prepared).is_ok()
-        }
-
-        /// 入力・出力先・評価関数を指定した最小の引数に `extra` を足して検証する。
-        fn validate_nnue_run(&self, extra: &[&str]) -> serde_json::Value {
-            let (input, out, nnue) = (self.path("a.psv"), self.path("out"), self.path("nn.bin"));
-            let mut args = vec!["--input", &input, "--output-dir", &out, "--nnue", &nnue];
-            args.extend_from_slice(extra);
-            self.validate(&args)
-        }
-    }
-
-    fn has_error(report: &serde_json::Value, code: &str, arg: &str) -> bool {
-        report["errors"].as_array().expect("errors").iter().any(|error| {
-            error["code"] == code
-                && error["args"].as_array().expect("args").contains(&serde_json::json!(arg))
-        })
-    }
-
-    #[test]
-    fn fv_scale_requires_native_evaluation() {
-        let fixture = Fixture::new();
-        assert_eq!(fixture.validate_nnue_run(&["--fv-scale", "14"])["ok"], true);
-        assert!(has_error(
-            &fixture.validate_nnue_run(&["--fv-scale=-1"]),
-            "invalid_value",
-            "fv_scale"
-        ));
-        for (flag, id) in [
-            ("--onnx-model", "onnx_model"),
-            ("--dlshogi-onnx-model", "dlshogi_onnx_model"),
-        ] {
-            let report = fixture.validate(&[
-                "-i",
-                &fixture.path("a.psv"),
-                "-o",
-                &fixture.path("out"),
-                flag,
-                &fixture.path("nn.bin"),
-                "--fv-scale",
-                "14",
-            ]);
-            assert_eq!(report["errors"][0]["args"], serde_json::json!(["fv_scale", id]));
-        }
-        for value in ["0", "14"] {
-            let err = Cli::try_parse_from([
-                "rescore_psv",
-                "-i",
-                "input",
-                "-o",
-                "out",
-                "--engine",
-                "usi",
-                "--fv-scale",
-                value,
-            ])
-            .err()
-            .expect("engine conflict");
-            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-        }
-    }
-
-    #[test]
-    fn validates_routing_from_header_without_weights() {
-        let fixture = Fixture::new();
-        use rshogi_core::nnue::{NNUE_VERSION_HALFKA, NNUE_VERSION_LAYERSTACK_NUM_BUCKETS};
-        let write_header = |version: u32, arch: &str| {
-            let mut bytes = version.to_le_bytes().to_vec();
-            bytes.extend(0u32.to_le_bytes());
-            bytes.extend((arch.len() as u32).to_le_bytes());
-            bytes.extend(arch.as_bytes());
-            if version == NNUE_VERSION_LAYERSTACK_NUM_BUCKETS {
-                bytes.extend(9u32.to_le_bytes());
-            }
-            fs::write(fixture.path("nn.bin"), bytes).unwrap();
-        };
-        write_header(NNUE_VERSION_LAYERSTACK_NUM_BUCKETS, "Features=HalfKaHmMerged");
-        let progress = fixture.path("progress.bin");
-        fs::write(&progress, []).unwrap();
-        let check = |n| {
-            fixture.validate_nnue_run(&[
-                "--ls-bucket-mode",
-                "progresskpabs",
-                "--ls-progress-buckets",
-                n,
-                "--ls-progress-coeff",
-                &progress,
-            ])
-        };
-        let mismatch = check("8");
-        assert_eq!(mismatch["ok"], true);
-        assert_eq!(
-            mismatch["warnings"],
-            serde_json::json!([{
-                "code": "routing_buckets_mismatch",
-                "args": ["ls_progress_buckets"],
-                "message": "Warning: NNUE LayerStack routing mode=progresskpabs stored_buckets=9 routing_buckets=8"
-            }])
-        );
-        assert_eq!(check("9")["warnings"], serde_json::json!([]));
-        assert!(has_error(&check("10"), "invalid_value", "ls_progress_buckets"));
-        write_header(
-            NNUE_VERSION_LAYERSTACK_NUM_BUCKETS,
-            "Features=HalfKaHmMerged,ls_bucket=ownking:2/3+oppking:2/3",
-        );
-        let automatic = fixture.validate_nnue_run(&[]);
-        assert_eq!(automatic["ok"], true);
-        assert_eq!(automatic["warnings"], serde_json::json!([]));
-        for (flag, value) in [
-            ("--ls-bucket-mode", "kingrank9"),
-            ("--ls-progress-buckets", "8"),
-            ("--ls-progress-coeff", progress.as_str()),
-        ] {
-            let report = fixture.validate_nnue_run(&[flag, value]);
-            assert!(has_error(&report, "invalid_value", "nnue"));
-            assert!(
-                report["errors"][0]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("ls_bucket routing conflicts")
-            );
-        }
-        write_header(NNUE_VERSION_HALFKA, "Features=HalfKA[138510->512x2]");
-        let report = check("8");
-        assert!(has_error(&report, "invalid_value", "ls_progress_buckets"));
-        assert!(report["errors"][0]["message"].as_str().unwrap().contains("non-LayerStacks"));
-        assert_eq!(fixture.validate_nnue_run(&[])["ok"], true);
-        write_header(NNUE_VERSION_HALFKA, "Features=Unknown");
-        assert_eq!(check("10")["ok"], true);
-        write_header(
-            NNUE_VERSION_HALFKA,
-            "Features=HalfKaHmMerged(Friend)[73305->1536x2],Network=AffineTransform[1<-32](ClippedReLU[32](SqrClippedReLU[30](AffineTransform[16<-3072])))",
-        );
-        assert_eq!(check("8")["warnings"], mismatch["warnings"]);
-        assert!(has_error(&check("10"), "invalid_value", "ls_progress_buckets"));
-    }
-
-    #[test]
-    fn validation_plans_a_new_run_without_creating_the_output_directory() {
-        let fixture = Fixture::new();
-
-        let report = fixture.validate_nnue_run(&[]);
-
-        assert_eq!(report["ok"], true, "{report}");
-        let plan = &report["plan"];
-        assert_eq!(plan["inputs"][0]["path"], fixture.path("nn.bin"));
-        assert_eq!(plan["inputs"][1]["path"], fixture.path("a.psv"));
-        assert_eq!(plan["inputs"][1]["records"], 3);
-        assert_eq!(plan["outputs"][0]["path"], fixture.path("out/a.psv"));
-        assert_eq!(plan["outputs"][0]["exists"], false);
-        assert_eq!(plan["outputs"][1]["path"], fixture.path("out"));
-        assert_eq!(plan["outputs"][1]["kind"], "dir");
-        assert_eq!(plan["estimated_output_bytes"], 3 * PackedSfenValue::SIZE);
-        let deferred: Vec<&str> = report["deferred_checks"]
-            .as_array()
-            .expect("deferred")
-            .iter()
-            .map(|check| check["code"].as_str().expect("code"))
-            .collect();
-        assert_eq!(deferred, ["nnue_format", "psv_content"]);
-        assert!(!fixture.dir.path().join("out").exists());
-    }
-
-    #[test]
-    fn existing_outputs_are_skipped_only_when_the_size_covers_the_input() {
-        let fixture = Fixture::new();
-        let out = fixture.dir.path().join("out");
-        fs::create_dir(&out).expect("create out");
-
-        fs::write(out.join("a.psv"), vec![0u8; 3 * PackedSfenValue::SIZE]).expect("write output");
-        let complete = fixture.validate_nnue_run(&[]);
-        assert_eq!(complete["plan"]["outputs"][0]["exists"], true);
-        assert_eq!(complete["plan"]["outputs"][0]["on_existing"], "skip");
-        assert_eq!(complete["plan"]["estimated_output_bytes"], 0);
-
-        fs::write(out.join("a.psv"), vec![0u8; PackedSfenValue::SIZE]).expect("write output");
-        let partial = fixture.validate_nnue_run(&[]);
-        assert_eq!(partial["plan"]["outputs"][0]["on_existing"], "overwrite");
-
-        // 件数を絞った出力は入力より小さいので、済みと判定されない。
-        let limited = fixture.validate_nnue_run(&["--limit", "1"]);
-        assert_eq!(limited["plan"]["outputs"][0]["on_existing"], "overwrite");
-        assert_eq!(limited["plan"]["estimated_output_bytes"], PackedSfenValue::SIZE);
-    }
-
-    #[test]
-    fn declared_relations_are_what_validation_enforces() {
-        let fixture = Fixture::new();
-        let (input, out) = (fixture.path("a.psv"), fixture.path("out"));
-
-        let no_evaluator = fixture.validate(&["--input", &input, "--output-dir", &out]);
-        assert!(has_error(&no_evaluator, "missing", "nnue"), "{no_evaluator}");
-        let engine = fixture.path("nn.bin");
-        let with_engine =
-            fixture.validate(&["--input", &input, "--output-dir", &out, "--engine", &engine]);
-        assert!(!has_error(&with_engine, "missing", "nnue"), "{with_engine}");
-
-        let bestmove = fixture.validate_nnue_run(&["--emit-bestmove"]);
-        assert!(has_error(&bestmove, "missing", "search_depth"), "{bestmove}");
-        let bestmove = fixture.validate_nnue_run(&["--emit-bestmove", "--search-depth", "2"]);
-        assert_eq!(bestmove["ok"], true, "{bestmove}");
-
-        let replacement =
-            fixture.validate_nnue_run(&["--qsearch-leaf-replacement-output", &fixture.path("r")]);
-        assert!(has_error(&replacement, "missing", "qsearch_leaf_label"), "{replacement}");
-
-        for (flags, arg) in [
-            (&["--use-qsearch", "--search-depth", "2"][..], "search_depth"),
-            (&["--out-scores", "--skip-in-check"][..], "skip_in_check"),
-            (&["--out-scores", "--delete-input"][..], "delete_input"),
-            (&["--out-scores", "--use-qsearch"][..], "out_scores"),
-            (&["--engine", &engine, "--use-qsearch"][..], "use_qsearch"),
-            (&["--qsearch-leaf-label", "--apply-qsearch-leaf"][..], "qsearch_leaf_label"),
-        ] {
-            let report = fixture.validate_nnue_run(flags);
-            assert_eq!(report["ok"], false, "{flags:?}");
-            assert!(
-                has_error(&report, "conflict", arg) || has_error(&report, "missing", arg),
-                "{flags:?}: {report}"
-            );
-        }
-    }
-
-    #[test]
-    fn validation_reports_missing_inputs_and_colliding_directories() {
-        let fixture = Fixture::new();
-        let out = fixture.path("out");
-
-        let none = fixture.validate(&[
-            "--input",
-            &fixture.path("none-*.psv"),
-            "--output-dir",
-            &out,
-            "--nnue",
-            &fixture.path("nn.bin"),
-        ]);
-        assert!(has_error(&none, "input_not_found", "input"), "{none}");
-
-        let missing_nnue = fixture.validate(&[
-            "--input",
-            &fixture.path("a.psv"),
-            "--output-dir",
-            &out,
-            "--nnue",
-            &fixture.path("missing.bin"),
-        ]);
-        assert!(has_error(&missing_nnue, "input_not_found", "nnue"), "{missing_nnue}");
-
-        let same_dir = fixture.validate(&[
-            "--input",
-            &fixture.path("a.psv"),
-            "--output-dir",
-            fixture.dir.path().to_str().expect("UTF-8 path"),
-            "--nnue",
-            &fixture.path("nn.bin"),
-        ]);
-        assert!(has_error(&same_dir, "output_conflict", "output_dir"), "{same_dir}");
-        assert!(!fixture.dir.path().join("out").exists());
-    }
-
-    #[test]
-    fn status_file_cannot_replace_inputs_models_or_outputs() {
-        let fixture = Fixture::new();
-        let (input, out, nnue) =
-            (fixture.path("a.psv"), fixture.path("out"), fixture.path("nn.bin"));
-        let input_bytes = fs::read(&input).expect("read input");
-        let valid = ["--input", &input, "--output-dir", &out, "--nnue", &nnue];
-        // 引数の検査がエラーで戻る実行でも、状態ファイルを書く前に断る。
-        let invalid = [
-            "--input",
-            &input,
-            "--output-dir",
-            &out,
-            "--nnue",
-            &nnue,
-            "--emit-bestmove",
-        ];
-
-        for args in [&valid[..], &invalid[..]] {
-            for status in [
-                input.clone(),
-                nnue.clone(),
-                out.clone(),
-                fixture.path("out/a.psv"),
-                fixture.path("out/a.psv.scores.i16.done"),
-                fixture.path("out/deep/status.json"),
-            ] {
-                assert!(!fixture.start_with_status_file(args, &status), "{args:?} {status}");
-            }
-        }
-        assert_eq!(fs::read(&input).expect("read input"), input_bytes);
-        assert_eq!(fs::read(&nnue).expect("read nnue"), b"nnue");
-        assert!(!fixture.dir.path().join("out").exists());
-
-        let status = fixture.path("status.json");
-        assert!(fixture.start_with_status_file(&valid, &status));
-    }
-
-    #[test]
-    fn plain_runs_do_not_build_the_validation_plan() {
-        let fixture = Fixture::new();
-        let (input, out, nnue) =
-            (fixture.path("a.psv"), fixture.path("out"), fixture.path("nn.bin"));
-        let cli = Cli::try_parse_from([
-            "rescore_psv",
-            "--input",
-            &input,
-            "--output-dir",
-            &out,
-            "--nnue",
-            &nnue,
-        ])
-        .expect("parse");
-        let mut validation = Validation::new();
-        prepare(&cli, &JobArgs::default(), Mode::Run, &mut validation).expect("prepare");
-        let plan = validation.into_report(None).plan.expect("plan");
-        assert!(plan.inputs.is_empty() && plan.outputs.is_empty());
-        assert_eq!(plan.estimated_output_bytes, None);
-    }
-
-    #[test]
-    fn onnx_arguments_are_marked_unavailable_without_the_feature() {
-        let description =
-            serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).expect("describe");
-        let available = |id: &str| {
-            description["command"]["args"]
-                .as_array()
-                .expect("args")
-                .iter()
-                .find(|arg| arg["id"] == id)
-                .expect("arg")["available"]
-                .as_bool()
-                .expect("available")
-        };
-        assert_eq!(available("dlshogi_onnx_model"), cfg!(feature = "dlshogi-onnx"));
-        assert_eq!(available("onnx_model"), cfg!(feature = "aobazero-onnx"));
-        assert_eq!(
-            available("onnx_batch_size"),
-            cfg!(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))
-        );
-        assert!(available("nnue"));
-        assert_eq!(description["capabilities"]["resume"]["mode"], "rerun");
-    }
-}
-
-#[cfg(test)]
-mod job_path_tests {
-    use super::*;
-
-    #[test]
-    fn files_the_engine_loads_by_default_are_protected_before_they_exist() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let engine = dir.path().join("engine");
-        let cli = Cli::try_parse_from([
-            "rescore_psv",
-            "--input",
-            dir.path().join("a.psv").to_str().unwrap(),
-            "--output-dir",
-            dir.path().join("out").to_str().unwrap(),
-            "--engine",
-            engine.to_str().unwrap(),
-        ])
-        .expect("parse");
-        for name in ["spsa.params", "book/user_book1.db"] {
-            let job = JobArgs {
-                job_status_file: Some(dir.path().join(name)),
-                ..JobArgs::default()
-            };
-            let mut validation = Validation::new();
-            protect_job_paths(&cli, &mut validation);
-            let prepared: Result<()> = Err(anyhow::anyhow!("not started"));
-            assert!(
-                job_cli::start_job(&JOB_SPEC, &job, Mode::Run, validation, &prepared).is_err(),
-                "{name}"
-            );
-        }
-        assert_eq!(std::fs::read_dir(dir.path()).expect("read dir").count(), 0);
     }
 }

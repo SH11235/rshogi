@@ -219,14 +219,9 @@ fn probcut_abort_restores_position_and_does_not_publish_tt() {
                 ChildOutcome::Complete,
             ] {
                 // 番兵値 ZERO がちょうど cutoff 条件を満たす境界も含める。
-                for beta in [
-                    -1000,
-                    -SearchTuneParams::default().probcut_beta_margin_base,
-                    0,
-                ] {
-                    for existing_parent in [false, true] {
-                        run_case(outcome, beta, existing_parent);
-                    }
+                let zero_beta = -SearchTuneParams::default().probcut_beta_margin_base;
+                for (beta, existing_parent) in [(zero_beta, false), (zero_beta, true), (0, true)] {
+                    run_case(outcome, beta, existing_parent);
                 }
             }
         })

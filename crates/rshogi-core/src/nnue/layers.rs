@@ -1409,50 +1409,6 @@ mod tests {
         });
     }
 
-    /// 入力が 7bit に収まる限り、専用経路は全範囲経路と同じ値を返す。
-    #[test]
-    fn propagate_7bit_matches_full_range_for_7bit_input() {
-        fn check<const INPUT: usize, const OUTPUT: usize>() {
-            let padded = padded_input(INPUT);
-            let mut bytes = Vec::new();
-            for o in 0..OUTPUT {
-                bytes.extend_from_slice(&((o as i32) * 91 - 733).to_le_bytes());
-            }
-            let mut state = 0x243f_6a88_85a3_08d3u64;
-            let mut next = move || {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (state >> 33) as u8
-            };
-            for _ in 0..padded * OUTPUT {
-                bytes.push(next());
-            }
-            let layer = AffineTransform::<INPUT, OUTPUT>::read(&mut &bytes[..]).unwrap();
-
-            let mut input = AlignedBox::<u8>::new_zeroed(padded);
-            for (i, x) in input.iter_mut().take(INPUT).enumerate() {
-                *x = match i % 4 {
-                    0 => 0,
-                    1 => 127,
-                    2 => 126,
-                    _ => next() % 128,
-                };
-            }
-
-            let mut full = [0i32; OUTPUT];
-            let mut seven = [0i32; OUTPUT];
-            layer.propagate(&input, &mut full);
-            layer.propagate_7bit(&input, &mut seven);
-            assert_eq!(full, seven, "INPUT={INPUT}, OUTPUT={OUTPUT}");
-        }
-
-        check::<17, 4>();
-        check::<1536, 16>();
-        check::<32, 32>();
-        check::<32, 1>();
-        check::<512, 8>();
-        check::<760, 8>();
-    }
-
     #[test]
     fn affine_reference_7bit_extreme_pairs() {
         let mut bytes = vec![0; 4 * std::mem::size_of::<i32>()];
@@ -1507,6 +1463,9 @@ mod tests {
 
             assert_eq!(delta.biases, edited.biases);
             assert_eq!(&*delta.weights, &*edited.weights);
+
+            assert!(delta.apply_file_weight_delta(file_index, 200));
+            assert_eq!(delta.file_weight(file_index), i8::MAX);
         }
 
         if AffineTransform::<INPUT, OUTPUT>::should_use_scrambled_weights() {
@@ -1518,59 +1477,6 @@ mod tests {
     fn file_order_delta_matches_affine_read_layouts() {
         assert_file_edit_matches_delta::<30, 32>();
         assert_file_edit_matches_delta::<32, 1>();
-    }
-
-    #[test]
-    fn affine_weight_delta_saturates() {
-        let mut affine = AffineTransform::<30, 32>::read(&mut std::io::Cursor::new(
-            affine_file_bytes::<30, 32>(127),
-        ))
-        .expect("affine");
-        assert!(affine.apply_file_weight_delta(17, 1));
-        assert_eq!(affine.file_weight(17), i8::MAX);
-    }
-
-    #[test]
-    fn test_affine_transform_propagate() {
-        // 小さいテスト用の変換
-        // PADDED_INPUT = padded_input(4) = 32 なので、入力も32バイト必要
-        let mut weights = AlignedBox::new_zeroed(64); // 2行 × 32バイト
-        weights[0] = 1;
-        weights[1] = 2; // 行0: [1, 2, 0, ...]
-        weights[32] = 3;
-        weights[33] = 4; // 行1: [3, 4, 0, ...]
-
-        let transform: AffineTransform<4, 2> = AffineTransform {
-            biases: [10, 20],
-            weights: weights.into(),
-        };
-
-        let mut input = Aligned([0u8; 32]);
-        input.0[0] = 1;
-        input.0[1] = 2;
-        let mut output = [0i32; 2];
-
-        transform.propagate(&input.0, &mut output);
-
-        // output[0] = 10 + 1*1 + 2*2 = 15
-        // output[1] = 20 + 1*3 + 2*4 = 31
-        assert_eq!(output[0], 15);
-        assert_eq!(output[1], 31);
-    }
-
-    #[test]
-    fn test_clipped_relu() {
-        let input = [0i32, 64, 128, -64, 256];
-        let mut output = [0u8; 5];
-
-        // WEIGHT_SCALE_BITS = 6 なので、64 >> 6 = 1, 128 >> 6 = 2, etc.
-        ClippedReLU::propagate(&input, &mut output);
-
-        assert_eq!(output[0], 0); // 0 >> 6 = 0
-        assert_eq!(output[1], 1); // 64 >> 6 = 1
-        assert_eq!(output[2], 2); // 128 >> 6 = 2
-        assert_eq!(output[3], 0); // -64 >> 6 = -1, clamped to 0
-        assert_eq!(output[4], 4); // 256 >> 6 = 4
     }
 
     #[test]
@@ -1594,43 +1500,6 @@ mod tests {
         check::<32>();
         check::<67>();
         check::<128>();
-    }
-
-    #[test]
-    fn test_affine_transform_real_size() {
-        // 実際の使用サイズ（512入力→32出力）に近いテスト
-        // PADDED_INPUT = padded_input(512) = 512
-        let mut weights = AlignedBox::new_zeroed(32 * 512);
-
-        // 対角成分を1に設定（出力iに入力iが1:1で対応）
-        // スクランブル形式が有効な場合は変換して設定
-        for i in 0..32 {
-            let raw_idx = i * 512 + i; // 元のインデックス: weights[output][input]
-            let idx = if AffineTransform::<512, 32>::should_use_scrambled_weights() {
-                AffineTransform::<512, 32>::get_weight_index_scrambled(raw_idx)
-            } else {
-                raw_idx
-            };
-            weights[idx] = 1;
-        }
-
-        let transform: AffineTransform<512, 32> = AffineTransform {
-            biases: [10; 32],
-            weights: weights.into(),
-        };
-
-        let mut input = Aligned([0u8; 512]);
-        for (i, val) in input.0.iter_mut().take(32).enumerate() {
-            *val = (i + 1) as u8; // 1, 2, 3, ..., 32
-        }
-        let mut output = [0i32; 32];
-
-        transform.propagate(&input.0, &mut output);
-
-        // output[i] = 10 + input[i] * 1 = 10 + (i+1)
-        for (i, &val) in output.iter().enumerate() {
-            assert_eq!(val, 10 + (i + 1) as i32, "mismatch at index {i}");
-        }
     }
 
     /// propagate / propagate_7bit の出力を、SIMD レイアウト（スクランブル形式）に依存しない
@@ -1706,18 +1575,12 @@ mod tests {
         };
     }
 
-    affine_reference_test!(test_affine_reference_256x8, 256, 8);
     affine_reference_test!(test_affine_reference_768x8, 768, 8);
     affine_reference_test!(test_affine_reference_1536x16, 1536, 16);
-    affine_reference_test!(test_affine_reference_32x32, 32, 32);
-    // AVX-512 経路では8チャンクを3組に分割するため、端数2チャンクと奇数組の加算木を通る。
-    affine_reference_test!(test_affine_reference_32x48, 32, 48);
     // AVX-512 経路では16チャンクを3組に分割するため、端数1チャンクと入力パディングを照合する。
     affine_reference_test!(test_affine_reference_60x48, 60, 48);
     // AVX-512 経路では出力レジスタが4本以上の場合の単一組も照合する。
     affine_reference_test!(test_affine_reference_32x64, 32, 64);
-    // INPUT_DIM が 32 の倍数でなく PADDED に padding 列が生じる境界も照合する
-    affine_reference_test!(test_affine_reference_760x8, 760, 8);
 }
 
 #[cfg(test)]

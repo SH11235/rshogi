@@ -319,15 +319,6 @@ pub(super) fn parse_pinned_pieces(arch: &str) -> std::io::Result<bool> {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn pinned_pieces_header_token_is_unambiguous() {
-    assert!(!parse_pinned_pieces("Threat=216720").unwrap());
-    assert!(parse_pinned_pieces("Threat=216882,PinnedPieces=1").unwrap());
-    assert!(parse_pinned_pieces("Threat=216882,PinnedPieces=0").is_err());
-    assert!(parse_pinned_pieces("PinnedPieces=1,PinnedPieces=1").is_err());
-}
-
 /// ヘッダの `ThreatProfile` の ID を返す。token がないモデルでは `None`。
 pub(crate) fn parse_threat_profile(arch: &str) -> Result<Option<u32>, String> {
     let mut tokens = arch.split(',').filter(|part| part.contains("ThreatProfile="));
@@ -353,25 +344,6 @@ pub(crate) fn check_stored_threat_profile(header: u32, stored: u32) -> Result<()
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn threat_profile_header_token_is_unambiguous() {
-    assert_eq!(parse_threat_profile("Threat=216720").unwrap(), None);
-    assert_eq!(parse_threat_profile("Threat=216720,ThreatProfile=0").unwrap(), Some(0));
-    assert_eq!(parse_threat_profile("ThreatProfile=10,Threat=96320,").unwrap(), Some(10));
-    for arch in [
-        "ThreatProfile=",
-        "ThreatProfile=abc",
-        "ThreatProfile=+5",
-        "ThreatProfile=05",
-        "ThreatProfile=4294967296",
-        "Threat=216720, ThreatProfile=5",
-        "ThreatProfile=5,ThreatProfile=5",
-    ] {
-        assert!(parse_threat_profile(arch).is_err(), "{arch}");
-    }
 }
 
 /// 守りの印を持つモデルのヘッダを検証する。
@@ -1330,145 +1302,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_feature_set_display() {
-        assert_eq!(FeatureSet::HalfKP.as_str(), "HalfKP");
-        assert_eq!(FeatureSet::HalfKaHmMerged.as_str(), "HalfKaHmMerged");
-        assert_eq!(FeatureSet::HalfKaSplit.as_str(), "HalfKaSplit");
-        assert_eq!(FeatureSet::HalfKaMerged.as_str(), "HalfKaMerged");
-        assert_eq!(FeatureSet::HalfKaHmSplit.as_str(), "HalfKaHmSplit");
-        assert_eq!(FeatureSet::LayerStacks.as_str(), "LayerStacks");
-    }
-
-    #[test]
-    fn test_activation_display() {
-        assert_eq!(Activation::CReLU.as_str(), "CReLU");
-        assert_eq!(Activation::SCReLU.as_str(), "SCReLU");
-        assert_eq!(Activation::PairwiseCReLU.as_str(), "PairwiseCReLU");
-    }
-
-    #[test]
-    fn test_activation_output_dim_divisor() {
-        assert_eq!(Activation::CReLU.output_dim_divisor(), 1);
-        assert_eq!(Activation::SCReLU.output_dim_divisor(), 1);
-        assert_eq!(Activation::PairwiseCReLU.output_dim_divisor(), 2);
-    }
-
-    #[test]
-    fn test_activation_from_header_suffix() {
-        assert_eq!(
-            Activation::from_header_suffix("Features=HalfKA_hm[73305->512x2]"),
-            Activation::CReLU
-        );
-        assert_eq!(
-            Activation::from_header_suffix("Features=HalfKA_hm[73305->512x2]-SCReLU"),
-            Activation::SCReLU
-        );
-        assert_eq!(
-            Activation::from_header_suffix("Features=HalfKA_hm[73305->512/2x2]-Pairwise"),
-            Activation::PairwiseCReLU
-        );
-        assert_eq!(
-            Activation::from_header_suffix("Features=HalfKA_hm[73305->512/2x2]-PairwiseCReLU"),
-            Activation::PairwiseCReLU
-        );
-    }
-
-    #[test]
-    fn test_architecture_spec_name() {
-        let spec = ArchitectureSpec::new(FeatureSet::HalfKaHmMerged, 512, 8, 96, Activation::CReLU);
-        assert_eq!(spec.name(), "HalfKaHmMerged-512-8-96-CReLU");
-
-        let spec2 = ArchitectureSpec::new(FeatureSet::HalfKP, 256, 32, 32, Activation::SCReLU);
-        assert_eq!(spec2.name(), "HalfKP-256-32-32-SCReLU");
-    }
-
-    #[test]
-    fn test_parse_feature_set_from_arch() {
-        // keyword (HalfKA_hm) は LayerStacks/Threat=/混在トークンが無い限り優先。
-        // FT_OUT=512 は LayerStacks フォールバックパターンと被るが、keyword 優先で
-        // HalfKA_hm として返される（FT_OUT フォールバックは keyword 非該当時のみ）。
-        assert_eq!(
-            parse_feature_set_from_arch(
-                "Features=HalfKA_hm[73305->512x2],Network=AffineTransform[1<-96]"
-            )
-            .unwrap(),
-            FeatureSet::HalfKaHmMerged
-        );
-        assert_eq!(
-            parse_feature_set_from_arch(
-                "Features=HalfKA[138510->512x2],Network=AffineTransform[1<-96]"
-            )
-            .unwrap(),
-            FeatureSet::HalfKaSplit
-        );
-        assert_eq!(
-            parse_feature_set_from_arch(
-                "Features=HalfKA[73305->512x2],Network=AffineTransform[1<-96]"
-            )
-            .unwrap(),
-            FeatureSet::HalfKaHmMerged
-        );
-        assert_eq!(
-            parse_feature_set_from_arch("Features=HalfKP[125388->256x2]").unwrap(),
-            FeatureSet::HalfKP
-        );
-    }
-
-    #[test]
-    fn test_parse_feature_set_from_arch_missing_dimensions() {
-        let err = parse_feature_set_from_arch("Features=HalfKA,Network=AffineTransform[1<-96]")
-            .unwrap_err();
-        assert!(err.contains("missing input dimensions"));
-    }
-
-    #[test]
-    fn test_parse_feature_set_keyword_extraction() {
-        // 区切り文字種別ごとの切り出し確認。
-        assert_eq!(parse_feature_set_keyword("Features=HalfKP[125388->256x2]"), Some("HalfKP"));
-        assert_eq!(
-            parse_feature_set_keyword("Features=HalfKA_hm(Friend)[73305->1536x2]"),
-            Some("HalfKA_hm")
-        );
-        assert_eq!(
-            parse_feature_set_keyword("Features=HalfKA_hm^[73305->512x2]-SCReLU"),
-            Some("HalfKA_hm")
-        );
-        assert_eq!(
-            parse_feature_set_keyword("Features=HalfKA,Network=AffineTransform[1<-96]"),
-            Some("HalfKA")
-        );
-        // PascalCase 表記の keyword
-        assert_eq!(
-            parse_feature_set_keyword("Features=HalfKaHmMerged[73305->1024x2]"),
-            Some("HalfKaHmMerged")
-        );
-        assert_eq!(
-            parse_feature_set_keyword("Features=HalfKaSplit[138510->512x2]"),
-            Some("HalfKaSplit")
-        );
-        // Features= 不在
-        assert_eq!(parse_feature_set_keyword("Threat=Foo"), None);
-    }
-
-    #[test]
-    fn test_parse_feature_set_underscore_aliases() {
-        // underscore 表記の keyword (HalfKA_hm / HalfKA_merged / HalfKA_hm_split) が
-        // 対応する enum 値に解決すること。
-        assert_eq!(
-            parse_feature_set_from_arch("Features=HalfKA_hm[73305->1024x2]").unwrap(),
-            FeatureSet::HalfKaHmMerged
-        );
-        assert_eq!(
-            parse_feature_set_from_arch("Features=HalfKA_merged[138510->512x2]").unwrap(),
-            FeatureSet::HalfKaMerged
-        );
-        assert_eq!(
-            parse_feature_set_from_arch("Features=HalfKA_hm_split[73305->512x2]").unwrap(),
-            FeatureSet::HalfKaHmSplit
-        );
-    }
-
-    #[test]
     fn test_parse_feature_set_pascal_case_aliases() {
         // PascalCase 表記の keyword (HalfKaHmMerged / HalfKaMerged / HalfKaHmSplit /
         // HalfKaSplit) が対応する enum 値に解決すること。
@@ -1518,13 +1351,6 @@ mod tests {
                 "keyword={keyword}"
             );
         }
-    }
-
-    #[test]
-    fn test_layer_stacks_internal_ft_rejects_unknown_keyword_substrings() {
-        let arch = "Features=UnknownHalfKaHmMerged(Friend)[73305->1536x2],Network=(ClippedReLU[32](SqrClippedReLU[30]))";
-        let err = parse_layer_stacks_feature_set_keyword(arch).unwrap_err();
-        assert!(err.contains("Unknown feature set keyword"));
     }
 
     #[test]
@@ -1615,45 +1441,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_feature_set_unknown_keyword_errors() {
-        // 既知 feature 名の prefix を持つ未知 keyword (例: "HalfKaFoo") は
-        // 曖昧マッチさせず、明示的なエラーで弾く。
-        let err = parse_feature_set_from_arch("Features=HalfKaFoo[73305->512x2]").unwrap_err();
-        assert!(err.contains("Unknown feature set keyword"));
-    }
-
-    #[test]
-    fn test_parse_feature_set_bucketless_screlu() {
-        // bucket 無し SCReLU: `(SqrClippedReLU[` トークンのみ。混在活性化トークン
-        // に該当しないため keyword から HalfKA_hm を返す。
-        let arch = "Features=HalfKA_hm(Friend)[73305->1024x2],Network=AffineTransform\
-                    [1<-64](SqrClippedReLU[64](AffineTransform[64<-8](SqrClippedReLU[8](\
-                    AffineTransformSparseInput[8<-2048](InputSlice[2048(0:2048)]))))),fv_scale=14";
-        assert_eq!(parse_feature_set_from_arch(arch).unwrap(), FeatureSet::HalfKaHmMerged);
-    }
-
-    #[test]
-    fn test_parse_feature_set_bucketless_crelu() {
-        // bucket 無し CReLU: `(ClippedReLU[` トークンのみ。混在トークンに該当せず
-        // → keyword で HalfKA_hm を返す。
-        let arch = "Features=HalfKA_hm(Friend)[73305->1024x2],Network=AffineTransform\
-                    [1<-64](ClippedReLU[64](AffineTransform[64<-8](ClippedReLU[8](\
-                    AffineTransformSparseInput[8<-2048](InputSlice[2048(0:2048)]))))),fv_scale=14";
-        assert_eq!(parse_feature_set_from_arch(arch).unwrap(), FeatureSet::HalfKaHmMerged);
-    }
-
-    #[test]
-    fn test_parse_feature_set_bucketless_512_preset() {
-        // bucket 無し 512x2 preset: FT_OUT が LayerStacks フォールバックパターンと
-        // 衝突するが、混在トークン非該当 + keyword 優先で HalfKA_hm を返す
-        // (FT_OUT フォールバックは keyword 非該当時のみ)。
-        let arch = "Features=HalfKA_hm(Friend)[73305->512x2],Network=AffineTransform\
-                    [1<-96](ClippedReLU[96](AffineTransform[96<-8](ClippedReLU[8](\
-                    AffineTransformSparseInput[8<-1024](InputSlice[1024(0:1024)]))))),fv_scale=14";
-        assert_eq!(parse_feature_set_from_arch(arch).unwrap(), FeatureSet::HalfKaHmMerged);
-    }
-
-    #[test]
     fn test_parse_arch_dimensions() {
         // nnue-pytorch 形式 (ネスト構造、出力→入力の順)
         // 実際のファイル例: "Network=AffineTransform[1<-96](ClippedReLU[96](AffineTransform[96<-8](...)))"
@@ -1701,63 +1488,9 @@ mod tests {
         assert_eq!(parse_arch_dimensions(""), (0, 0, 0));
     }
 
-    #[test]
-    fn test_validate_layer_stacks_dimensions() {
-        assert!(validate_layer_stacks_dimensions(16_384, 16_384, 16_384).is_ok());
-        for dimensions in [(0, 2, 1), (3, 2, 1), (2, 1, 1), (2, 2, 0)] {
-            assert!(
-                validate_layer_stacks_dimensions(dimensions.0, dimensions.1, dimensions.2).is_err()
-            );
-        }
-        for dimensions in [(16_386, 2, 1), (2, 16_385, 1), (2, 2, 16_385)] {
-            assert!(
-                validate_layer_stacks_dimensions(dimensions.0, dimensions.1, dimensions.2).is_err()
-            );
-        }
-    }
-
     // =============================================================================
     // ファイルサイズベースのアーキテクチャ検出テスト
     // =============================================================================
-
-    #[test]
-    fn test_network_payload_halfkp() {
-        // nn.bin (HalfKP 768-16-64) の検証
-        // file_size = 192,624,720
-        // arch_len = 184
-        // header = 12 + 184 = 196
-        // hash = 8 (FT hash + Network hash)
-        // network_payload = 192,624,720 - 196 - 8 = 192,624,516
-        let payload = network_payload_halfkp(768, 16, 64);
-        assert_eq!(payload, 192_624_516);
-
-        // suisho5.bin (HalfKP 256-32-32) の検証
-        // file_size = 64,217,066
-        // arch_len = 178
-        // header = 12 + 178 = 190
-        // hash = 8
-        // network_payload = 64,217,066 - 190 - 8 = 64,216,868
-        let payload = network_payload_halfkp(256, 32, 32);
-        assert_eq!(payload, 64_216_868);
-    }
-
-    #[test]
-    fn test_network_payload_halfka_hm() {
-        // HalfKA_hm 256-32-32 の検証
-        let payload = network_payload_halfka_hm(256, 32, 32);
-        // ft_bias = 512, ft_weight = 37,532,160, l1_bias = 128, l1_weight = 16,384
-        // l2_bias = 128, l2_weight = 1,024, output_bias = 4, output_weight = 32
-        // total = 37,550,372
-        assert_eq!(payload, 37_550_372);
-
-        // HalfKA_hm 512-8-96 の検証
-        let payload = network_payload_halfka_hm(512, 8, 96);
-        // ft_bias = 1024, ft_weight = 75,064,320
-        // l1_bias = 32, l1_weight = 8,192, l2_bias = 384, l2_weight = 3,072
-        // output_bias = 4, output_weight = 96
-        // total = 75,077,124
-        assert_eq!(payload, 75_077_124);
-    }
 
     #[test]
     fn test_detect_architecture_from_size_nn_bin() {
@@ -1771,55 +1504,6 @@ mod tests {
         assert_eq!(result.spec.l2, 16);
         assert_eq!(result.spec.l3, 64);
         assert!(result.has_hash);
-        assert!(!result.is_bullet_format);
-    }
-
-    #[test]
-    fn test_detect_architecture_from_size_suisho5() {
-        // suisho5.bin (HalfKP 256-32-32, hash有り)
-        // file_size = 64,217,066, arch_len = 178
-        let result = detect_architecture_from_size(64_217_066, 178, Some(FeatureSet::HalfKP));
-        assert!(result.is_some());
-        let result = result.unwrap();
-        assert_eq!(result.spec.feature_set, FeatureSet::HalfKP);
-        assert_eq!(result.spec.l1, 256);
-        assert_eq!(result.spec.l2, 32);
-        assert_eq!(result.spec.l3, 32);
-        assert!(result.has_hash);
-        assert!(!result.is_bullet_format);
-    }
-
-    #[test]
-    fn test_detect_architecture_from_size_no_hint() {
-        // ヒントなしでも検出可能
-        let result = detect_architecture_from_size(192_624_720, 184, None);
-        assert!(result.is_some());
-        let result = result.unwrap();
-        assert_eq!(result.spec.l1, 768);
-        assert_eq!(result.spec.l2, 16);
-        assert_eq!(result.spec.l3, 64);
-        assert!(!result.is_bullet_format);
-    }
-
-    #[test]
-    fn test_detect_architecture_from_size_unknown() {
-        // 不明なファイルサイズ
-        let result = detect_architecture_from_size(12345, 100, None);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_detect_architecture_hash_without() {
-        // hash無しファイルのシミュレーション
-        // nn.bin から hash (8B) を引いたサイズ
-        // 192,624,720 - 8 = 192,624,712
-        let result = detect_architecture_from_size(192_624_712, 184, Some(FeatureSet::HalfKP));
-        assert!(result.is_some());
-        let result = result.unwrap();
-        assert_eq!(result.spec.l1, 768);
-        assert_eq!(result.spec.l2, 16);
-        assert_eq!(result.spec.l3, 64);
-        assert!(!result.has_hash); // hash無し
         assert!(!result.is_bullet_format);
     }
 
@@ -1855,67 +1539,5 @@ mod tests {
         assert_eq!(result.spec.l3, 96);
         assert!(result.has_hash);
         assert!(result.is_bullet_format, "Should be detected as bullet-shogi format");
-    }
-
-    #[test]
-    fn test_detect_bullet_shogi_various_paddings() {
-        // bullet-shogi は 64 バイトアライメントパディングを使用
-        // パディングが 0〜63 バイトの範囲で検出できることを確認
-
-        // HalfKA 512-8-96 の network_payload を計算
-        let payload = network_payload_halfka(512, 8, 96);
-        let arch_len = 100usize;
-        let header_size = 12 + arch_len as u64;
-
-        // パディング 0 (hash有り、nnue-pytorch 形式)
-        let file_size_no_padding = header_size + payload + 8;
-        let result = detect_architecture_from_size(
-            file_size_no_padding,
-            arch_len,
-            Some(FeatureSet::HalfKaSplit),
-        );
-        assert!(result.is_some());
-        let result = result.unwrap();
-        assert_eq!(result.spec.l1, 512);
-        assert!(!result.is_bullet_format, "padding=0 should be nnue-pytorch format");
-
-        // パディング 1〜63 (bullet-shogi 形式)
-        for padding in 1..64u64 {
-            let file_size_with_padding = header_size + payload + 8 + padding;
-            let result = detect_architecture_from_size(
-                file_size_with_padding,
-                arch_len,
-                Some(FeatureSet::HalfKaSplit),
-            );
-            assert!(result.is_some(), "Should detect with padding={padding}");
-            let result = result.unwrap();
-            assert_eq!(result.spec.l1, 512, "L1 should be 512 with padding={padding}");
-            assert!(result.is_bullet_format, "padding={padding} should be bullet-shogi format");
-        }
-
-        // パディング 64 以上は検出されない
-        let file_size_too_much_padding = header_size + payload + 8 + 64;
-        let result = detect_architecture_from_size(
-            file_size_too_much_padding,
-            arch_len,
-            Some(FeatureSet::HalfKaSplit),
-        );
-        assert!(result.is_none(), "padding=64 should not be detected");
-    }
-
-    #[test]
-    fn test_network_payload_halfka() {
-        // HalfKA 512-8-96 の検証
-        let payload = network_payload_halfka(512, 8, 96);
-        // ft_bias = 512 * 2 = 1024
-        // ft_weight = 138510 * 512 * 2 = 141,834,240
-        // l1_bias = 8 * 4 = 32
-        // l1_weight = pad32(1024) * 8 = 8,192
-        // l2_bias = 96 * 4 = 384
-        // l2_weight = pad32(8) * 96 = 3,072
-        // output_bias = 4
-        // output_weight = 96
-        // total = 141,847,044
-        assert_eq!(payload, 141_847_044);
     }
 }

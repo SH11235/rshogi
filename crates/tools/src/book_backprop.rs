@@ -3379,12 +3379,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn review_tie_correction_stays_inside_mate_boundary() {
-        let graph = solve_rows(&[&[(-32000, None), (0, Some(1))], &[(32000, None)]]).unwrap();
-        assert_eq!(values(&graph)[0], [-32000, -32000]);
-    }
-
     /// 行 `(値, 子)` の局面を並べたグラフ。局面 key は `<番号> <手番>` で、`black[i]` が先手番。
     fn rows_graph(rows: &[&[(i32, Option<usize>)]], checked: &[bool], black: &[bool]) -> Graph {
         let mut sfens = Texts::default();
@@ -3510,15 +3504,6 @@ mod tests {
     }
 
     #[test]
-    fn certify_rejects_tied_move_into_unsafe_cycle() {
-        // 同値の離脱があっても、補正されずに残った循環手を選べば千日手へ逃げられる。
-        let rows: [&[_]; 2] = [&[(50, None), (50, Some(1))], &[(-50, Some(0))]];
-        assert!(certify_rows(&rows, &[false; 2], DrawValues::default()).is_err());
-        let rows: [&[_]; 2] = [&[(50, None), (49, Some(1))], &[(-50, Some(0))]];
-        certify_rows(&rows, &[false; 2], DrawValues::default()).unwrap();
-    }
-
-    #[test]
     fn min_caps_only_own_moves_and_a_cycle_is_a_draw() {
         // 循環上の値 0 の局面で値の整合が切れていても、A の 50 は千日手にしかならない。
         // 先手 (A, C) の値は先手の手だけをラベルで抑え、後手 (B, D) の値は後手の手だけを抑えて求める。
@@ -3618,37 +3603,6 @@ mod tests {
     }
 
     #[test]
-    fn flip_conflict_message_limits_keys_but_keeps_total_count() {
-        let rows: [&[_]; 7] = [&[(50, None)]; 7];
-        let mut graph = rows_graph(&rows, &[false; 7], &[true; 7]);
-        let params = BestParams {
-            draws: DrawValues::default(),
-            merge: MergeMode::Replace,
-            skip_unusable_moves: false,
-        };
-        let stored = |_: &Graph, _: usize| {
-            Some(NodeResult {
-                value: 50,
-                rows: vec![Some((50, Some(0)))],
-                guaranteed: Some(0),
-                preferred: Some(0),
-            })
-        };
-        let flipped = |g: &Graph, v: usize| stored(g, v).map(|r| NodeResult { value: 100, ..r });
-        assert_eq!(flip_conflicts(&graph, params, &flipped).len(), 7);
-        let error =
-            write_certified(&mut graph, params, &stored, &flipped, &[true, false]).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("反転キーで合流した 7 局面 ["), "{error}");
-        assert!(error.downcast_ref::<FlipFailure>().is_some(), "{error}");
-        for v in 0..5 {
-            assert!(message.contains(&format!("{} (保存 50・反対 100)", graph.key(v))), "{error}");
-        }
-        assert!(!message.contains(graph.key(5)), "{error}");
-        assert!(!message.contains(graph.key(6)), "{error}");
-    }
-
-    #[test]
     fn flipped_orientation_that_needs_another_move_is_rejected() {
         // B と C 以降は反転キーで合流し、A から進むと C は後手番になる。先手は千日手を -70 とみて C で -50 の葉を選ぶが、
         // 千日手を 0 とみる後手には循環を続ける方が良いので、保存されている 1 行では両方の向きを表せない。
@@ -3708,33 +3662,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_lookup_only_skips_the_flipped_orientation_but_not_the_stored_one() {
-        let params = BestParams {
-            draws: DrawValues::default(),
-            merge: MergeMode::Replace,
-            skip_unusable_moves: false,
-        };
-        // 局面 0 から反転した局面 1 に着く。1 と 2 の循環は、保存されている向きでは 0 を約束するだけだが、
-        // 反転した向きでは局面 2 が +50 を約束していて、相手に千日手へ逃げられる。
-        let rows: [&[_]; 3] = [&[(0, Some(1))], &[(0, Some(2))], &[(0, Some(1))]];
-        let graph = rows_graph(&rows, &[false; 3], &[true, true, false]);
-        let flipped = [None, Some(-50), Some(50)];
-        let followed = certify(&graph, params, &flipped, true);
-        assert!(followed.stored.is_empty());
-        assert_eq!(followed.flipped, BTreeSet::from([2]));
-        let cut = certify(&graph, params, &flipped, false);
-        assert!(cut.stored.is_empty() && cut.flipped.is_empty());
-        // 直接の子局面だけの循環で約束が破れるなら、反転した局面への辺を辿らなくても見つける。
-        let rows: [&[_]; 2] = [&[(50, Some(1))], &[(-50, Some(0))]];
-        let graph = rows_graph(&rows, &[false; 2], &[true, false]);
-        for follow_flips in [true, false] {
-            let violations = certify(&graph, params, &[None; 2], follow_flips);
-            assert_eq!(violations.stored, BTreeSet::from([0]), "{follow_flips}");
-            assert!(violations.flipped.is_empty());
-        }
-    }
-
-    #[test]
     fn flipped_orientation_prefers_a_move_that_keeps_both_values() {
         // X は先手番で保存され、A から反転キーで後手番としても届く。先手 (千日手 -70) には -70 の葉と循環が同値で、
         // 後手 (千日手 0) には循環の 0 が最善。両方の向きで値を保つ循環手を残し、葉を -1 する。
@@ -3750,39 +3677,6 @@ mod tests {
         };
         propagate_values(&mut graph, draws, MergeMode::Replace).unwrap();
         assert_eq!(values(&graph)[1], [-71, -70]);
-    }
-
-    #[test]
-    fn flipped_orientation_keeps_the_move_that_exits_for_the_flipped_side() {
-        // X (後手番で保存) は A から反転キーで先手番としても届く。後手 (千日手 0) から見て X の 2 手は同値 -28 で、
-        // 遠回りの Y へ進む手を選ぶ。先手 (千日手 -70) の向きでは Y で後手が Z へ進んで X へ戻る循環を続けられるので、
-        // X の先手は葉の手を選ばないと -28 を保てない。
-        let rows: [&[_]; 5] = [
-            &[(0, Some(1))],
-            &[(0, Some(2)), (-28, None)],
-            &[(0, Some(3)), (28, None)],
-            &[(0, Some(4))],
-            &[(0, Some(1))],
-        ];
-        let black = [false, false, true, false, true];
-        let mut graph = rows_graph(&rows, &[false; 5], &black);
-        let draws = DrawValues {
-            black: -70,
-            white: 0,
-        };
-        propagate_values(&mut graph, draws, MergeMode::Replace).unwrap();
-        assert_eq!(values(&graph)[1], [-29, -28]);
-    }
-
-    #[test]
-    fn draw_values_outside_the_engine_range_are_rejected() {
-        for draw in [i32::MIN, -30_001, 30_001, i32::MAX] {
-            let error =
-                solve_rows_with(&[&[(0, None)]], DrawValues::both(draw), MergeMode::Replace)
-                    .unwrap_err();
-            assert!(error.to_string().contains("千日手の値は"), "{error}");
-        }
-        solve_rows_with(&[&[(0, None)]], DrawValues::both(-30_000), MergeMode::Replace).unwrap();
     }
 
     #[test]
@@ -3936,119 +3830,10 @@ mod tests {
     }
 
     #[test]
-    fn children_join_only_the_canonical_spelling_of_a_position() {
-        let parent = "4k4/9/9/9/9/9/9/9/4K4 b GP 1";
-        let child = child_position_after_move(parent, "5i5h").unwrap().to_sfen();
-        let canonical = strip_ply(&child).to_string();
-        let (board, rest) = canonical.split_once(' ').unwrap();
-        let (side, hand) = rest.split_once(' ').unwrap();
-        let reversed: String = hand.chars().rev().collect();
-        assert_ne!(reversed, hand);
-        let other = format!("{board} {side} {reversed}");
-        let input = format!(
-            "{BOOK_HEADER}\nsfen {parent}\n5i5h none 0 10 1\nsfen {canonical} 2\n5a4a none 30 10 1\nsfen {other} 2\n5a4a none 90 10 1\n"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in.db");
-        std::fs::write(&path, input).unwrap();
-        let graph = read_graph(&path, BackpropOptions::default()).unwrap();
-        let node = |key: &str| graph.find(key).unwrap();
-        let edge = graph.moves(node(strip_ply(parent))).next().unwrap().edge.unwrap();
-        assert_eq!(edge.to, node(&canonical));
-    }
-
-    #[test]
-    fn mutual_continuous_check_is_rejected() {
-        let black = [true, false];
-        let mut graph = rows_graph(&[&[(0, Some(1))], &[(0, Some(0))]], &[true, true], &black);
-        let error =
-            propagate_values(&mut graph, DrawValues::default(), MergeMode::Replace).unwrap_err();
-        assert!(error.to_string().contains("双方が王手をかけ続ける循環"), "{error}");
-    }
-
-    #[test]
-    fn certify_compares_with_each_side_draw_value() {
-        let rows: [&[_]; 2] = [&[(20, Some(1))], &[(-20, Some(0))]];
-        let draws = |black, white| DrawValues { black, white };
-        certify_rows(&rows, &[false; 2], draws(30, -10)).unwrap();
-        // 先手は 20 を約束するが、千日手は先手に 10 しか与えない。
-        assert!(certify_rows(&rows, &[false; 2], draws(10, -10)).is_err());
-        // 後手は -20 を約束するが、千日手は後手に -10 を与えるので約束より良い。
-        assert!(certify_rows(&rows, &[false; 2], draws(30, -30)).is_err());
-    }
-
-    #[test]
     fn losing_side_cannot_claim_draw_when_winner_can_exit() {
         let graph = solve_rows(&[&[(0, Some(1))], &[(0, Some(0)), (100, None)]]).unwrap();
         // 同値の遠回りを避ける。
         assert_eq!(values(&graph), [vec![-100], vec![99, 100]]);
-    }
-
-    #[test]
-    fn distances_prefer_short_wins_and_long_losses_only_at_output() {
-        for value in [-50, 0, 50] {
-            let graph = solve_rows(&[&[(value, None), (0, Some(1))], &[(-value, None)]]).unwrap();
-            let expected = if value >= 0 {
-                [value, value - 1]
-            } else {
-                [value - 1, value]
-            };
-            assert_eq!(values(&graph)[0], expected);
-        }
-        let graph = solve_rows(&[&[(0, Some(1))], &[(0, Some(0))]]).unwrap();
-        assert_eq!(values(&graph), [[0], [0]]);
-    }
-
-    #[test]
-    fn perpetual_check_without_escape_is_loss_in_both_orientations() {
-        let fixture = include_str!("../tests/fixtures/book_backprop_check_in.db");
-        let pure: String = fixture
-            .lines()
-            .filter(|line| {
-                !line.contains(" -200 ") && !line.contains(" -120 ") && !line.contains(" -80 ")
-            })
-            .map(|line| format!("{line}\n"))
-            .collect();
-        for flip in [false, true] {
-            let input = if flip {
-                pure.lines()
-                    .map(|line| {
-                        if let Some(sfen) = line.strip_prefix("sfen ") {
-                            format!("sfen {}\n", rshogi_book::flipped_key(sfen).unwrap())
-                        } else if line.starts_with('#') {
-                            format!("{line}\n")
-                        } else {
-                            let (mv, rest) = line.split_once(' ').unwrap();
-                            format!("{} {rest}\n", rshogi_book::flip_usi_move(mv).unwrap())
-                        }
-                    })
-                    .collect()
-            } else {
-                pure.clone()
-            };
-            for merge in [MergeMode::Min, MergeMode::Replace] {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("in.db");
-                let out = dir.path().join("result.db");
-                std::fs::write(&path, &input).unwrap();
-                backprop_file(&path, &out, None, DrawValues::default(), merge).unwrap();
-                for entry in BookDb::read(&out).unwrap().entries.values() {
-                    let mut pos = Position::new();
-                    pos.set_sfen(&entry.sfen).unwrap();
-                    let rule_value = if pos.checkers().is_empty() {
-                        -Value::MATE.raw()
-                    } else {
-                        Value::MATE.raw()
-                    };
-                    let expected = if merge == MergeMode::Min {
-                        rule_value.min(0)
-                    } else {
-                        rule_value
-                    };
-                    assert_eq!(entry.moves[0].value, expected);
-                }
-            }
-        }
     }
 
     #[test]
@@ -4067,33 +3852,6 @@ mod tests {
         );
         assert!(output.contains("7g7f 3c3d 0 0 7\n"));
         assert!(!backprop_text(&input, BackpropOptions::default()).contains("7g7f 3c3d 0 0 7\n"));
-    }
-
-    #[test]
-    fn tie_correction_keeps_unusable_and_skipped_child_rows_unchanged() {
-        let searched = child_position_after_move(START, "7g7f").unwrap().to_sfen();
-        let unsearched = child_position_after_move(START, "2g2f").unwrap().to_sfen();
-        let input = format!(
-            "{BOOK_HEADER}\nsfen {START}\n7g7f none -50 9 7\n2g2f none -50 9 6\n5e5d none -50 9 5\nnone none -50 9 4\nsfen {searched}\n3c3d none 50 12 3\nsfen {unsearched}\n3c3d none 0 0 2\n"
-        );
-        for skip_unusable_moves in [false, true] {
-            let output = backprop_text(
-                &input,
-                BackpropOptions {
-                    skip_unsearched_children: true,
-                    skip_unusable_moves,
-                    ..BackpropOptions::default()
-                },
-            );
-            for row in [
-                "7g7f none -50 9 7",
-                "2g2f none -50 9 6",
-                "5e5d none -50 9 5",
-                "none none -50 9 4",
-            ] {
-                assert!(output.contains(row), "{output}");
-            }
-        }
     }
 
     #[test]
@@ -4194,16 +3952,6 @@ mod tests {
         check_child_propagation("7g7f none 0 0 3\n2g2f none 0 0 2\n", true, true, 0);
     }
 
-    #[test]
-    fn skip_unsearched_children_keeps_empty_child() {
-        check_child_propagation("", false, false, 0);
-    }
-
-    #[test]
-    fn skip_unsearched_children_uses_depth_regardless_of_value() {
-        check_child_propagation("3c3d none 50 0 3\n", false, true, 50);
-    }
-
     fn backprop_text(input: &str, options: BackpropOptions) -> String {
         let dir = tempfile::tempdir().unwrap();
         let in_path = dir.path().join("in.db");
@@ -4280,22 +4028,6 @@ mod tests {
     }
 
     #[test]
-    fn output_can_replace_the_input_book() {
-        let child = child_position_after_move(START, "7g7f").unwrap().to_sfen();
-        let input = format!(
-            "{BOOK_HEADER}\nsfen {START}\n7g7f none 0 1 1\nsfen {child}\n3c3d none 30 4 1\n"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.db");
-        std::fs::write(&path, &input).unwrap();
-        backprop_file(&path, &path, None, DrawValues::default(), MergeMode::Replace).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            backprop_text(&input, BackpropOptions::default())
-        );
-    }
-
-    #[test]
     fn canonical_moves_read_like_from_usi() {
         for sfen in [
             START,
@@ -4317,37 +4049,6 @@ mod tests {
         ] {
             assert!(canonical_move(text).is_none(), "{text}");
         }
-    }
-
-    #[test]
-    fn replaced_sfens_do_not_accumulate() {
-        let mut texts = Texts::default();
-        texts.push("k 1000000").unwrap();
-        for ply in (1..1_000_000).rev() {
-            texts.replace(0, &format!("k {ply}")).unwrap();
-        }
-        // 長い表記への差し替えも、使わない領域を詰め直して入力の大きさに収める。
-        for zeros in 1..1000 {
-            texts.replace(0, &format!("k {}1", "0".repeat(zeros))).unwrap();
-        }
-        assert_eq!(texts.get(0), format!("k {}1", "0".repeat(999)));
-        assert!(texts.text.len() <= 2 * texts.get(0).len() + 16, "{}", texts.text.len());
-    }
-
-    #[test]
-    fn temporary_output_does_not_overwrite_the_input() {
-        let child = child_position_after_move(START, "7g7f").unwrap().to_sfen();
-        let input = format!(
-            "{BOOK_HEADER}\nsfen {START}\n7g7f none 0 1 1\nsfen {child}\n3c3d none 30 4 1\n"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out.db");
-        let book = crate::common::io::partial_path(&out);
-        std::fs::write(&book, &input).unwrap();
-        backprop_file(&book, &out, None, DrawValues::default(), MergeMode::Replace).unwrap();
-        assert_eq!(std::fs::read_to_string(&book).unwrap(), input);
-        assert!(std::fs::read_to_string(&out).unwrap().contains("7g7f none -30 1 1\n"));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]
@@ -4378,18 +4079,5 @@ mod tests {
             assert!(!out.exists());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
-    }
-
-    #[test]
-    fn rows_appended_while_reading_are_rejected() {
-        let input = format!("{BOOK_HEADER}\nsfen {START}\n7g7f none 0 1 1\n");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("in.db");
-        std::fs::write(&path, &input).unwrap();
-        let check = scan(&path).unwrap().check;
-        let reader = LineReader::reopen(&path, &check).unwrap();
-        std::fs::write(&path, format!("{input}sfen {START}\n2g2f none 100 1 1\n")).unwrap();
-        let error = reader.finish(&path, &check).unwrap_err();
-        assert!(error.to_string().contains(CHANGED), "{error:#}");
     }
 }

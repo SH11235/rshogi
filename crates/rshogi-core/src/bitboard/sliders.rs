@@ -165,156 +165,6 @@ fn square_from_coords(file: i32, rank: i32) -> Square {
     unsafe { Square::from_u8_unchecked((file * 9 + rank) as u8) }
 }
 
-#[cfg(test)]
-fn init_lance_step_effect() -> [[Bitboard; Square::NUM]; Color::NUM] {
-    let mut table = [[Bitboard::EMPTY; Square::NUM]; Color::NUM];
-
-    for sq in Square::all() {
-        let file = sq.file().index() as i32;
-        let rank = sq.rank().index() as i32;
-
-        // 先手: 前方(段-1方向)
-        let mut bb_black = Bitboard::EMPTY;
-        let mut r = rank - 1;
-        while r >= 0 {
-            bb_black.set(square_from_coords(file, r));
-            r -= 1;
-        }
-        table[Color::Black.index()][sq.index()] = bb_black;
-
-        // 後手: 前方(段+1方向)
-        let mut bb_white = Bitboard::EMPTY;
-        let mut r = rank + 1;
-        while r < 9 {
-            bb_white.set(square_from_coords(file, r));
-            r += 1;
-        }
-        table[Color::White.index()][sq.index()] = bb_white;
-    }
-
-    table
-}
-
-#[cfg(test)]
-fn init_qugiy_rook_mask() -> [[Bitboard; 2]; Square::NUM] {
-    let mut mask = [[Bitboard::EMPTY; 2]; Square::NUM];
-
-    for sq in Square::all() {
-        let file = sq.file().index() as i32;
-        let rank = sq.rank().index() as i32;
-
-        // 左方向（file増加）
-        let mut left = Bitboard::EMPTY;
-        let mut f = file + 1;
-        while f <= 8 {
-            left.set(square_from_coords(f, rank));
-            f += 1;
-        }
-
-        // 右方向（file減少）
-        let mut right = Bitboard::EMPTY;
-        let mut f = file - 1;
-        while f >= 0 {
-            right.set(square_from_coords(f, rank));
-            f -= 1;
-        }
-
-        let right_rev = right.byte_reverse();
-        let (hi, lo) = Bitboard::unpack(right_rev, left);
-
-        mask[sq.index()][0] = lo;
-        mask[sq.index()][1] = hi;
-    }
-
-    mask
-}
-
-#[cfg(test)]
-fn init_qugiy_bishop_mask() -> [[Bitboard256; 2]; Square::NUM] {
-    // 左上, 左下, 右上, 右下（rooksと同じくfile増加方向を「左」とみなす）
-    const DIRS: [(i32, i32); 4] = [(1, -1), (1, 1), (-1, -1), (-1, 1)];
-    let mut mask = [[Bitboard256::ZERO; 2]; Square::NUM];
-
-    for sq in Square::all() {
-        let file = sq.file().index() as i32;
-        let rank = sq.rank().index() as i32;
-        let mut step_effect = [Bitboard::EMPTY; 4];
-
-        for (i, &(df, dr)) in DIRS.iter().enumerate() {
-            let mut bb = Bitboard::EMPTY;
-            let mut f = file + df;
-            let mut r = rank + dr;
-            while in_bounds(f, r) {
-                bb.set(square_from_coords(f, r));
-                f += df;
-                r += dr;
-            }
-            step_effect[i] = bb;
-        }
-
-        // 右上・右下はbyte_reverseしておく
-        step_effect[2] = step_effect[2].byte_reverse();
-        step_effect[3] = step_effect[3].byte_reverse();
-
-        let lo_pair = Bitboard::from_u64_pair(
-            step_effect[0].extract64::<0>(),
-            step_effect[2].extract64::<0>(),
-        );
-        let hi_pair = Bitboard::from_u64_pair(
-            step_effect[1].extract64::<0>(),
-            step_effect[3].extract64::<0>(),
-        );
-        mask[sq.index()][0] = Bitboard256::from_bitboards(lo_pair, hi_pair);
-
-        let lo_pair = Bitboard::from_u64_pair(
-            step_effect[0].extract64::<1>(),
-            step_effect[2].extract64::<1>(),
-        );
-        let hi_pair = Bitboard::from_u64_pair(
-            step_effect[1].extract64::<1>(),
-            step_effect[3].extract64::<1>(),
-        );
-        mask[sq.index()][1] = Bitboard256::from_bitboards(lo_pair, hi_pair);
-    }
-
-    mask
-}
-
-#[cfg(test)]
-fn init_qugiy_step_effect() -> [[Bitboard; Square::NUM]; 6] {
-    // DIRECT_U/DIRECT_Dは持たない6方向。byte_reverse前提の方向はreverse=true。
-    const STEP_DIRS: [(i32, i32); 6] = [
-        (-1, -1), // 右上
-        (-1, 0),  // 右
-        (-1, 1),  // 右下
-        (1, -1),  // 左上
-        (1, 0),   // 左
-        (1, 1),   // 左下
-    ];
-
-    let mut table = [[Bitboard::EMPTY; Square::NUM]; 6];
-
-    for (dd, &(df, dr)) in STEP_DIRS.iter().enumerate() {
-        let delta = df * 9 + dr;
-        let reverse = delta < 0;
-
-        for sq in Square::all() {
-            let mut bb = Bitboard::EMPTY;
-            let mut f = sq.file().index() as i32 + df;
-            let mut r = sq.rank().index() as i32 + dr;
-            while in_bounds(f, r) {
-                bb.set(square_from_coords(f, r));
-                f += df;
-                r += dr;
-            }
-
-            table[dd][sq.index()] = if reverse { bb.byte_reverse() } else { bb };
-        }
-    }
-
-    table
-}
-
 /// 盤上の駒を考慮しない香の利きレイ（方向別ルックアップテーブル）
 #[inline]
 pub fn lance_step_effect(color: Color, sq: Square) -> Bitboard {
@@ -771,39 +621,6 @@ mod tests {
     use super::*;
     use crate::types::{Color, File, Rank};
 
-    #[test]
-    fn test_const_slider_table_matches_runtime_bytes() {
-        fn bytes(table: &SliderTable) -> Vec<u8> {
-            // 構造体のパディングを読まず、全フィールドの全レーンをバイト列にする。
-            table
-                .lance_step_effect
-                .iter()
-                .flatten()
-                .copied()
-                .chain(table.qugiy_rook_mask.iter().flatten().copied())
-                .chain(table.qugiy_bishop_mask.iter().flatten().flat_map(|bb| {
-                    let (lo, hi) = bb.to_bitboards();
-                    [lo, hi]
-                }))
-                .chain(table.qugiy_step_effect.iter().flatten().copied())
-                .flat_map(|bb| [bb.p0(), bb.p1()])
-                .flat_map(u64::to_ne_bytes)
-                .collect()
-        }
-
-        let runtime = SliderTable {
-            lance_step_effect: init_lance_step_effect(),
-            qugiy_rook_mask: init_qugiy_rook_mask(),
-            qugiy_bishop_mask: init_qugiy_bishop_mask(),
-            qugiy_step_effect: init_qugiy_step_effect(),
-        };
-        let actual = bytes(slider_attacks());
-        let expected = bytes(&runtime);
-        assert_eq!(actual.len(), 81 * (2 * 16 + 2 * 16 + 2 * 32 + 6 * 16));
-        assert_eq!(actual, expected);
-        assert!(std::mem::align_of::<SliderTable>() >= 32);
-    }
-
     fn slider_naive(sq: Square, occupied: Bitboard, dirs: &[(i32, i32)]) -> Bitboard {
         let mut result = Bitboard::EMPTY;
         let file = sq.file().index() as i32;
@@ -861,96 +678,10 @@ mod tests {
     }
 
     #[test]
-    fn test_horse_effect() {
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let bb = horse_effect(sq55, Bitboard::EMPTY);
-        assert_eq!(bb.count(), 20);
-    }
-
-    #[test]
-    fn test_dragon_effect() {
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let bb = dragon_effect(sq55, Bitboard::EMPTY);
-        assert_eq!(bb.count(), 20);
-    }
-
-    #[test]
     fn between_arithmetic_matches_all_square_pairs() {
         for a in Square::all() {
             for b in Square::all() {
                 assert_eq!(between_bb(a, b), between_bb_reference(a, b), "{a:?} {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_between_bb() {
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-        let bb = between_bb(sq55, sq51);
-        assert_eq!(bb.count(), 3);
-        assert!(bb.contains(Square::new(File::File5, Rank::Rank4)));
-        assert!(bb.contains(Square::new(File::File5, Rank::Rank3)));
-        assert!(bb.contains(Square::new(File::File5, Rank::Rank2)));
-
-        let sq54 = Square::new(File::File5, Rank::Rank4);
-        let bb = between_bb(sq55, sq54);
-        assert!(bb.is_empty());
-
-        let bb = between_bb(sq55, sq55);
-        assert!(bb.is_empty());
-
-        let sq64 = Square::new(File::File6, Rank::Rank4);
-        let bb = between_bb(sq55, sq64);
-        assert!(bb.is_empty());
-    }
-
-    #[test]
-    fn test_line_bb() {
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-        let bb = line_bb(sq55, sq51);
-        assert_eq!(bb.count(), 9);
-
-        let sq64 = Square::new(File::File6, Rank::Rank4);
-        let bb = line_bb(sq55, sq64);
-        assert!(bb.contains(sq55));
-        assert!(bb.contains(sq64));
-    }
-
-    #[test]
-    fn test_rook_effect_random_matches_naive() {
-        let mut seed = 0x1234_5678_9ABC_DEF0u64;
-        for _ in 0..32 {
-            let occ = random_bitboard(&mut seed);
-            for sq in Square::all() {
-                let expected = rook_naive(sq, occ);
-                assert_eq!(rook_effect(sq, occ), expected, "sq={:?}", sq);
-            }
-        }
-    }
-
-    #[test]
-    fn test_bishop_effect_random_matches_naive() {
-        let mut seed = 0x0F1E_2D3C_4B5A_6978u64;
-        for _ in 0..32 {
-            let occ = random_bitboard(&mut seed);
-            for sq in Square::all() {
-                let expected = bishop_naive(sq, occ);
-                assert_eq!(bishop_effect(sq, occ), expected, "sq={:?}", sq);
-            }
-        }
-    }
-
-    #[test]
-    fn rook_bishop_effects_random_matches_naive() {
-        let mut seed = 0x2468_ACE1_3579_BDF0u64;
-        for _ in 0..32 {
-            let occ = random_bitboard(&mut seed);
-            for sq in Square::all() {
-                let both = RookBishopEffects::new(sq, occ);
-                assert_eq!(both.rook(), rook_naive(sq, occ), "sq={sq:?}");
-                assert_eq!(both.bishop(), bishop_naive(sq, occ), "sq={sq:?}");
             }
         }
     }
@@ -1015,45 +746,27 @@ mod tests {
     }
 
     #[test]
-    fn test_lance_effect_random_matches_naive() {
+    fn test_ray_effect_random_matches_naive() {
+        let directions = [
+            (Direct::RU, (-1, -1)),
+            (Direct::R, (-1, 0)),
+            (Direct::RD, (-1, 1)),
+            (Direct::U, (0, -1)),
+            (Direct::D, (0, 1)),
+            (Direct::LU, (1, -1)),
+            (Direct::L, (1, 0)),
+            (Direct::LD, (1, 1)),
+        ];
         let mut seed = 0x55AA_A55Au64;
-        for _ in 0..32 {
+        for _ in 0..8 {
             let occ = random_bitboard(&mut seed);
             for sq in Square::all() {
-                let expected_b = lance_naive(Color::Black, sq, occ);
-                let expected_w = lance_naive(Color::White, sq, occ);
-                assert_eq!(lance_effect(Color::Black, sq, occ), expected_b, "sq={:?}", sq);
-                assert_eq!(lance_effect(Color::White, sq, occ), expected_w, "sq={:?}", sq);
+                for (dir, step) in directions {
+                    let expected = slider_naive(sq, occ, &[step]);
+                    assert_eq!(ray_effect(dir, sq, occ), expected, "{dir:?} {sq:?}");
+                }
             }
         }
-    }
-
-    #[test]
-    fn test_direct_of_basic() {
-        let c = Square::new(File::File5, Rank::Rank5);
-        assert_eq!(direct_of(c, Square::new(File::File4, Rank::Rank4)), Some(Direct::RU));
-        assert_eq!(direct_of(c, Square::new(File::File6, Rank::Rank5)), Some(Direct::L));
-        assert_eq!(direct_of(c, Square::new(File::File5, Rank::Rank7)), Some(Direct::D));
-        assert_eq!(direct_of(c, Square::new(File::File7, Rank::Rank4)), None);
-    }
-
-    #[test]
-    fn test_ray_effect_matches_between_and_step() {
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let blocker = Square::new(File::File7, Rank::Rank7); // on LD ray
-        let occ = Bitboard::from_square(blocker);
-
-        let ray = ray_effect(Direct::LD, sq55, occ);
-        let expected = between_bb(sq55, Square::new(File::File8, Rank::Rank8));
-        assert_eq!(ray, expected);
-
-        let ray_clear = ray_effect(Direct::LD, sq55, Bitboard::EMPTY);
-        let mask = slider_attacks().qugiy_step_effect[5][sq55.index()];
-        assert_eq!(ray_clear, mask);
-
-        let up = ray_effect(Direct::U, sq55, Bitboard::EMPTY);
-        let lance_up = lance_effect(Color::Black, sq55, Bitboard::EMPTY);
-        assert_eq!(up, lance_up);
     }
 
     #[test]

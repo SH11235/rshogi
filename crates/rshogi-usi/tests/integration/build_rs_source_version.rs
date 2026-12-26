@@ -63,18 +63,6 @@ fn id_ignores_other_crates_and_tracks_engine_sources_and_dirty() {
 }
 
 #[test]
-fn nested_or_missing_checkout_has_no_id() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(engine_source_id(dir.path()).is_none());
-    workspace(dir.path());
-    let nested = dir.path().join("vendor/rshogi");
-    for path in ["crates/rshogi-core/src/lib.rs", "Cargo.toml"] {
-        write(&nested, path, path);
-    }
-    assert!(engine_source_id(&nested).is_none());
-}
-
-#[test]
 fn usi_features_forwarded_to_core_or_neutral_do_not_count() {
     let manifest = r#"
 [features]

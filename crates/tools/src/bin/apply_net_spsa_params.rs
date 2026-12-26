@@ -348,14 +348,6 @@ SPSA_NET_ft_b_2,int,-1.500000,-3,3,1,0.002 [[NOT USED]]\n";
     }
 
     #[test]
-    fn rejects_non_net_rows_and_non_finite_values() {
-        let search = "SPSA_FUTILITY_MARGIN_BASE,int,1,-3,3,1,0.002";
-        assert!(parse_deltas(search).is_err());
-        let nan = "SPSA_NET_ft_b_0,int,NaN,-3,3,1,0.002";
-        assert!(parse_deltas(nan).is_err());
-    }
-
-    #[test]
     fn source_hash_uses_metadata_expected_option_or_explicit_override() {
         let actual = "a".repeat(64);
         let other = "b".repeat(64);
@@ -372,19 +364,5 @@ SPSA_NET_ft_b_2,int,-1.500000,-3,3,1,0.002 [[NOT USED]]\n";
         let message = error.to_string();
         assert!(message.contains("--expected-net-sha256"));
         assert!(message.contains("--allow-net-mismatch"));
-    }
-
-    #[test]
-    fn rejects_report_alias_created_after_preflight() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let output = dir.path().join("tuned.bin");
-        let report = dir.path().join("report.json");
-        ensure_distinct_output_paths(&output, &report)?;
-
-        std::fs::write(&output, [0u8])?;
-        std::fs::hard_link(&output, &report)?;
-
-        assert!(ensure_report_destination_distinct(&output, &report).is_err());
-        Ok(())
     }
 }

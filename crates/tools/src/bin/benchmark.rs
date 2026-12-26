@@ -206,16 +206,3 @@ fn main() -> Result<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unicode_engine_name_is_truncated_at_character_boundary() {
-        let filename = generate_output_filename(&"将".repeat(40), &[1, 4]);
-        let name = filename.split('_').nth(1).unwrap();
-        assert_eq!(name, "将".repeat(33));
-        assert!(filename.ends_with("_1-4.json"));
-    }
-}

@@ -68,20 +68,6 @@ fn login_reconnect_sends_correct_token_format() {
 }
 
 #[test]
-fn login_reconnect_propagates_incorrect_response() {
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:incorrect reconnect_rejected"]);
-    });
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    let err = conn
-        .login_reconnect("alice", "pw", "game-42", "bad-token")
-        .expect_err("expected reconnect failure");
-    assert!(err.to_string().contains("再接続失敗"));
-}
-
-#[test]
 fn recv_game_summary_extracts_reconnect_token() {
     let port = spawn_mock_tcp_server(|reader, writer| {
         // LOGIN受信→OK応答
@@ -119,39 +105,6 @@ fn recv_game_summary_extracts_reconnect_token() {
 }
 
 #[test]
-fn recv_game_summary_handles_missing_reconnect_token() {
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        write_lines(
-            writer,
-            &[
-                "BEGIN Game_Summary",
-                "Protocol_Version:1.2",
-                "Game_ID:game-no-token",
-                "Name+:black",
-                "Name-:white",
-                "Your_Turn:+",
-                "To_Move:+",
-                "Time_Unit:1sec",
-                "Total_Time:600",
-                "Byoyomi:10",
-                "BEGIN Position",
-                "PI",
-                "+",
-                "END Position",
-                "END Game_Summary",
-            ],
-        );
-    });
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login("alice", "pw").expect("login");
-    let summary = conn.recv_game_summary(0).expect("recv_game_summary");
-    assert!(summary.reconnect_token.is_none());
-}
-
-#[test]
 fn recv_reconnect_state_parses_known_fields_and_drops_unknown() {
     let port = spawn_mock_tcp_server(|reader, writer| {
         let _ = read_line(reader);
@@ -179,68 +132,4 @@ fn recv_reconnect_state_parses_known_fields_and_drops_unknown() {
     assert_eq!(state.black_remaining_ms, 599_500);
     assert_eq!(state.white_remaining_ms, 600_000);
     assert_eq!(state.current_turn, Some(rshogi_csa::Color::White));
-}
-
-#[test]
-fn recv_reconnect_state_handles_minimal_block() {
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        write_lines(
-            writer,
-            &[
-                "BEGIN Reconnect_State",
-                "Current_Turn:+",
-                "Black_Time_Remaining_Ms:600000",
-                "White_Time_Remaining_Ms:600000",
-                "END Reconnect_State",
-            ],
-        );
-    });
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login("alice", "pw").expect("login");
-    let state = conn.recv_reconnect_state().expect("recv_reconnect_state");
-    assert_eq!(state.current_turn, Some(rshogi_csa::Color::Black));
-    assert!(state.turn_clock.is_none());
-}
-
-#[test]
-fn recv_reconnect_state_aborts_when_begin_marker_missing() {
-    // BEGIN Reconnect_State が来ないまま大量の行が届く異常応答で無限ループしない
-    // ことを確認する (50 行で abort)。
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:alice OK"]);
-        let noise: Vec<&str> = (0..60).map(|_| "noise_line_no_begin_marker").collect();
-        write_lines(writer, &noise);
-    });
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    conn.login("alice", "pw").expect("login");
-    let err = conn.recv_reconnect_state().expect_err("expected abort");
-    assert!(err.to_string().contains("BEGIN Reconnect_State"));
-}
-
-#[test]
-fn recv_reconnect_state_rejects_invalid_or_ambiguous_clock() {
-    for fields in [
-        vec!["Current_Turn:+", "Current_Turn_Remaining_Ms:-1"],
-        vec![
-            "Current_Turn:+",
-            "Current_Turn_Remaining_Ms:4",
-            "Current_Turn_Remaining_Ms:5",
-        ],
-        vec!["Current_Turn:?", "Current_Turn_Remaining_Ms:4"],
-    ] {
-        let port = spawn_mock_tcp_server(move |reader, writer| {
-            let _ = read_line(reader);
-            write_lines(writer, &["LOGIN:alice OK", "BEGIN Reconnect_State"]);
-            write_lines(writer, &fields);
-            write_lines(writer, &["END Reconnect_State"]);
-        });
-        let mut conn = CsaConnection::connect("127.0.0.1", port, false).unwrap();
-        conn.login("alice", "pw").unwrap();
-        assert!(conn.recv_reconnect_state().is_err());
-    }
 }

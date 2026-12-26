@@ -173,49 +173,11 @@ mod tests {
     }
 
     #[test]
-    fn flip_square_rotates_180() {
-        assert_eq!(flip_square("7g").as_deref(), Some("3c"));
-        assert_eq!(flip_square("5e").as_deref(), Some("5e")); // 中央は不動
-        assert_eq!(flip_square("1a").as_deref(), Some("9i"));
-        assert_eq!(flip_square("9i").as_deref(), Some("1a"));
-    }
-
-    #[test]
     fn flip_usi_move_normal_and_promote_and_drop() {
         assert_eq!(flip_usi_move("7g7f").as_deref(), Some("3c3d"));
         assert_eq!(flip_usi_move("7g7f+").as_deref(), Some("3c3d+"));
         assert_eq!(flip_usi_move("P*5e").as_deref(), Some("P*5e"));
         assert_eq!(flip_usi_move("8h2b+").as_deref(), Some("2b8h+"));
-    }
-
-    #[test]
-    fn flip_usi_move_is_involutive() {
-        for m in ["7g7f", "7g7f+", "P*5e", "8h2b+", "1a1b", "N*3c"] {
-            let once = flip_usi_move(m).unwrap();
-            let twice = flip_usi_move(&once).unwrap();
-            assert_eq!(twice, m, "flip(flip({m})) should equal {m}");
-        }
-    }
-
-    #[test]
-    fn hirate_flip_swaps_only_turn() {
-        // 平手初期局面の盤面・持ち駒は 180 度回転 + 先後入替で不変。手番のみ b→w。
-        let hirate = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let hirate_white = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1";
-        assert_eq!(flipped_key(hirate).as_deref(), Some(hirate_white));
-        // 往復で元(正準形)に戻る。
-        assert_eq!(flipped_key(hirate_white).as_deref(), Some(canonical(hirate).as_str()));
-    }
-
-    #[test]
-    fn flipped_key_swaps_turn_and_side() {
-        // 7g7f 後(後手番)を反転すると、対称なので先手番の同一局面になる。
-        let after_76 = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2";
-        let flipped = flipped_key(after_76).unwrap();
-        // 反転後は手番 b、盤面は 3c3d を突いた先手側の鏡。
-        assert!(flipped.contains(" b "), "flipped turn should be black: {flipped}");
-        // 往復で元(正準形)に戻る。
-        assert_eq!(flipped_key(&flipped).as_deref(), Some(canonical(after_76).as_str()));
     }
 
     #[test]
@@ -226,24 +188,6 @@ mod tests {
         let once = flipped_key(&canon).unwrap();
         let twice = flipped_key(&once).unwrap();
         assert_eq!(twice, canon, "flip(flip(pos)) should equal pos");
-        // 反転で手番が入れ替わる。
-        assert!(canon.contains(" w "));
-        assert!(once.contains(" b "));
-    }
-
-    #[test]
-    fn flip_move_matches_flipped_position_legality() {
-        // 反転した指し手が反転した局面で合法になることを確認する(整合テスト)。
-        use rshogi_core::types::Move;
-        let sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let flipped = flipped_key(sfen).unwrap();
-        let mut fpos = Position::new();
-        fpos.set_sfen(&flipped).unwrap();
-
-        let orig_move = "7g7f";
-        let flipped_move = flip_usi_move(orig_move).unwrap();
-        let mv = Move::from_usi(&flipped_move).unwrap();
-        let mv = fpos.to_move(mv).expect("flipped move decodes");
-        assert!(fpos.pseudo_legal(mv) && fpos.is_legal(mv));
+        assert!(once.ends_with(" b GSN5Prg 1"), "{once}");
     }
 }

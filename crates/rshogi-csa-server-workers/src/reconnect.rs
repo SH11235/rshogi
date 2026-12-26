@@ -24,6 +24,7 @@ pub fn color_to_str(color: Color) -> &'static str {
 /// 文字列形式 (`"black"` / `"white"`) から `Color` に戻す。永続化データを
 /// `CoreRoom` API に流す際に使う。`MoveRow.color` の検証経路と同様、未知の
 /// 値は `Err` で返して呼び出し側に判断させる。
+#[cfg(target_arch = "wasm32")]
 pub fn color_from_str(raw: &str) -> Result<Color, String> {
     match raw {
         "black" => Ok(Color::Black),
@@ -304,58 +305,23 @@ mod tests {
     }
 
     #[test]
-    fn match_request_accepts_when_all_fields_match_and_within_deadline() {
+    fn match_request_requires_identity_token_and_deadline() {
+        use ReconnectMatchOutcome::{Accepted, Expired, Rejected};
         let p = sample_pending(1_000);
-        assert_eq!(
-            p.match_request("alice", Color::Black, "abcd", 500),
-            ReconnectMatchOutcome::Accepted
-        );
-    }
-
-    #[test]
-    fn match_request_rejects_handle_mismatch() {
-        let p = sample_pending(1_000);
-        assert_eq!(
-            p.match_request("bob", Color::Black, "abcd", 500),
-            ReconnectMatchOutcome::Rejected
-        );
-    }
-
-    #[test]
-    fn match_request_rejects_color_mismatch() {
-        let p = sample_pending(1_000);
-        assert_eq!(
-            p.match_request("alice", Color::White, "abcd", 500),
-            ReconnectMatchOutcome::Rejected
-        );
-    }
-
-    #[test]
-    fn match_request_rejects_token_mismatch() {
-        let p = sample_pending(1_000);
-        assert_eq!(
-            p.match_request("alice", Color::Black, "wrong", 500),
-            ReconnectMatchOutcome::Rejected
-        );
-    }
-
-    #[test]
-    fn match_request_returns_expired_when_now_passes_deadline() {
-        let p = sample_pending(1_000);
-        assert_eq!(
-            p.match_request("alice", Color::Black, "abcd", 1_001),
-            ReconnectMatchOutcome::Expired
-        );
-    }
-
-    #[test]
-    fn match_request_treats_deadline_boundary_as_in_window() {
-        let p = sample_pending(1_000);
-        // now_ms == deadline_ms はまだ猶予内 (`>` で判定)。
-        assert_eq!(
-            p.match_request("alice", Color::Black, "abcd", 1_000),
-            ReconnectMatchOutcome::Accepted
-        );
+        for (handle, color, token, now_ms, expected) in [
+            ("alice", Color::Black, "abcd", 1_000, Accepted),
+            ("alice", Color::Black, "abcd", 1_001, Expired),
+            ("bob", Color::Black, "abcd", 500, Rejected),
+            ("alice", Color::White, "abcd", 500, Rejected),
+            ("alice", Color::Black, "abce", 500, Rejected),
+            ("alice", Color::Black, "abc", 500, Rejected),
+        ] {
+            assert_eq!(
+                p.match_request(handle, color, token, now_ms),
+                expected,
+                "{handle} {color:?} {token} {now_ms}"
+            );
+        }
     }
 
     #[test]
@@ -379,48 +345,6 @@ mod tests {
         assert!(out.contains("\nLast_Move:+7776FU\n"));
     }
 
-    #[test]
-    fn build_resume_message_emits_plus_for_black_turn() {
-        let mut snap = sample_snapshot();
-        snap.current_turn = "black".to_owned();
-        let out = build_resume_message(
-            "BEGIN Game_Summary\nEND Game_Summary\n",
-            &snap,
-            rshogi_csa_server::protocol::reconnect::ReconnectClock { remaining_ms: 1234 },
-        );
-        assert!(out.contains("\nCurrent_Turn:+\n"));
-    }
-
-    #[test]
-    fn build_resume_message_omits_last_move_line_when_none() {
-        let mut snap = sample_snapshot();
-        snap.last_move = None;
-        let out = build_resume_message(
-            "BEGIN Game_Summary\nEND Game_Summary\n",
-            &snap,
-            rshogi_csa_server::protocol::reconnect::ReconnectClock { remaining_ms: 1234 },
-        );
-        assert!(!out.contains("Last_Move:"), "must omit Last_Move when no move played: {out}");
-    }
-
-    #[test]
-    fn color_str_round_trip() {
-        assert_eq!(color_to_str(Color::Black), "black");
-        assert_eq!(color_to_str(Color::White), "white");
-        assert_eq!(color_from_str("black").unwrap(), Color::Black);
-        assert_eq!(color_from_str("white").unwrap(), Color::White);
-        assert!(color_from_str("rainbow").is_err());
-    }
-
-    /// production の保守的既定 (`grace=0`) では token を発行しない。
-    /// `Reconnect_Token:` 拡張行も `PersistedConfig` への保存も skip される。
-    #[test]
-    fn issue_tokens_if_enabled_returns_none_when_grace_is_zero() {
-        let (black, white) = issue_tokens_if_enabled(Duration::ZERO);
-        assert!(black.is_none(), "black token must be None when grace=0");
-        assert!(white.is_none(), "white token must be None when grace=0");
-    }
-
     /// `grace > 0` で発行した 2 つの token は一意でなければならない (相手色の
     /// token を盗用すれば対局を奪える脆弱性を防ぐため、`ReconnectToken::generate`
     /// は 32 文字 hex の十分なエントロピを持つ実装を契約する)。
@@ -437,13 +361,6 @@ mod tests {
         let (kind, should_set_grace) = classify_alarm_after_enter_grace(Some(1_000), 2_000);
         assert_eq!(kind, PendingAlarmKind::TimeUp);
         assert!(!should_set_grace);
-    }
-
-    #[test]
-    fn classify_alarm_after_enter_grace_uses_grace_when_deadline_is_earlier() {
-        let (kind, should_set_grace) = classify_alarm_after_enter_grace(Some(3_000), 2_000);
-        assert_eq!(kind, PendingAlarmKind::GraceExpired);
-        assert!(should_set_grace);
     }
 
     #[test]

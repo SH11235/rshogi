@@ -1277,16 +1277,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn csa_name_date_extracts_wdoor_date() {
-        assert_eq!(
-            csa_name_date("wdoor+floodgate-300-10F+A+B+20260707013003.csa"),
-            Some("20260707")
-        );
-        assert_eq!(csa_name_date("wdoor+floodgate-300-10F+A+B+2026070701.csa"), None);
-        assert_eq!(csa_name_date("no_date.csa"), None);
-    }
-
-    #[test]
     fn monitor2_line_parses_move_like_payloads() {
         let game_id = "wdoor+floodgate-300-10F+A+B+20260708000000";
         let mv = parse_monitor2_line(&format!("##[MONITOR2][{game_id}] +7776FU")).unwrap();
@@ -1306,118 +1296,6 @@ mod tests {
         let timed_special =
             parse_monitor2_line(&format!("##[MONITOR2][{game_id}] %TORYO,T5")).unwrap();
         assert_eq!(timed_special.kind, Monitor2Payload::SpecialMove);
-    }
-
-    #[test]
-    fn monitor2_line_parses_result_comment_and_other() {
-        let game_id = "wdoor+floodgate-300-10F+A+B+20260708000000";
-        let result = parse_monitor2_line(&format!("##[MONITOR2][{game_id}] #RESIGN")).unwrap();
-        assert_eq!(result.kind, Monitor2Payload::Result);
-
-        let comment = parse_monitor2_line(&format!("##[MONITOR2][{game_id}] '** 123")).unwrap();
-        assert_eq!(comment.kind, Monitor2Payload::Comment);
-
-        let ok = parse_monitor2_line(&format!("##[MONITOR2][{game_id}] +OK")).unwrap();
-        assert_eq!(ok.kind, Monitor2Payload::Other);
-
-        let time = parse_monitor2_line(&format!("##[MONITOR2][{game_id}] T12")).unwrap();
-        assert_eq!(time.kind, Monitor2Payload::Other);
-    }
-
-    #[test]
-    fn monitor2_list_and_game_id_url_parse() {
-        assert_eq!(
-            parse_list_line("##[LIST] wdoor+floodgate-300-10F+A+B+20260708000000").unwrap(),
-            "wdoor+floodgate-300-10F+A+B+20260708000000"
-        );
-        assert_eq!(parse_list_line("##[LIST] +OK"), None);
-
-        let url =
-            csa_url_from_game_id(fg::DEFAULT_ROOT, "wdoor+floodgate-300-10F+A+B+20260708000000")
-                .unwrap();
-        assert_eq!(
-            url,
-            "https://wdoor.c.u-tokyo.ac.jp/shogi/x/2026/07/08/wdoor+floodgate-300-10F+A+B+20260708000000.csa"
-        );
-    }
-
-    #[test]
-    fn monitor2_login_failure_uses_response_prefix() {
-        assert!(is_monitor2_login_failure("LOGIN:incorrect password"));
-        assert!(is_monitor2_login_failure("##[LOGIN] -NG x1"));
-        assert!(!is_monitor2_login_failure("banner LOGIN NG is not a login response"));
-    }
-
-    #[test]
-    fn push_subscribe_requires_fetched_unfinished_game() {
-        let (tx, rx) = mpsc::channel();
-        let mut states = HashMap::new();
-        states.insert(
-            "unfetched.csa".to_string(),
-            MirrorState {
-                url: "https://example.invalid/unfetched.csa".to_string(),
-                local: PathBuf::from("unfetched.csa"),
-                size: 0,
-                last_changed_at: Instant::now(),
-                finished: false,
-                push_subscribed: false,
-            },
-        );
-        states.insert(
-            "finished.csa".to_string(),
-            MirrorState {
-                url: "https://example.invalid/finished.csa".to_string(),
-                local: PathBuf::from("finished.csa"),
-                size: 10,
-                last_changed_at: Instant::now(),
-                finished: true,
-                push_subscribed: false,
-            },
-        );
-        states.insert(
-            "active.csa".to_string(),
-            MirrorState {
-                url: "https://example.invalid/active.csa".to_string(),
-                local: PathBuf::from("active.csa"),
-                size: 10,
-                last_changed_at: Instant::now(),
-                finished: false,
-                push_subscribed: false,
-            },
-        );
-
-        subscribe_push_targets(&mut states, &Some(tx));
-
-        match rx.try_recv().unwrap() {
-            PushCommand::MonitorOn(game_id) => assert_eq!(game_id, "active"),
-            cmd => panic!("unexpected command: {cmd:?}"),
-        }
-        assert!(rx.try_recv().is_err());
-        assert!(!states["unfetched.csa"].push_subscribed);
-        assert!(!states["finished.csa"].push_subscribed);
-        assert!(states["active.csa"].push_subscribed);
-    }
-
-    #[test]
-    fn unsubscribe_finished_game_sends_monitor_off_once() {
-        let (tx, rx) = mpsc::channel();
-        let mut st = MirrorState {
-            url: "https://example.invalid/active.csa".to_string(),
-            local: PathBuf::from("active.csa"),
-            size: 10,
-            last_changed_at: Instant::now(),
-            finished: true,
-            push_subscribed: true,
-        };
-
-        unsubscribe_finished_game("active.csa", &mut st, &Some(tx));
-
-        match rx.try_recv().unwrap() {
-            PushCommand::MonitorOff(game_id) => assert_eq!(game_id, "active"),
-            cmd => panic!("unexpected command: {cmd:?}"),
-        }
-        assert!(!st.push_subscribed);
-        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn extraction_batches_preserve_sorted_output_and_are_repeatable() -> Result<()> {

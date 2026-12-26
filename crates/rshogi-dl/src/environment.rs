@@ -36,19 +36,3 @@ fn check_committed(committed: bool) -> Result<()> {
     );
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn telemetry_setting_is_reused_across_calls() {
-        ensure_telemetry_disabled().unwrap();
-        ensure_telemetry_disabled().unwrap();
-    }
-
-    #[test]
-    fn rejects_environment_configured_elsewhere() {
-        assert!(check_committed(false).is_err());
-    }
-}

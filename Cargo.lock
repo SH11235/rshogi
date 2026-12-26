@@ -2643,7 +2643,6 @@ dependencies = [
  "rayon",
  "serde",
  "sha2",
- "tracking-allocator",
  "web-time",
  "windows-sys 0.61.2",
 ]
@@ -2692,7 +2691,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "toml",
 ]
 
 [[package]]
@@ -2733,7 +2731,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
- "tokio",
  "toml",
  "url",
  "worker",

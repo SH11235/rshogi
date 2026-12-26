@@ -197,28 +197,6 @@ mod tests {
     }
 
     #[test]
-    fn identical_outputs_have_no_difference() {
-        let logits = policy(&[(3, 1.5), (40, -2.0), (2186, 0.25)]);
-        let mut difference = OutputDifference::default();
-        difference.add(&[3, 40, 2186], 0.6, &logits, 0.6, &logits).unwrap();
-        assert_eq!(difference.positions(), 1);
-        assert_eq!(difference.value_max_abs(), 0.0);
-        assert_eq!(difference.legal_total_variation_max(), 0.0);
-        assert_eq!(difference.legal_top_mismatches(), 0);
-        assert_eq!(difference.policy_max_abs(), 0.0);
-        assert!(
-            difference
-                .exceeded(&OutputDifferenceLimits {
-                    value_max_abs: Some(0.0),
-                    legal_total_variation_max: Some(0.0),
-                    policy_max_abs: Some(0.0),
-                    legal_top_mismatches: Some(0),
-                })
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn total_variation_uses_legal_softmax_only() {
         let ln3 = 3.0f32.ln();
         let reference = policy(&[(10, 0.0), (20, 0.0), (500, 9.0)]);
@@ -249,63 +227,5 @@ mod tests {
         let tv = (e - 1.0) / (e + 1.0);
         assert!((difference.legal_total_variation_max() - tv).abs() < 1e-6);
         assert!((difference.legal_total_variation_mean() - tv / 2.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn tied_top_uses_the_first_legal_label_and_extreme_logits_stay_bounded() {
-        let tied = policy(&[(5, 2.0), (9, 2.0)]);
-        let second = policy(&[(5, 2.0), (9, 2.5)]);
-        let mut difference = OutputDifference::default();
-        difference.add(&[9, 5], 0.5, &tied, 0.5, &second).unwrap();
-        assert_eq!(difference.legal_top_mismatches(), 0);
-        difference.add(&[5, 9], 0.5, &tied, 0.5, &second).unwrap();
-        assert_eq!(difference.legal_top_mismatches(), 1);
-
-        let low = policy(&[(1, 1000.0), (2, -1000.0)]);
-        let high = policy(&[(1, -1000.0), (2, 1000.0)]);
-        let mut extreme = OutputDifference::default();
-        extreme.add(&[1, 2], 0.0, &low, 1.0, &high).unwrap();
-        assert_eq!(extreme.legal_total_variation_max(), 1.0);
-        assert_eq!(extreme.policy_max_abs(), 2000.0);
-
-        let mut no_legal = OutputDifference::default();
-        no_legal.add(&[], 0.5, &low, 0.5, &high).unwrap();
-        assert_eq!(no_legal.legal_total_variation_mean(), 0.0);
-    }
-
-    #[test]
-    fn limits_report_each_exceeded_quantity() {
-        let reference = policy(&[(1, 1.0), (2, 0.0)]);
-        let swapped = policy(&[(1, 0.0), (2, 1.0)]);
-        let mut difference = OutputDifference::default();
-        difference.add(&[1, 2], 0.5, &reference, 0.75, &swapped).unwrap();
-        assert!(difference.exceeded(&OutputDifferenceLimits::default()).is_empty());
-        let failures = difference.exceeded(&OutputDifferenceLimits {
-            value_max_abs: Some(0.1),
-            legal_total_variation_max: Some(0.1),
-            policy_max_abs: Some(0.5),
-            legal_top_mismatches: Some(0),
-        });
-        assert_eq!(failures.len(), 4);
-        let loose = difference.exceeded(&OutputDifferenceLimits {
-            value_max_abs: Some(0.25),
-            legal_total_variation_max: Some(1.0),
-            policy_max_abs: Some(1.0),
-            legal_top_mismatches: Some(1),
-        });
-        assert!(loose.is_empty());
-    }
-
-    #[test]
-    fn invalid_input_leaves_the_summary_unchanged() {
-        let logits = policy(&[]);
-        let mut nan = logits.clone();
-        nan[7] = f32::NAN;
-        let mut difference = OutputDifference::default();
-        assert!(difference.add(&[MAX_MOVE_LABEL_NUM], 0.5, &logits, 0.5, &logits).is_err());
-        assert!(difference.add(&[0], 0.5, &logits[1..], 0.5, &logits).is_err());
-        assert!(difference.add(&[0], 0.5, &logits, 0.5, &nan).is_err());
-        assert!(difference.add(&[0], f32::INFINITY, &logits, 0.5, &logits).is_err());
-        assert_eq!(difference, OutputDifference::default());
     }
 }

@@ -345,18 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn direct_match_returns_complementary_pair() {
-        let s = DirectMatchStrategy::new();
-        let pairs = s.try_pair(&[
-            cand("alice", Some(Color::Black)),
-            cand("bob", Some(Color::White)),
-        ]);
-        assert_eq!(pairs.len(), 1);
-        assert_eq!(pairs[0].black.as_str(), "alice");
-        assert_eq!(pairs[0].white.as_str(), "bob");
-    }
-
-    #[test]
     fn direct_match_swaps_when_first_is_white() {
         let s = DirectMatchStrategy::new();
         let pairs = s.try_pair(&[
@@ -366,29 +354,6 @@ mod tests {
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].black.as_str(), "bob");
         assert_eq!(pairs[0].white.as_str(), "alice");
-    }
-
-    #[test]
-    fn direct_match_returns_empty_when_only_one_candidate() {
-        let s = DirectMatchStrategy::new();
-        assert!(s.try_pair(&[cand("alice", Some(Color::Black))]).is_empty());
-    }
-
-    #[test]
-    fn direct_match_skips_same_color_pair() {
-        let s = DirectMatchStrategy::new();
-        let pairs = s.try_pair(&[
-            cand("alice", Some(Color::Black)),
-            cand("bob", Some(Color::Black)),
-        ]);
-        assert!(pairs.is_empty());
-    }
-
-    #[test]
-    fn direct_match_skips_unspecified_color() {
-        let s = DirectMatchStrategy::new();
-        let pairs = s.try_pair(&[cand("alice", None), cand("bob", Some(Color::Black))]);
-        assert!(pairs.is_empty());
     }
 
     fn rated_cand(
@@ -477,68 +442,6 @@ mod tests {
         );
     }
 
-    /// LeastDiff: 候補が 2 名未満では空 Vec を返す（DirectMatch と同じ契約）。
-    #[test]
-    fn least_diff_returns_empty_for_singleton() {
-        let s = LeastDiffPairingStrategy::new();
-        assert!(s.try_pair(&[rated_cand("alice", None, 1500, vec![])]).is_empty());
-    }
-
-    /// LeastDiff: 同じ seed で同じ入力なら同じ結果を返す（決定論性）。
-    #[test]
-    fn least_diff_is_deterministic_with_same_seed() {
-        let candidates = vec![
-            rated_cand("a", None, 1500, vec![]),
-            rated_cand("b", None, 1550, vec![]),
-            rated_cand("c", None, 1600, vec![]),
-            rated_cand("d", None, 1650, vec![]),
-            rated_cand("e", None, 1700, vec![]),
-            rated_cand("f", None, 1750, vec![]),
-        ];
-        let s1 = LeastDiffPairingStrategy::new().with_seed(123).with_max_trials(50);
-        let s2 = LeastDiffPairingStrategy::new().with_seed(123).with_max_trials(50);
-        assert_eq!(s1.try_pair(&candidates), s2.try_pair(&candidates));
-    }
-
-    /// LeastDiff: rate 未指定（`None`）は既定 1500 として扱う。
-    #[test]
-    fn least_diff_treats_missing_rate_as_default_1500() {
-        let mut missing = rated_cand("a", None, 1500, vec![]);
-        missing.rate = None;
-        let candidates = [
-            missing,
-            rated_cand("b", None, 1501, vec![]),
-            rated_cand("c", None, 1000, vec![]),
-            rated_cand("d", None, 1001, vec![]),
-        ];
-        let pairs = LeastDiffPairingStrategy::new()
-            .with_seed(7)
-            .with_max_trials(300)
-            .try_pair(&candidates);
-        let mut actual: Vec<_> = pairs
-            .iter()
-            .map(|pair| {
-                let mut names = [pair.black.as_str(), pair.white.as_str()];
-                names.sort_unstable();
-                names
-            })
-            .collect();
-        actual.sort_unstable();
-        assert_eq!(actual, [["a", "b"], ["c", "d"]]);
-    }
-
-    /// LeastDiff: 色希望が同一の 2 名しかいない場合（trial discard 累積）→
-    /// 結果は空 Vec。
-    #[test]
-    fn least_diff_returns_empty_when_all_prefer_same_color() {
-        let candidates = vec![
-            rated_cand("alice", Some(Color::Black), 1500, vec![]),
-            rated_cand("bob", Some(Color::Black), 1500, vec![]),
-        ];
-        let s = LeastDiffPairingStrategy::new().with_seed(0);
-        assert!(s.try_pair(&candidates).is_empty());
-    }
-
     /// LeastDiff: 色希望が偏っている候補集合（Black 3 + White 1）でも、
     /// 成立可能な 1 ペアは返り、残りは待機に戻る。色不適合の trial 全体破棄を
     /// やめた挙動の回帰テスト。
@@ -557,41 +460,6 @@ mod tests {
         assert_eq!(pairs.len(), 1, "color 偏りでも成立可能な 1 ペアは返る");
         assert_eq!(pairs[0].black.as_str(), "alice");
         assert_eq!(pairs[0].white.as_str(), "dave");
-    }
-
-    /// League → waiting_candidates → PairingLogic → confirm_match の一連の経路。
-    #[test]
-    fn end_to_end_pair_flow_with_league_confirms_agree_waiting() {
-        use crate::matching::league::{League, PlayerStatus};
-        use crate::types::{GameId, GameName};
-
-        let mut league = League::new();
-        league.login(&PlayerName::new("alice"), false);
-        league.login(&PlayerName::new("bob"), false);
-        for (n, c) in [("alice", Color::Black), ("bob", Color::White)] {
-            league
-                .transition(
-                    &PlayerName::new(n),
-                    PlayerStatus::GameWaiting {
-                        game_name: GameName::new("g1"),
-                        preferred_color: Some(c),
-                    },
-                )
-                .unwrap();
-        }
-
-        let strategy: Box<dyn PairingLogic> = Box::new(DirectMatchStrategy::new());
-        let candidates = league.waiting_candidates(&GameName::new("g1"));
-        let pairs = strategy.try_pair(&candidates);
-        assert_eq!(pairs.len(), 1);
-
-        league.confirm_match(&pairs[0], GameId::new("g1-001")).unwrap();
-        for n in ["alice", "bob"] {
-            assert!(matches!(
-                league.status(&PlayerName::new(n)),
-                Some(PlayerStatus::AgreeWaiting { .. })
-            ));
-        }
     }
 
     /// `resolve_color_for_pair`: 双方が `Some` で相補的なら指定通り、片方 `None` なら

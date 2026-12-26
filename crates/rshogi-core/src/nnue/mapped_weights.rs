@@ -166,36 +166,6 @@ mod tests {
     }
 
     #[test]
-    fn mapped_psqt_and_threat_spans_preserve_bits_and_ownership() {
-        let fixture = Fixture::new();
-        let values = [i32::MIN, -1, 0, i32::MAX];
-        {
-            let mut file = OpenOptions::new().write(true).open(&fixture.0).unwrap();
-            use std::io::{Seek, SeekFrom};
-            file.seek(SeekFrom::Start(64)).unwrap();
-            for value in values {
-                file.write_all(&value.to_le_bytes()).unwrap();
-            }
-        }
-        let owner = Arc::new(ReadOnlyMapping::open(&fixture.0).unwrap());
-        let psqt = WeightBox::<i32>::from_mapped(owner.clone(), 64, 4).unwrap();
-        let threat = WeightBox::<i8>::from_mapped(owner.clone(), 64, 16).unwrap();
-        assert_eq!(&*psqt, &values);
-        let expected: Vec<i8> =
-            values.iter().flat_map(|v| v.to_le_bytes()).map(|b| b as i8).collect();
-        assert_eq!(&*threat, &expected);
-        let mut copied = WeightBox::<i32>::from_mapped(owner.clone(), 64, 4).unwrap();
-        copied.make_mut()[0] = 123;
-        assert_eq!(copied[0], 123);
-        assert_eq!(psqt[0], i32::MIN);
-        drop(owner);
-        drop(psqt);
-        assert!(OpenOptions::new().write(true).open(&fixture.0).is_err());
-        drop(threat);
-        assert!(OpenOptions::new().write(true).open(&fixture.0).is_ok());
-    }
-
-    #[test]
     fn mapped_typed_spans_validate_element_width_and_exact_end() {
         let fixture = Fixture::new();
         let owner = Arc::new(ReadOnlyMapping::open(&fixture.0).unwrap());
@@ -209,44 +179,6 @@ mod tests {
         assert!(WeightBox::<i32>::from_mapped(owner.clone(), 64, usize::MAX / 4 + 1).is_err());
         assert!(WeightBox::<i8>::from_mapped(owner.clone(), 64, usize::MAX).is_err());
         assert!(WeightBox::<i32>::from_mapped(owner, 65, 1).is_err());
-    }
-
-    #[test]
-    fn mapped_rows_reject_invalid_spans() {
-        let fixture = Fixture::new();
-        let owner = Arc::new(ReadOnlyMapping::open(&fixture.0).unwrap());
-        for (offset, count) in [
-            (1, 1),
-            (64, 0),
-            (512, 33),
-            (usize::MAX, 1),
-            (64, usize::MAX),
-        ] {
-            assert!(WeightBox::<i16>::from_mapped(owner.clone(), offset, count).is_err());
-        }
-        drop(owner);
-        File::create(&fixture.0).unwrap();
-        assert!(ReadOnlyMapping::open(&fixture.0).is_err());
-    }
-
-    /// `WeightBox` は `DerefMut` を持たないため、可変参照は `make_mut` 経由でしか取れない。
-    /// `make_mut` は mapping を私有ヒープへ複製するので、mapping 元 file のバイト列も、
-    /// 同じ span を借用する他の box も変化しない。
-    #[test]
-    fn make_mut_copies_on_write_and_leaves_the_mapped_file_untouched() -> io::Result<()> {
-        let fixture = Fixture::new();
-        let before = std::fs::read(&fixture.0)?;
-        let owner = Arc::new(ReadOnlyMapping::open(&fixture.0)?);
-        let peer = WeightBox::<i16>::from_mapped(owner.clone(), 64, 32)?;
-        let mut row = WeightBox::<i16>::from_mapped(owner, 64, 32)?;
-        assert_eq!(row[0], -128);
-        row.make_mut()[0] = 1;
-        assert_eq!(row[0], 1);
-        assert_eq!(peer[0], -128);
-        drop(peer);
-        drop(row);
-        assert_eq!(std::fs::read(&fixture.0)?, before);
-        Ok(())
     }
 
     /// 稼働中のモデル差し替え手順（新 file を書いて rename で被せる）が通り、

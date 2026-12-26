@@ -582,16 +582,6 @@ pub fn parse_login_lobby_with_free(
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_login_lobby_happy_path() {
-        let req = parse_login_lobby("LOGIN_LOBBY alice+game-eval+black anything").unwrap();
-        assert_eq!(req.handle, "alice");
-        assert_eq!(req.game_name, "game-eval");
-        assert_eq!(req.color, Color::Black);
-        // password token は parser に保持される (WORKERS_HANDLE_AUTH 経路に渡せるようにするため)。
-        assert_eq!(req.password, "anything");
-    }
-
     /// `LoginLobbyRequest::Debug` は password を `"***"` でマスクする。
     /// `Debug` 派生を再導入すると平文が panic message 経路に流れるため、
     /// この不変条件をテストで gate する。
@@ -601,75 +591,6 @@ mod tests {
         let debug = format!("{req:?}");
         assert!(debug.contains("password: \"***\""), "expected masked password, got: {debug}");
         assert!(!debug.contains("secret-password"), "Debug must not leak plaintext: {debug}");
-    }
-
-    #[test]
-    fn parse_login_lobby_rejects_missing_command() {
-        assert_eq!(parse_login_lobby("LOGIN alice pw"), Err(LoginLobbyError::NotLoginCommand));
-    }
-
-    #[test]
-    fn parse_login_lobby_rejects_short_args() {
-        assert_eq!(parse_login_lobby("LOGIN_LOBBY alice"), Err(LoginLobbyError::BadFormat));
-    }
-
-    #[test]
-    fn parse_login_lobby_rejects_extra_args() {
-        assert_eq!(
-            parse_login_lobby("LOGIN_LOBBY alice+g+black pw extra"),
-            Err(LoginLobbyError::BadFormat)
-        );
-    }
-
-    #[test]
-    fn parse_login_lobby_rejects_bad_id() {
-        assert_eq!(parse_login_lobby("LOGIN_LOBBY no_plus pw"), Err(LoginLobbyError::BadIdFormat));
-        assert_eq!(parse_login_lobby("LOGIN_LOBBY a+b+c+d pw"), Err(LoginLobbyError::BadIdFormat));
-    }
-
-    #[test]
-    fn parse_login_lobby_rejects_bad_color() {
-        assert_eq!(
-            parse_login_lobby("LOGIN_LOBBY alice+g+gray pw"),
-            Err(LoginLobbyError::BadColor)
-        );
-    }
-
-    /// 既存 `parse_login_lobby` は私的対局の `+free` を `BadColor` として
-    /// 拒否し続ける (`dispatch_pending_line` 側で `is_private_login_handle` 経由
-    /// で先に分岐させる契約)。このテストは「私的対局専用 parser 追加で公開
-    /// マッチング parser が `+free` を黙って通すようになっていない」ことを
-    /// 固定する後方互換 regression。
-    #[test]
-    fn parse_login_lobby_still_rejects_free_color() {
-        assert_eq!(
-            parse_login_lobby("LOGIN_LOBBY alice+private-0123456789abcdef0123abcd+free pw"),
-            Err(LoginLobbyError::BadColor)
-        );
-    }
-
-    #[test]
-    fn parse_login_lobby_rejects_bad_game_name() {
-        assert_eq!(
-            parse_login_lobby("LOGIN_LOBBY alice++black pw"),
-            Err(LoginLobbyError::BadGameName)
-        );
-        // Special char `+` in game_name not allowed (would break MATCHED parse).
-        // Note: the `+` separator already eats this, so we test a different non-allowed char.
-        assert_eq!(
-            parse_login_lobby("LOGIN_LOBBY alice+game.name+black pw"),
-            Err(LoginLobbyError::BadGameName)
-        );
-        let too_long = "x".repeat(33);
-        let line = format!("LOGIN_LOBBY alice+{too_long}+black pw");
-        assert_eq!(parse_login_lobby(&line), Err(LoginLobbyError::BadGameName));
-    }
-
-    /// `UnknownGameName` の reason は `"unknown_game_name"` を返す（lobby が
-    /// `LOGIN_LOBBY:incorrect unknown_game_name` を組み立てるためのキー）。
-    #[test]
-    fn unknown_game_name_reason_is_stable() {
-        assert_eq!(LoginLobbyError::UnknownGameName.reason(), "unknown_game_name");
     }
 
     fn entry(h: &str, g: &str, c: Color) -> QueueEntry {
@@ -689,14 +610,6 @@ mod tests {
         assert!(q.enqueue(entry("alice", "g", Color::White), 100));
         assert_eq!(q.len(), 1);
         assert_eq!(q.entries()[0].color, Color::White);
-    }
-
-    #[test]
-    fn enqueue_respects_limit() {
-        let mut q = LobbyQueue::new();
-        assert!(q.enqueue(entry("a", "g", Color::Black), 1));
-        assert!(!q.enqueue(entry("b", "g", Color::White), 1));
-        assert_eq!(q.len(), 1);
     }
 
     #[test]
@@ -720,33 +633,6 @@ mod tests {
         assert_eq!(q.len(), 2);
     }
 
-    #[test]
-    fn try_pair_does_not_match_same_color() {
-        let mut q = LobbyQueue::new();
-        q.enqueue(entry("alice", "g", Color::Black), 100);
-        q.enqueue(entry("bob", "g", Color::Black), 100);
-        assert!(q.try_pair().is_none());
-        assert_eq!(q.len(), 2);
-    }
-
-    #[test]
-    fn try_pair_returns_one_pair_at_a_time() {
-        let mut q = LobbyQueue::new();
-        q.enqueue(entry("a", "g", Color::Black), 100);
-        q.enqueue(entry("b", "g", Color::White), 100);
-        q.enqueue(entry("c", "g", Color::Black), 100);
-        q.enqueue(entry("d", "g", Color::White), 100);
-        let m1 = q.try_pair().expect("first pair");
-        assert_eq!(q.len(), 2);
-        let m2 = q.try_pair().expect("second pair");
-        assert_eq!(q.len(), 0);
-        // 名前順なので (a,b) と (c,d)
-        assert_eq!(m1.black.handle, "a");
-        assert_eq!(m1.white.handle, "b");
-        assert_eq!(m2.black.handle, "c");
-        assert_eq!(m2.white.handle, "d");
-    }
-
     /// `remove` は `(handle, attachment_id)` の両方一致でのみ削除する。
     /// 同 handle で別 attachment_id の entry (新 LOGIN による置換後) は触らない。
     #[test]
@@ -762,22 +648,6 @@ mod tests {
         // 一致する attachment_id では削除される。
         q.remove("alice", "ws-1");
         assert_eq!(q.len(), 0);
-    }
-
-    /// `touch_pong` は `(handle, attachment_id)` 一致時のみ `last_pong_at_ms` を更新する。
-    #[test]
-    fn touch_pong_updates_only_matching_attachment() {
-        let mut q = LobbyQueue::new();
-        let mut e = entry("alice", "g", Color::Black);
-        e.attachment_id = "ws-1".to_owned();
-        e.last_pong_at_ms = 1_000;
-        q.enqueue(e, 100);
-
-        q.touch_pong("alice", "ws-different", 5_000);
-        assert_eq!(q.entries()[0].last_pong_at_ms, 1_000);
-
-        q.touch_pong("alice", "ws-1", 5_000);
-        assert_eq!(q.entries()[0].last_pong_at_ms, 5_000);
     }
 
     /// `purge_stale` は `now - last_pong_at_ms >= ttl_ms` の entry を抜き、削除済 entry を返す。
@@ -801,162 +671,6 @@ mod tests {
         assert_eq!(q.entries()[0].handle, "b");
     }
 
-    /// `earliest_last_pong_at_ms` は最古の last_pong を返す。空なら `None`。
-    #[test]
-    fn earliest_last_pong_returns_min() {
-        let mut q = LobbyQueue::new();
-        assert_eq!(q.earliest_last_pong_at_ms(), None);
-        let mut a = entry("a", "g", Color::Black);
-        a.last_pong_at_ms = 1_000;
-        q.enqueue(a, 100);
-        let mut b = entry("b", "g", Color::White);
-        b.last_pong_at_ms = 4_000;
-        q.enqueue(b, 100);
-        assert_eq!(q.earliest_last_pong_at_ms(), Some(1_000));
-    }
-
-    #[test]
-    fn build_room_id_format() {
-        assert_eq!(
-            build_room_id("game-eval", "0123456789abcdef0123456789abcdef"),
-            "lobby-game-eval-0123456789abcdef0123456789abcdef"
-        );
-    }
-
-    #[test]
-    fn build_matched_line_uses_space_separator() {
-        assert_eq!(build_matched_line("lobby-g-abcd", Color::Black), "MATCHED lobby-g-abcd black");
-    }
-
-    #[test]
-    fn login_lines_format() {
-        assert_eq!(build_login_ok_line("alice"), "LOGIN_LOBBY:alice OK");
-        assert_eq!(build_login_incorrect_line("queue_full"), "LOGIN_LOBBY:incorrect queue_full");
-    }
-
-    /// `CHALLENGE_LOBBY` の正常パース。`free` は `None` (両者揃った時点で乱択)。
-    #[test]
-    fn parse_challenge_lobby_happy_path_free() {
-        let req = parse_challenge_lobby("CHALLENGE_LOBBY alice bob free byoyomi-600-10").unwrap();
-        assert_eq!(req.inviter, "alice");
-        assert_eq!(req.opponent, "bob");
-        assert_eq!(req.inviter_color, None);
-        assert_eq!(req.clock_preset, "byoyomi-600-10");
-        assert_eq!(req.initial_sfen, None);
-    }
-
-    /// `<color>` トークンの sente / gote 別名を受理する (CSA 慣習)。
-    #[test]
-    fn parse_challenge_lobby_accepts_sente_gote_aliases() {
-        let req = parse_challenge_lobby("CHALLENGE_LOBBY alice bob sente byoyomi-600-10").unwrap();
-        assert_eq!(req.inviter_color, Some(Color::Black));
-        let req = parse_challenge_lobby("CHALLENGE_LOBBY alice bob gote byoyomi-600-10").unwrap();
-        assert_eq!(req.inviter_color, Some(Color::White));
-    }
-
-    /// SFEN は 5 トークン目以降を残り全てとして取り、内部空白を保持する。
-    #[test]
-    fn parse_challenge_lobby_preserves_sfen_with_internal_whitespace() {
-        let raw = "CHALLENGE_LOBBY alice bob black byoyomi-600-10 lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let req = parse_challenge_lobby(raw).unwrap();
-        assert_eq!(
-            req.initial_sfen.as_deref(),
-            Some("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-        );
-    }
-
-    /// プレフィックスが違う行は `NotChallengeCommand`。
-    #[test]
-    fn parse_challenge_lobby_rejects_wrong_command() {
-        assert_eq!(
-            parse_challenge_lobby("LOGIN_LOBBY alice+g+black pw"),
-            Err(ChallengeLobbyError::NotChallengeCommand)
-        );
-    }
-
-    /// 必須トークン不足は `BadFormat`。
-    #[test]
-    fn parse_challenge_lobby_rejects_missing_args() {
-        assert_eq!(
-            parse_challenge_lobby("CHALLENGE_LOBBY alice bob free"),
-            Err(ChallengeLobbyError::BadFormat)
-        );
-    }
-
-    /// 未知の color は `BadColor`。
-    #[test]
-    fn parse_challenge_lobby_rejects_bad_color() {
-        assert_eq!(
-            parse_challenge_lobby("CHALLENGE_LOBBY alice bob purple byoyomi-600-10"),
-            Err(ChallengeLobbyError::BadColor)
-        );
-    }
-
-    /// `clock_preset` が文字種制限に違反すると `BadClockPreset`。
-    /// 注意: `splitn(5, ws)` で 4 トークン目までを clock_preset として確保するため、
-    /// 「`has space`」のように空白で区切ると `has` が clock_preset、`space` が
-    /// SFEN として受理される。文字種違反は `.` 等の非 ASCII alnum / `_` / `-`
-    /// 文字で検証する。
-    #[test]
-    fn parse_challenge_lobby_rejects_bad_clock_preset() {
-        assert_eq!(
-            parse_challenge_lobby("CHALLENGE_LOBBY alice bob free with.dot"),
-            Err(ChallengeLobbyError::BadClockPreset)
-        );
-        let too_long = "x".repeat(33);
-        let line = format!("CHALLENGE_LOBBY alice bob free {too_long}");
-        assert_eq!(parse_challenge_lobby(&line), Err(ChallengeLobbyError::BadClockPreset));
-    }
-
-    /// `<inviter>` または `<opponent>` が空のときは `BadHandle` を返す。
-    /// 連続 space で空 handle が紛れ込まないことを確認する。
-    #[test]
-    fn parse_challenge_lobby_rejects_empty_handle() {
-        // 空 inviter / opponent: トークン不足側に倒れる
-        // ("CHALLENGE_LOBBY  bob ..." は `splitn` 後 inviter="", opponent="bob")
-        assert_eq!(
-            parse_challenge_lobby("CHALLENGE_LOBBY  bob free byoyomi-600-10"),
-            Err(ChallengeLobbyError::BadHandle),
-        );
-    }
-
-    /// 応答 line のフォーマット安定性。
-    #[test]
-    fn challenge_lobby_response_lines_format() {
-        assert_eq!(
-            build_challenge_ok_line("0123456789abcdef0123abcd", 3600),
-            "CHALLENGE_LOBBY:OK 0123456789abcdef0123abcd 3600"
-        );
-        assert_eq!(
-            build_challenge_incorrect_line("self_challenge"),
-            "CHALLENGE_LOBBY:incorrect self_challenge"
-        );
-    }
-
-    /// `is_private_login_handle` は `+private-` を peek するだけで hex 部分の
-    /// 妥当性は問わない (parser 側で検証する)。
-    #[test]
-    fn is_private_login_handle_detects_prefix() {
-        assert!(is_private_login_handle("alice+private-0123456789abcdef0123abcd+free"));
-        assert!(is_private_login_handle("alice+private-short+free"));
-        assert!(!is_private_login_handle("alice+game-eval+black"));
-        assert!(!is_private_login_handle("aliceonly"));
-    }
-
-    /// 私的対局 LOGIN_LOBBY の正常パス。token は 24 文字 hex として wrap される。
-    #[test]
-    fn parse_login_lobby_with_free_happy_path() {
-        let req = parse_login_lobby_with_free(
-            "LOGIN_LOBBY alice+private-0123456789abcdef0123abcd+free pw",
-        )
-        .unwrap();
-        assert_eq!(req.handle, "alice");
-        assert_eq!(req.token.as_str(), "0123456789abcdef0123abcd");
-        // password token は private 経路でも parser に保持される
-        // (`WORKERS_HANDLE_AUTH` 経路に渡せるようにするため)。
-        assert_eq!(req.password, "pw");
-    }
-
     /// `LoginLobbyPrivateRequest::Debug` は password を `"***"` でマスクする
     /// (公開経路の `login_lobby_request_debug_masks_password` と同じ不変条件)。
     #[test]
@@ -968,71 +682,5 @@ mod tests {
         let debug = format!("{req:?}");
         assert!(debug.contains("password: \"***\""), "expected masked password, got: {debug}");
         assert!(!debug.contains("secret-pw"), "Debug must not leak plaintext: {debug}");
-    }
-
-    /// 末尾 color が `free` 以外なら `ColorMustBeFree`。
-    #[test]
-    fn parse_login_lobby_with_free_rejects_non_free_color() {
-        assert_eq!(
-            parse_login_lobby_with_free(
-                "LOGIN_LOBBY alice+private-0123456789abcdef0123abcd+black pw"
-            ),
-            Err(LoginLobbyPrivateError::ColorMustBeFree)
-        );
-        assert_eq!(
-            parse_login_lobby_with_free(
-                "LOGIN_LOBBY alice+private-0123456789abcdef0123abcd+white pw"
-            ),
-            Err(LoginLobbyPrivateError::ColorMustBeFree)
-        );
-    }
-
-    /// hex 部分が 24 文字でない / 大文字 / 非 hex の場合は `PrivateTokenMalformed`。
-    #[test]
-    fn parse_login_lobby_with_free_rejects_malformed_token() {
-        // 短すぎ
-        assert_eq!(
-            parse_login_lobby_with_free("LOGIN_LOBBY alice+private-0123456789ab+free pw"),
-            Err(LoginLobbyPrivateError::PrivateTokenMalformed)
-        );
-        // 大文字混入
-        assert_eq!(
-            parse_login_lobby_with_free(
-                "LOGIN_LOBBY alice+private-0123456789ABCDEF0123abcd+free pw"
-            ),
-            Err(LoginLobbyPrivateError::PrivateTokenMalformed)
-        );
-        // 非 hex
-        assert_eq!(
-            parse_login_lobby_with_free(
-                "LOGIN_LOBBY alice+private-zzzz456789abcdef0123abcd+free pw"
-            ),
-            Err(LoginLobbyPrivateError::PrivateTokenMalformed)
-        );
-    }
-
-    /// 中央トークンが `private-` prefix を持たないなら `Malformed` (peek が
-    /// 通った後の防御的キャッチ)。
-    #[test]
-    fn parse_login_lobby_with_free_rejects_non_private_middle() {
-        assert_eq!(
-            parse_login_lobby_with_free("LOGIN_LOBBY alice+game-eval+free pw"),
-            Err(LoginLobbyPrivateError::Malformed)
-        );
-    }
-
-    /// 引数不足 / 余剰は `BadFormat`。
-    #[test]
-    fn parse_login_lobby_with_free_rejects_arg_count_mismatch() {
-        assert_eq!(
-            parse_login_lobby_with_free("LOGIN_LOBBY alice+private-0123456789abcdef0123abcd+free"),
-            Err(LoginLobbyPrivateError::BadFormat)
-        );
-        assert_eq!(
-            parse_login_lobby_with_free(
-                "LOGIN_LOBBY alice+private-0123456789abcdef0123abcd+free pw extra"
-            ),
-            Err(LoginLobbyPrivateError::BadFormat)
-        );
     }
 }

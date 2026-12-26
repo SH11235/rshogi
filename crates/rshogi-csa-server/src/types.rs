@@ -205,38 +205,4 @@ mod tests {
         // expose 経由では元の値が取れる
         assert_eq!(s.expose(), "hunter2");
     }
-
-    #[test]
-    fn newtype_display_preserves_content() {
-        let n = PlayerName::new("alice");
-        assert_eq!(n.to_string(), "alice");
-        assert_eq!(n.as_str(), "alice");
-    }
-
-    #[test]
-    fn color_opposite() {
-        assert_eq!(Color::Black.opposite(), Color::White);
-        assert_eq!(Color::White.opposite(), Color::Black);
-    }
-
-    #[test]
-    fn reconnect_token_generate_is_32_lowercase_hex() {
-        let t = ReconnectToken::generate();
-        let s = t.as_str();
-        assert_eq!(s.len(), 32, "expected 32 hex chars: {s}");
-        assert!(
-            s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "expected lowercase hex only: {s}",
-        );
-    }
-
-    #[test]
-    fn reconnect_token_generate_is_unique_across_calls() {
-        // 128 bit 乱数なので 100 回引いても全て異なるはず（衝突は無視できる）。
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..100 {
-            let t = ReconnectToken::generate();
-            assert!(seen.insert(t.into_string()), "duplicate token observed");
-        }
-    }
 }

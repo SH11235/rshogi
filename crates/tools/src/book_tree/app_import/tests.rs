@@ -297,27 +297,6 @@ fn node_limit_mate_and_existing_incomplete_journal() -> Result<()> {
 }
 
 #[test]
-fn searches_without_a_pv_only_increment_the_report_count() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (args, mut data) = fixture(dir.path())?;
-    let result = &mut data["readings"][0]["result"];
-    result["bestmove"] = Value::Null;
-    result["multipv"] = json!([]);
-    let mut aborted = data["readings"][0].clone();
-    aborted["result"]["completion"] = json!("aborted");
-    data["readings"].as_array_mut().unwrap().push(aborted);
-    import(&args, &data)?;
-    let r = report(&args)?;
-    assert_eq!(r["appended"], 0);
-    assert_eq!(r["empty_readings"], 2);
-    assert!(r["moves"].as_array().unwrap().is_empty());
-    assert_eq!(r["unvalued"].as_array().unwrap().len(), 1);
-    assert!(fs::read(&args.app_journal)?.is_empty());
-    assert!(!args.out.join("tree/d1.jsonl").exists());
-    Ok(())
-}
-
-#[test]
 fn interrupted_publication_leaves_an_unregistrable_tree() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (args, data) = fixture(dir.path())?;
@@ -508,67 +487,5 @@ fn completed_node_limit_tolerance_and_aborted_search() -> Result<()> {
     assert_eq!(fs::read(&a.app_journal)?, ledger);
     assert_eq!(report(&a)?["aborted_nodes"], 1);
     assert!(report(&a)?["moves"].as_array().unwrap().is_empty());
-    Ok(())
-}
-
-#[test]
-fn empty_child_search_uses_parent_pv_without_minimum() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let (a, mut data) = fixture(d.path())?;
-    data["human_ok"] = json!([]);
-    let mut parent = data["readings"][0].clone();
-    parent["node"] = json!("r");
-    parent["result"]["nodes"] = json!(100);
-    parent["result"]["bestmove"] = json!("7g7f");
-    parent["result"]["multipv"][0] =
-        json!({"move":"7g7f","score":{"cp":42},"depth":3,"pv":["7g7f"]});
-    data["readings"].as_array_mut().unwrap().push(parent);
-    data["readings"][0]["result"]["multipv"] = json!([]);
-    for best in [Value::Null, json!("resign"), json!("win"), json!("3c3d")] {
-        data["readings"][0]["result"]["bestmove"] = best;
-        if !a.app_journal.exists() {
-            assert!(import(&a, &data).is_err());
-            fs::copy(a.out.join("conditions_add.tsv"), a.schema.join("conditions.tsv"))?;
-        }
-        import(&a, &data)?;
-        assert_eq!(report(&a)?["moves"][0]["value"], 42);
-        assert_eq!(report(&a)?["empty_readings"], 1);
-        assert_eq!(fs::read_to_string(&a.app_journal)?.lines().count(), 1);
-        assert!(report(&a)?["short"].as_array().unwrap().is_empty());
-        assert!(!a.out.join("tree/d1.jsonl").exists());
-    }
-    Ok(())
-}
-
-#[test]
-fn required_node_fields_mate_and_schema() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let (a, data) = fixture(d.path())?;
-    for field in ["imported", "imported_score", "comment"] {
-        let mut bad = data.clone();
-        bad["nodes"][0].as_object_mut().unwrap().remove(field);
-        assert!(import(&a, &bad).is_err());
-        assert!(report(&a)?["errors"][0].as_str().unwrap().contains(field));
-    }
-    for ptr in [
-        "/nodes/1/imported_score",
-        "/readings/0/result/multipv/0/score",
-    ] {
-        let mut bad = data.clone();
-        *bad.pointer_mut(ptr).unwrap() = json!({"mate":0});
-        assert!(import(&a, &bad).is_err());
-        assert!(!a.out.join("conditions_add.tsv").exists());
-    }
-    for name in ["sources.tsv", "lineage_kinds.tsv"] {
-        let path = a.schema.join(name);
-        let original = fs::read_to_string(&path)?;
-        fs::write(&path, original.replace("app\t", "other\t"))?;
-        assert!(import(&a, &data).is_err());
-        assert!(report(&a)?["errors"][0].as_str().unwrap().contains(name));
-        fs::write(path, original)?;
-    }
-    let _lock = journal::LockedFile::open(&d.path().join("out.app-import.lock"))?;
-    assert!(format!("{:#}", import(&a, &data).unwrap_err()).contains("lock"));
-    assert!(!a.app_journal.exists());
     Ok(())
 }

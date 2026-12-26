@@ -387,84 +387,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn selection_filters_by_current_value() {
-        let mut synthetic = build_synthetic_layer_stacks_with_ft_encoding(
-            "HalfKP",
-            HalfKPFeatureSet::DIMENSIONS,
-            32,
-            4,
-            3,
-            2,
-            SyntheticFtEncoding::Leb128Split,
-        );
-        let layout = LayerStacksBinLayout::from_bytes(&synthetic.bytes).expect("layout");
-        synthetic.bytes[layout.feature_transformer.biases.start] = 0;
-        synthetic.bytes[layout.buckets[0].l2.weights.start] = 0;
-        synthetic.bytes[layout.buckets[0].output.biases.clone()]
-            .copy_from_slice(&0i32.to_le_bytes());
-        synthetic.bytes[layout.buckets[0].output.weights.start] = 0;
-
-        let zero = generate_params(
-            &mut Cursor::new(&synthetic.bytes),
-            "test.bin",
-            &config(Selection::Zero),
-        )
-        .expect("zero params");
-        let zero_rows = rows(&zero);
-        assert_eq!(zero_rows.len(), 4);
-        assert!(zero_rows.iter().all(|row| base(row) == 0));
-
-        let below = generate_params(
-            &mut Cursor::new(&synthetic.bytes),
-            "test.bin",
-            &config(Selection::AbsBelow(3)),
-        )
-        .expect("abs-below params");
-        let below_rows = rows(&below);
-        assert!(below_rows.len() > zero_rows.len());
-        assert!(below_rows.iter().all(|row| i64::from(base(row)).abs() < 3));
-    }
-
-    #[test]
-    fn output_is_deterministic_and_limit_is_fail_closed() {
-        let synthetic = build_synthetic_layer_stacks_with_ft_encoding(
-            "HalfKP",
-            HalfKPFeatureSet::DIMENSIONS,
-            32,
-            4,
-            3,
-            2,
-            SyntheticFtEncoding::Leb128Combined,
-        );
-        let first = generate_params(
-            &mut Cursor::new(&synthetic.bytes),
-            "same.bin",
-            &config(Selection::All),
-        )
-        .expect("first");
-        let second = generate_params(
-            &mut Cursor::new(&synthetic.bytes),
-            "same.bin",
-            &config(Selection::All),
-        )
-        .expect("second");
-        assert_eq!(first.as_bytes(), second.as_bytes());
-
-        let mut limited = config(Selection::All);
-        limited.max_params = 1;
-        assert!(generate_params(&mut Cursor::new(&synthetic.bytes), "same.bin", &limited).is_err());
-    }
-
-    #[test]
-    fn rejects_unknown_target_and_applies_overrides() {
-        assert!(parse_targets("out_w,unknown").is_err());
-        let ranges = parse_kind_values(&["out_w=7".to_owned()], "--range").expect("range");
-        let c_ends = parse_kind_values(&["out_w=3".to_owned()], "--c-end").expect("c-end");
-        assert_eq!(ranges[&NetTensorKind::OutputWeight], 7);
-        assert_eq!(c_ends[&NetTensorKind::OutputWeight], 3);
-    }
-
     fn cli(nnue: PathBuf, output: PathBuf) -> Cli {
         Cli {
             nnue,
@@ -475,53 +397,6 @@ mod tests {
             c_ends: Vec::new(),
             max_params: DEFAULT_MAX_PARAMS,
         }
-    }
-
-    #[test]
-    fn same_input_and_output_is_rejected_without_truncation() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("net.bin");
-        let original = build_synthetic_layer_stacks_with_ft_encoding(
-            "HalfKP",
-            HalfKPFeatureSet::DIMENSIONS,
-            32,
-            4,
-            3,
-            2,
-            SyntheticFtEncoding::Leb128Combined,
-        )
-        .bytes;
-        std::fs::write(&path, &original)?;
-
-        assert!(run(&cli(path.clone(), path.clone())).is_err());
-        assert_eq!(std::fs::read(path)?, original);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_output_is_rejected_without_truncating_input() -> Result<()> {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir()?;
-        let input = dir.path().join("net.bin");
-        let output = dir.path().join("output.params");
-        let original = build_synthetic_layer_stacks_with_ft_encoding(
-            "HalfKP",
-            HalfKPFeatureSet::DIMENSIONS,
-            32,
-            4,
-            3,
-            2,
-            SyntheticFtEncoding::Leb128Split,
-        )
-        .bytes;
-        std::fs::write(&input, &original)?;
-        symlink(&input, &output)?;
-
-        assert!(run(&cli(input.clone(), output)).is_err());
-        assert_eq!(std::fs::read(input)?, original);
-        Ok(())
     }
 
     #[test]

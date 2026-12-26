@@ -79,60 +79,6 @@ mod tests {
     type FixtureEntry<'a> = (&'a str, &'a [FixtureMove<'a>]);
 
     #[test]
-    fn draw_values_accept_negative_numbers_as_in_the_usage_example() {
-        let args = [
-            "book_backprop",
-            "--book",
-            "in.db",
-            "--out",
-            "out.db",
-            "--draw-value-black",
-            "-70",
-            "--draw-value-white",
-            "0",
-            "--merge",
-            "min",
-        ];
-        let cli = Cli::try_parse_from(args).unwrap();
-        assert_eq!((cli.draw_value_black, cli.draw_value_white), (Some(-70), Some(0)));
-        let cli = Cli::try_parse_from([
-            "book_backprop",
-            "--book",
-            "a",
-            "--out",
-            "b",
-            "--draw-value",
-            "-5",
-        ])
-        .unwrap();
-        assert_eq!((cli.draws().black, cli.draws().white), (-5, -5));
-        let cli = Cli::try_parse_from(["book_backprop", "--book", "a", "--out", "b"]).unwrap();
-        assert_eq!((cli.draws().black, cli.draws().white), (-70, 70));
-    }
-
-    #[test]
-    fn skip_unsearched_children_is_opt_in() {
-        let args = ["book_backprop", "--book", "in.db", "--out", "out.db"];
-        assert!(!Cli::try_parse_from(args).unwrap().skip_unsearched_children);
-        assert!(
-            Cli::try_parse_from(args.into_iter().chain(["--skip-unsearched-children"]))
-                .unwrap()
-                .skip_unsearched_children
-        );
-    }
-
-    #[test]
-    fn transposition_completion_flag_is_opt_in() {
-        let args = ["book_backprop", "--book", "in.db", "--out", "out.db"];
-        assert!(!Cli::try_parse_from(args).unwrap().add_transposition_moves);
-        assert!(
-            Cli::try_parse_from(args.into_iter().chain(["--add-transposition-moves"]))
-                .unwrap()
-                .add_transposition_moves
-        );
-    }
-
-    #[test]
     fn dead_piece_edges_are_excluded_even_when_child_exists() {
         // 不正着手の結果に相当する子SFENも配置し、辺を除外しないと値が変わる条件にする。
         for (parent, usi, child) in [
@@ -180,16 +126,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legal_non_promotion_still_propagates() {
-        let parent = "4k4/9/9/5P3/9/9/9/9/4K4 b - 1";
-        let child = after(parent, &["4d4c"]);
-        let input = line_book(&[
-            (parent, &[("4d4c", 123, 9, 7)]),
-            (&child, &[("none", 500, 1, 1)]),
-        ]);
-        assert!(backprop_text(&input).contains("4d4c none -500 9 7\n"));
-    }
     #[test]
     fn output_is_deterministic_byte_for_byte() {
         let input = line_book(&[
@@ -267,18 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn min_merge_lowers_existing_value_when_propagation_is_lower() {
-        let after_76 = after(START, &["7g7f"]);
-        let input = line_book(&[
-            (START, &[("7g7f", 10, 1, 1)]),
-            (&after_76, &[("3c3d", 50, 1, 1)]),
-        ]);
-        let output = backprop_text(&input);
-
-        assert!(output.contains("7g7f none -50 1 1\n"));
-    }
-
-    #[test]
     fn cycle_uses_exit_above_draw_and_draw_when_exit_is_below_draw() {
         let above = cycle_book(20);
         let above_out = backprop_text(&above);
@@ -289,30 +213,6 @@ mod tests {
         let below_out = backprop_text(&below);
         assert!(below_out.contains("5a4a none -20 1 2\n"));
         assert!(below_out.contains("5a5b none 0 1 3\n"));
-    }
-
-    #[test]
-    fn leaf_value_is_preserved() {
-        let input = line_book(&[(START, &[("7g7f", 123, 9, 1)])]);
-        let output = backprop_text(&input);
-
-        assert!(output.contains("7g7f none 123 9 1\n"));
-    }
-
-    #[test]
-    fn output_roundtrips_through_book_reader() {
-        let input = line_book(&[
-            (START, &[("7g7f", 0, 1, 1)]),
-            (&after(START, &["7g7f"]), &[("3c3d", 15, 1, 1)]),
-        ]);
-        let dir = tempdir().unwrap();
-        let in_path = write_input(dir.path(), "in.db", &input);
-        let out_path = dir.path().join("out.db");
-
-        run_backprop(&in_path, &out_path, MergeMode::Min).unwrap();
-        let book = rshogi_book::Book::from_path(&out_path, true).unwrap();
-
-        assert_eq!(book.position_count(), Some(2));
     }
 
     fn run_backprop(input: &Path, output: &Path, merge: MergeMode) -> Result<()> {

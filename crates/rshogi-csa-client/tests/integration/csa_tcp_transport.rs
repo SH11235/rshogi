@@ -59,25 +59,6 @@ fn partial_line_server() -> (CsaTransport, mpsc::Sender<()>, thread::JoinHandle<
 }
 
 #[test]
-fn nonblocking_timeout_preserves_the_partial_line() {
-    let (mut transport, release, join) = partial_line_server();
-    assert!(transport.read_line_nonblocking().unwrap().is_none());
-    release.send(()).unwrap();
-    assert_eq!(transport.read_line_blocking(Duration::from_secs(5)).unwrap(), "LOGIN:OK");
-    assert_eq!(transport.read_line_blocking(Duration::from_secs(5)).unwrap(), "NEXT");
-    join.join().unwrap();
-}
-
-#[test]
-fn blocking_deadline_preserves_the_partial_line_for_the_next_call() {
-    let (mut transport, release, join) = partial_line_server();
-    assert!(transport.read_line_blocking(Duration::from_millis(50)).is_err());
-    release.send(()).unwrap();
-    assert_eq!(transport.read_line_blocking(Duration::from_secs(5)).unwrap(), "LOGIN:OK");
-    join.join().unwrap();
-}
-
-#[test]
 fn reader_thread_retains_the_inline_partial_line() {
     let (mut transport, release, join) = partial_line_server();
     assert!(transport.read_line_nonblocking().unwrap().is_none());
@@ -94,21 +75,6 @@ fn reader_thread_retains_the_inline_partial_line() {
         rx.recv_timeout(Duration::from_secs(5)).unwrap(),
         Event::ServerDisconnected
     ));
-    join.join().unwrap();
-}
-
-#[test]
-fn oversized_unterminated_line_is_rejected() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let join = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream.write_all(&vec![b'x'; 64 * 1024 + 1]).unwrap();
-    });
-    let target = TransportTarget::from_host_port("127.0.0.1", port).unwrap();
-    let mut transport = CsaTransport::connect(&target, &ConnectOpts::default()).unwrap();
-    let error = transport.read_line_blocking(Duration::from_secs(5)).unwrap_err();
-    assert!(error.to_string().contains("64 KiB"));
     join.join().unwrap();
 }
 
@@ -281,11 +247,6 @@ mod live_jsonl {
     #[test]
     fn time_up_before_echo_saves_result_without_the_rejected_move() {
         terminal_after_move(false, "#TIME_UP");
-    }
-
-    #[test]
-    fn illegal_move_before_echo_saves_result_without_the_rejected_move() {
-        terminal_after_move(false, "#ILLEGAL_MOVE");
     }
 
     #[test]

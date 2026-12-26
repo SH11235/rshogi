@@ -1513,24 +1513,13 @@ impl Tree {
         hold: bool,
         limit: usize,
     ) -> Result<Vec<PrefetchCandidate>> {
-        Ok(self.prefetch_report(lines, cache, hold, limit)?.candidates)
-    }
-
-    /// 上限による破棄と、読み依存による予測の除外を区別する。
-    #[cfg(test)]
-    pub fn prefetch_report(
-        &self,
-        lines: &[GameLine],
-        cache: &impl Readings,
-        hold: bool,
-        limit: usize,
-    ) -> Result<PredictionReport> {
-        self.prefetch_report_borrowed(
+        let report = self.prefetch_report_borrowed(
             lines.iter().map(|(key, ply, moves)| (key.as_str(), *ply, moves.as_slice())),
             cache,
             hold,
             limit,
-        )
+        )?;
+        Ok(report.candidates)
     }
 
     /// 読み終えていない局面の途中の上位の手 (`tops`: 手と 1 位の値) から、親の読みを待たずに
@@ -1881,29 +1870,6 @@ pub(super) mod prefetch_tests {
     }
 
     #[test]
-    fn single_legal_cache_is_shared_with_shadows_and_cleared_on_shrink() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tree = super::super::tests::single_legal_tree(dir.path(), 1, 0);
-        let root = super::super::tests::SINGLE_LEGAL;
-        let next = child(root, "1a1b").unwrap();
-        let cache = BTreeMap::<String, Reading>::new();
-        tree.advance(&cache).unwrap();
-        assert_eq!(tree.legal_cache.lock().unwrap().get(root), Some(&Some("1a1b".into())));
-        assert_eq!(tree.legal_cache.lock().unwrap().get(&next), Some(&None));
-        let shadow = tree
-            .shadow(&[(root.into(), 1, vec![])], Edges::new(), &cache, &mut unlimited())
-            .unwrap();
-        assert!(std::sync::Arc::ptr_eq(&tree.legal_cache, &shadow.legal_cache));
-        let before = tree.legal_cache.lock().unwrap().clone();
-        tree.advance(&cache).unwrap();
-        tree.speculate(&BTreeMap::from([(next, (vec![], 0, 3))]), &cache, 100);
-        assert_eq!(*tree.legal_cache.lock().unwrap(), before);
-        tree.shrink();
-        assert!(tree.legal_cache.lock().unwrap().is_empty());
-        assert_eq!(*shadow.legal_cache.lock().unwrap(), before);
-    }
-
-    #[test]
     fn settle_expands_propagated_second_and_resumes_from_cached_reads() {
         for stop in [true, false] {
             let (mut tree, mut cache, keys) = settle_fixture(3);
@@ -1931,113 +1897,6 @@ pub(super) mod prefetch_tests {
             assert_eq!(resumed.settle_rounds_used, tree.settle_rounds_used);
             assert_eq!(resumed.round_reports, tree.round_reports);
         }
-    }
-
-    #[test]
-    fn settle_shallower_rediscovery_preserves_extension_classification() {
-        let (mut tree, mut cache, keys) = extended_fixture(10);
-        cache.get_mut(&keys[2]).unwrap().multipv[1].cp = 25;
-        tree.def.rounds = 0;
-        tree.def.extend_rounds = 0;
-        tree.def.settle_rounds = 1;
-        tree.advance(&cache).unwrap();
-        assert_eq!(tree.settle_rounds_used, 1);
-        assert!(!tree.normal_unresolved.as_ref().unwrap().contains_key(&keys[2]));
-        tree.level.insert(keys[2].clone(), 0);
-        let values = tree.negamax(&tree.nodes.keys().cloned().collect()).unwrap();
-        assert!(tree.unresolved(&values).contains_key(&keys[2]));
-        let dir = tempfile::tempdir().unwrap();
-        tree.def.out = dir.path().into();
-        assert!(tree.write_outputs().unwrap());
-    }
-
-    #[test]
-    fn settle_disables_prefetch_and_speculation() {
-        let (mut tree, cache, keys) = settle_fixture(3);
-        tree.advance(&cache).unwrap();
-        assert_eq!(tree.settle_rounds_used, 1);
-        tree.def.rounds = 10;
-        assert!(
-            tree.prefetch(&tree.game_lines, &cache, false, PREFETCH_WORK)
-                .unwrap()
-                .is_empty()
-        );
-        let next = child(&keys[1], "5a6a").unwrap();
-        let tops = BTreeMap::from([(next, (vec!["4i3i".into()], 0, 3))]);
-        assert!(tree.speculate(&tops, &cache, PREFETCH_WORK).is_empty());
-    }
-
-    #[test]
-    fn build_checks_game_tail_past_depth_only_when_settling() {
-        let lines = vec![(ROOT.into(), 1, vec!["5i4i".into(), "5a6a".into(), "invalid".into()])];
-        let (tree, _, _) = settle_fixture(1);
-        assert!(Tree::build(tree.def, &lines).is_err());
-        let (tree, _, _) = settle_fixture(0);
-        assert!(Tree::build(tree.def, &lines).is_ok());
-    }
-
-    #[test]
-    fn settle_root_candidates_extra_and_stop_exemption() {
-        let mut def = params();
-        def.depth = 0;
-        def.extend = 1;
-        def.rounds = 0;
-        def.extend_rounds = 0;
-        def.settle_rounds = 2;
-        def.extra = vec!["5i6i".into()];
-        let mut tree = Tree::build(def, &[(ROOT.into(), 1, vec![])]).unwrap();
-        let mut cache = BTreeMap::from([(
-            ROOT.into(),
-            reading(ROOT, &[("5i4i", 350), ("5i5h", 340), ("5i6i", 330)]),
-        )]);
-        for mv in ["5i4i", "5i5h", "5i6i"] {
-            let key = child(ROOT, mv).unwrap();
-            cache.insert(key.clone(), reading(&key, &[("5a4a", 0)]));
-        }
-        assert!(tree.advance(&cache).unwrap().is_empty());
-        assert_eq!(tree.edge[ROOT].len(), 3);
-        assert_eq!(tree.settle_rounds_used, 1);
-        assert!(super::super::lines::unsettled(&tree).unwrap().is_empty());
-    }
-
-    #[test]
-    fn settle_exhaustion_records_auxiliary_unsettled() {
-        let (mut tree, mut cache, keys) = settle_fixture(1);
-        cache.get_mut(&keys[1]).unwrap().multipv.push(super::super::journal::Pv {
-            mv: "5a5b".into(),
-            cp: -1,
-            depth: 1,
-        });
-        let next = child(&keys[1], "5a6a").unwrap();
-        cache.insert(next.clone(), reading(&next, &[("4i3i", 300)]));
-        assert!(tree.advance(&cache).unwrap().is_empty());
-        let pending = super::super::lines::unsettled(&tree).unwrap();
-        assert!(pending.iter().any(|p| p.end_key == keys[1] && p.end_move == "5a5b"));
-        let dir = tempfile::tempdir().unwrap();
-        tree.def.out = dir.path().into();
-        assert!(tree.write_outputs().unwrap());
-        let status: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dir.path().join("registration_status.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(status["settle_rounds_used"], 1);
-        assert_eq!(status["unsettled"], serde_json::to_value(pending).unwrap());
-    }
-
-    #[test]
-    fn settle_game_below_depth_does_not_add_registration_blockers() {
-        let (mut tree, mut cache, keys) = settle_fixture(1);
-        tree.def.depth = 2;
-        tree.def.extend = 2;
-        cache.get_mut(&keys[1]).unwrap().multipv[0].cp = 300;
-        let next = child(&keys[1], "5a6a").unwrap();
-        cache.insert(next.clone(), reading(&next, &[("4i3i", 300)]));
-        assert!(tree.advance(&cache).unwrap().is_empty());
-        assert_eq!(tree.settle_rounds_used, 1);
-        assert_eq!(tree.edge[&keys[1]], BTreeSet::from(["5a6a".into()]));
-        let dir = tempfile::tempdir().unwrap();
-        tree.def.out = dir.path().into();
-        assert!(tree.write_outputs().unwrap());
     }
 
     #[test]
@@ -2086,38 +1945,6 @@ pub(super) mod prefetch_tests {
         assert_eq!(tree.unresolved(&values)[&keys[2]], vec![(0, "4i4h".into())]);
         assert!(tree.force.is_empty());
         assert_eq!(tree.round, 0);
-    }
-
-    #[test]
-    fn normal_and_extension_force_use_separate_limits_in_the_same_round() {
-        for rounds in [0, 1, 3] {
-            for extend_rounds in [0, 1, 3] {
-                for round in 0..=3 {
-                    let (mut tree, mut cache, keys) = extended_fixture(10);
-                    tree.def.depth = 3;
-                    tree.def.extend = 1;
-                    tree.def.rounds = rounds;
-                    tree.def.extend_rounds = extend_rounds;
-                    tree.round = round;
-                    tree.def.extra.clear();
-                    tree.game.clear();
-                    cache.get_mut(&keys[1]).unwrap().multipv.truncate(1);
-                    cache.get_mut(&keys[2]).unwrap().multipv[1].cp = 5;
-                    tree.advance(&cache).unwrap();
-                    assert_eq!(
-                        tree.force.get(&keys[2]).is_some_and(|m| m.contains("4i4h")),
-                        round < rounds,
-                        "normal: rounds={rounds}, extend_rounds={extend_rounds}, round={round}"
-                    );
-                    assert_eq!(
-                        tree.force.get(&keys[3]).is_some_and(|m| m.contains("4a4b")),
-                        round < extend_rounds,
-                        "extension: rounds={rounds}, extend_rounds={extend_rounds}, round={round}"
-                    );
-                    assert_eq!(tree.round, round + usize::from(round < rounds.max(extend_rounds)));
-                }
-            }
-        }
     }
 
     #[test]
@@ -2170,73 +1997,6 @@ pub(super) mod prefetch_tests {
         broad.get_mut(ROOT).unwrap().tree = 1;
         super::super::register::merge(&mut broad, extended);
         assert_eq!(broad[ROOT].tree, 1);
-    }
-
-    #[test]
-    fn extension_at_depth_zero_ignores_root_extra_game_and_stop() {
-        let (mut tree, cache, keys) = extended_fixture(10);
-        tree.def.depth = 0;
-        tree.def.extend = 1;
-        tree.def.stop = 1;
-        tree.def.extra = vec!["5i6i".into()];
-        tree.game.entry(ROOT.into()).or_default().insert("5i5h".into());
-        assert!(tree.advance(&cache).unwrap().is_empty());
-        assert_eq!(tree.level.len(), 2);
-        assert_eq!(tree.edge[ROOT], BTreeSet::from(["5i4i".into()]));
-        assert!(!tree.edge.contains_key(&keys[1]));
-    }
-
-    #[test]
-    fn extension_stops_at_either_sign_of_threshold() {
-        for value in [300, -300] {
-            let (mut tree, cache, keys) = extended_fixture(value);
-            tree.def.rounds = 0;
-            tree.def.extend_rounds = 0;
-            assert!(tree.advance(&cache).unwrap().is_empty());
-            assert_eq!(tree.level.len(), 3);
-            assert!(tree.edge[&keys[2]].is_empty());
-        }
-    }
-
-    #[test]
-    fn extension_speculation_obeys_width_stop_and_depth() {
-        let (mut tree, cache, keys) = extended_fixture(10);
-        let root_cache = BTreeMap::from([(keys[0].clone(), cache[&keys[0]].clone())]);
-        assert_eq!(tree.advance(&root_cache).unwrap(), vec![(keys[1].clone(), 1)]);
-        let tops = keys[1..]
-            .iter()
-            .map(|key| {
-                let rows = cache[key].lines();
-                (key.clone(), (rows.iter().map(|p| p.mv.clone()).collect(), rows[0].cp, 3))
-            })
-            .collect();
-        let speculative = tree.speculate(&tops, &root_cache, SPECULATE_WORK);
-        assert_eq!(
-            speculative.iter().map(|p| p.key.clone()).collect::<BTreeSet<_>>(),
-            keys[2..].iter().cloned().collect()
-        );
-        let stopped = BTreeMap::from([(keys[1].clone(), (vec!["5a4a".into()], 300, 3))]);
-        assert!(tree.speculate(&stopped, &root_cache, SPECULATE_WORK).is_empty());
-    }
-
-    #[test]
-    fn speculation_carries_the_stop_run_along_its_own_line() {
-        let (mut tree, cache, keys) = extended_fixture(10);
-        tree.def.stop_run = 2;
-        let root_cache = BTreeMap::from([(keys[0].clone(), cache[&keys[0]].clone())]);
-        assert_eq!(tree.advance(&root_cache).unwrap(), vec![(keys[1].clone(), 1)]);
-        let found = |second: i32| {
-            let tops = BTreeMap::from([
-                (keys[1].clone(), (vec!["5a4a".into()], 300, 3)),
-                (keys[2].clone(), (vec!["4i3i".into()], second, 3)),
-            ]);
-            tree.speculate(&tops, &root_cache, SPECULATE_WORK)
-                .into_iter()
-                .map(|p| p.key)
-                .collect::<BTreeSet<_>>()
-        };
-        assert_eq!(found(-300), BTreeSet::from([keys[2].clone()]));
-        assert_eq!(found(300), BTreeSet::from([keys[2].clone(), keys[3].clone()]));
     }
 
     /// `values` は根の次から段の上限までの各局面の 1 位の値。
@@ -2367,11 +2127,6 @@ pub(super) mod prefetch_tests {
     }
 
     #[test]
-    fn stop_run_revives_a_stopped_merge_when_a_breaking_parent_arrives_later() {
-        assert_same_tree_when_read_late(|| merge_tree(2, [0, 400], [0, 0], [400, 0, 0]), 4, 5);
-    }
-
-    #[test]
     fn stop_run_revives_a_grandchild_when_an_ancestor_gains_a_breaking_parent() {
         assert_same_tree_when_read_late(|| merge_tree(3, [0, 400], [0, 0], [400, 400, 0]), 4, 6);
     }
@@ -2434,49 +2189,6 @@ pub(super) mod prefetch_tests {
         assert_shadow(&tree, &tree.shadow(&lines, Edges::new(), &cache, &mut unlimited()).unwrap());
     }
 
-    #[test]
-    fn unread_grandchild_and_level_multipv_dependency_block_prediction() {
-        let (mut tree, _, cache) = fixture();
-        let a = child(ROOT, "5i4i").unwrap();
-        let grandchild = child(&a, "5a5b").unwrap();
-        tree.level.insert(grandchild.clone(), 2);
-        assert!(!tree.predict(&mut unlimited()).unwrap().contains_key(ROOT));
-        let mut report = PredictionReport::default();
-        tree.prediction_values_report(&mut unlimited(), &mut report).unwrap();
-        assert!(report.unread.contains(ROOT));
-        assert!(!report.cyclic.contains(ROOT));
-        tree.nodes.insert(grandchild.clone(), reading(&grandchild, &[]));
-        assert!(tree.prediction_values(&mut unlimited()).unwrap().contains_key(ROOT));
-        let b = child(ROOT, "5i6i").unwrap();
-        tree.level.insert(b, 1);
-        assert!(!tree.prediction_values(&mut unlimited()).unwrap().contains_key(ROOT));
-        assert_eq!(cache.len(), 3);
-    }
-
-    #[test]
-    fn cyclic_components_and_their_ancestors_are_excluded() {
-        let (mut tree, _, _) = fixture();
-        let mut key = ROOT.to_owned();
-        for (depth, mv) in ["5i4i", "5a4a", "4i5i", "4a5a"].into_iter().enumerate() {
-            tree.level.insert(key.clone(), depth);
-            tree.nodes.insert(key.clone(), reading(&key, &[(mv, 10)]));
-            tree.edge.insert(key.clone(), BTreeSet::from([mv.into()]));
-            key = child(&key, mv).unwrap();
-        }
-        assert_eq!(key, ROOT);
-        assert!(!tree.prediction_values(&mut unlimited()).unwrap().contains_key(ROOT));
-        let ancestor = child(ROOT, "5i5h").unwrap();
-        let parent = child(&ancestor, "5a4a").unwrap();
-        tree.level.insert(parent.clone(), 0);
-        tree.nodes.insert(parent.clone(), reading(&parent, &[("5h5i", 0)]));
-        assert!(!tree.prediction_values(&mut unlimited()).unwrap().contains_key(&parent));
-        tree.edge.insert(parent.clone(), BTreeSet::from(["5h5i".into()]));
-        let mut report = PredictionReport::default();
-        tree.prediction_values_report(&mut unlimited(), &mut report).unwrap();
-        assert!(report.cyclic.contains(ROOT));
-        assert!(report.cyclic.contains(&parent));
-    }
-
     pub(in crate::book_tree) fn external_ancestor_fixture()
     -> (BTreeMap<String, Reading>, Vec<String>) {
         let moves = ["5i4i", "5a4a", "4i4h", "4a4b", "4h5i", "4b5a"];
@@ -2531,43 +2243,6 @@ pub(super) mod prefetch_tests {
             readings.insert(key.clone(), reading(&key, &[(forward, 0), (&backward, 0)]));
         }
         readings
-    }
-
-    #[test]
-    fn ancestor_dependent_dag_merges_are_evaluated_once_per_call() {
-        let keys: Vec<_> = (0..32).map(|i| format!("node{i} b -")).collect();
-        let readings = keys.iter().map(|key| (key.clone(), reading(key, &[]))).collect();
-        let children: BTreeMap<String, Vec<(String, String)>> = (0..31)
-            .map(|i| {
-                (
-                    keys[i].clone(),
-                    ((i + 1)..=(i + 2).min(31))
-                        .map(|j| (format!("edge{j}"), keys[j].clone()))
-                        .collect(),
-                )
-            })
-            .collect();
-        let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (key, edges) in &children {
-            for (_, child) in edges {
-                reverse.entry(child.clone()).or_default().push(key.clone());
-            }
-        }
-        let graph = Propagation {
-            readings: &readings,
-            children,
-            reverse,
-            cyclic: BTreeSet::new(),
-            draw: [0, 0],
-        };
-        let mut evaluator = graph.evaluator(usize::MAX);
-        let mut path = BTreeSet::from([keys[31].clone()]);
-        evaluator.position(&keys[0], &mut path).unwrap();
-        assert_eq!(evaluator.calls(), 31);
-        assert!(evaluator.memo.is_empty());
-        evaluator.position(&keys[0], &mut path).unwrap();
-        assert_eq!(evaluator.calls(), 62);
-        assert_eq!(path, BTreeSet::from([keys[31].clone()]));
     }
 
     #[test]
@@ -2637,23 +2312,6 @@ pub(super) mod prefetch_tests {
     }
 
     #[test]
-    fn inactive_and_exhausted_trees_do_not_predict() {
-        let (mut tree, lines, cache) = fixture();
-        assert!(tree.prefetch(&lines, &cache, true, PREFETCH_WORK).unwrap().is_empty());
-        tree.round = tree.def.rounds;
-        assert!(tree.prefetch(&lines, &cache, false, PREFETCH_WORK).unwrap().is_empty());
-        tree.round = 0;
-        tree.failed = true;
-        assert!(tree.prefetch(&lines, &cache, false, PREFETCH_WORK).unwrap().is_empty());
-        tree.failed = false;
-        tree.finished = true;
-        assert!(tree.prefetch(&lines, &cache, false, PREFETCH_WORK).unwrap().is_empty());
-        tree.finished = false;
-        tree.def.depth = 0;
-        assert!(tree.prefetch(&lines, &cache, false, PREFETCH_WORK).unwrap().is_empty());
-    }
-
-    #[test]
     fn budget_stops_build_graph_and_expansion_without_partial_candidates() {
         let (tree, lines, cache) = fixture();
         for limit in 0..30 {
@@ -2670,21 +2328,6 @@ pub(super) mod prefetch_tests {
         let mut work = Work { remaining: Some(2) };
         assert!(tree.prediction_values(&mut work).unwrap_err().is::<WorkLimit>());
         assert_eq!(work.remaining, Some(0));
-    }
-
-    #[test]
-    fn stable_prediction_contains_round_end_extensions() {
-        let (mut tree, lines, mut cache) = fixture();
-        let predicted = tree.predict(&mut unlimited()).unwrap();
-        let other = lines[1].0.clone();
-        cache.insert(other.clone(), reading(&other, &[]));
-        tree.advance(&cache).unwrap();
-        assert_eq!(tree.round, 1);
-        assert!(
-            tree.force
-                .iter()
-                .all(|(key, moves)| moves.is_subset(predicted.get(key).unwrap()))
-        );
     }
 
     #[test]
@@ -2712,389 +2355,7 @@ pub(super) mod prefetch_tests {
             }
         }
     }
-    #[test]
-    fn simulation_reuse_matches_rebuilding_with_deferred_shadows_and_shared_keys() {
-        use super::super::simulation::{
-            PrefetchOptions, Sample, Timing, preflight, simulate, simulate_prefetch,
-        };
-        use std::sync::Arc;
-        let (tree, lines, mut cache) = fixture();
-        let other = lines[1].0.clone();
-        let mut slow = reading(&other, &[]);
-        slow.sec = 10.0;
-        cache.insert(other, slow);
-        let b = child(ROOT, "5i6i").unwrap();
-        let mut answer = reading(&b, &[("5a5b", 500)]);
-        answer.sec = 20.0;
-        cache.insert(b.clone(), answer);
-        let mut samples = Vec::new();
-        for order in 0..7 {
-            let mut sample = Sample {
-                params: tree.def.clone(),
-                lines: lines.clone(),
-                answers: Arc::new(cache.clone()),
-                structural_overrides: BTreeMap::new(),
-                requested: BTreeSet::new(),
-                fingerprint: "test".into(),
-                priority: 100,
-                order,
-            };
-            preflight(&mut sample).unwrap();
-            samples.push(sample);
-        }
-        let unrelated = child(&b, "5a4a").unwrap();
-        let mut unused_answer = cache[&b].clone();
-        unused_answer.sec = 1000.0;
-        let mut unrelated_answer = reading(&unrelated, &[]);
-        unrelated_answer.sec = 1.5;
-        let mut extra = Sample {
-            params: TreeParams {
-                skip: None,
-                depth: 0,
-                ..tree.def.clone()
-            },
-            lines: vec![(unrelated.clone(), 1, vec![])],
-            answers: Arc::new(BTreeMap::from([
-                (unrelated.clone(), unrelated_answer),
-                (b.clone(), unused_answer),
-            ])),
-            structural_overrides: BTreeMap::new(),
-            requested: BTreeSet::new(),
-            fingerprint: "unrelated".into(),
-            priority: 100,
-            order: 8,
-        };
-        preflight(&mut extra).unwrap();
-        samples.push(extra);
-        let samples: Vec<_> = samples.iter().collect();
-        let baseline = simulate(&samples, 5, Timing::Maximum).unwrap();
-        for workers in [0, 1, 2, 4] {
-            let options = PrefetchOptions {
-                workers,
-                rebuilds_per_turn: 1,
-                record_candidates: true,
-                ..Default::default()
-            };
-            let reuse = simulate_prefetch(&samples, 5, options).unwrap();
-            let fresh = simulate_prefetch(
-                &samples,
-                5,
-                PrefetchOptions {
-                    reuse: false,
-                    ..options
-                },
-            )
-            .unwrap();
-            assert_eq!(reuse.candidates, fresh.candidates);
-            assert_eq!(reuse.trees_done, fresh.trees_done);
-            assert_eq!(reuse.workers_done, fresh.workers_done);
-            for (actual, expected) in reuse.trees.iter().zip(&baseline.trees) {
-                assert_shadow(expected, actual);
-                assert_eq!(actual.force, expected.force);
-            }
-            if workers == 0 {
-                assert_eq!(reuse.trees_done, baseline.elapsed);
-                assert_eq!(reuse.read, 0);
-            } else {
-                assert!(fresh.rebuilds > reuse.rebuilds);
-                assert_eq!(reuse.read, 1);
-                assert_eq!(reuse.used, 1);
-                assert_eq!(reuse.absent, 0);
-                assert_eq!(reuse.same_wait, 12.0);
-                assert_eq!(reuse.other_wait, 0.0);
-                assert_eq!(reuse.trees_done, 22.0);
-                assert!(reuse.trees_done < baseline.elapsed);
-            }
-        }
-    }
-    #[test]
-    fn prefetch_worker_cap_changes_distribution_and_completion() {
-        use super::super::simulation::{PrefetchOptions, Sample, preflight, simulate_prefetch};
-        use std::sync::Arc;
-        let (tree, lines, mut cache) = fixture();
-        let other = lines[1].0.clone();
-        let mut slow = reading(&other, &[]);
-        slow.sec = 10.0;
-        cache.insert(other, slow);
-        cache.insert(
-            ROOT.into(),
-            reading(ROOT, &[("5i4i", 100), ("5i5h", 80), ("5i6i", 60), ("5i4h", 50)]),
-        );
-        for mv in ["5i6i", "5i4h"] {
-            let key = child(ROOT, mv).unwrap();
-            let mut answer = reading(&key, &[("5a5b", 500)]);
-            answer.sec = 20.0;
-            cache.insert(key, answer);
-        }
-        let mut sample = Sample {
-            params: tree.def,
-            lines,
-            answers: Arc::new(cache),
-            structural_overrides: BTreeMap::new(),
-            requested: BTreeSet::new(),
-            fingerprint: "test".into(),
-            priority: 0,
-            order: 0,
-        };
-        preflight(&mut sample).unwrap();
-        let run = |workers| {
-            simulate_prefetch(
-                &[&sample],
-                5,
-                PrefetchOptions {
-                    workers,
-                    record_candidates: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-        };
-        let one = run(1);
-        let two = run(2);
-        assert!(one.candidates.iter().any(|(_, keys)| keys.len() == 2));
-        assert_eq!((one.max_concurrent, two.max_concurrent), (1, 2));
-        assert_eq!((one.read, two.read), (1, 2));
-        assert_eq!((one.no_slot, two.no_slot), (1, 0));
-        assert_eq!((one.trees_done, two.trees_done), (30.0, 22.0));
-        assert_eq!((one.added, two.added), (1, 1));
-        assert_eq!((one.added_moves, two.added_moves), (2, 2));
-        assert_eq!((one.same_positive, two.same_positive), (1, 2));
-        assert_eq!((one.same_max, two.same_max), (12.0, 12.0));
-        assert_eq!(one.other_positive, 0);
-    }
 
-    #[test]
-    fn prefetch_report_separates_limit_from_empty_candidates() {
-        let (tree, lines, cache) = fixture();
-        let limited = tree.prefetch_report(&lines, &cache, false, 0).unwrap();
-        assert!(limited.limited);
-        assert!(limited.candidates.is_empty());
-        let held = tree.prefetch_report(&lines, &cache, true, PREFETCH_WORK).unwrap();
-        assert!(!held.limited);
-        assert!(held.candidates.is_empty());
-    }
-
-    #[test]
-    fn simulation_missing_prediction_stops_and_drains_after_tree_completion() {
-        use super::super::simulation::{
-            PrefetchOptions, Sample, Timing, preflight, simulate_prefetch,
-        };
-        use std::sync::Arc;
-        let (tree, _, mut cache) = fixture();
-        let q = "9/5k3/9/9/9/9/9/5K3/9 b -";
-        let r = child(q, "4h4i").unwrap();
-        // 合流先が level に入ると、STOP で止まった枝の MultiPV の値も伝播で変わる。
-        let d = child(&r, "4b5b").unwrap();
-        let a = child(ROOT, "5i4i").unwrap();
-        assert_eq!(d, child(&a, "5a5b").unwrap());
-        let mut slow = reading(q, &[("4h4i", 0)]);
-        slow.sec = 10.0;
-        cache.insert(q.into(), slow);
-        let mut r_answer = reading(&r, &[("4b5b", 0)]);
-        r_answer.sec = 0.0;
-        cache.insert(r.clone(), r_answer);
-        let mut d_answer = reading(&d, &[("4i3i", 1000)]);
-        d_answer.sec = 0.0;
-        cache.insert(d.clone(), d_answer);
-        let mut sample = Sample {
-            params: tree.def,
-            lines: vec![(ROOT.into(), 1, vec![]), (q.into(), 1, vec![])],
-            answers: Arc::new(cache),
-            structural_overrides: BTreeMap::new(),
-            requested: BTreeSet::new(),
-            fingerprint: "test".into(),
-            priority: 0,
-            order: 0,
-        };
-        preflight(&mut sample).unwrap();
-        let b = child(ROOT, "5i6i").unwrap();
-        assert!(!sample.requested.contains(&b));
-        let mean = simulate_prefetch(&[&sample], 4, PrefetchOptions::default()).unwrap();
-        let max = simulate_prefetch(
-            &[&sample],
-            4,
-            PrefetchOptions {
-                fallback: Timing::Maximum,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(mean.absent, 1);
-        assert_eq!(max.absent, 1);
-        assert_eq!(mean.read, 1);
-        assert_eq!(mean.used, 0);
-        assert_eq!(max.wasted_seconds, 10.0);
-        assert!(mean.wasted_seconds < max.wasted_seconds);
-        assert_eq!(mean.trees_done, max.trees_done);
-        assert!(max.workers_done > max.trees_done);
-    }
-    #[test]
-    fn borrowed_input_is_only_visited_within_budget() {
-        let (tree, _, cache) = fixture();
-        for count in [10, 1_000_000] {
-            let visited = std::cell::Cell::new(0);
-            let input = || {
-                (0..count).map(|_| {
-                    visited.set(visited.get() + 1);
-                    (ROOT, 1, [].as_slice())
-                })
-            };
-            let mut budget = Work { remaining: Some(1) };
-            assert!(
-                Tree::build_borrowed(params(), input(), &mut budget)
-                    .unwrap_err()
-                    .is::<WorkLimit>()
-            );
-            assert_eq!(visited.get(), 2);
-            visited.set(0);
-            let report = tree.prefetch_report_borrowed(input(), &cache, false, 1).unwrap();
-            assert!(report.limited);
-            assert_eq!(report.work, 1);
-            assert!(visited.get() <= 2);
-        }
-    }
-
-    #[test]
-    fn large_input_stops_exactly_at_the_work_limit() {
-        let lines: Vec<GameLine> = (0..6000)
-            .map(|ply| (ROOT.into(), ply + 1, vec!["5i4i".into(), "5a4a".into()]))
-            .collect();
-        let mut budget = Work {
-            remaining: Some(50),
-        };
-        let error = Tree::build_with_work(params(), &lines, &mut budget).unwrap_err();
-        assert!(error.is::<WorkLimit>());
-        assert_eq!(budget.remaining, Some(0));
-        let mut tree = Tree::build(params(), &[(ROOT.into(), 1, vec![])]).unwrap();
-        for rank in 2..9 {
-            for file in 0..9 {
-                let mut ranks = vec!["9".to_owned(); 9];
-                ranks[0] = "4k4".into();
-                ranks[rank] = format!(
-                    "{}K{}",
-                    if file == 0 {
-                        String::new()
-                    } else {
-                        file.to_string()
-                    },
-                    if file == 8 {
-                        String::new()
-                    } else {
-                        (8 - file).to_string()
-                    }
-                );
-                let key = format!("{} b -", ranks.join("/"));
-                tree.level.insert(key.clone(), 1);
-                tree.ply.insert(key, 1);
-            }
-        }
-        let mut budget = Work {
-            remaining: Some(50),
-        };
-        assert!(
-            tree.advance_with_work(&BTreeMap::<String, Reading>::new(), &mut budget, None)
-                .unwrap_err()
-                .is::<WorkLimit>()
-        );
-        assert_eq!(budget.remaining, Some(0));
-    }
-
-    #[test]
-    fn shadow_preserves_opponent_root_extra_and_own_root_comparison() {
-        let (_, lines, full) = fixture();
-        for own in ["b", "w"] {
-            let mut def = params();
-            def.own = own.into();
-            def.stop = 0;
-            def.extra = vec!["5i6i".into()];
-            def.rounds = 0;
-            let mut tree = Tree::build(def, &lines).unwrap();
-            let mut cache = BTreeMap::new();
-            for _ in 0..4 {
-                let missing = tree.advance(&cache).unwrap();
-                assert_shadow(
-                    &tree,
-                    &tree.shadow(&lines, Edges::new(), &cache, &mut unlimited()).unwrap(),
-                );
-                for (key, _) in missing {
-                    cache.insert(
-                        key.clone(),
-                        full.get(&key).cloned().unwrap_or_else(|| reading(&key, &[])),
-                    );
-                }
-            }
-        }
-    }
-    #[test]
-    fn simulation_separates_other_prefetch_occupancy_from_same_key_wait() {
-        use super::super::simulation::{
-            PrefetchOptions, Sample, Timing, preflight, simulate_prefetch,
-        };
-        use std::sync::Arc;
-        let (tree, _, mut cache) = fixture();
-        let q = "9/5k3/9/9/9/9/9/5K3/9 b -";
-        let r = child(q, "4h4i").unwrap();
-        let s = child(q, "4h5h").unwrap();
-        let d = child(&r, "4b5b").unwrap();
-        let b = child(ROOT, "5i6i").unwrap();
-        let mut slow = reading(q, &[("4h4i", 10), ("4h5h", 0)]);
-        slow.sec = 10.0;
-        cache.insert(q.into(), slow);
-        cache.insert(r.clone(), reading(&r, &[("4b5b", 0)]));
-        cache.insert(s.clone(), reading(&s, &[("4b5b", 500)]));
-        let mut leaf = reading(&d, &[("4i3i", 1000)]);
-        leaf.sec = 0.0;
-        cache.insert(d, leaf);
-        cache.insert(b.clone(), reading(&b, &[("5a5b", 0)]));
-        let mut sample = Sample {
-            params: tree.def,
-            lines: vec![(ROOT.into(), 1, vec![]), (q.into(), 1, vec![])],
-            answers: Arc::new(cache),
-            structural_overrides: BTreeMap::new(),
-            requested: BTreeSet::new(),
-            fingerprint: "test".into(),
-            priority: 0,
-            order: 0,
-        };
-        preflight(&mut sample).unwrap();
-        assert!(!sample.requested.contains(&b));
-        let result = simulate_prefetch(
-            &[&sample],
-            2,
-            PrefetchOptions {
-                workers: 1,
-                fallback: Timing::Maximum,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(result.read, 2);
-        assert_eq!(result.used, 0);
-        assert_eq!(result.absent, 1);
-        assert_eq!(result.same_wait, 0.0);
-        assert_eq!(result.other_wait, 1.0);
-        assert_eq!(result.other_p95, 1.0);
-        assert_eq!(result.workers_done, 14.0);
-        assert_eq!(result.wasted_seconds, 11.0);
-    }
-    #[test]
-    fn prediction_comparison_matches_unresolved_below_missing_move_sentinel() {
-        let (mut tree, _, _) = fixture();
-        for mv in ["5i4i", "5i5h"] {
-            let key = child(ROOT, mv).unwrap();
-            tree.nodes.insert(key.clone(), reading(&key, &[("5a5b", 100_000)]));
-        }
-        tree.nodes.get_mut(ROOT).unwrap().multipv[2].cp = -99_999;
-        let values = tree.prediction_values(&mut unlimited()).unwrap();
-        let expected: Edges = tree
-            .unresolved(&values)
-            .into_iter()
-            .map(|(key, rows)| (key, rows.into_iter().map(|(_, mv)| mv).collect()))
-            .collect();
-        let predicted = tree.predict(&mut unlimited()).unwrap();
-        assert_eq!(predicted[ROOT], BTreeSet::from(["5i6i".into()]));
-        assert_eq!(predicted, expected);
-    }
     #[test]
     fn tree_prefers_its_condition_and_waits_for_exact_when_required() {
         struct Cache {

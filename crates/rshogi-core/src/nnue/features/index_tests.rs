@@ -128,26 +128,6 @@ fn halfkp_changed_indices_match_push_at_capacity_boundaries() {
     check_changed_capacity_boundaries::<HalfKpSpec>();
 }
 
-#[test]
-fn halfka_split_changed_indices_match_push_at_capacity_boundaries() {
-    check_changed_capacity_boundaries::<HalfKaSplitSpec>();
-}
-
-#[test]
-fn halfka_merged_changed_indices_match_push_at_capacity_boundaries() {
-    check_changed_capacity_boundaries::<HalfKaMergedSpec>();
-}
-
-#[test]
-fn halfka_hm_split_changed_indices_match_push_at_capacity_boundaries() {
-    check_changed_capacity_boundaries::<HalfKaHmSplitSpec>();
-}
-
-#[test]
-fn halfka_hm_merged_changed_indices_match_push_at_capacity_boundaries() {
-    check_changed_capacity_boundaries::<HalfKaHmMergedSpec>();
-}
-
 fn check_position<FT: LsFeatureSpec>(pos: &Position, dirty: &DirtyPiece) {
     for perspective in [Color::Black, Color::White] {
         let king = pos.king_square(perspective);

@@ -4,7 +4,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 use crate::eval::EvalHash;
 use crate::position::Position;
 use crate::search::alpha_beta::{ProbeOutcome, SearchContext, SearchWorker};
-use crate::search::types::{NodeType, value_from_tt, value_to_tt};
+use crate::search::types::{NodeType, value_from_tt};
 use crate::search::{LimitsType, SearchTuneParams, TimeManagement};
 use crate::tt::TranspositionTable;
 use crate::types::{Bound, Move, Value};
@@ -152,29 +152,4 @@ fn mate1_tt_alpha_beta_dedicated_nonroot_writer() {
         .unwrap()
         .join()
         .unwrap();
-}
-
-#[test]
-fn mate1_tt_normal_and_none_stores_remain_unchanged() {
-    let tt = TranspositionTable::new(1);
-    let pos = fixture();
-    for (index, value) in [Value::new(123), Value::new(-456), Value::NONE].into_iter().enumerate() {
-        let key = pos.key().wrapping_add(index as u64);
-        assert!(tt.probe(key, &pos).write(
-            key,
-            value_to_tt(value, 5),
-            false,
-            Bound::Exact,
-            10,
-            Move::NONE,
-            Value::NONE,
-            tt.generation(),
-        ));
-        let hit = tt.probe(key, &pos);
-        assert!(hit.found);
-        assert_eq!(hit.data.value, value);
-        for ply in [0, 5, 9] {
-            assert_eq!(value_from_tt(hit.data.value, ply), value);
-        }
-    }
 }

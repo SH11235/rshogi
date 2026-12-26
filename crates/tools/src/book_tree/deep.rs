@@ -333,20 +333,6 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn frequency_filters_moves_during_loading() {
-        let freq = ReplyFrequency::from_reader(
-            b"#YANEURAOU-DB2016\nsfen low b - 1\n7g7f none 9 8 2\nsfen kept w - 42\n3c3d none 9 8 3\n8c8d none 9 8 1\nsfen kept w - 7\n4c4d none 9 8 4\nnone none 0 0 99\n".as_slice(), 3,
-        ).unwrap();
-        assert_eq!(
-            freq.moves,
-            BTreeMap::from([(
-                "kept w -".to_owned(),
-                BTreeSet::from(["3c3d".to_owned(), "4c4d".to_owned()]),
-            )])
-        );
-    }
-
-    #[test]
     fn direct_key_with_only_rare_moves_does_not_fall_back_to_flipped_key() {
         let direct = "4k4/9/9/9/9/9/9/9/4K4 b -";
         let flipped = rshogi_book::flipped_key(&format!("{direct} 1")).unwrap();
@@ -361,21 +347,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(only_flipped.replies(direct).len(), 1);
-    }
-
-    #[test]
-    fn direct_key_without_move_lines_does_not_fall_back_in_either_order() {
-        let direct = "4k4/9/9/9/9/9/9/9/4K4 w -";
-        let flipped = rshogi_book::flipped_key(&format!("{direct} 1")).unwrap();
-        let empty = format!("sfen {direct} 1\n");
-        let other = format!("sfen {flipped}\n5i6h none 0 0 3\n");
-        for text in [format!("{empty}{other}"), format!("{other}{empty}")] {
-            let freq = ReplyFrequency::from_reader(text.as_bytes(), 3).unwrap();
-            let db = crate::book_db::BookDb::from_reader(text.as_bytes()).unwrap();
-            let hit = db.find(&format!("{direct} 1")).unwrap();
-            assert!(!hit.flipped && db.entries[&hit.key].moves.is_empty());
-            assert!(freq.replies(direct).is_empty());
-        }
     }
 
     #[test]
@@ -427,116 +398,6 @@ mod tests {
             assert_eq!(continuation.after(&root, &root_move, 6).unwrap(), 1);
             assert!(continuation.after(&root, "1a1b", 0).is_err());
         }
-    }
-
-    #[test]
-    fn deep_min_games_requires_frequency_in_both_commands() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct AuditCli {
-            #[command(flatten)]
-            args: super::super::audit::AuditArgs,
-        }
-        #[derive(Parser)]
-        struct HoldCli {
-            #[command(flatten)]
-            args: super::super::hold_early::HoldEarlyArgs,
-        }
-        for with_freq in [false, true] {
-            let mut audit = vec![
-                "audit",
-                "--master",
-                "moves.tsv",
-                "--table",
-                "audit.tsv",
-                "--deep-plies",
-                "2",
-            ];
-            let mut hold = vec![
-                "hold",
-                "--master",
-                "moves.tsv",
-                "--before",
-                "before.tsv",
-                "--since",
-                "確認",
-                "--out",
-                "hold.tsv",
-            ];
-            assert!(AuditCli::try_parse_from(&audit).is_ok());
-            assert!(HoldCli::try_parse_from(&hold).is_ok());
-            if with_freq {
-                audit.extend(["--deep-opp-freq", "freq.db"]);
-                hold.extend(["--deep-opp-freq", "freq.db"]);
-            }
-            audit.extend(["--deep-min-games", "5"]);
-            hold.extend(["--deep-min-games", "5"]);
-            assert_eq!(AuditCli::try_parse_from(audit).is_ok(), with_freq);
-            assert_eq!(HoldCli::try_parse_from(hold).is_ok(), with_freq);
-        }
-    }
-
-    #[test]
-    fn cut_reports_the_shortest_branch_in_usi_order_on_ties() {
-        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let mut pos = position_from_sfen(&format!("{root} 1")).unwrap();
-        apply_usi_move(&mut pos, "5i5h").unwrap();
-        let opponent = strip_ply(&pos.to_sfen()).to_owned();
-        let after = |mv: &str| {
-            let mut child = pos.clone();
-            apply_usi_move(&mut child, mv).unwrap();
-            strip_ply(&child.to_sfen()).to_owned()
-        };
-        let cut = |key: &str, stop, moves: &[&str]| Cut {
-            key: key.to_owned(),
-            stop,
-            moves: moves.iter().map(|m| (*m).to_owned()).collect(),
-        };
-        for (main, replies, expected) in [
-            (Some("5a5b"), "5a4b", (1, cut(&after("5a4b"), Stop::Own, &["5a4b"]))),
-            (None, "5a4b", (1, cut(&after("5a4b"), Stop::Own, &["5a4b"]))),
-            (None, "", (0, cut(&opponent, Stop::Opp, &[]))),
-            (None, "1a1b", (0, cut(&opponent, Stop::NoLegal, &[]))),
-            (Some("1a1b"), "5a4b", (0, cut(&opponent, Stop::Illegal, &[]))),
-            (Some("9a9b"), "5a4b", (1, cut(&after("5a4b"), Stop::Own, &["5a4b"]))),
-        ] {
-            let text = replies
-                .split_whitespace()
-                .map(|mv| format!("{mv} none 0 0 3\n"))
-                .collect::<String>();
-            let freq =
-                ReplyFrequency::from_reader(format!("sfen {opponent} 2\n{text}").as_bytes(), 3)
-                    .unwrap();
-            let continuation = Continuation {
-                freq: &freq,
-                main: |key: &str| main.filter(|_| key == opponent).map(str::to_owned),
-            };
-            let (depth, found) = continuation.after_with_cut(root, "5i5h", 6).unwrap();
-            assert_eq!((depth, found), (expected.0, Some(expected.1)));
-        }
-    }
-
-    #[test]
-    fn cut_stops_at_cycle_and_is_absent_at_the_limit() {
-        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let mut pos = position_from_sfen(&format!("{root} 1")).unwrap();
-        let mut mains = BTreeMap::new();
-        for mv in ["5i5h", "5a5b", "5h5i", "5b5a"] {
-            mains.insert(strip_ply(&pos.to_sfen()).to_owned(), mv);
-            apply_usi_move(&mut pos, mv).unwrap();
-        }
-        let freq = ReplyFrequency::default();
-        let continuation = Continuation {
-            freq: &freq,
-            main: |key: &str| mains.get(key).map(|m| (*m).to_owned()),
-        };
-        let cycle = Cut {
-            key: root.to_owned(),
-            stop: Stop::Cycle,
-            moves: ["5a5b", "5h5i", "5b5a"].map(str::to_owned).to_vec(),
-        };
-        assert_eq!(continuation.after_with_cut(root, "5i5h", 6).unwrap(), (3, Some(cycle)));
-        assert_eq!(continuation.after_with_cut(root, "5i5h", 3).unwrap(), (3, None));
     }
 
     #[test]

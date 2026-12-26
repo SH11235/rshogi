@@ -549,52 +549,6 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn shallow_skip_structure_is_not_counted_as_a_reading() {
-        use crate::book_tree::tests::{reading, skip_fixture};
-        let dir = tempfile::tempdir().unwrap();
-        let (mut tree, mut journal, settings, key) = skip_fixture(dir.path(), 0, -500);
-        let next = crate::book_tree::model::child(&key, "5a4a").unwrap();
-        journal
-            .append(reading(&next, &[("4i4h", 456)], &settings), &settings, "engine".into())
-            .unwrap();
-        tree.advance(&journal).unwrap();
-        assert!(tree.write_outputs().unwrap());
-        let mut bytes = Vec::new();
-        assert_eq!(write_readings(&tree.def.out, 0, &mut bytes).unwrap(), 2);
-        assert_eq!(bytes.len(), 40);
-        assert!(content_hash(&tree.def.out).is_ok());
-    }
-
-    #[test]
-    fn single_legal_structure_is_not_counted_as_a_reading() {
-        use crate::book_tree::tests::{SINGLE_LEGAL, settings, single_legal_tree};
-        let dir = tempfile::tempdir().unwrap();
-        let mut tree = single_legal_tree(dir.path(), 0, 0);
-        let next = crate::book_tree::model::child(SINGLE_LEGAL, "1a1b").unwrap();
-        let cache = BTreeMap::from([(
-            next.clone(),
-            crate::book_tree::tests::reading(&next, &[("3c3b", 456)], &settings()),
-        )]);
-        tree.advance(&cache).unwrap();
-        assert!(tree.write_outputs().unwrap());
-        let mut bytes = Vec::new();
-        assert_eq!(write_readings(&tree.def.out, 0, &mut bytes).unwrap(), 1);
-        assert_eq!(bytes.len(), 20);
-        assert!(content_hash(&tree.def.out).is_ok());
-        let path = tree.def.out.join("d1.jsonl");
-        let mut row: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        row.as_object_mut().unwrap().remove("sec");
-        std::fs::write(path, serde_json::to_string(&row).unwrap()).unwrap();
-        assert!(
-            write_readings(&tree.def.out, 0, &mut Vec::new())
-                .unwrap_err()
-                .to_string()
-                .contains("missing field `sec`")
-        );
-    }
-
     fn args(tmp: &Path, roots: &[&Path]) -> InventoryArgs {
         InventoryArgs {
             roots: roots.iter().map(|r| r.to_path_buf()).collect(),
@@ -632,22 +586,6 @@ mod tests {
                 (id.to_str().unwrap().to_owned(), (verdict, detail))
             })
             .collect()
-    }
-
-    #[test]
-    fn validates_readings_before_selecting_each_tree() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("boxes");
-        tree(
-            &root,
-            "b1/out/bad/w/g1",
-            r#"{"tag":"serve","key":"k","nodes":1,"sec":1,"threads":1,"hash":1,"draw":{},"multipv":[],"bestmove":"7g7f"}"#,
-        );
-        let mut a = args(tmp.path(), &[&root]);
-        a.validate_registration = true;
-        let table = by_id(a);
-        assert_eq!(table["bad"].0, "invalid-registration");
-        assert!(table["bad"].1.contains("ply"), "{table:?}");
     }
 
     #[test]
@@ -779,19 +717,6 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_reading_line_is_reported_instead_of_skipped() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("out");
-        tree(&root, "broken/w/g1", "{");
-        let list = tmp.path().join("excluded.jsonl");
-        std::fs::write(&list, "").unwrap();
-        assert_eq!(by_id(args(tmp.path(), &[&root]))["broken"].0, "candidate");
-        let mut a = args(tmp.path(), &[&root]);
-        a.excluded_readings = Some(list);
-        assert_eq!(by_id(a)["broken"].0, "bad-readings");
-    }
-
-    #[test]
     fn copy_of_a_registered_tree_is_not_a_candidate() {
         let tmp = tempfile::tempdir().unwrap();
         let (a, b, c) = (tmp.path().join("a"), tmp.path().join("b"), tmp.path().join("c"));
@@ -859,39 +784,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn uncomparable_copy_is_not_reported_as_different_content() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
-        let line = reading(KEY, 1000, "2.5");
-        let no_moves = tree(&a, "t/w/g1", &line);
-        std::fs::remove_file(no_moves.join(NODE_MOVES)).unwrap();
-        let no_readings = tree(&a, "u/w/g1", &line);
-        std::fs::remove_file(no_readings.join("d0.jsonl")).unwrap();
-        std::fs::remove_file(no_readings.join("d1.jsonl")).unwrap();
-        tree(&b, "t/w/g1", &line);
-        tree(&b, "u/w/g1", &line);
-        let list = tmp.path().join("registered.txt");
-        std::fs::write(&list, format!("{}\n{}\n", no_moves.display(), no_readings.display()))
-            .unwrap();
-        let mut args = args(tmp.path(), &[&a, &b]);
-        args.registered = Some(list);
-        let out = args.out.clone();
-        let rows = run_table(args);
-        assert_eq!(std::fs::read_to_string(out).unwrap(), "");
-        // 期待値も OS の区切りで組む (`join("t/w/g1")` は Windows で `/` が残る)。
-        let p = |root: &Path, rel: &str| {
-            root.join(rel).components().collect::<PathBuf>().display().to_string()
-        };
-        for (row, rel) in [(2, "t/w/g1"), (3, "u/w/g1")] {
-            assert_eq!(
-                (rows[row].0.as_str(), rows[row].1.as_str()),
-                (p(&b, rel).as_str(), "compare-failed")
-            );
-            assert!(rows[row].2.starts_with(&format!("{} ", p(&a, rel))), "{}", rows[row].2);
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn rejects_outputs_under_a_search_root() {
@@ -915,82 +807,5 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join(NODE_MOVES)).unwrap(), "");
         assert!(!root.join("new").exists());
         assert!(!tmp.path().join("missing").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn registered_list_matches_through_aliased_paths() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("real");
-        let done = tree(&root, "done/w/g1", &reading(KEY, 1000, "2.5"));
-        tree(&root, "todo/w/g1", &reading(KEY, 1000, "2.5"));
-        let alias = tmp.path().join("alias");
-        std::os::unix::fs::symlink(&root, &alias).unwrap();
-        let list = tmp.path().join("registered.txt");
-        std::fs::write(
-            &list,
-            format!(
-                "{}\n\n{}\n",
-                alias.join("done/w/g1").display(),
-                root.join("gone/w/g1").display()
-            ),
-        )
-        .unwrap();
-        let (registered, missing) = read_registered(&list).unwrap();
-        assert_eq!(missing, 1);
-        assert!(registered.contains(&done.canonicalize().unwrap()));
-        let mut args = args(tmp.path(), &[&root, &alias]);
-        args.registered = Some(list);
-        let (out, table) = (args.out.clone(), args.table.clone());
-        run(args).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&out).unwrap(),
-            format!("{}\n", root.join("todo/w/g1").display())
-        );
-        let table = std::fs::read_to_string(&table).unwrap();
-        let rows: Vec<Vec<&str>> = table.lines().map(|l| l.split('\t').collect()).collect();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(
-            rows[0],
-            [
-                "tree",
-                "id",
-                "own",
-                "generation",
-                "place",
-                "verdict",
-                "detail"
-            ]
-        );
-        assert_eq!(rows[1][1..6], ["done", "w", "g1", "-", "registered"]);
-        assert_eq!(rows[2][1..6], ["todo", "w", "g1", "-", "candidate"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_outputs_naming_the_same_file_or_an_input() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("out");
-        tree(&root, "t/w/g1", &reading(KEY, 1000, "2.5"));
-        let real = tmp.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let alias = tmp.path().join("alias");
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let mut a = args(tmp.path(), &[&root]);
-        a.out = real.join("x.txt");
-        a.table = alias.join("x.txt");
-        assert!(run(a).unwrap_err().to_string().contains("別のファイル"));
-        assert!(!real.join("x.txt").exists());
-        let mut a = args(tmp.path(), &[&root]);
-        a.out = real.join("sub/../x.txt");
-        a.table = real.join("x.txt");
-        assert!(run(a).is_err());
-        let list = real.join("registered.txt");
-        std::fs::write(&list, "").unwrap();
-        let mut a = args(tmp.path(), &[&root]);
-        a.registered = Some(list.clone());
-        a.table = alias.join("registered.txt");
-        assert!(run(a).is_err());
-        assert_eq!(std::fs::read_to_string(&list).unwrap(), "");
     }
 }

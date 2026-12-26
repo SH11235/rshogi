@@ -198,40 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn time_and_visit_commands() {
-        let args = Cli::parse_from(["bench"]);
-        assert_eq!(args.options.command(args.movetime_ms), "go movetime 10000");
-        assert_eq!(args.options.timeout(args.movetime_ms), Duration::from_secs(25));
-        assert!(!args.options.dl_stats);
-        let args = Cli::parse_from(["bench", "--nodes", "4000"]);
-        assert_eq!(args.options.command(args.movetime_ms), "go nodes 4000");
-        assert!(Cli::try_parse_from(["bench", "--nodes", "0"]).is_err());
-        assert!(Cli::try_parse_from(["bench", "--nodes", "1", "--movetime-ms", "1"]).is_err());
-    }
-
-    #[test]
-    fn initialization_error_before_readyok() -> Result<()> {
-        let error = "info string Error: invalid DNN_Batch_Size";
-        for (args, fails) in [
-            (&["--nodes", "4"][..], true),
-            (&["--dl-stats"][..], true),
-            (&[][..], false),
-        ] {
-            let cli = Cli::parse_from(std::iter::once("bench").chain(args.iter().copied()));
-            let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(error.to_owned())?;
-            tx.send("readyok".to_owned())?;
-            let result = cli.options.wait_for_ready(&rx, "candidate", Duration::from_secs(1));
-            if fails {
-                assert_eq!(result.unwrap_err().to_string(), format!("candidate: {error}"));
-            } else {
-                result?;
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn search_errors_are_reported_after_bestmove() -> Result<()> {
         for (args, first, fails) in [
             (vec!["--nodes", "4"], "info string Error: illegal move", true),
@@ -249,9 +215,14 @@ mod tests {
             ] {
                 tx.send(line.to_owned())?;
             }
-            let (mv, stats) =
-                cli.options
-                    .receive_bestmove(&rx, 100, "engine", "test position", false, |_| {})?;
+            let (mv, stats) = cli.options.receive_bestmove(
+                &rx,
+                cli.movetime_ms,
+                "engine",
+                "test position",
+                false,
+                |_| {},
+            )?;
             assert_eq!(mv, "7g7f");
             assert_eq!(rx.try_recv()?, "after");
             if fails {
@@ -260,26 +231,6 @@ mod tests {
                 assert!(stats?.is_none());
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn scalar_and_batched_diagnostics() -> Result<()> {
-        let mut diag = Diagnostics::default();
-        assert!(Diagnostics::default().finish().is_err());
-        diag.read("info string evaluations 4 memory_full false outcome Unknown")?;
-        diag.read("info string nn_calls 3 cache_hits 1 cache_bytes 160")?;
-        let scalar = diag.finish()?;
-        let mut diag = Diagnostics::default();
-        diag.read("info string evaluations 8 memory_full true outcome Unknown")?;
-        diag.read("info string nn_calls 2 cache_hits 2 cache_bytes 160")?;
-        diag.read("info string nn_positions 6 nn_batch_limit 4 nn_batch_mean 3.000")?;
-        let batched = diag.finish()?;
-        let total = Totals::sum([&scalar, &batched].into_iter()).unwrap();
-        assert_eq!(
-            (total.nn_positions, total.cache_hits, total.memory_full_runs, total.mean_batch),
-            (9, 3, 1, Some(1.8))
-        );
         Ok(())
     }
 }

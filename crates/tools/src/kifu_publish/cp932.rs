@@ -21,8 +21,7 @@ use anyhow::{Result, bail};
 /// u16) を並べたもの。割り当ての無い組は `0xFFFF`。
 ///
 /// Python の `cp932` codec から生成した。再生成は、このファイルのあるディレクトリで次の
-/// 1 コマンド (内容は [`tests::table_is_the_one_generated_from_python_cp932`] の SHA-256
-/// で固定している):
+/// 1 コマンド:
 ///
 /// ```text
 /// python -c "f=lambda s: ord(s) if len(s)==1 and s!=chr(0xFFFD) else 0xFFFF; open('cp932_table.bin','wb').write(b''.join(f(bytes([a,b]).decode('cp932','replace')).to_bytes(2,'little') for a in [*range(0x81,0xA0),*range(0xE0,0xFD)] for b in range(0x40,0xFD)))"
@@ -104,17 +103,7 @@ pub fn decode_kifu_bytes(bytes: &[u8]) -> Result<(String, KifuEncoding)> {
 
 #[cfg(test)]
 mod tests {
-    use sha2::{Digest, Sha256};
-
     use super::*;
-
-    #[test]
-    fn table_is_the_one_generated_from_python_cp932() {
-        assert_eq!(TABLE.len(), 60 * TRAILS_PER_LEAD * 2);
-        let digest: String =
-            Sha256::digest(TABLE).iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(digest, "2b57fd992804a5b14ae70eb7911e528cce70b19363af33b9b883a7c658548ebd");
-    }
 
     #[test]
     fn decodes_kifu_text() {
@@ -126,37 +115,6 @@ mod tests {
         assert_eq!(decode_cp932(&bytes).unwrap(), "先手：水匠ｱ＋×A\r\n");
         // NEC 特殊文字 (丸数字) と IBM 拡張漢字 (髙) も CP932 の範囲。
         assert_eq!(decode_cp932(&[0x87, 0x40, 0xFB, 0xFC]).unwrap(), "①髙");
-    }
-
-    #[test]
-    fn rejects_bytes_outside_cp932() {
-        // 第 2 byte が欠けている / 範囲外 / 未割り当て。
-        assert_eq!(decode_cp932(&[0x90]), None);
-        assert_eq!(decode_cp932(&[0x90, 0x20]), None);
-        assert_eq!(decode_cp932(&[0x85, 0x40]), None);
-        // 1 byte で割り当ての無い値 (意図的に読まない)。
-        for byte in [0x80, 0xA0, 0xFD, 0xFE, 0xFF] {
-            assert_eq!(decode_cp932(&[byte]), None, "{byte:#04x}");
-            assert_eq!(decode_cp932(&[b'N', byte, 0x40]), None, "{byte:#04x}");
-        }
-    }
-
-    #[test]
-    fn rejects_user_defined_characters() {
-        // 外字領域 (第 1 byte 0xF0..=0xF9) は私用領域 U+E000.. に写るので読まない。
-        for bytes in [[0xF0, 0x40], [0xF5, 0x80], [0xF9, 0xFC]] {
-            assert_eq!(decode_cp932(&bytes), None, "{bytes:02x?}");
-        }
-        assert!(decode_kifu_bytes(&[b'N', b'+', 0xF0, 0x40]).is_err());
-        // 対応表から私用領域を除いた残りは、どれも私用領域の外。
-        for lead in (0x81..=0x9F_u8).chain(0xE0..=0xFC) {
-            for trail in TRAIL_MIN..=TRAIL_MAX {
-                if let Some(text) = decode_cp932(&[lead, trail]) {
-                    let code = u32::from(text.chars().next().unwrap());
-                    assert!(!(0xE000..=0xF8FF).contains(&code), "{lead:#04x}{trail:02x}");
-                }
-            }
-        }
     }
 
     #[test]

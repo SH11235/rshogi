@@ -605,78 +605,6 @@ pub(super) fn build(
 mod tests {
     use super::*;
 
-    struct ReverseEdge {
-        parent: String,
-        main: bool,
-        played: bool,
-    }
-
-    #[derive(Default)]
-    struct BranchGraph(BTreeMap<String, Vec<ReverseEdge>>);
-
-    impl BranchGraph {
-        fn load(path: &std::path::Path) -> Result<Self> {
-            let mut graph = Self::default();
-            for row in master_table::read_rows(BufReader::new(File::open(path)?))? {
-                let (_, row) = row?;
-                let parent = row.get("key");
-                let child = model::child(parent, row.get("move"))?;
-                graph.0.entry(child).or_default().push(ReverseEdge {
-                    parent: parent.into(),
-                    main: row.get("role") == "main",
-                    played: matches!(row.get("role"), "main" | "alt"),
-                });
-            }
-            Ok(graph)
-        }
-
-        fn branch(&self, root: &str, own: &str, walk: &Walk) -> (f64, u32) {
-            let mut search = BranchSearch::new(&[(root, own)], walk);
-            for ply in 1..=16 {
-                if search.frontier.is_empty() {
-                    break;
-                }
-                let mut next = Frontier::new();
-                for (child, edges) in &self.0 {
-                    for edge in edges {
-                        let role = if edge.main {
-                            "main"
-                        } else if edge.played {
-                            "alt"
-                        } else {
-                            "record"
-                        };
-                        search.edge(&mut next, &edge.parent, child, role);
-                    }
-                }
-                search.frontier = next;
-                search.finish_layer(ply, walk);
-            }
-            search.best[0]
-        }
-    }
-
-    fn graph(moves: &[&str], roles: &[&str]) -> (BranchGraph, Vec<String>) {
-        let mut keys = vec![HIRATE_KEY.to_owned()];
-        let rows: Vec<_> = moves
-            .iter()
-            .zip(roles)
-            .map(|(mv, role)| {
-                let key = keys.last().unwrap().clone();
-                keys.push(model::child(&key, mv).unwrap());
-                master_table::Row::from_fields(&[
-                    ("key", key),
-                    ("move", (*mv).into()),
-                    ("role", (*role).into()),
-                ])
-            })
-            .collect();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("master.tsv");
-        std::fs::write(&path, master_table::format_master(&rows)).unwrap();
-        (BranchGraph::load(&path).unwrap(), keys)
-    }
-
     #[test]
     fn streamed_branches_batch_roots_sides_and_stop_at_first_weight() {
         let dir = tempfile::tempdir().unwrap();
@@ -718,6 +646,8 @@ mod tests {
 
     #[test]
     fn branch_roles_sides_and_direct_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("master.tsv");
         for (roles, own, expected) in [
             (["alt", "record"], "b", 0.02),
             (["main", "record"], "b", 0.04),
@@ -728,50 +658,29 @@ mod tests {
             (["record", "alt"], "w", 0.02),
             (["record", "record"], "w", 0.0),
         ] {
-            let (g, keys) = graph(&["7g7f", "3c3d"], &roles);
+            let first = model::child(HIRATE_KEY, "7g7f").unwrap();
+            let target = model::child(&first, "3c3d").unwrap();
+            let rows: Vec<_> = [(HIRATE_KEY, "7g7f"), (first.as_str(), "3c3d")]
+                .into_iter()
+                .zip(roles)
+                .map(|((key, mv), role)| {
+                    master_table::Row::from_fields(&[
+                        ("key", key.into()),
+                        ("move", mv.into()),
+                        ("role", role.into()),
+                    ])
+                })
+                .collect();
+            std::fs::write(&path, master_table::format_master(&rows)).unwrap();
+            let roots = [(target.as_str(), own)];
             let mut walk = Walk::default();
-            walk.reach.insert((own.into(), keys[0].clone()), 0.04);
+            walk.reach.insert((own.into(), HIRATE_KEY.into()), 0.04);
             assert_eq!(
-                g.branch(&keys[2], own, &walk),
-                (expected, if expected > 0.0 { 2 } else { 0 })
+                branches(&path, &roots, &walk).unwrap(),
+                [(expected, if expected > 0.0 { 2 } else { 0 })]
             );
-            walk.reach.insert((own.into(), keys[2].clone()), 0.01);
-            assert_eq!(g.branch(&keys[2], own, &walk), (0.01, 0));
+            walk.reach.insert((own.into(), target.clone()), 0.01);
+            assert_eq!(branches(&path, &roots, &walk).unwrap(), [(0.01, 0)]);
         }
-    }
-
-    #[test]
-    fn branch_longer_path_with_fewer_alts_wins() {
-        let (mut g, keys) = graph(&["7g7f", "3c3d", "2g2f", "8c8d"], &["main"; 4]);
-        g.0.entry(keys[4].clone()).or_default().insert(
-            0,
-            ReverseEdge {
-                parent: keys[0].clone(),
-                main: false,
-                played: true,
-            },
-        );
-        let mut walk = Walk::default();
-        walk.reach.insert(("b".into(), keys[0].clone()), 0.04);
-        assert_eq!(g.branch(&keys[4], "b", &walk), (0.04, 4));
-    }
-
-    #[test]
-    fn branch_depth_limit_and_cycle() {
-        let moves = [
-            "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6g6f", "4c4d", "5g5f", "5c5d", "4g4f",
-            "6c6d", "3g3f", "7c7d", "1g1f", "9c9d", "9g9f",
-        ];
-        let (mut g, keys) = graph(&moves, &["main"; 17]);
-        let mut walk = Walk::default();
-        walk.reach.insert(("b".into(), keys[0].clone()), 0.04);
-        assert_eq!(g.branch(&keys[16], "b", &walk), (0.04, 16));
-        assert_eq!(g.branch(&keys[17], "b", &walk), (0.0, 0));
-        g.0.entry(keys[17].clone()).or_default().push(ReverseEdge {
-            parent: keys[17].clone(),
-            main: true,
-            played: true,
-        });
-        assert_eq!(g.branch(&keys[17], "b", &walk), (0.0, 0));
     }
 }

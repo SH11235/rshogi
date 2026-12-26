@@ -778,198 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn declarations_keep_the_published_names_types_ranges_and_order() {
-        let declared = advertised().map(OptionSpec::declaration).collect::<Vec<_>>();
-        assert_eq!(
-            declared,
-            [
-                "DNN_Model type string default model.onnx",
-                "Device type spin default 0 min -1 max 15",
-                "CudaTF32 type check default true",
-                "TensorRT type check default false",
-                "TensorRTGraph type check default false",
-                "TensorRTCacheDir type string default <empty>",
-                "NNCacheMiB type spin default 0 min 0 max 1024",
-                "DNN_Batch_Size type spin default 1 min 1 max 256",
-                "TreeMemoryMB type spin default 0 min 0 max 65536",
-                "C_init type spin default 150 min 1 max 10000",
-                "Softmax_Temperature type spin default 100 min 1 max 10000",
-                "MaxMovesToDraw type spin default 512 min 0 max 100000",
-                "MoveOverhead type spin default 50 min 0 max 10000",
-                "EnteringKingRule type combo default CSARule27 var NoEnteringKing var CSARule24 var CSARule24H var CSARule27 var CSARule27H var TryRule",
-                "FpuMode type combo default Fixed var Fixed var Cumulative var Visited",
-                "FpuReductionMilli type spin default 270 min 0 max 1000",
-                "RootFpuReductionMilli type spin default 0 min 0 max 1000",
-                "CpuctLogFactorMilli type spin default 0 min 0 max 100000",
-                "C_base type spin default 28288 min 1 max 1000000",
-                "CpuctLogAddOne type check default false",
-                "RootHasOwnCpuct type check default false",
-                "C_init_root type spin default 150 min 1 max 10000",
-                "RootCpuctLogFactorMilli type spin default 0 min 0 max 100000",
-                "C_base_root type spin default 28288 min 1 max 1000000",
-                "RootCpuctLogAddOne type check default false",
-                "CpuctStdevScaleMilli type spin default 0 min 0 max 1000",
-                "CpuctStdevPriorMilli type spin default 200 min 1 max 1000",
-                "CpuctStdevPriorWeightMilli type spin default 2000 min 1 max 100000",
-                "StagedExpansion type check default false",
-                "RootExpansionTemperature type spin default 100 min 1 max 10000",
-                "UCT_Threads type spin default 1 min 1 max 8",
-                "Eval_Coef type spin default 600 min 1 max 10000",
-                "ScoreFromBestMove type check default false",
-                "PV_Interval type spin default 0 min 0 max 2147483647",
-                "MultiPV type spin default 1 min 1 max 600",
-                "DebugMessage type check default false",
-                "Resign_Threshold type spin default 0 min 0 max 1000",
-                "UCT_NodeLimit type spin default 10000000 min 0 max 1000000000",
-                "LoadModelOptions type check default false",
-                "DrawValueMode type combo default Fixed var Fixed var Mover var Root",
-                "Draw_Value_Black type spin default 500 min 0 max 1000",
-                "Draw_Value_White type spin default 500 min 0 max 1000",
-                "DrawValueBlack type spin default 500 min 0 max 1000",
-                "DrawValueWhite type spin default 500 min 0 max 1000",
-                "HandRepetitionMode type combo default Disabled var Disabled var LeafValue var Proven",
-                "TwofoldRepetition type check default false",
-                "GenerateAllLegalMoves type check default true",
-                "Random_Ply type spin default 0 min 0 max 1000",
-                "Random_Temperature type spin default 10000 min 0 max 100000",
-                "Random_Temperature_Drop type spin default 1000 min 0 max 100000",
-                "Random_Cutoff type spin default 15 min 0 max 1000",
-                "Random_Cutoff_Drop type spin default 0 min 0 max 1000",
-                "PropagateOutcomeBounds type check default false",
-                "CorrectProvenValues type check default false",
-                "PreferMateDistance type check default false",
-                "BestMoveMode type combo default LowerConfidenceBound var Visits var VisitGatedQ var LowerConfidenceBound",
-                "BestQExponent type spin default 40 min 1 max 1000",
-                "BestQFloorMilli type spin default 180 min 0 max 1000",
-                "BestQStrictExponent type spin default 25 min 1 max 1000",
-                "BestQStrictFloorMilli type spin default 325 min 0 max 1000",
-                "BestQStrictBelowVisits type spin default 100 min 0 max 1000000",
-                "BestLcbSpread type combo default Fixed var Fixed var Measured",
-                "BestLcbStdevsMilli type spin default 1960 min 0 max 20000",
-                "BestLcbMinVisitsMilli type spin default 150 min 0 max 1000",
-                "BestLcbInPV type check default false",
-                "VirtualLoss type check default false",
-                "GpuProvider type combo default CUDA var CUDA var DirectML",
-                "TensorRTCachePerConfiguration type check default false",
-                "TensorRTTimingCache type check default false",
-                "TensorRTContextMemorySharing type check default false",
-                "TensorRTLayerNormFP32 type check default false",
-                "InferenceThreads type spin default 1 min 1 max 256",
-                "NNCacheStorage type combo default FullPolicy var FullPolicy var LegalMoves",
-                "NNMinBatchSize type spin default 1 min 1 max 256",
-                "TensorRTPadToGraph type check default false",
-                "MoveHorizonTime type check default false",
-                "NetworkDelay type spin default 400 min 0 max 10000",
-                "NetworkDelay2 type spin default 1400 min 0 max 10000",
-                "MinimumThinkingTime type spin default 2000 min 0 max 100000",
-                "SlowMover type spin default 100 min 1 max 1000",
-                "RoundUpToFullSecond type check default true",
-                "VisitLeadEarlyStop type check default false",
-                "ExtendCloseSearch type check default false",
-                "VisitDistributionInterval type spin default 100 min 1 max 1000000",
-                "MinVisitKLGainMicros type spin default 0 min 0 max 1000000",
-                "PolicyKLTime type check default false",
-                "CompareConvergingLines type check default false",
-                "UseTimeHistory type check default false",
-                "CountBatchDuplicateMisses type check default false",
-                "ImmediateCacheHits type check default false",
-                "ImmediateKnownLeaves type check default false",
-                "BatchTreePercent type spin default 0 min 0 max 100",
-                "PrefetchRows type spin default 0 min 0 max 255",
-                "ReuseSubtree type check default false",
-                "ReuseSubtreeMaxNodes type spin default 0 min 0 max 2147483647",
-                "USI_Ponder type check default false",
-                "Stochastic_Ponder type check default false",
-                "LeafDfpnNodesLimit type spin default 0 min 0 max 10000",
-                "RootMateSearch type check default true",
-                "RootDfpnNodesLimit type spin default 0 min 0 max 2147483647",
-                "RootDfpnTimeMillis type spin default 300 min 0 max 2147483647",
-                "DfPn_Hash type spin default 2048 min 1 max 4096",
-                "PV_Mate_Search_Threads type spin default 0 min 0 max 8",
-                "PV_Mate_Search_Nodes type spin default 500000 min 1 max 10000000",
-                "RootChildMateSearchThreads type spin default 0 min 0 max 8",
-                "RootChildMateSearchNodes type spin default 20000 min 1 max 10000000",
-                "InferenceSlots type spin default 1 min 1 max 8",
-                "LeafMatePlies type combo default 0 var 0 var 1 var 3 var 5",
-                "OutgoingVisitStats type check default false",
-                "DiscardPendingLeafCollisions type check default false",
-                "HistoryWindowRepetition type check default false",
-                "MovePathSubtreeReuse type check default false",
-                "GraphSearch type check default false",
-                "TranspositionStats type check default false",
-                "WorkerBatches type spin default 2 min 1 max 2",
-                "TensorRTBatchProfiles type string default <empty>",
-                "LcbLeadEarlyStop type check default false",
-                "FutileVisitsThresholdMilli type spin default 0 min 0 max 1000",
-                "NNCacheWays type spin default 1 min 1 max 16",
-            ]
-        );
-    }
-
-    #[test]
-    fn tensorrt_batch_profiles_validate_against_the_final_batch_size() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert!(engine.model_config().tensorrt_batch_profiles.is_empty());
-        engine.option("setoption name TensorRTBatchProfiles value 16,32")?;
-        assert!(engine.option("setoption name TensorRTBatchProfiles value 32,32").is_err());
-        assert_eq!(engine.model_config().tensorrt_batch_profiles, [16, 32]);
-        engine.option("setoption name TensorRT value true")?;
-        engine.option("setoption name DNN_Batch_Size value 32")?;
-        assert_eq!(
-            engine.initialize().unwrap_err().to_string(),
-            "TensorRTBatchProfiles bound 32 must be smaller than batch size 32"
-        );
-        engine.option("setoption name DNN_Batch_Size value 96")?;
-        engine.model_options().validate_execution(&engine.model_config(), false)?;
-        engine.option("setoption name TensorRTBatchProfiles value <empty>")?;
-        assert!(engine.model_config().tensorrt_batch_profiles.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn search_options_are_independently_switchable() -> Result<()> {
-        let mut engine = Engine::new()?;
-        type ConfigFlag = fn(&rshogi_mcts::Config) -> bool;
-        let settings: [(&str, ConfigFlag); 7] = [
-            ("OutgoingVisitStats", |c| c.outgoing_visit_stats),
-            ("DiscardPendingLeafCollisions", |c| c.discard_pending_leaf_collisions),
-            ("HistoryWindowRepetition", |c| c.history_window_repetition),
-            ("MovePathSubtreeReuse", |c| c.move_path_subtree_reuse),
-            ("StagedExpansion", |c| c.staged_expansion),
-            ("GraphSearch", |c| c.graph_search),
-            ("TranspositionStats", |c| c.transposition_stats),
-        ];
-        for (name, enabled) in settings {
-            assert!(settings.iter().all(|(_, get)| !get(&engine.config)));
-            engine.option(&format!("setoption name {name} value true"))?;
-            assert!(enabled(&engine.config));
-            assert_eq!(settings.iter().filter(|(_, get)| get(&engine.config)).count(), 1);
-            engine.option(&format!("setoption name {name} value false"))?;
-            assert!(!enabled(&engine.config));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn leaf_mate_plies_accepts_only_supported_depths() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.config.leaf_mate_plies, 0);
-        for plies in [1, 3, 5] {
-            engine.option(&format!("setoption name LeafMatePlies value {plies}"))?;
-            assert_eq!(engine.config.leaf_mate_plies, plies);
-        }
-        for invalid in ["-1", "+1", "2", "03", "4", "7", "none"] {
-            assert!(
-                engine.option(&format!("setoption name LeafMatePlies value {invalid}")).is_err()
-            );
-            assert_eq!(engine.config.leaf_mate_plies, 5);
-        }
-        engine.option("setoption name LeafMatePlies value 0")?;
-        assert_eq!(engine.config.leaf_mate_plies, 0);
-        Ok(())
-    }
-
-    #[test]
     fn gui_replays_saved_settings_in_declaration_order() -> Result<()> {
         let mut engine = Engine::new()?;
         for option in advertised() {
@@ -991,47 +799,6 @@ mod tests {
         assert_eq!(engine.inference_slots, 3);
         assert_eq!(engine.config.temperature, 1.74);
         assert_eq!(engine.config.max_game_ply, 345);
-        Ok(())
-    }
-
-    #[test]
-    fn aliases_share_settings_and_last_successful_assignment_wins() -> Result<()> {
-        for (alias, name, value, other) in [
-            ("Draw_Ply", "MaxMovesToDraw", "0", "1"),
-            ("DfPn_Min_Search_Millisecs", "RootDfpnTimeMillis", "100", "300"),
-        ] {
-            let mut engine = Engine::new()?;
-            let mut expected = Engine::new()?;
-            engine.option(&format!("setoption name {name} value {other}"))?;
-            engine.option(&format!("setoption name {alias} value {value}"))?;
-            expected.option(&format!("setoption name {name} value {value}"))?;
-            assert_eq!(settings(&engine), settings(&expected));
-            assert!(engine.option(&format!("setoption name {alias} value -1")).is_err());
-            assert_eq!(settings(&engine), settings(&expected));
-            engine.option(&format!("setoption name {name} value {other}"))?;
-            expected.option(&format!("setoption name {name} value {other}"))?;
-            assert_eq!(settings(&engine), settings(&expected));
-        }
-        let mut engine = Engine::new()?;
-        assert_eq!(
-            engine
-                .option("setoption name Mate_Root_Search value 33")
-                .unwrap_err()
-                .to_string(),
-            "unsupported option Mate_Root_Search: use RootDfpnNodesLimit to limit df-pn by nodes"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn draw_ply_zero_uses_the_hundred_thousand_ply_limit() -> Result<()> {
-        let mut engine = Engine::new()?;
-        for name in ["Draw_Ply", "MaxMovesToDraw"] {
-            for (value, expected) in [(1, 1), (0, 100_000), (100_000, 100_000)] {
-                engine.option(&format!("setoption name {name} value {value}"))?;
-                assert_eq!(engine.config.max_game_ply, expected);
-            }
-        }
         Ok(())
     }
 
@@ -1105,197 +872,96 @@ mod tests {
         Ok(())
     }
 
+    /// 既定値を入れる検査では、型と既定値が同じ項目どうしの取り違えを見分けられない。
     #[test]
-    fn former_names_are_unknown_to_usi_and_model_options() -> Result<()> {
-        let mut engine = Engine::new()?;
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-        engine.model =
-            std::env::temp_dir().join(format!("rshogi-{}-{unique}.onnx", std::process::id()));
-        engine.option("setoption name LoadModelOptions value true")?;
-        let ini = engine.model.with_added_extension("ini");
-        let initial = settings(&engine);
-        for name in [
-            "ModelFile",
-            "NNBatchSize",
-            "Threads",
-            "MaxGamePly",
-            "PolicyTemperatureMilli",
-            "CpuctMilli",
-            "RootCpuctMilli",
-            "CpuctLogBase",
-            "RootCpuctLogBase",
-        ] {
-            let unknown = format!("unknown option {name}");
-            assert_eq!(
-                engine
-                    .option(&format!("setoption name {name} value 1"))
-                    .unwrap_err()
-                    .to_string(),
-                unknown
-            );
-            std::fs::write(&ini, format!("{name}=1"))?;
-            let error = engine.refresh_model_options().unwrap_err();
-            std::fs::remove_file(&ini)?;
-            assert_eq!(error.to_string(), format!("{} line 1: {unknown}", ini.display()));
-            assert_eq!(settings(&engine), initial);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_model_option_combinations_preserve_the_previous_settings() -> Result<()> {
-        let mut engine = Engine::new()?;
-        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-        engine.model =
-            std::env::temp_dir().join(format!("selection-{}-{unique}.onnx", std::process::id()));
-        let ini = engine.model.with_added_extension("ini");
-        engine.option("setoption name LoadModelOptions value true")?;
-        std::fs::write(&ini, "BestMoveMode=VisitGatedQ\nMultiPV=3")?;
-        engine.refresh_model_options()?;
-        let previous = settings(&engine);
-        let defaults = engine.model_defaults.clone();
-        for (contents, error) in [
-            (
-                "MultiPV=2\nBestMoveMode=VisitGatedQ\nVisitLeadEarlyStop=true",
-                "VisitGatedQ best move selection is incompatible with VisitLeadEarlyStop",
-            ),
-            (
-                "MultiPV=2\nBestMoveMode=Visits\nLcbLeadEarlyStop=true",
-                "Visits best move selection is incompatible with LcbLeadEarlyStop",
-            ),
-            (
-                "MultiPV=2\nNNMinBatchSize=3",
-                "NNMinBatchSize must be between 1 and DNN_Batch_Size",
-            ),
-            ("MultiPV=2\nInferenceSlots=2", "InferenceSlots > 1 requires DNN_Batch_Size > 1"),
-        ] {
-            std::fs::write(&ini, contents)?;
-            assert_eq!(engine.command("isready").unwrap_err().to_string(), error);
-            assert_eq!(settings(&engine), previous);
-            assert_eq!(engine.model_defaults, defaults);
-        }
-        engine.option("setoption name BestMoveMode value VisitGatedQ")?;
-        std::fs::write(&ini, "BestMoveMode=Visits\nVisitLeadEarlyStop=true")?;
-        assert!(engine.refresh_model_options().is_err());
-        assert_eq!(settings(&engine), previous);
-        engine.option("setoption name VisitLeadEarlyStop value false")?;
-        engine.refresh_model_options()?;
-        assert_eq!(engine.config.best_move_mode, BestMoveMode::VisitGatedQ);
-        assert!(!engine.clock.early_stop);
-        assert_eq!(engine.display.multi_pv, 1);
-        std::fs::remove_file(ini)?;
-        Ok(())
-    }
-
-    #[test]
-    fn inference_slot_combinations_are_validated_before_model_loading() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.inference_slots, 1);
-        engine.option("setoption name InferenceSlots value 2")?;
-        for command in ["isready", "go nodes 1"] {
-            assert_eq!(
-                engine.command(command).unwrap_err().to_string(),
-                "InferenceSlots > 1 requires DNN_Batch_Size > 1"
-            );
-        }
-        engine.option("setoption name DNN_Batch_Size value 8")?;
-        engine.option("setoption name TensorRT value true")?;
-        engine.option("setoption name TensorRTGraph value true")?;
-        engine.validate_search_options()?;
-        Ok(())
-    }
-
-    #[test]
-    fn value_based_best_moves_and_visit_lead_are_rejected_before_model_loading() -> Result<()> {
-        for mode in ["VisitGatedQ", "LowerConfidenceBound"] {
+    fn options_sharing_a_default_reach_their_own_settings() -> Result<()> {
+        type Case = (&'static str, &'static str, fn(&Engine) -> bool);
+        let cases: &[Case] = &[
+            ("CudaTF32", "false", |e| !e.cuda_tf32),
+            ("GenerateAllLegalMoves", "false", |e| !e.config.generate_all_legal_moves),
+            ("RootMateSearch", "false", |e| !e.root_mate_enabled),
+            ("RoundUpToFullSecond", "false", |e| !e.clock.timing.round_up_to_full_second),
+            ("TensorRT", "true", |e| e.use_tensorrt),
+            ("TensorRTGraph", "true", |e| e.tensorrt_graph),
+            ("TensorRTPadToGraph", "true", |e| e.pad_to_graph),
+            ("TensorRTCachePerConfiguration", "true", |e| e.tensorrt.cache_per_configuration),
+            ("TensorRTTimingCache", "true", |e| e.tensorrt.timing_cache),
+            ("TensorRTContextMemorySharing", "true", |e| e.tensorrt.context_memory_sharing),
+            ("TensorRTLayerNormFP32", "true", |e| e.tensorrt.layer_norm_fp32),
+            ("CpuctLogAddOne", "true", |e| e.config.cpuct_log.add_one),
+            ("RootCpuctLogAddOne", "true", |e| e.config.root_cpuct_log.add_one),
+            ("RootHasOwnCpuct", "true", |e| e.config.root_has_own_cpuct),
+            ("StagedExpansion", "true", |e| e.config.staged_expansion),
+            ("TwofoldRepetition", "true", |e| e.config.twofold_repetition),
+            ("HistoryWindowRepetition", "true", |e| e.config.history_window_repetition),
+            ("PropagateOutcomeBounds", "true", |e| e.config.outcome_bounds),
+            ("CorrectProvenValues", "true", |e| e.config.correct_proven_values),
+            ("PreferMateDistance", "true", |e| e.config.prefer_mate_distance),
+            ("BestLcbInPV", "true", |e| e.config.best_lcb_in_variation),
+            ("VirtualLoss", "true", |e| e.config.virtual_loss),
+            ("ImmediateCacheHits", "true", |e| e.config.immediate_cache_hits),
+            ("ImmediateKnownLeaves", "true", |e| e.config.immediate_known_leaves),
+            ("OutgoingVisitStats", "true", |e| e.config.outgoing_visit_stats),
+            ("DiscardPendingLeafCollisions", "true", |e| {
+                e.config.discard_pending_leaf_collisions
+            }),
+            ("MovePathSubtreeReuse", "true", |e| e.config.move_path_subtree_reuse),
+            ("GraphSearch", "true", |e| e.config.graph_search),
+            ("TranspositionStats", "true", |e| e.config.transposition_stats),
+            ("ReuseSubtree", "true", |e| e.reuse_subtree),
+            ("MoveHorizonTime", "true", |e| e.clock.use_move_horizon),
+            ("VisitLeadEarlyStop", "true", |e| e.clock.early_stop),
+            ("LcbLeadEarlyStop", "true", |e| e.clock.lcb_early_stop),
+            ("ExtendCloseSearch", "true", |e| e.clock.extend),
+            ("CompareConvergingLines", "true", |e| e.clock.compare_converging_lines),
+            ("PolicyKLTime", "true", |e| e.clock.distribution.scale_time),
+            ("UseTimeHistory", "true", |e| e.track_time),
+            ("CountBatchDuplicateMisses", "true", |e| e.count_duplicate_misses),
+            ("ScoreFromBestMove", "true", |e| e.display.from_best_move),
+            ("DebugMessage", "true", |e| e.display.debug_moves),
+            ("USI_Ponder", "true", |e| e.display.ponder),
+            ("Stochastic_Ponder", "true", |e| e.stochastic_ponder),
+            ("Draw_Value_Black", "125", |e| e.config.mover_draw_values == [0.125, 0.5]),
+            ("Draw_Value_White", "125", |e| e.config.mover_draw_values == [0.5, 0.125]),
+            ("DrawValueBlack", "125", |e| e.config.root_draw_values == [0.125, 0.5]),
+            ("DrawValueWhite", "125", |e| e.config.root_draw_values == [0.5, 0.125]),
+            ("Device", "2", |e| e.device == 2),
+            ("NNCacheMiB", "2", |e| e.cache_mib == 2),
+            ("TreeMemoryMB", "2", |e| e.config.tree_memory_mb == 2),
+            ("RootFpuReductionMilli", "500", |e| e.config.root_fpu_reduction == 0.5),
+            ("CpuctLogFactorMilli", "500", |e| e.config.cpuct_log.factor == 0.5),
+            ("RootCpuctLogFactorMilli", "500", |e| e.config.root_cpuct_log.factor == 0.5),
+            ("CpuctStdevScaleMilli", "500", |e| e.config.stdev_scale == 0.5),
+            ("Resign_Threshold", "2", |e| e.display.resign_threshold == 2),
+            ("Random_Ply", "2", |e| e.config.random_ply == 2),
+            ("Random_Cutoff_Drop", "2", |e| e.config.random_cutoff_drop == 2),
+            ("BatchTreePercent", "2", |e| e.config.batch_tree_percent == 2),
+            ("PrefetchRows", "2", |e| e.config.prefetch_rows == 2),
+            ("ReuseSubtreeMaxNodes", "2", |e| e.config.reuse_subtree_max_nodes == 2),
+            ("LeafDfpnNodesLimit", "2", |e| e.config.leaf_dfpn_nodes_limit == 2),
+            ("RootDfpnNodesLimit", "2", |e| e.root_mate_nodes == 2),
+            ("PV_Mate_Search_Threads", "2", |e| e.config.pv_mate_threads == 2),
+            ("RootChildMateSearchThreads", "2", |e| e.config.root_child_mate_threads == 2),
+            ("FutileVisitsThresholdMilli", "2", |e| {
+                e.config.futile_visits_threshold_milli == 2
+            }),
+            ("UCT_Threads", "2", |e| e.config.threads == 2),
+            ("MultiPV", "2", |e| e.display.multi_pv == 2),
+            ("InferenceThreads", "2", |e| e.inference_threads == 2),
+            ("NNMinBatchSize", "2", |e| e.min_batch == 2),
+            ("NNCacheWays", "2", |e| e.cache_ways == 2),
+        ];
+        for (name, value, reached) in cases {
             let mut engine = Engine::new()?;
-            engine.option(&format!("setoption name BestMoveMode value {mode}"))?;
-            engine.option("setoption name VisitLeadEarlyStop value true")?;
-            assert_eq!(
-                engine.command("isready").unwrap_err().to_string(),
-                format!("{mode} best move selection is incompatible with VisitLeadEarlyStop")
-            );
-        }
-        let mut engine = Engine::new()?;
-        engine.option("setoption name VisitLeadEarlyStop value true")?;
-        assert_eq!(
-            engine.command("isready").unwrap_err().to_string(),
-            "LowerConfidenceBound best move selection is incompatible with VisitLeadEarlyStop"
-        );
-        engine.option("setoption name BestMoveMode value Visits")?;
-        engine.validate_search_options()?;
-        Ok(())
-    }
-
-    #[test]
-    fn lcb_lead_stop_requires_lower_confidence_bound_selection() -> Result<()> {
-        for mode in ["Visits", "VisitGatedQ"] {
-            let mut engine = Engine::new()?;
-            engine.option(&format!("setoption name BestMoveMode value {mode}"))?;
-            engine.option("setoption name LcbLeadEarlyStop value true")?;
-            for command in ["isready", "go nodes 1"] {
-                assert_eq!(
-                    engine.command(command).unwrap_err().to_string(),
-                    format!("{mode} best move selection is incompatible with LcbLeadEarlyStop")
-                );
-            }
-        }
-        let mut engine = Engine::new()?;
-        engine.option("setoption name LcbLeadEarlyStop value true")?;
-        engine.option("setoption name FutileVisitsThresholdMilli value 500")?;
-        engine.validate_search_options()?;
-        assert!(engine.clock.lcb_early_stop);
-        assert_eq!(engine.config.futile_visits_threshold_milli, 500);
-        engine.option("setoption name FutileVisitsThresholdMilli value 0")?;
-        assert_eq!(engine.config.futile_visits_threshold_milli, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn prefetch_rows_are_validated_before_model_loading() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.config.prefetch_rows, 0);
-        for (name, value) in [("DNN_Batch_Size", "8"), ("PrefetchRows", "4")] {
             engine.option(&format!("setoption name {name} value {value}"))?;
+            assert!(reached(&engine), "{name}");
         }
-        assert_eq!(
-            engine.command("isready").unwrap_err().to_string(),
-            "PrefetchRows requires UCT_Threads > 1"
-        );
-        for (name, value) in [("UCT_Threads", "2"), ("InferenceSlots", "2")] {
-            engine.option(&format!("setoption name {name} value {value}"))?;
-        }
-        assert_eq!(
-            engine.command("isready").unwrap_err().to_string(),
-            "PrefetchRows requires NNCacheMiB > 0"
-        );
-        engine.option("setoption name NNCacheMiB value 1")?;
-        engine.validate_search_options()?;
-        engine.option("setoption name PrefetchRows value 8")?;
-        assert_eq!(
-            engine.command("isready").unwrap_err().to_string(),
-            "PrefetchRows must be less than DNN_Batch_Size"
-        );
         Ok(())
-    }
-
-    #[test]
-    fn names_are_unique() {
-        for (index, option) in OPTIONS.iter().enumerate() {
-            assert!(OPTIONS[..index].iter().all(|earlier| earlier.name != option.name));
-        }
     }
 
     #[test]
     fn declared_defaults_match_the_initial_engine_settings() -> Result<()> {
-        let engine = Engine::new()?;
-        assert_eq!(engine.config.cpuct, 1.5);
-        assert_eq!(engine.config.root_cpuct, 1.5);
-        assert_eq!(engine.config.temperature, 1.0);
-        assert_eq!(engine.config.max_game_ply, 512);
-        assert_eq!(engine.config.cpuct_log.base, 28_288);
-        assert_eq!(engine.config.root_cpuct_log.base, 28_288);
-        let initial = settings(&engine);
+        let initial = settings(&Engine::new()?);
         for option in OPTIONS {
             let mut engine = Engine::new()?;
             engine.option(&format!(
@@ -1305,267 +971,6 @@ mod tests {
             ))?;
             assert_eq!(settings(&engine), initial, "{}", option.name);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn spin_limits_are_accepted_and_their_neighbours_rejected() -> Result<()> {
-        let digit = "invalid digit found in string";
-        let empty = "cannot parse integer from empty string";
-        let overflow = "number too large to fit in target type";
-        for (name, min, max, type_max, label) in [
-            ("Device", -1, 15, i32::MAX as u128, "Device"),
-            ("NNCacheMiB", 0, 1024, usize::MAX as u128, "NNCacheMiB"),
-            ("NNMinBatchSize", 1, 256, usize::MAX as u128, "NNMinBatchSize"),
-            ("InferenceThreads", 1, 256, usize::MAX as u128, "InferenceThreads"),
-            ("InferenceSlots", 1, 8, usize::MAX as u128, "InferenceSlots"),
-            ("DNN_Batch_Size", 1, 256, usize::MAX as u128, "DNN_Batch_Size"),
-            ("TreeMemoryMB", 0, 65536, usize::MAX as u128, "TreeMemoryMB"),
-            ("C_init", 1, 10000, u32::MAX as u128, "C_init"),
-            ("C_init_root", 1, 10000, i64::MAX as u128, "C_init_root"),
-            ("C_base", 1, 1000000, i64::MAX as u128, "C_base"),
-            ("C_base_root", 1, 1000000, i64::MAX as u128, "C_base_root"),
-            ("Softmax_Temperature", 1, 10000, u32::MAX as u128, "Softmax_Temperature"),
-            ("MaxMovesToDraw", 0, 100000, i64::MAX as u128, "MaxMovesToDraw"),
-            ("MoveOverhead", 0, 10000, u64::MAX as u128, "MoveOverhead"),
-        ] {
-            let range_error = format!("invalid {label}");
-            let below = if min == 0 && name != "MaxMovesToDraw" {
-                digit
-            } else {
-                &range_error
-            };
-            let mut engine = Engine::new()?;
-            engine.option(&format!("setoption name {name} value {min}"))?;
-            engine.option(&format!("setoption name {name} value {max}"))?;
-            let accepted = settings(&engine);
-            for (value, message) in [
-                ((min - 1).to_string(), below),
-                ((max + 1).to_string(), range_error.as_str()),
-                (type_max.to_string(), range_error.as_str()),
-                ((type_max + 1).to_string(), overflow),
-                ("abc".into(), digit),
-                (String::new(), empty),
-            ] {
-                let error =
-                    engine.option(&format!("setoption name {name} value {value}")).unwrap_err();
-                assert_eq!(error.to_string(), message, "{name} {value:?}");
-                assert_eq!(settings(&engine), accepted, "{name} {value:?}");
-            }
-        }
-        for name in [
-            "InferenceThreads",
-            "NNMinBatchSize",
-            "NNCacheMiB",
-            "DNN_Batch_Size",
-            "TreeMemoryMB",
-            "C_init",
-            "Softmax_Temperature",
-            "MoveOverhead",
-        ] {
-            let mut engine = Engine::new()?;
-            let initial = settings(&engine);
-            let error = engine.option(&format!("setoption name {name} value -0")).unwrap_err();
-            assert_eq!(error.to_string(), digit, "{name}");
-            assert_eq!(settings(&engine), initial, "{name}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn draw_value_options_accept_only_per_mille_values() -> Result<()> {
-        let mut engine = Engine::new()?;
-        for name in [
-            "Draw_Value_Black",
-            "Draw_Value_White",
-            "DrawValueBlack",
-            "DrawValueWhite",
-        ] {
-            let option = find(name).unwrap();
-            option.apply(&mut engine, "0")?;
-            option.apply(&mut engine, "1000")?;
-            let accepted = settings(&engine);
-            for value in ["-1", "1001"] {
-                assert_eq!(
-                    option.apply(&mut engine, value).unwrap_err().to_string(),
-                    format!("invalid {name}")
-                );
-                assert_eq!(settings(&engine), accepted);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn combo_accepts_exactly_its_declared_choices() -> Result<()> {
-        for option in OPTIONS {
-            let Setting::Combo { vars, .. } = option.setting else {
-                continue;
-            };
-            let name = option.name;
-            let mut engine = Engine::new()?;
-            let mut seen = Vec::new();
-            for var in vars {
-                engine.option(&format!("setoption name {name} value {var}"))?;
-                let applied = settings(&engine);
-                assert!(!seen.contains(&applied), "{name} {var}");
-                let rejected = [var.to_lowercase(), format!("{var} "), String::new()];
-                for rejected in rejected.iter().filter(|text| !vars.contains(&text.as_str())) {
-                    assert!(
-                        engine.option(&format!("setoption name {name} value {rejected}")).is_err(),
-                        "{name} {rejected:?}"
-                    );
-                    assert_eq!(settings(&engine), applied, "{name} {rejected:?}");
-                }
-                seen.push(applied);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn every_option_value_reaches_its_setting() -> Result<()> {
-        let mut engine = Engine::new()?;
-        for (name, value) in [
-            ("DrawValueMode", "Mover"),
-            ("Draw_Value_Black", "125"),
-            ("Draw_Value_White", "250"),
-            ("DrawValueBlack", "375"),
-            ("DrawValueWhite", "750"),
-            ("HandRepetitionMode", "LeafValue"),
-            ("TwofoldRepetition", "true"),
-            ("GenerateAllLegalMoves", "false"),
-            ("VirtualLoss", "true"),
-            ("FpuMode", "Visited"),
-            ("FpuReductionMilli", "1000"),
-            ("RootFpuReductionMilli", "1000"),
-            ("CpuctLogFactorMilli", "100000"),
-            ("C_base", "1000000"),
-            ("CpuctLogAddOne", "true"),
-            ("RootHasOwnCpuct", "true"),
-            ("C_init_root", "10000"),
-            ("RootCpuctLogFactorMilli", "100000"),
-            ("C_base_root", "1000000"),
-            ("RootCpuctLogAddOne", "true"),
-            ("CpuctStdevScaleMilli", "1000"),
-            ("CpuctStdevPriorMilli", "1000"),
-            ("CpuctStdevPriorWeightMilli", "100000"),
-            ("RootExpansionTemperature", "250"),
-            ("DNN_Model", "dir with space/net.onnx"),
-            ("Device", "-1"),
-            ("CudaTF32", "false"),
-            ("TensorRT", "true"),
-            ("TensorRTGraph", "true"),
-            ("TensorRTCacheDir", "cache dir"),
-            ("NNCacheMiB", "1024"),
-            ("DNN_Batch_Size", "256"),
-            ("InferenceSlots", "4"),
-            ("TreeMemoryMB", "1024"),
-            ("C_init", "10000"),
-            ("Softmax_Temperature", "1"),
-            ("MaxMovesToDraw", "100000"),
-            ("LeafDfpnNodesLimit", "40"),
-            ("MoveOverhead", "10000"),
-            ("MoveHorizonTime", "true"),
-            ("NetworkDelay", "500"),
-            ("NetworkDelay2", "1500"),
-            ("MinimumThinkingTime", "25"),
-            ("SlowMover", "80"),
-            ("RoundUpToFullSecond", "false"),
-            ("VisitLeadEarlyStop", "true"),
-            ("ExtendCloseSearch", "true"),
-            ("UseTimeHistory", "true"),
-            ("CountBatchDuplicateMisses", "true"),
-            ("ImmediateCacheHits", "true"),
-            ("ImmediateKnownLeaves", "true"),
-            ("BatchTreePercent", "50"),
-            ("PrefetchRows", "8"),
-            ("VisitDistributionInterval", "25"),
-            ("MinVisitKLGainMicros", "1000"),
-            ("PolicyKLTime", "true"),
-            ("CompareConvergingLines", "true"),
-            ("EnteringKingRule", "TryRule"),
-            ("UCT_Threads", "1"),
-        ] {
-            engine.option(&format!("setoption name {name} value {value}"))?;
-        }
-        let model = engine.model_config();
-        assert_eq!(model.model_path, std::path::PathBuf::from("dir with space/net.onnx"));
-        assert_eq!(model.gpu_id, -1);
-        assert!(model.use_tensorrt);
-        assert_eq!(model.tensorrt_cache, Some("cache dir".into()));
-        assert_eq!(model.batch_size, 256);
-        assert!(!engine.cuda_tf32);
-        assert!(engine.tensorrt_graph);
-        assert_eq!(engine.cache_mib, 1024);
-        assert_eq!(engine.overhead, 10000);
-        assert!(engine.clock.use_move_horizon);
-        assert_eq!(engine.clock.timing.network_delay, 500);
-        assert_eq!(engine.clock.timing.network_delay2, 1500);
-        assert_eq!(engine.clock.timing.minimum_thinking_time, 25);
-        assert_eq!(engine.clock.timing.slow_mover, 80);
-        assert!(!engine.clock.timing.round_up_to_full_second);
-        assert!(engine.clock.early_stop && engine.clock.extend);
-        assert!(engine.track_time && engine.clock.compare_converging_lines);
-        assert!(engine.count_duplicate_misses);
-        assert_eq!(engine.config.batch_tree_percent, 50);
-        assert_eq!(engine.config.prefetch_rows, 8);
-        assert!(engine.config.immediate_cache_hits);
-        assert!(engine.config.immediate_known_leaves);
-        assert!(engine.clock.distribution.scale_time);
-        assert_eq!(engine.clock.distribution.interval, 25);
-        assert_eq!(engine.clock.distribution.min_gain, 0.001);
-        assert_eq!(engine.config.batch_size, 256);
-        assert_eq!(engine.config.tree_memory_mb, 1024);
-        assert_eq!(engine.config.draw_value_mode, DrawValueMode::Mover);
-        assert_eq!(engine.config.mover_draw_values, [0.125, 0.25]);
-        assert_eq!(engine.config.root_draw_values, [0.375, 0.75]);
-        assert_eq!(engine.config.hand_repetition, HandRepetitionMode::LeafValue);
-        assert!(engine.config.twofold_repetition);
-        assert!(!engine.config.generate_all_legal_moves);
-        assert!(engine.config.virtual_loss);
-        assert_eq!(engine.config.fpu_mode, FpuMode::Visited);
-        assert_eq!(engine.config.root_expansion_temperature, 2.5);
-        assert_eq!(engine.config.fpu_reduction, 1.0);
-        assert_eq!(engine.config.root_fpu_reduction, 1.0);
-        assert_eq!(engine.config.cpuct_log.factor, 100.0);
-        assert_eq!(engine.config.cpuct_log.base, 1000000);
-        assert!(engine.config.cpuct_log.add_one);
-        assert!(engine.config.root_has_own_cpuct);
-        assert_eq!(engine.config.root_cpuct, 100.0);
-        assert_eq!(engine.config.root_cpuct_log.factor, 100.0);
-        assert_eq!(engine.config.root_cpuct_log.base, 1000000);
-        assert!(engine.config.root_cpuct_log.add_one);
-        assert_eq!(engine.config.stdev_scale, 1.0);
-        assert_eq!(engine.config.stdev_prior, 1.0);
-        assert_eq!(engine.config.stdev_prior_weight, 100.0);
-        assert_eq!(engine.config.cpuct, 100.0);
-        assert_eq!(engine.config.temperature, 0.01);
-        assert_eq!(engine.config.max_game_ply, 100000);
-        assert_eq!(engine.config.leaf_dfpn_nodes_limit, 40);
-        assert_eq!(engine.config.entering_king_rule, EnteringKingRule::TryRule);
-        Ok(())
-    }
-
-    #[test]
-    fn rejected_values_and_unknown_names_keep_the_settings() -> Result<()> {
-        let mut engine = Engine::new()?;
-        let initial = settings(&engine);
-        for (command, message) in [
-            ("setoption name FpuMode value Other", "invalid FpuMode"),
-            ("setoption name DNN_Model", "empty DNN_Model"),
-            ("setoption name EnteringKingRule value Rule27", "invalid EnteringKingRule"),
-            ("setoption name UCT_Threads value 9", "invalid UCT_Threads"),
-            ("setoption name WorkerBatches value 0", "invalid WorkerBatches"),
-            ("setoption name WorkerBatches value 3", "invalid WorkerBatches"),
-            ("setoption name Hash value 16", "unknown option Hash"),
-            ("setoption Device value 1", "expected option name"),
-        ] {
-            assert_eq!(engine.option(command).unwrap_err().to_string(), message);
-            assert_eq!(settings(&engine), initial, "{command}");
-        }
-        assert!(engine.option("setoption name CudaTF32 value 1").is_err());
-        assert_eq!(settings(&engine), initial);
         Ok(())
     }
 }

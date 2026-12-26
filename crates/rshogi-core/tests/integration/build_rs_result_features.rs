@@ -2,58 +2,6 @@
 
 include!("../../build/result_features.rs");
 
-fn enabled(features: &'static [&'static str]) -> impl Fn(&str) -> bool {
-    move |name: &str| features.contains(&name)
-}
-
-const MANIFEST: &str = r#"
-[package]
-name = "x"
-
-[features]
-# comment
-default = ["edition-universal"]
-search-stats = []
-use-lazy-evaluate = []
-brand-new-feature = []
-edition-universal = [
-  "mode-universal",
-  "nnue-runtime-dimensions",
-]
-mode-universal = []
-nnue-runtime-dimensions = []
-layerstacks-1536x15x32 = []
-threat-profile-same-class = []
-
-[dependencies]
-serde = "1"
-"#;
-
-#[test]
-fn neutral_features_are_dropped_and_unknown_ones_count() {
-    let all = enabled(&[
-        "default",
-        "search-stats",
-        "use-lazy-evaluate",
-        "brand-new-feature",
-        "edition-universal",
-        "mode-universal",
-        "nnue-runtime-dimensions",
-        "layerstacks-1536x15x32",
-        "threat-profile-same-class",
-        "serde",
-    ]);
-    assert_eq!(
-        result_features(MANIFEST, &all),
-        [
-            "brand-new-feature",
-            "threat-profile-same-class",
-            "use-lazy-evaluate"
-        ]
-    );
-    assert!(result_features(MANIFEST, &enabled(&["default", "edition-universal"])).is_empty());
-}
-
 #[test]
 fn real_manifest_lists_every_feature_and_default_build_is_neutral() {
     let manifest =

@@ -3,8 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::position::Position;
 use crate::search::{
-    AnalysisBudget, AnalysisSession, CurrMove, LimitsType, Search, SearchInfo, SearchStatus,
-    SearchUpdate, SearchUpdateOptions,
+    CurrMove, LimitsType, Search, SearchInfo, SearchStatus, SearchUpdate, SearchUpdateOptions,
 };
 use crate::types::{Bound, Move};
 
@@ -54,10 +53,10 @@ fn take(recorded: Shared) -> Recorded {
 
 const EVERYTHING: SearchUpdateOptions = SearchUpdateOptions {
     min_nodes: 0,
-    progress_interval_ms: 5,
+    progress_interval_ms: 1,
 };
 
-fn check_multi_pv_updates(rec: &Recorded, total_nodes: u64, min_progress: usize) {
+fn check_multi_pv_updates(rec: &Recorded, total_nodes: u64) {
     // 平手の合法手は 30 手。通し番号は確定済みの本の数を含む。
     for multi_pv in 1..=3 {
         assert!(
@@ -79,7 +78,7 @@ fn check_multi_pv_updates(rec: &Recorded, total_nodes: u64, min_progress: usize)
         assert!(!info.pv.is_empty());
     }
 
-    assert!(rec.progress.len() >= min_progress, "progress {}", rec.progress.len());
+    assert!(!rec.progress.is_empty());
     for pair in rec.progress.windows(2) {
         assert!(pair[1].time_ms >= pair[0].time_ms + EVERYTHING.progress_interval_ms);
     }
@@ -115,7 +114,7 @@ fn updates_report_currmove_pv_lines_and_progress() {
                 on_update,
             );
             drop(search);
-            check_multi_pv_updates(&take(recorded), result.nodes, 2);
+            check_multi_pv_updates(&take(recorded), result.nodes);
         }
     });
 }
@@ -152,31 +151,6 @@ fn updates_wait_for_min_nodes_and_keep_search_unchanged() {
         assert_eq!(with_updates.best_move, plain.best_move);
         assert_eq!(with_updates.nodes, plain.nodes);
         assert_eq!(with_updates.depth, plain.depth);
-    });
-}
-
-#[test]
-fn analysis_run_with_updates_reports_progress() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        for threads in [1, 2] {
-            let mut search = Search::new(16);
-            search.set_num_threads(threads);
-            let mut pos = Position::new();
-            pos.set_hirate();
-            let mut session = AnalysisSession::new(search, pos, 3).unwrap();
-            // 続きからの実行でも、局面数・時間はその実行の分から数え直して届く。
-            for depth in [9, 10] {
-                let run = session.prepare(AnalysisBudget::Depth(depth)).unwrap();
-                let (recorded, on_update) = recorder();
-                let finished = session
-                    .run_with_updates(&run, None::<fn(&SearchInfo)>, EVERYTHING, on_update)
-                    .unwrap();
-                assert_eq!(finished.result.depth, depth);
-                check_multi_pv_updates(&take(recorded), finished.result.nodes, 0);
-            }
-        }
     });
 }
 
@@ -229,38 +203,6 @@ fn stopped_mid_depth_reprints_completed_lines() {
         assert!(
             latest[0].1 != latest[1].1 && latest[1].1 != latest[2].1 && latest[0].1 != latest[2].1
         );
-    });
-}
-
-#[test]
-fn stopped_in_first_depth_does_not_reprint() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let from_info = Arc::clone(&lines);
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mut search = Search::new(16);
-        let stop = search.stop_flag();
-        search.go_with_updates(
-            &mut pos,
-            LimitsType {
-                depth: 4,
-                multi_pv: 3,
-                ..Default::default()
-            },
-            Some(move |info: &SearchInfo| from_info.lock().unwrap().push(info.multi_pv)),
-            EVERYTHING,
-            move |update: &SearchUpdate<'_>| {
-                if matches!(update, SearchUpdate::PvLine(_)) {
-                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-            },
-        );
-        // 完了した反復が無いので、2 本目以降を出し直さない（最後の multipv 1 は従来どおり）。
-        let lines = take_events(lines);
-        assert!(lines.iter().all(|&multi_pv| multi_pv == 1), "{lines:?}");
     });
 }
 

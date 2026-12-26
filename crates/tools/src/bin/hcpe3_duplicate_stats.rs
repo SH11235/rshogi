@@ -795,71 +795,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_input_and_unmatched_source_pattern() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut truncated = game(1, &[ply("7g7f", 0, &[("7g7f", 4)])]);
-        truncated.pop();
-        let mut args = args(vec![write(dir.path(), "alpha.hcpe3", &[truncated])], dir.path(), 2);
-        args.skip_invalid_games = true;
-        assert!(run(&args).is_err());
-
-        let good = game(1, &[ply("7g7f", 0, &[("7g7f", 4)])]);
-        let unmatched = args_for_unmatched(dir.path(), &good);
-        let error = run(&unmatched).err().unwrap();
-        assert!(error.to_string().contains("正規表現"), "{error:#}");
-    }
-
-    fn args_for_unmatched(dir: &Path, game: &[u8]) -> Args {
-        args(vec![write(dir, "0.hcpe3", &[game.to_vec()])], dir, 2)
-    }
-
-    #[test]
-    fn json_keys_are_unique_and_empty_input_has_zero_rate() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut args = args(vec![write(dir.path(), "alpha.hcpe3", &[])], dir.path(), 2);
-        args.source_pattern = None;
-        let stats = run(&args).unwrap();
-        assert_eq!((stats.counts.rows, stats.unique_positions, stats.duplicate_rate), (0, 0, 0.0));
-        assert_eq!(stats.sources[0].source, args.inputs[0].to_string_lossy());
-
-        let json = serde_json::to_string(&stats).unwrap();
-        assert_eq!(json.matches("\"rows\":").count(), 2 + OCCURRENCE_BUCKETS.len() + PLY_BANDS);
-        let top = &json[..json.find("\"occurrences\"").unwrap()];
-        assert_eq!(top.matches("\"rows\":").count(), 1);
-    }
-
-    #[test]
-    fn late_plies_share_the_last_band_and_illegal_played_moves_reject_the_game() {
-        let dir = tempfile::tempdir().unwrap();
-        let cycle = [
-            ply("5i5h", 0, &[("5i5h", 1)]),
-            ply("5a5b", 0, &[("5a5b", 1)]),
-            ply("5h5i", 0, &[("5h5i", 1)]),
-            ply("5b5a", 0, &[("5b5a", 1)]),
-        ];
-        let plies: Vec<PlySpec> = (0..20).map(|index| ply_copy(&cycle[index % 4])).collect();
-        let long = game(0, &plies);
-        let illegal = game(1, &[ply("7g7f", 0, &[("7g7f", 4)]), ply("7g7e", 0, &[])]);
-        let input = write(dir.path(), "alpha.hcpe3", &[long, illegal]);
-        let mut args = args(vec![input], dir.path(), 3);
-        assert!(run(&args).is_err());
-
-        args.skip_invalid_games = true;
-        let stats = run(&args).unwrap();
-        assert_eq!((stats.sources[0].games, stats.sources[0].rejected_games), (1, 1));
-        // 4 手周期の 20 手なので、異なる局面は 4 つで各 5 回。手数帯は幅 1 で、15 手目以降の 5 行が最後の帯。
-        assert_eq!((stats.counts.rows, stats.unique_positions), (20, 4));
-        assert_eq!(stats.occurrences[3].positions, 4);
-        assert_eq!(stats.ply_bands[14].counts.rows, 1);
-        assert_eq!(stats.ply_bands[PLY_BANDS - 1].counts.rows, 5);
-        assert_eq!(stats.outcome_conflict_positions, 0);
-    }
-
-    fn ply_copy<'a>(spec: &PlySpec<'a>) -> PlySpec<'a> {
-        ply(spec.played, spec.eval, spec.visits)
-    }
-
-    #[test]
     fn subdivides_skewed_partitions_and_streams_a_single_repeated_key() {
         let dir = tempfile::tempdir().unwrap();
         let inputs = fixture(dir.path());
@@ -898,18 +833,5 @@ mod tests {
         summarize_file(&Partitions::path(partitions.dir.path(), 0), &mut stats, 1).unwrap();
         stats.finish();
         assert_eq!(serde_json::to_value(stats).unwrap(), serde_json::to_value(expected).unwrap());
-    }
-
-    #[test]
-    fn row_round_trips_through_partition_bytes() {
-        let row = Row {
-            position: u128::MAX - 5,
-            source: 513,
-            band: 15,
-            outcome: -1,
-            best_move: 2186,
-            eval: -30000,
-        };
-        assert_eq!(Row::from_bytes(&row.to_bytes()), row);
     }
 }

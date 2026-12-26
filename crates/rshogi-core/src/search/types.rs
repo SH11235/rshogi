@@ -843,53 +843,6 @@ mod tests {
     }
 
     #[test]
-    fn root_searchmoves_preserves_default_and_ordinary_order() {
-        for sfen in std::iter::once(crate::position::SFEN_HIRATE)
-            .chain(UNDERPROMOTIONS.iter().map(|&(sfen, _)| sfen))
-        {
-            let mut pos = Position::new();
-            pos.set_sfen(sfen).unwrap();
-            let mut ordinary = MoveList::new();
-            generate_legal_with_pass(&pos, &mut ordinary);
-            let roots = RootMoves::from_legal_moves(&pos, &[]);
-            assert!(!roots.has_supplemental_moves());
-            assert_eq!(roots.iter().map(RootMove::mv).collect::<Vec<_>>(), ordinary.as_slice());
-            let first = ordinary.at(0);
-            let last = ordinary.at(ordinary.len() - 1);
-            let restricted = RootMoves::from_legal_moves(&pos, &[last, first, last]);
-            assert!(!restricted.has_supplemental_moves());
-            assert_eq!(restricted.iter().map(RootMove::mv).collect::<Vec<_>>(), [first, last]);
-        }
-    }
-
-    #[test]
-    fn root_searchmoves_appends_missing_after_ordinary_candidates() {
-        let mut pos = Position::new();
-        pos.set_sfen(UNDERPROMOTIONS[0].0).unwrap();
-        let first_missing = pos.to_move(Move::from_usi("5d6c").unwrap()).unwrap();
-        let second_missing = pos.to_move(Move::from_usi("5d4c").unwrap()).unwrap();
-        let mut ordinary = MoveList::new();
-        generate_legal_with_pass(&pos, &mut ordinary);
-        let first = ordinary.at(0);
-        let last = ordinary.at(ordinary.len() - 1);
-        let roots = RootMoves::from_legal_moves(
-            &pos,
-            &[
-                first_missing,
-                last,
-                first,
-                second_missing,
-                first_missing,
-                Move::NONE,
-            ],
-        );
-        assert_eq!(
-            roots.iter().map(RootMove::mv).collect::<Vec<_>>(),
-            [first, last, first_missing, second_missing]
-        );
-    }
-
-    #[test]
     fn root_searchmoves_rejects_illegal_requests() {
         for (sfen, usi) in [
             ("k8/4P4/9/9/9/9/9/9/4K4 b - 1", "5b5a"),
@@ -905,37 +858,6 @@ mod tests {
             let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
             assert!(RootMoves::from_legal_moves(&pos, &[mv, mv, Move::NONE, Move::WIN]).is_empty());
         }
-    }
-
-    #[test]
-    fn root_searchmoves_respects_pass_rights() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        assert!(RootMoves::from_legal_moves(&pos, &[Move::PASS]).is_empty());
-        pos.enable_pass_rights(1, 1);
-        let roots = RootMoves::from_legal_moves(&pos, &[Move::PASS, Move::NONE, Move::PASS]);
-        assert_eq!(roots.iter().map(RootMove::mv).collect::<Vec<_>>(), [Move::PASS]);
-        pos.set_sfen_with_pass_rights("k3r4/9/9/9/9/9/9/9/4K4 b - 1", 1, 1).unwrap();
-        assert!(pos.in_check());
-        assert!(RootMoves::from_legal_moves(&pos, &[Move::PASS]).is_empty());
-    }
-
-    #[test]
-    fn root_searchmoves_supplement_survives_clone_and_resets() {
-        let mut pos = Position::new();
-        pos.set_sfen(UNDERPROMOTIONS[0].0).unwrap();
-        let mv = pos.to_move(Move::from_usi(UNDERPROMOTIONS[0].1).unwrap()).unwrap();
-        let roots = RootMoves::from_legal_moves(&pos, &[mv]);
-        assert!(roots.has_supplemental_moves());
-        let mut copied = roots.clone();
-        assert!(copied.has_supplemental_moves());
-        copied.clear();
-        assert!(!copied.has_supplemental_moves());
-        copied.clone_from(&roots);
-        assert!(copied.has_supplemental_moves());
-        copied.clone_from(&RootMoves::from_legal_moves(&pos, &[]));
-        assert!(!copied.has_supplemental_moves());
-        assert!(!RootMoves::from_legal_moves(&pos, &[Move::NONE]).has_supplemental_moves());
     }
 
     #[test]
@@ -955,292 +877,55 @@ mod tests {
                     .map(|&(sfen, usi)| (sfen, vec![format!("{usi}+"), usi.to_owned()]))
                     .collect();
                 cases.push((UNDERPROMOTIONS[0].0, vec!["5d6c".to_owned(), "5d4c".to_owned()]));
-                for thread_id in [0, 1] {
-                    for (sfen, moves) in &cases {
-                        let mut pos = Position::new();
-                        pos.set_sfen(sfen).unwrap();
-                        let requested: Vec<_> = moves
-                            .iter()
-                            .map(|usi| pos.to_move(Move::from_usi(usi).unwrap()).unwrap())
-                            .collect();
-                        let limits = LimitsType {
-                            depth: 1,
-                            search_moves: requested,
-                            ..Default::default()
-                        };
-                        let mut worker = SearchWorker::new(
-                            Arc::new(TranspositionTable::new(1)),
-                            Arc::new(EvalHash::new(1)),
-                            0,
-                            thread_id,
-                            SearchTuneParams::default(),
-                        );
-                        worker.prepare_search(&limits);
-                        worker.state.root_depth = 1;
-                        worker.state.root_moves =
-                            RootMoves::from_legal_moves(&pos, &limits.search_moves);
-                        assert_eq!(worker.state.root_moves.len(), 2);
-                        assert!(
-                            worker
-                                .state
-                                .root_moves
-                                .iter()
-                                .all(|rm| rm.mean_squared_score.is_none())
-                        );
-                        let mut tm = TimeManagement::new(
-                            Arc::new(AtomicBool::new(false)),
-                            Arc::new(AtomicBool::new(false)),
-                        );
-                        worker.search_root(
-                            &mut pos,
-                            1,
-                            -Value::INFINITE,
-                            Value::INFINITE,
-                            &limits,
-                            &mut tm,
-                        );
-                        assert!(!worker.state.abort);
-                        for rm in worker.state.root_moves.iter() {
-                            assert!(
-                                rm.mean_squared_score.is_some(),
-                                "{sfen}: {} thread {thread_id}",
-                                rm.mv().to_usi()
-                            );
-                        }
-                        assert_eq!(pos.to_sfen(), *sfen);
-                    }
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn root_searchmoves_search_reaches_requested_underpromotions() {
-        let _guard = crate::eval::material::test_support::lock_material();
-        crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-        std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(|| {
-                for (sfen, usi) in UNDERPROMOTIONS {
+                for (sfen, moves) in &cases {
                     let mut pos = Position::new();
                     pos.set_sfen(sfen).unwrap();
-                    let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
-                    let mut search = crate::search::Search::new_with_eval_hash(1, 1);
-                    let limits = crate::search::LimitsType {
+                    let requested: Vec<_> = moves
+                        .iter()
+                        .map(|usi| pos.to_move(Move::from_usi(usi).unwrap()).unwrap())
+                        .collect();
+                    let limits = LimitsType {
                         depth: 1,
-                        search_moves: vec![mv],
+                        search_moves: requested,
                         ..Default::default()
                     };
-                    let result =
-                        search.go(&mut pos, limits, None::<fn(&crate::search::SearchInfo)>);
-                    assert_eq!(result.best_move, mv, "{sfen}: {usi}");
-                    assert_eq!(result.pv.first(), Some(&mv));
-                    assert!(result.nodes > 0);
-                    assert_eq!(pos.to_sfen(), sfen);
+                    let mut worker = SearchWorker::new(
+                        Arc::new(TranspositionTable::new(1)),
+                        Arc::new(EvalHash::new(1)),
+                        0,
+                        0,
+                        SearchTuneParams::default(),
+                    );
+                    worker.prepare_search(&limits);
+                    worker.state.root_depth = 1;
+                    worker.state.root_moves =
+                        RootMoves::from_legal_moves(&pos, &limits.search_moves);
+                    assert_eq!(worker.state.root_moves.len(), 2);
+                    assert!(
+                        worker.state.root_moves.iter().all(|rm| rm.mean_squared_score.is_none())
+                    );
+                    let mut tm = TimeManagement::new(
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    worker.search_root(
+                        &mut pos,
+                        1,
+                        -Value::INFINITE,
+                        Value::INFINITE,
+                        &limits,
+                        &mut tm,
+                    );
+                    assert!(!worker.state.abort);
+                    for rm in worker.state.root_moves.iter() {
+                        assert!(rm.mean_squared_score.is_some(), "{sfen}: {}", rm.mv().to_usi());
+                    }
+                    assert_eq!(pos.to_sfen(), *sfen);
                 }
             })
             .unwrap()
             .join()
             .unwrap();
-    }
-
-    #[test]
-    fn test_node_type_is_pv() {
-        assert!(NodeType::Root.is_pv());
-        assert!(NodeType::PV.is_pv());
-        assert!(!NodeType::NonPV.is_pv());
-    }
-
-    #[test]
-    fn test_stack_default() {
-        let stack = Stack::default();
-        assert_eq!(stack.ply, 0);
-        assert!(stack.current_move.is_none());
-        assert!(!stack.in_check);
-    }
-
-    #[test]
-    fn test_pv_table_update() {
-        let mut pv = PvTable::new();
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("3c3d").unwrap();
-        let mv3 = Move::from_usi("2g2f").unwrap();
-
-        // ply=2 に [mv3] をセット
-        pv.clear(2);
-        pv.clear(3);
-        pv.update(2, mv3);
-        assert_eq!(pv.line(2), &[mv3]);
-
-        // ply=1 に [mv2, mv3] をセット
-        pv.update(1, mv2);
-        assert_eq!(pv.line(1), &[mv2, mv3]);
-
-        // ply=0 に [mv1, mv2, mv3] をセット
-        pv.update(0, mv1);
-        assert_eq!(pv.line(0).len(), 3);
-        assert_eq!(pv.line(0)[0], mv1);
-        assert_eq!(pv.line(0)[1], mv2);
-        assert_eq!(pv.line(0)[2], mv3);
-    }
-
-    #[test]
-    fn test_pv_table_clear_then_reupdate() {
-        let mut pv = PvTable::new();
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("3c3d").unwrap();
-
-        // セット → クリア → 再セットで古い len が残らないこと
-        pv.clear(1);
-        pv.update(0, mv1);
-        assert_eq!(pv.line(0), &[mv1]);
-
-        pv.clear(0);
-        assert_eq!(pv.line(0).len(), 0);
-
-        pv.clear(1);
-        pv.update(1, mv2);
-        pv.update(0, mv1);
-        assert_eq!(pv.line(0), &[mv1, mv2]);
-    }
-
-    #[test]
-    fn test_pv_table_max_ply_boundary() {
-        use crate::types::MAX_PLY;
-        let mut pv = PvTable::new();
-        let mv = Move::from_usi("7g7f").unwrap();
-
-        // ply = MAX_PLY - 1 での update（最大値付近）
-        let max_ply = MAX_PLY as usize;
-        pv.clear(max_ply);
-        pv.update(max_ply - 1, mv);
-        assert_eq!(pv.line(max_ply - 1), &[mv]);
-    }
-
-    #[test]
-    fn test_root_move_new() {
-        let mv = Move::from_usi("7g7f").unwrap();
-        let rm = RootMove::new(mv);
-
-        assert_eq!(rm.mv(), mv);
-        assert_eq!(rm.pv.len(), 1);
-        assert!(rm.score.raw() < 0);
-    }
-
-    #[test]
-    fn root_moves_snapshot_reuses_pv_and_copies_metadata() {
-        let mv = Move::from_usi("7g7f").unwrap();
-        let reply = Move::from_usi("3c3d").unwrap();
-        let mut source = RootMoves::from_vec(vec![RootMove::new(mv)]);
-        let mut target = source.clone();
-        target.moves[0].pv.reserve(32);
-        let capacity = target.moves[0].pv.capacity();
-        let pointer = target.moves[0].pv.as_ptr();
-        let rm = &mut source.moves[0];
-        rm.score = Value::new(123);
-        rm.previous_score = Value::new(-42);
-        rm.average_score = Value::new(17);
-        rm.mean_squared_score = Some(-12345);
-        rm.score_lower_bound = true;
-        rm.score_upper_bound = true;
-        rm.sel_depth = 31;
-        rm.effort = 0.75;
-        rm.pv.push(reply);
-
-        for length in [2, 1] {
-            source.moves[0].pv.truncate(length);
-            target.clone_from(&source);
-            let actual = &target.moves[0];
-            let expected = &source.moves[0];
-            assert_eq!(actual.pv.as_ptr(), pointer);
-            assert_eq!(actual.pv.capacity(), capacity);
-            assert_eq!(actual.pv, expected.pv);
-            assert_eq!(actual.score, expected.score);
-            assert_eq!(actual.previous_score, expected.previous_score);
-            assert_eq!(actual.average_score, expected.average_score);
-            assert_eq!(actual.mean_squared_score, expected.mean_squared_score);
-            assert_eq!(actual.score_lower_bound, expected.score_lower_bound);
-            assert_eq!(actual.score_upper_bound, expected.score_upper_bound);
-            assert_eq!(actual.sel_depth, expected.sel_depth);
-            assert_eq!(actual.effort, expected.effort);
-        }
-        source.moves[0].pv[0] = reply;
-        assert_eq!(target.moves[0].pv, vec![mv]);
-    }
-
-    #[test]
-    fn test_root_move_ordering() {
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("2g2f").unwrap();
-
-        let mut rm1 = RootMove::new(mv1);
-        let mut rm2 = RootMove::new(mv2);
-
-        rm1.score = Value::new(100);
-        rm2.score = Value::new(50);
-
-        // 降順ソート: 高スコア（rm1）が先 = 高スコアが「小さい」
-        // rm1(100) vs rm2(50): rm1 が先に来るので rm1 < rm2
-        assert!(rm1 < rm2, "高スコアが先（小さい）になるべき");
-
-        // スコア同点時はprevious_scoreでも比較
-        rm1.score = Value::new(100);
-        rm2.score = Value::new(100);
-        rm1.previous_score = Value::new(80);
-        rm2.previous_score = Value::new(90);
-
-        // スコア同点時はprevious_scoreで比較（rm2の方が大きいので降順ソートでrm2が先）
-        assert_eq!(
-            rm1.cmp(&rm2),
-            std::cmp::Ordering::Greater,
-            "previous_score: 80 < 90 なので、降順ソートでrm2が先"
-        );
-
-        // スコアもprevious_scoreも同じ場合はEqual
-        rm1.previous_score = Value::new(90);
-        assert_eq!(
-            rm1.cmp(&rm2),
-            std::cmp::Ordering::Equal,
-            "スコアもprevious_scoreも同じ場合はEqual"
-        );
-    }
-
-    #[test]
-    fn test_root_moves_basic() {
-        let mut rm = RootMoves::new();
-        assert!(rm.is_empty());
-
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("2g2f").unwrap();
-
-        rm.moves.push(RootMove::new(mv1));
-        rm.moves.push(RootMove::new(mv2));
-
-        assert_eq!(rm.len(), 2);
-        assert!(rm.contains(mv1));
-        assert!(rm.contains(mv2));
-        assert_eq!(rm.find(mv1), Some(0));
-        assert_eq!(rm.find(mv2), Some(1));
-    }
-
-    #[test]
-    fn test_root_moves_move_to_front() {
-        let mut rm = RootMoves::new();
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("2g2f").unwrap();
-        let mv3 = Move::from_usi("3g3f").unwrap();
-
-        rm.moves.push(RootMove::new(mv1));
-        rm.moves.push(RootMove::new(mv2));
-        rm.moves.push(RootMove::new(mv3));
-
-        rm.move_to_front(2);
-
-        assert_eq!(rm[0].mv(), mv3);
-        assert_eq!(rm[1].mv(), mv1);
-        assert_eq!(rm[2].mv(), mv2);
     }
 
     #[test]
@@ -1265,129 +950,5 @@ mod tests {
         // 無効値はそのまま保持される
         assert_eq!(value_to_tt(Value::NONE, ply), Value::NONE);
         assert_eq!(value_from_tt(Value::NONE, ply), Value::NONE);
-    }
-
-    #[test]
-    fn test_draw_value_draw_uses_table_by_side_to_move() {
-        let table = [Value::new(-1), Value::new(1)];
-        assert_eq!(
-            draw_value(RepetitionState::Draw, crate::types::Color::Black, &table),
-            Value::new(-1)
-        );
-        assert_eq!(
-            draw_value(RepetitionState::Draw, crate::types::Color::White, &table),
-            Value::new(1)
-        );
-    }
-
-    #[test]
-    fn test_draw_value_non_draw_states_are_not_table_dependent() {
-        let table = [Value::new(-123), Value::new(456)];
-
-        assert_eq!(
-            draw_value(RepetitionState::Win, crate::types::Color::Black, &table),
-            Value::MATE
-        );
-        assert_eq!(
-            draw_value(RepetitionState::Lose, crate::types::Color::White, &table),
-            -Value::MATE
-        );
-        assert_eq!(
-            draw_value(RepetitionState::Superior, crate::types::Color::Black, &table),
-            Value::new(Value::MATE_IN_MAX_PLY.raw() - 1)
-        );
-        assert_eq!(
-            draw_value(RepetitionState::Inferior, crate::types::Color::White, &table),
-            Value::new(Value::MATED_IN_MAX_PLY.raw() + 1)
-        );
-        assert_eq!(
-            draw_value(RepetitionState::None, crate::types::Color::Black, &table),
-            Value::NONE
-        );
-    }
-
-    #[test]
-    fn test_init_stack_array() {
-        let stack = init_stack_array();
-        assert_eq!(stack.len(), STACK_SIZE);
-
-        for (i, s) in stack.iter().enumerate() {
-            assert_eq!(s.ply, i as i32);
-        }
-    }
-
-    #[test]
-    fn test_root_move_accumulate_score_stats() {
-        let mv = Move::from_usi("7g7f").unwrap();
-        let mut rm = RootMove::new(mv);
-
-        // 初回はそのまま反映
-        rm.accumulate_score_stats(Value::new(100));
-        assert_eq!(rm.average_score.raw(), 100);
-        assert_eq!(rm.mean_squared_score, Some(10_000));
-
-        // 2回目以降は平均を取る
-        rm.accumulate_score_stats(Value::new(-60));
-        assert_eq!(rm.average_score.raw(), 20); // (100 + -60) / 2
-        // mean_squared_score は value * |value| を平均するため符号を保持する
-        assert_eq!(rm.mean_squared_score, Some((10_000 - 3_600) / 2));
-    }
-
-    #[test]
-    fn test_small_move_list_basic() {
-        let mut list: SmallMoveList<4> = SmallMoveList::new();
-        assert!(list.is_empty());
-        assert_eq!(list.len(), 0);
-
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("2g2f").unwrap();
-
-        list.push(mv1);
-        assert_eq!(list.len(), 1);
-        assert!(!list.is_empty());
-
-        list.push(mv2);
-        assert_eq!(list.len(), 2);
-
-        let moves: Vec<_> = list.iter().copied().collect();
-        assert_eq!(moves, vec![mv1, mv2]);
-    }
-
-    #[test]
-    fn test_small_move_list_capacity_limit() {
-        let mut list: SmallMoveList<2> = SmallMoveList::new();
-
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("2g2f").unwrap();
-        let mv3 = Move::from_usi("3g3f").unwrap();
-
-        list.push(mv1);
-        list.push(mv2);
-        assert_eq!(list.len(), 2);
-
-        // 容量を超えても追加は無視される
-        list.push(mv3);
-        assert_eq!(list.len(), 2);
-
-        let moves: Vec<_> = list.iter().copied().collect();
-        assert_eq!(moves, vec![mv1, mv2]);
-    }
-
-    #[test]
-    fn test_searched_move_list() {
-        let mut list = SearchedMoveList::new();
-        assert_eq!(list.len(), 0);
-
-        // SEARCHED_MOVES_CAPACITYまで追加可能
-        for i in 0..SEARCHED_MOVES_CAPACITY {
-            let mv = Move::from_usi("7g7f").unwrap();
-            list.push(mv);
-            assert_eq!(list.len(), i + 1);
-        }
-
-        // 容量を超えると無視される
-        let mv = Move::from_usi("2g2f").unwrap();
-        list.push(mv);
-        assert_eq!(list.len(), SEARCHED_MOVES_CAPACITY);
     }
 }

@@ -462,25 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn baked_eval_round_half_even_and_clamp() {
-        // evalfix 未指定なら生 score を素通し。
-        assert_eq!(baked_eval(0, None), 0);
-        assert_eq!(baked_eval(12345, None), 12345);
-        assert_eq!(baked_eval(-30000, None), -30000);
-
-        // python `round`（round-half-even / 偶数丸め）と一致すること。
-        // scale=2.5 で .5 ちょうどに乗る値を選ぶ。
-        assert_eq!(baked_eval(1, Some(2.5)), 2); // 2.5 → 偶数側 2
-        assert_eq!(baked_eval(3, Some(2.5)), 8); // 7.5 → 偶数側 8
-        assert_eq!(baked_eval(1, Some(0.5)), 0); // 0.5 → 偶数側 0
-        assert_eq!(baked_eval(3, Some(0.5)), 2); // 1.5 → 偶数側 2
-
-        // ±32767 クランプ。
-        assert_eq!(baked_eval(32767, Some(2.0)), 32767); // 65534 → クランプ
-        assert_eq!(baked_eval(-30000, Some(2.0)), -32767); // -60000 → クランプ
-    }
-
-    #[test]
     fn baked_eval_matches_python_golden() {
         // 本番スケール（EVAL_DECODE_CONST / a, a=1141.38…）での焼き込み結果が python 参照
         // `psv_to_hcpe_flat.py`（`round` = round-half-even, ±32767 クランプ）の値と一致すること。

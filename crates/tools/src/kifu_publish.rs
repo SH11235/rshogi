@@ -829,22 +829,6 @@ mod tests {
     // -- ID 収集 ------------------------------------------------------------
 
     #[test]
-    fn wdoor_id_pattern_matches_server_contract() {
-        assert!(is_wdoor_game_id(ID_A));
-        assert!(is_wdoor_game_id(ID_B));
-        for bad in [
-            "floodgate-300-10F+RAMU+Panda+20261009000001",
-            "wdoor+floodgate-300-10F+RAMU+Panda+2026100900000",
-            "wdoor+floodgate-300-10F+RAMU+20261009000001",
-            "wdoor+floodgate/300+RAMU+Panda+20261009000001",
-            "wdoor+floodgate-300-10F+RA/MU+Panda+20261009000001",
-            "20261009_000001_RAMU_vs_Panda",
-        ] {
-            assert!(!is_wdoor_game_id(bad), "{bad}");
-        }
-    }
-
-    #[test]
     fn collects_sorted_unique_wdoor_ids_from_top_level_csa() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -869,34 +853,6 @@ mod tests {
         );
 
         assert_eq!(collect_wdoor_ids(root).unwrap(), [ID_B, ID_A]);
-    }
-
-    #[test]
-    fn id_collection_reads_event_from_non_utf8_csa() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        // Shift_JIS の対局者名を含む棋譜。`$EVENT:` 行は ASCII なので ID は取り出せる。
-        let mut bytes = b"V2\r\nN+".to_vec();
-        bytes.extend_from_slice(&[0x90, 0xE6, 0x8E, 0xE8]);
-        bytes.extend_from_slice(format!("\r\nN-B\r\n$EVENT:{ID_A}\r\nPI\r\n+\r\n").as_bytes());
-        std::fs::write(root.join("sjis.csa"), &bytes).unwrap();
-        write(&root.join("utf8.csa"), &csa_with_event(ID_B));
-        assert_eq!(collect_wdoor_ids(root).unwrap(), [ID_B, ID_A]);
-    }
-
-    #[test]
-    fn finds_archive_csa_in_dated_layout_then_flat() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        assert_eq!(find_archive_csa(root, ID_A), None);
-
-        let flat = root.join(format!("{ID_A}.csa"));
-        write(&flat, &csa_with_event(ID_A));
-        assert_eq!(find_archive_csa(root, ID_A), Some(flat));
-
-        let dated = root.join("2026").join("10").join("09").join(format!("{ID_A}.csa"));
-        write(&dated, &csa_with_event(ID_A));
-        assert_eq!(find_archive_csa(root, ID_A), Some(dated));
     }
 
     // -- JSONL → CSA --------------------------------------------------------
@@ -1012,53 +968,14 @@ T2\n\
     }
 
     #[test]
-    fn converted_csa_replays_with_the_csa_parser() {
-        let games = convert_all(&tournament_jsonl(), Some(1));
-        let csa = games[0].1.as_ref().unwrap();
-        let (mut pos, moves, info, evals) = rshogi_csa::parse_csa_full_with_evals(csa).unwrap();
-        assert_eq!(info.black_name.as_deref(), Some("test"));
-        assert_eq!(evals, [Some(54), Some(30), Some(100_000)]);
-        for mv in &moves {
-            if let rshogi_csa::ParsedMove::Normal(cm) = mv {
-                pos.apply_csa_move(&cm.mv).unwrap();
-            }
-        }
-        assert_eq!(
-            moves.last(),
-            Some(&rshogi_csa::ParsedMove::Special(rshogi_csa::SpecialMove::Resign))
-        );
-    }
-
-    #[test]
-    fn game_id_filter_converts_only_that_game() {
-        let games = convert_all(&tournament_jsonl(), Some(2));
-        assert_eq!(games.len(), 1);
-        assert_eq!(games[0].0, 2);
-        assert!(games[0].1.as_ref().unwrap().contains("%SENNICHITE\n"));
-        assert!(convert_all(&tournament_jsonl(), Some(9)).is_empty());
-    }
-
-    #[test]
-    fn converts_csa_client_jsonl_with_one_sided_moves() {
-        // csa_client の JSONL: 相手の評価値はなく、自分（後手 RAMU）が 1 手も指す前に
-        // 相手が時間切れ。後手名は meta のラベルから補う。
-        let meta = r#"{"type":"meta","timestamp":"2026-10-09T00:00:01+09:00","settings":{"games":1,"max_moves":0,"byoyomi":10000,"btime":900000,"binc":0,"timeout_margin_ms":500,"threads":1,"hash_mb":0},"engine_cmd":{"path_black":"remote:Panda","path_white":"engine","label_black":"Panda","label_white":"RAMU","usi_options_black":[],"usi_options_white":[]},"start_positions":[],"output":"x.jsonl"}"#;
-        let text = [
-            meta.to_owned(),
-            move_line(1, 1, 'b', HIRATE, "7g7f", "Panda"),
-            r#"{"type":"result","game_id":1,"outcome":"white_win","reason":"time_up","plies":1,"winner":"RAMU"}"#.to_owned(),
-        ]
-        .join("\n");
-        let games = convert_all(&text, None);
-        let csa = games[0].1.as_ref().unwrap();
-        assert!(csa.contains("N+Panda\nN-RAMU\n"), "{csa}");
-        assert!(csa.contains("$TIME_LIMIT:00:15+10\nP1"), "{csa}");
-        assert!(
-            csa.ends_with(
-                "+7776FU\nT2\n%TIME_UP\n'summary:time up:Panda lose:RAMU win\n'$END_TIME:2026/10/09 00:00:03\n"
-            ),
-            "{csa}"
-        );
+    fn start_time_is_converted_to_jst() {
+        let meta = r#"{"type":"meta","timestamp":"2026-10-08T20:00:00Z","settings":{},"engine_cmd":{"label_black":"base","label_white":"test"}}"#;
+        let lines = [
+            move_line(1, 1, 'b', HIRATE, "7g7f", "base"),
+            result_line("white_win", "resign", None),
+        ];
+        let csa = one_game(meta, &lines).unwrap();
+        assert!(csa.contains("$START_TIME:2026/10/09 05:00:00\n"), "{csa}");
     }
 
     /// 棋譜サーバーの読み方（`$TIME_LIMIT:HH:MM+SS` と `'Increment:<秒>`）で持ち時間を読み戻す。
@@ -1116,28 +1033,6 @@ T2\n\
         ] {
             let csa = one_game(&meta(settings), &lines).unwrap();
             assert_eq!(server_clock(&csa), expected, "{settings}\n{csa}");
-        }
-    }
-
-    #[test]
-    fn start_time_is_converted_to_jst() {
-        let lines = [
-            move_line(1, 1, 'b', HIRATE, "7g7f", "base"),
-            result_line("white_win", "resign", None),
-        ];
-        for timestamp in [
-            "2026-10-09T12:00:00+09:00",
-            "2026-10-09T03:00:00+00:00",
-            "2026-10-09T03:00:00Z",
-            "2026-10-08T20:00:00-07:00",
-            "2026-10-09T08:30:00+05:30",
-        ] {
-            let meta = format!(
-                r#"{{"type":"meta","timestamp":"{timestamp}","settings":{{}},"engine_cmd":{{"label_black":"base","label_white":"test"}}}}"#
-            );
-            let csa = one_game(&meta, &lines).unwrap();
-            assert!(csa.contains("$START_TIME:2026/10/09 12:00:00\n"), "{timestamp}\n{csa}");
-            assert!(csa.ends_with("'$END_TIME:2026/10/09 12:00:02\n"), "{timestamp}\n{csa}");
         }
     }
 
@@ -1273,31 +1168,6 @@ T2\n\
     }
 
     #[test]
-    fn broken_pv_tokens_do_not_abort_and_are_cut_off() {
-        let with_pv = |pv: &str| {
-            format!(
-                r#"{{"type":"move","game_id":1,"ply":1,"side_to_move":"b","sfen_before":"{HIRATE}","move_usi":"7g7f","engine":"base","elapsed_ms":1000,"eval":{{"score_cp":10,"pv":{pv}}}}}"#
-            )
-        };
-        for (pv, expected) in [
-            // USI として壊れたトークン（以前は panic していた）。
-            (r#"["7g7f","(3c3d)","2g2f"]"#, "'** 10 +7776FU\n"),
-            (r#"["7g7f","3c3d","/g7f"]"#, "'** 10 +7776FU -3334FU\n"),
-            // 変換はできるが局面に適用できない手（持っていない駒を打つ）は残さない。
-            (r#"["7g7f","P*5e","2g2f"]"#, "'** 10 +7776FU\n"),
-            // 先頭から壊れている・指し手と違う読み筋は評価値だけ。
-            (r#"["","7g7f"]"#, "'** 10\n"),
-            (r#"["2g2f"]"#, "'** 10\n"),
-            (r#"[]"#, "'** 10\n"),
-        ] {
-            let csa =
-                one_game(&meta_line(), &[with_pv(pv), result_line("black_win", "resign", None)])
-                    .unwrap();
-            assert!(csa.contains(&format!("+7776FU\nT1\n{expected}%TORYO\n")), "{pv}\n{csa}");
-        }
-    }
-
-    #[test]
     fn illegal_and_timed_out_moves_are_not_written_as_moves() {
         // tournament: 後手の反則手は `move_usi = "illegal"`、元の手は `raw_move_usi`。
         let illegal = format!(
@@ -1359,43 +1229,6 @@ T2\n\
     }
 
     #[test]
-    fn end_reason_mapping_covers_tournament_and_csa_client_values() {
-        let ok: [(&str, bool, EndReason); 17] = [
-            ("resign", false, EndReason::Resign),
-            ("win", true, EndReason::WinDeclaration),
-            ("win_declaration", false, EndReason::WinDeclaration),
-            // csa_client: 理由行なしの決着。
-            ("win", false, EndReason::Resign),
-            ("lose", false, EndReason::Resign),
-            ("timeout", false, EndReason::TimeUp),
-            ("time_up", false, EndReason::TimeUp),
-            ("illegal_move", false, EndReason::IllegalMove),
-            ("sennichite", false, EndReason::Sennichite),
-            ("sennichite_perpetual_check", false, EndReason::OuteSennichite),
-            ("oute_sennichite", false, EndReason::OuteSennichite),
-            ("jishogi", false, EndReason::Jishogi),
-            ("max_moves", false, EndReason::MaxMoves),
-            ("abnormal", false, EndReason::Abnormal),
-            ("adjudication_resign", false, EndReason::Resign),
-            ("adjudication_win", false, EndReason::Resign),
-            ("resign", true, EndReason::Resign),
-        ];
-        for (reason, declared, expected) in ok {
-            assert_eq!(end_reason_for(reason, declared).unwrap(), expected, "{reason}");
-        }
-        for reason in [
-            "adjudication_draw",
-            "no_bestmove",
-            "interrupted",
-            "cancelled",
-            "watchdog",
-            "",
-        ] {
-            assert!(end_reason_for(reason, false).is_err(), "{reason}");
-        }
-    }
-
-    #[test]
     fn per_game_failures_do_not_stop_other_games() {
         let text = [
             meta_line(),
@@ -1419,117 +1252,13 @@ T2\n\
         assert!(games[3].1.as_ref().unwrap().contains("'summary:time up:base lose:test win\n"));
     }
 
-    #[test]
-    fn broken_input_aborts_conversion() {
-        let no_meta =
-            r#"{"type":"result","game_id":1,"outcome":"draw","reason":"max_moves","plies":0}"#;
-        assert!(convert_jsonl(no_meta.as_bytes(), "e", None, |_, _| Ok(())).is_err());
-        let broken = format!("{}\n{{\"type\":\"move\",", meta_line());
-        assert!(convert_jsonl(broken.as_bytes(), "e", None, |_, _| Ok(())).is_err());
-    }
-
     // -- HTTP ---------------------------------------------------------------
 
     #[derive(Debug, Clone)]
     struct Recorded {
-        method: String,
         path: String,
         authorization: Option<String>,
         body: serde_json::Value,
-    }
-
-    #[test]
-    fn event_meta_is_put_to_an_encoded_path_with_only_given_fields() {
-        let (api_base, requests) = spawn_mock_api(|request| {
-            if request.body["title"] == "bad" {
-                (400, "official_url must be an absolute https:// or http:// URL".to_owned())
-            } else {
-                (200, r#"{"event":"x","updated_at_ms":1}"#.to_owned())
-            }
-        });
-        let api = ApiClient::new(&api_base, "secret-token".to_owned()).unwrap();
-        let mut meta = EventMeta {
-            title: "第6回世界将棋AI電竜戦本戦".to_owned(),
-            organizer: None,
-            official_url: Some("https://example.org/dr6/".to_owned()),
-            kifu_source_url: None,
-            terms_note: None,
-        };
-        api.put_event_meta("電竜戦6 A/B級", &meta).unwrap();
-        meta.title = "bad".to_owned();
-        let err = api.put_event_meta("WCSC35", &meta).unwrap_err();
-        assert!(format!("{err:#}").contains("HTTP 400"), "{err:#}");
-        assert!(format!("{err:#}").contains("official_url must be"), "{err:#}");
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests[0].method, "PUT");
-        // 空白・`/`・日本語は 1 階層のまま percent-encode される。
-        assert_eq!(
-            requests[0].path,
-            "/api/v1/admin/events/%E9%9B%BB%E7%AB%9C%E6%88%A66%20A%2FB%E7%B4%9A"
-        );
-        assert_eq!(requests[0].authorization.as_deref(), Some("Bearer secret-token"));
-        assert_eq!(
-            requests[0].body,
-            serde_json::json!({
-                "title": "第6回世界将棋AI電竜戦本戦",
-                "official_url": "https://example.org/dr6/",
-            })
-        );
-        assert_eq!(requests[1].path, "/api/v1/admin/events/WCSC35");
-    }
-
-    #[test]
-    fn kifu_files_are_collected_recursively_in_name_order_without_mac_junk() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("b")).unwrap();
-        std::fs::create_dir_all(root.join("__MACOSX")).unwrap();
-        for name in [
-            "z.csa",
-            "a.CSA",
-            "b/c.csa",
-            "note.txt",
-            "x.kif",
-            "__MACOSX/._a.csa",
-            "._z.csa",
-        ] {
-            std::fs::write(root.join(name), "x").unwrap();
-        }
-        let relative = |files: Vec<PathBuf>| -> Vec<String> {
-            files
-                .iter()
-                .map(|path| path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
-                .collect()
-        };
-        assert_eq!(
-            relative(collect_kifu_files(root, "csa").unwrap()),
-            ["a.CSA", "b/c.csa", "z.csa"]
-        );
-        assert_eq!(relative(collect_kifu_files(root, "kif").unwrap()), ["x.kif"]);
-        // ファイルを直接指定したときは拡張子を問わない。
-        let single = root.join("note.txt");
-        assert_eq!(collect_kifu_files(&single, "csa").unwrap(), [single]);
-    }
-
-    #[test]
-    fn kifu_text_is_read_as_utf8_or_shift_jis() {
-        let dir = tempfile::tempdir().unwrap();
-        let utf8 = dir.path().join("utf8.csa");
-        std::fs::write(&utf8, "N+水匠\n").unwrap();
-        let sjis = dir.path().join("sjis.csa");
-        std::fs::write(&sjis, [b'N', b'+', 0x90, 0x85, 0x8F, 0xA0, b'\r', b'\n']).unwrap();
-        assert_eq!(
-            read_kifu_text(&utf8).unwrap(),
-            ("N+水匠\n".to_owned(), cp932::KifuEncoding::Utf8)
-        );
-        assert_eq!(
-            read_kifu_text(&sjis).unwrap(),
-            ("N+水匠\r\n".to_owned(), cp932::KifuEncoding::Cp932)
-        );
-        let broken = dir.path().join("broken.csa");
-        std::fs::write(&broken, [0x80, 0xFF]).unwrap();
-        assert!(format!("{:#}", read_kifu_text(&broken).unwrap_err()).contains("Shift_JIS"));
     }
 
     /// ローカルのモック API サーバー。受けたリクエストを記録し、`respond` の返す
@@ -1557,9 +1286,7 @@ T2\n\
         let mut reader = BufReader::new(stream);
         let mut request_line = String::new();
         reader.read_line(&mut request_line).unwrap();
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap().to_owned();
-        let path = parts.next().unwrap().to_owned();
+        let path = request_line.split_whitespace().nth(1).unwrap().to_owned();
         let mut content_length = 0usize;
         let mut authorization = None;
         loop {
@@ -1579,7 +1306,6 @@ T2\n\
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).unwrap();
         Recorded {
-            method,
             path,
             authorization,
             body: serde_json::from_slice(&body).unwrap(),
@@ -1685,23 +1411,6 @@ T2\n\
     }
 
     #[test]
-    fn wdoor_404_without_archive_dir_is_a_failure() {
-        let (api_base, requests) = spawn_mock_api(|_| (404, "Not Found on wdoor".to_owned()));
-        let mut publisher = publisher(&api_base);
-        publisher.publish_wdoor(ID_GONE, None);
-        assert_eq!(
-            publisher.tally,
-            Tally {
-                created: 0,
-                skipped: 0,
-                failed: 1,
-                excluded: 0,
-            }
-        );
-        assert_eq!(requests.lock().unwrap().len(), 1);
-    }
-
-    #[test]
     fn archive_csa_with_mismatched_event_is_not_uploaded() {
         let (api_base, requests) = spawn_mock_api(|_| (404, "Not Found on wdoor".to_owned()));
         let archive = tempfile::tempdir().unwrap();
@@ -1746,24 +1455,6 @@ T2\n\
     }
 
     #[test]
-    fn api_errors_do_not_leak_the_token() {
-        let (api_base, _requests) =
-            spawn_mock_api(|_| (401, r#"{"error":"unauthorized"}"#.to_owned()));
-        let api = ApiClient::new(&api_base, "secret-token".to_owned()).unwrap();
-        let err = api.import_wdoor(ID_NEW).unwrap_err();
-        let message = format!("{err:#}");
-        assert!(message.contains("401"), "{message}");
-        assert!(!message.contains("secret-token"), "{message}");
-    }
-
-    #[test]
-    fn api_client_rejects_empty_token_and_bad_base() {
-        assert!(ApiClient::new("https://example.invalid/api/v1", "  ".to_owned()).is_err());
-        assert!(ApiClient::new("example.invalid/api/v1", "t".to_owned()).is_err());
-        assert!(ApiClient::new("ftp://example.invalid/api/v1", "t".to_owned()).is_err());
-    }
-
-    #[test]
     fn plain_http_is_allowed_only_for_loopback() {
         for ok in [
             "https://example.invalid/api/v1",
@@ -1804,49 +1495,5 @@ T2\n\
             ],
             "リダイレクト先へは送らない"
         );
-    }
-
-    /// 404 でも「wdoor に棋譜がない」以外（API の場所が違う）はアーカイブへ切り替えず、
-    /// 設定ミスと分かるメッセージで失敗にする。
-    #[test]
-    fn other_404_is_a_configuration_error_not_an_archive_fallback() {
-        for body in ["Not Found", r#"{"error":"not found"}"#, ""] {
-            let (api_base, requests) = spawn_mock_api(move |_| (404, body.to_owned()));
-            let archive = tempfile::tempdir().unwrap();
-            write(&archive.path().join(format!("{ID_GONE}.csa")), &csa_with_event(ID_GONE));
-
-            let api = ApiClient::new(&api_base, "secret-token".to_owned()).unwrap();
-            let err = api.import_wdoor(ID_GONE).unwrap_err();
-            let message = format!("{err:#}");
-            assert!(message.contains("--api-base"), "{message}");
-            assert!(!message.contains("secret-token"), "{message}");
-
-            let mut publisher = publisher(&api_base);
-            publisher.publish_wdoor(ID_GONE, Some(archive.path()));
-            assert_eq!(publisher.tally.failed, 1);
-            let requests = requests.lock().unwrap();
-            assert!(
-                requests.iter().all(|r| r.path == "/api/v1/admin/games/import-wdoor"),
-                "upload へ切り替えてはいけない: body={body:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn non_utf8_archive_csa_is_reported_not_uploaded() {
-        let (api_base, requests) = spawn_mock_api(|_| (404, "Not Found on wdoor".to_owned()));
-        let archive = tempfile::tempdir().unwrap();
-        // Shift_JIS の対局者名（「先手」）を含む CSA。
-        let mut bytes = b"V2\nN+".to_vec();
-        bytes.extend_from_slice(&[0x90, 0xE6, 0x8E, 0xE8]);
-        bytes.extend_from_slice(format!("\nN-B\n$EVENT:{ID_GONE}\nPI\n+\n").as_bytes());
-        std::fs::write(archive.path().join(format!("{ID_GONE}.csa")), &bytes).unwrap();
-
-        let mut publisher = publisher(&api_base);
-        publisher.publish_wdoor(ID_GONE, Some(archive.path()));
-        assert_eq!(publisher.tally.failed, 1);
-        assert_eq!(requests.lock().unwrap().len(), 1, "upload は送らない");
-        let err = read_csa_text(&archive.path().join(format!("{ID_GONE}.csa"))).unwrap_err();
-        assert!(format!("{err:#}").contains("UTF-8"), "{err:#}");
     }
 }

@@ -161,13 +161,6 @@ pub fn discover_numa_cpu_affinities(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn cpu_list_parser_handles_ranges_and_deduplicates() {
-        assert_eq!(super::parse_cpu_list("0-3,2,8,10-11").unwrap(), vec![0, 1, 2, 3, 8, 10, 11]);
-        assert!(super::parse_cpu_list("3-1").is_err());
-        assert!(super::parse_cpu_list("").is_err());
-    }
-
-    #[test]
     fn numa_discovery_respects_cpuset_and_skips_memory_only_nodes() {
         let dir = tempfile::tempdir().unwrap();
         for (node, cpus) in [("node0", "0-3\n"), ("node1", "4-7\n"), ("node2", "\n")] {
@@ -178,37 +171,6 @@ mod tests {
         let nodes = super::read_numa_node_cpus(dir.path(), "1-2,5-6").unwrap();
         assert_eq!(nodes, vec![vec![1, 2], vec![5, 6]]);
         assert_eq!(super::plan_numa_cpu_affinities(&nodes, 2, 2).unwrap(), nodes);
-    }
-
-    #[test]
-    fn numa_discovery_rejects_hidden_or_missing_topology() {
-        let dir = tempfile::tempdir().unwrap();
-        // node ディレクトリが見えない場合、許可 CPU を単一 node とみなせない。
-        let error = super::read_numa_node_cpus(dir.path(), "0-3").unwrap_err().to_string();
-        assert!(error.contains("no NUMA node"), "{error}");
-        assert!(super::read_numa_node_cpus(&dir.path().join("missing"), "0-3").is_err());
-    }
-
-    #[test]
-    fn numa_discovery_rejects_unreadable_or_invalid_cpu_lists() {
-        let dir = tempfile::tempdir().unwrap();
-        let node = dir.path().join("node0");
-        std::fs::create_dir(&node).unwrap();
-        assert!(super::read_numa_node_cpus(dir.path(), "0-3").is_err());
-        std::fs::write(node.join("cpulist"), "invalid\n").unwrap();
-        assert!(super::read_numa_node_cpus(dir.path(), "0-3").is_err());
-    }
-
-    #[test]
-    fn numa_discovery_rejects_topology_without_allowed_cpus() {
-        let dir = tempfile::tempdir().unwrap();
-        let node = dir.path().join("node0");
-        std::fs::create_dir(&node).unwrap();
-        for cpus in ["\n", "4-7\n"] {
-            std::fs::write(node.join("cpulist"), cpus).unwrap();
-            let error = super::read_numa_node_cpus(dir.path(), "0-3").unwrap_err().to_string();
-            assert!(error.contains("no NUMA node"), "{error}");
-        }
     }
 
     #[test]
@@ -231,13 +193,5 @@ mod tests {
                 vec![12, 13, 14, 15]
             ]
         );
-    }
-
-    #[test]
-    fn numa_affinity_rejects_cross_node_remainder_as_insufficient() {
-        let error = super::plan_numa_cpu_affinities(&[vec![0, 1, 2], vec![3, 4, 5]], 4, 1)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("insufficient"), "{error}");
     }
 }

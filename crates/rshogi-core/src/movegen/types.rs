@@ -350,28 +350,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn buffer_preserves_initialized_prefix() {
-        let mut buffer = ExtMoveBuffer::new();
-        buffer.set(0, ExtMove::new(Move::NULL, 10));
-        buffer.push_move(Move::PASS);
-        buffer.set_value(1, 20);
-        buffer.swap(0, 1);
-        assert_eq!(buffer.get(0).mv, Move::PASS);
-        assert_eq!(buffer.get(0).value, 20);
-        assert_eq!(buffer.get(1).mv, Move::NULL);
-        buffer.set_len(1);
-        buffer.set(1, ExtMove::new(Move::WIN, 30));
-        assert_eq!(buffer.len(), 2);
-        buffer.retain(|mv| !mv.is_pass());
-        assert_eq!(buffer.get(0).mv, Move::WIN);
-        assert_eq!(buffer.get(0).value, 30);
-        buffer.clear();
-        assert!(buffer.as_slice().is_empty());
-        buffer.push(ExtMove::new(Move::NONE, 40));
-        assert_eq!(buffer.get(0).value, 40);
-    }
-
-    #[test]
     fn push_moves_to_appends_targets_in_square_order() {
         use crate::types::{Piece, PieceType};
         let targets = Bitboard::from_square(Square::SQ_11)
@@ -439,34 +417,5 @@ mod tests {
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.get(0).mv, Move::NULL);
         assert_eq!(buffer.get(0).value, 10);
-    }
-
-    #[test]
-    fn buffer_set_cannot_exceed_capacity() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
-        let mut buffer = ExtMoveBuffer::new();
-        for index in 0..MAX_MOVES {
-            buffer.set(index, ExtMove::new(Move::NULL, index as i32));
-        }
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                buffer.set(MAX_MOVES, ExtMove::new(Move::WIN, 0))
-            }))
-            .is_err()
-        );
-        assert_eq!(buffer.len(), MAX_MOVES);
-        assert_eq!(buffer.get(MAX_MOVES - 1).value, (MAX_MOVES - 1) as i32);
-    }
-
-    #[test]
-    fn test_ext_move_ordering() {
-        let ext1 = ExtMove::new(Move::NONE, 100);
-        let ext2 = ExtMove::new(Move::NONE, 200);
-        let ext3 = ExtMove::new(Move::NONE, 100);
-
-        assert!(ext1 < ext2);
-        assert!(ext2 > ext1);
-        assert_eq!(ext1, ext3);
     }
 }

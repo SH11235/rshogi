@@ -136,9 +136,8 @@ UTF-8 の byte 数で `message.len() + handle.len() + 12 <= 65536` が条件と�
 送信者と他の観戦者の接続は維持する。この上限は TCP frontend に適用する。
 
 `%%HELP` は `advertise == accept` の原則で実装されており、`%%HELP` の 1 行サマリと
-本表に列挙したコマンドが常に一致する (`info.rs::help_lines` のリストと
-`command.rs::parse_x1` の `match` 分岐が `info.rs::tests::help_lines_cover_currently_wired_commands`
-で紐付けられている)。なお `%%HELP` は TCP frontend のみ応答するため、Workers では
+本表に列挙したコマンドを一致させる (コマンドを足すときは `info.rs::help_lines` のリストと
+`command.rs::parse_x1` の `match` 分岐を同時に更新する)。なお `%%HELP` は TCP frontend のみ応答するため、Workers では
 `info::help_lines` の advertise list を直接の wire 契約として扱わないこと。
 
 ## 6. サーバー応答 framing

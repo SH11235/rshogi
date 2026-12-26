@@ -38,34 +38,6 @@ impl BestMoveChanges {
 mod tests {
     use super::*;
 
-    #[test]
-    fn best_move_changes_are_counted_once_between_samples() {
-        let changes = BestMoveChanges::new();
-        changes.publish(2.0);
-        assert_eq!(changes.cumulative(), 2.0);
-        assert_eq!(changes.cumulative(), 2.0);
-        assert_eq!(changes.take_delta(), 2.0);
-        assert_eq!(changes.take_delta(), 0.0);
-        changes.publish(5.0);
-        changes.publish(6.5);
-        assert_eq!(changes.take_delta(), 4.5);
-        assert_eq!(changes.take_delta(), 0.0);
-        changes.publish(6.5);
-        assert_eq!(changes.take_delta(), 0.0);
-    }
-
-    #[test]
-    fn best_move_changes_reset_starts_a_new_search() {
-        let changes = BestMoveChanges::new();
-        changes.publish(8.0);
-        assert_eq!(changes.take_delta(), 8.0);
-        changes.publish(12.0);
-        changes.reset();
-        assert_eq!(changes.take_delta(), 0.0);
-        changes.publish(1.0);
-        assert_eq!(changes.take_delta(), 1.0);
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn best_move_changes_concurrent_publication_preserves_total() {

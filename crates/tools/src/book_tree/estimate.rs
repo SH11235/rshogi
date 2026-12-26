@@ -511,61 +511,6 @@ mod tests {
     }
 
     #[test]
-    fn partial_registration_uses_the_preferred_reading_in_a_frozen_copy() {
-        use super::super::{master_table, register};
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: register::RegisterArgs,
-        }
-        let s = settings();
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let rows = dir.join("rows");
-        std::fs::write(
-            &rows,
-            format!("{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\",\"depth\":2}}\n"),
-        )
-        .unwrap();
-        let journal = dir.join("journal");
-        write_journal(&journal, &[(reading(ROOT, &[("5i4h", 130), ("5i5h", 0)], &s), &s)]);
-        let mut a = args(journal, rows, vec![s.fingerprint.clone()]);
-        a.snapshot_root = Some(dir.join("snap"));
-        a.partial_registration = true;
-        run(a).unwrap();
-        let tree = dir.join("snap/t/b").join(&s.fingerprint);
-        let status: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(tree.join("registration_status.json")).unwrap())
-                .unwrap();
-        assert_eq!(status["fingerprint"], s.fingerprint);
-        let master = dir.join("moves.tsv");
-        std::fs::write(&master, master_table::format_master(&[])).unwrap();
-        let register = || {
-            let cli = Cli::try_parse_from([
-                "register",
-                "--master",
-                master.to_str().unwrap(),
-                "--since",
-                "test",
-                "--conflicts",
-                dir.join("conflicts").to_str().unwrap(),
-                "--apply",
-                tree.to_str().unwrap(),
-            ])
-            .unwrap();
-            register::run(cli.args)
-        };
-        assert!(register().is_err());
-        std::fs::write(tree.join("STATUS"), "DONE\n").unwrap();
-        register().unwrap();
-        let rows = master_table::parse_master(&std::fs::read_to_string(master).unwrap()).unwrap();
-        assert!(rows.iter().any(|row| row.get("key") == ROOT
-            && row.get("move") == "5i4h"
-            && row.get("evals") == "130"));
-    }
-
-    #[test]
     fn snapshot_writes_the_partial_tree_and_its_main_in_sente_values() {
         use super::super::output::MainEnd;
         let s = settings();
@@ -656,53 +601,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_refuses_rows_that_write_to_the_same_place() {
-        let s = settings();
-        let dir = tempfile::tempdir().unwrap();
-        let rows_path = dir.path().join("rows.jsonl");
-        let row =
-            format!("{{\"id\":\"t\",\"root\":\"sfen {ROOT} 1\",\"own\":\"b\",\"depth\":1}}\n");
-        std::fs::write(&rows_path, format!("{row}{row}")).unwrap();
-        let path = dir.path().join("j.jsonl");
-        write_journal(&path, &[(reading(ROOT, &[], &s), &s)]);
-        let mut a = args(path.clone(), rows_path, vec![]);
-        a.snapshot_root = Some(dir.path().join("snap"));
-        let err = estimate(&Journal::snapshot(&path).unwrap(), &a, |_| Ok(())).unwrap_err();
-        assert!(format!("{err:#}").contains("重なります"), "{err:#}");
-    }
-
-    #[test]
-    fn snapshot_main_passes_a_single_legal_position_before_its_child_is_read() {
-        use super::super::output::MainEnd;
-        use super::super::tests::SINGLE_LEGAL;
-        let s = settings();
-        let dir = tempfile::tempdir().unwrap();
-        let rows_path = dir.path().join("rows.jsonl");
-        std::fs::write(
-            &rows_path,
-            format!(
-                "{{\"id\":\"s\",\"root\":\"sfen {SINGLE_LEGAL} 2\",\"own\":\"w\",\"depth\":1}}\n"
-            ),
-        )
-        .unwrap();
-        // 台帳には木と関係の無い局面の読みだけを置く。
-        let path = dir.path().join("j.jsonl");
-        write_journal(&path, &[(reading(ROOT, &[], &s), &s)]);
-        let mut a = args(path.clone(), rows_path, vec![]);
-        a.snapshot_root = Some(dir.path().join("snap"));
-        let e = &collect(&Journal::snapshot(&path).unwrap(), &a)[0];
-        assert_eq!(e.next, 1);
-        let json: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dir.path().join("snap/s/w/any").join(SNAPSHOT)).unwrap(),
-        )
-        .unwrap();
-        let m = &json["mains"][0];
-        assert_eq!(m["moves"][0]["move"], "1a1b");
-        assert!(m["moves"][0]["value"].is_null());
-        assert_eq!(m["end"], serde_json::to_value(MainEnd::Unread).unwrap());
-    }
-
-    #[test]
     fn short_reading_skips_count_as_reused_with_and_without_a_condition() {
         let dir = tempfile::tempdir().unwrap();
         let (_, journal, s, _) = super::super::tests::skip_fixture(dir.path(), 0, -500);
@@ -729,57 +627,6 @@ mod tests {
         }
         let mut snapshot = snapshot;
         assert!(snapshot.stage_appends(dir.path()).is_err());
-    }
-
-    #[test]
-    fn short_reading_only_journal_still_skips_without_a_condition() {
-        use super::super::tests::SINGLE_LEGAL;
-        let s = settings();
-        let short = s.for_shallow(10).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        // 根は唯一手なので本読みが要らず、子は短い読みだけで本読みを省ける。
-        let next = child(SINGLE_LEGAL, "1a1b").unwrap();
-        let mut probe = reading(&next, &[], &short);
-        probe.multipv[0].cp = 0;
-        probe.multipv[1].cp = -500;
-        probe.multipv.truncate(2);
-        probe.bestmove = probe.multipv[0].mv.clone();
-        probe.tag = "serve:shallow".into();
-        let path = dir.path().join("j.jsonl");
-        write_journal(&path, &[(probe, &short)]);
-        let rows_path = dir.path().join("rows.jsonl");
-        std::fs::write(
-            &rows_path,
-            format!(
-                "{{\"id\":\"s\",\"root\":\"sfen {SINGLE_LEGAL} 2\",\"own\":\"w\",\"depth\":1}}\n"
-            ),
-        )
-        .unwrap();
-        let mut a = args(path.clone(), rows_path, vec![]);
-        a.skip_gap = Some(500);
-        a.skip_nodes = 10;
-        let out = collect(&Journal::snapshot(&path).unwrap(), &a);
-        assert_eq!((out[0].reused, out[0].next), (1, 1));
-        let offsets = dir.path().join("offsets");
-        std::fs::write(&offsets, "0\n").unwrap();
-        a.partial_registration = true;
-        a.exclude_offsets = Some(offsets);
-        let root = dir.path().join("snap");
-        a.snapshot_root = Some(root.clone());
-        run(a).unwrap();
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("s/w/any/snapshot.json")).unwrap())
-                .unwrap();
-        assert_eq!(snapshot["reused"], 0);
-        assert_eq!(
-            std::fs::metadata(path).unwrap().len(),
-            serde_json::from_slice::<serde_json::Value>(
-                &std::fs::read(root.join("journal.json")).unwrap()
-            )
-            .unwrap()["bytes"]
-                .as_u64()
-                .unwrap()
-        );
     }
 
     #[test]

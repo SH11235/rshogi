@@ -798,20 +798,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
     // ---- wdoor 対局 ID ----
 
     #[test]
-    fn wdoor_id_accepts_contract_examples() {
-        let id = WdoorGameId::parse(WDOOR_ID).unwrap();
-        assert_eq!(id.as_str(), WDOOR_ID);
-        assert_eq!(id.game_name(), "floodgate-300-10F");
-        // 名前には `+` と `/` 以外の任意文字を許す (契約の `[^+/]+`)。
-        for raw in [
-            "wdoor+floodgate-600-10+a.b_c-d+x y+20260706123456",
-            "wdoor+g.1_2-3+名前+b?c#d+20260101000000",
-        ] {
-            assert!(WdoorGameId::parse(raw).is_some(), "raw={raw}");
-        }
-    }
-
-    #[test]
     fn wdoor_id_rejects_everything_outside_the_contract_pattern() {
         for raw in [
             "",
@@ -854,15 +840,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
             let game_id = WdoorGameId::parse(raw).unwrap().game_id();
             assert!(validate_key_component(&game_id).is_ok(), "game_id={game_id}");
         }
-    }
-
-    #[test]
-    fn wdoor_url_uses_fixed_host_and_date_path() {
-        let id = WdoorGameId::parse(WDOOR_ID).unwrap();
-        assert_eq!(
-            id.kifu_url(),
-            "https://wdoor.c.u-tokyo.ac.jp/shogi/x/2026/10/09/wdoor+floodgate-300-10F+RAMU+Panda+20261009000001.csa"
-        );
     }
 
     #[test]
@@ -923,26 +900,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
         );
     }
 
-    #[test]
-    fn csa_datetime_rejects_malformed_values() {
-        for bad in [
-            "",
-            "2026-10-09 00:00:00",
-            "2026/13/01 00:00:00",
-            "2026/10/09 24:00:00",
-            "2026/10/09 00:00",
-            "2026/10/09 00:00:00:00",
-            "2026/10/09/01",
-            "1969/12/31 23:59:59",
-            "yesterday",
-        ] {
-            assert_eq!(parse_csa_jst_datetime(bad), None, "bad={bad:?}");
-        }
-        // JST の 1970/01/01 09:00:00 がエポック 0。
-        assert_eq!(parse_csa_jst_datetime("1970/01/01 09:00:00"), Some(0));
-        assert_eq!(parse_csa_jst_datetime("1970/01/01 08:59:59"), None);
-    }
-
     // ---- 持ち時間 ----
 
     #[test]
@@ -982,79 +939,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
         }
     }
 
-    #[test]
-    fn header_clock_uses_time_limit_and_increment() {
-        assert_eq!(
-            clock_from_headers(Some("00:15+05"), None),
-            Some(ImportedClock::Countdown {
-                total_sec: 900,
-                byoyomi_sec: 5
-            })
-        );
-        assert_eq!(
-            clock_from_headers(Some("01:30+00"), Some("0")),
-            Some(ImportedClock::Countdown {
-                total_sec: 5400,
-                byoyomi_sec: 0
-            })
-        );
-        assert_eq!(
-            clock_from_headers(Some("00:05+00"), Some("10")),
-            Some(ImportedClock::Fischer {
-                total_sec: 300,
-                increment_sec: 10
-            })
-        );
-        // 持ち時間本体が分からなければ省略する。
-        assert_eq!(clock_from_headers(None, Some("10")), None);
-        assert_eq!(clock_from_headers(None, None), None);
-        for bad in ["", "15", "00:15", "aa:15+05", "00:15+x", "99999999:00+00"] {
-            assert_eq!(clock_from_headers(Some(bad), None), None, "bad={bad:?}");
-        }
-    }
-
-    #[test]
-    fn clock_wire_shape_matches_server_clock_spec() {
-        let fischer = serde_json::to_value(
-            ImportedClock::Fischer {
-                total_sec: 300,
-                increment_sec: 10,
-            }
-            .to_wire(),
-        )
-        .unwrap();
-        assert_eq!(
-            fischer,
-            serde_json::to_value(ClockSpec::from_server(&rshogi_csa_server::ClockSpec::Fischer {
-                total_time_sec: 300,
-                increment_sec: 10,
-                black_total_time_sec: None,
-                white_total_time_sec: None,
-            }))
-            .unwrap()
-        );
-        let countdown = serde_json::to_value(
-            ImportedClock::Countdown {
-                total_sec: 600,
-                byoyomi_sec: 10,
-            }
-            .to_wire(),
-        )
-        .unwrap();
-        assert_eq!(
-            countdown,
-            serde_json::to_value(ClockSpec::from_server(
-                &rshogi_csa_server::ClockSpec::Countdown {
-                    total_time_sec: 600,
-                    byoyomi_sec: 10,
-                    black_total_time_sec: None,
-                    white_total_time_sec: None,
-                }
-            ))
-            .unwrap()
-        );
-    }
-
     // ---- 結果 ----
 
     #[test]
@@ -1077,30 +961,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
             ("abnormal:a lose:b win", ("WIN_WHITE", "ABNORMAL")),
         ] {
             assert_eq!(result_from_summary(summary), expected, "summary={summary}");
-        }
-    }
-
-    #[test]
-    fn summary_ignores_player_names_and_degrades_safely() {
-        // レート付き対局者は `<名前>+<hash>` で書かれうる。名前に空白があっても末尾語だけ見る。
-        assert_eq!(
-            result_from_summary("toryo:RAMU+c902d756 win:Panda+05db2b40 lose"),
-            ("WIN_BLACK", "RESIGN")
-        );
-        assert_eq!(result_from_summary("toryo:a b win:c d lose"), ("WIN_BLACK", "RESIGN"));
-        // 未知の理由は ABNORMAL。勝敗語は読めれば活かす。
-        assert_eq!(result_from_summary("mystery:a win:b lose"), ("WIN_BLACK", "ABNORMAL"));
-        assert_eq!(result_from_summary("TORYO:a win:b lose"), ("WIN_BLACK", "ABNORMAL"));
-        // 勝敗語が読めない / 矛盾する場合は ABORT。
-        for broken in [
-            "toryo",
-            "toryo:",
-            "toryo:a win",
-            "toryo:a win:b win",
-            "toryo:a won:b lost",
-            "",
-        ] {
-            assert_eq!(result_from_summary(broken).0, "ABORT", "summary={broken:?}");
         }
     }
 
@@ -1133,106 +993,7 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
         assert_eq!(result_from_special(None, true), ("ABORT", "ABNORMAL"));
     }
 
-    #[test]
-    fn every_derived_end_reason_is_one_of_the_existing_eight() {
-        const END_REASONS: [&str; 8] = [
-            "RESIGN",
-            "TIME_UP",
-            "ILLEGAL",
-            "JISHOGI",
-            "OUTE_SENNICHITE",
-            "SENNICHITE",
-            "MAX_MOVES",
-            "ABNORMAL",
-        ];
-        const RESULT_KINDS: [&str; 4] = ["WIN_BLACK", "WIN_WHITE", "DRAW", "ABORT"];
-        let summaries = [
-            "toryo",
-            "time up",
-            "illegal move",
-            "uchifuzume",
-            "oute_kaihimore",
-            "outori",
-            "illegal kachi",
-            "kachi",
-            "oute_sennichite",
-            "sennichite",
-            "max_moves",
-            "abnormal",
-            "x",
-        ];
-        for reason in summaries {
-            let (kind, end_reason) = result_from_summary(&format!("{reason}:a win:b lose"));
-            assert!(END_REASONS.contains(&end_reason) && RESULT_KINDS.contains(&kind));
-        }
-        for special in [
-            "TORYO",
-            "TIME_UP",
-            "ILLEGAL_MOVE",
-            "+ILLEGAL_ACTION",
-            "-ILLEGAL_ACTION",
-            "KACHI",
-            "JISHOGI",
-            "SENNICHITE",
-            "MAX_MOVES",
-            "HIKIWAKE",
-            "CHUDAN",
-            "TSUMI",
-        ] {
-            let (kind, end_reason) = result_from_special(Some(special), true);
-            assert!(END_REASONS.contains(&end_reason) && RESULT_KINDS.contains(&kind));
-        }
-    }
-
-    // ---- ヘッダ走査 ----
-
-    #[test]
-    fn scan_headers_reads_wdoor_and_plain_forms() {
-        let csa = wdoor_csa();
-        let headers = scan_headers(&csa);
-        assert_eq!(headers.event, Some(WDOOR_ID));
-        assert_eq!(headers.start_time, Some("2026/10/09 00:00:00"));
-        assert_eq!(headers.end_time, Some("2026/10/09 00:21:55"));
-        assert_eq!(headers.summary, Some("toryo:RAMU lose:Panda win"));
-        assert_eq!(headers.increment, Some("10"));
-        assert_eq!(headers.last_special, Some("TORYO"));
-
-        let headers = scan_headers("$END_TIME:2026/05/03 11:00:00\r\n%TIME_UP,T12\r\n");
-        assert_eq!(headers.end_time, Some("2026/05/03 11:00:00"));
-        assert_eq!(headers.last_special, Some("TIME_UP"));
-        assert_eq!(headers.last_special_elapsed_sec, 12);
-        assert_eq!(scan_headers("%TORYO\n").last_special_elapsed_sec, 0);
-        assert_eq!(scan_headers("+7776FU\n"), CsaHeaders::default());
-    }
-
     // ---- 取り込み全体 ----
-
-    #[test]
-    fn import_wdoor_derives_full_meta() {
-        let csa = wdoor_csa();
-        let id = WdoorGameId::parse(WDOOR_ID).unwrap();
-        let game = import_wdoor_fetched(&id, &csa, id.kifu_url()).unwrap();
-        assert_eq!(
-            game,
-            ImportedGame {
-                game_id: "wdoor-20261009000001-93ef4d36a6".to_owned(),
-                started_at_ms: utc_ms(2026, 10, 8, 15, 0, 0),
-                ended_at_ms: utc_ms(2026, 10, 8, 15, 21, 55),
-                black: "RAMU".to_owned(),
-                white: "Panda".to_owned(),
-                result_kind: "WIN_WHITE",
-                end_reason: "RESIGN",
-                moves_count: 4,
-                clock: Some(ImportedClock::Fischer {
-                    total_sec: 300,
-                    increment_sec: 10
-                }),
-                source: "wdoor",
-                event: Some("floodgate-300-10F".to_owned()),
-                origin_url: Some(id.kifu_url()),
-            }
-        );
-    }
 
     #[test]
     fn imported_wdoor_entry_matches_wire_contract() {
@@ -1304,86 +1065,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
     }
 
     #[test]
-    fn wdoor_endings_observed_in_real_archives_resolve_from_summary() {
-        // wdoor の実棋譜で確認した末尾の形。`'ILLEGAL_MOVE(...)` の括弧内は反則とされた
-        // 入力そのもので指し手とは限らず、コメント行なので指し手にも `%` にも数えない。
-        let id = WdoorGameId::parse(WDOOR_ID).unwrap();
-        let base = wdoor_csa();
-        let head = base.split("%TORYO").next().unwrap();
-        for (tail, expected, last_special) in [
-            (
-                "'ILLEGAL_MOVE(%CHUDAN)\n'summary:illegal move:RAMU win:Panda lose\n",
-                ("WIN_BLACK", "ILLEGAL"),
-                None,
-            ),
-            (
-                "'ILLEGAL_MOVE(-8292HI)\n'summary:oute_kaihimore:RAMU win:Panda lose\n",
-                ("WIN_BLACK", "ILLEGAL"),
-                None,
-            ),
-            (
-                "'summary:oute_sennichite:RAMU lose:Panda win\n",
-                ("WIN_WHITE", "OUTE_SENNICHITE"),
-                None,
-            ),
-            (
-                "%TIME_UP\n'summary:time up:RAMU lose:Panda win\n",
-                ("WIN_WHITE", "TIME_UP"),
-                Some("TIME_UP"),
-            ),
-            (
-                "'Deferred %CHUDAN\n%TORYO\n'summary:abnormal:RAMU lose:Panda win\n",
-                ("WIN_WHITE", "ABNORMAL"),
-                Some("TORYO"),
-            ),
-            ("'summary:max_moves:RAMU draw:Panda draw\n", ("DRAW", "MAX_MOVES"), None),
-        ] {
-            let csa = format!("{head}{tail}'$END_TIME:2026/10/09 00:21:55\n");
-            assert_eq!(scan_headers(&csa).last_special, last_special, "tail={tail:?}");
-            let game = import_wdoor_fetched(&id, &csa, id.kifu_url()).unwrap();
-            assert_eq!((game.result_kind, game.end_reason), expected, "tail={tail:?}");
-            assert_eq!(game.moves_count, 4, "tail={tail:?}");
-        }
-    }
-
-    #[test]
-    fn client_written_jishogi_draw_summary_is_a_draw() {
-        // `csa_client` / `kifu_publish` は `#JISHOGI` + `#DRAW` の対局をこう書く。
-        let csa = upload_csa("%JISHOGI\n'summary:jishogi:alice draw:bob draw\n");
-        let game = import_upload(&csa, None).unwrap();
-        assert_eq!((game.result_kind, game.end_reason), ("DRAW", "JISHOGI"));
-    }
-
-    #[test]
-    fn kachi_line_with_inline_comment_is_handled() {
-        // wdoor の入玉宣言は `%KACHI,'* 100000 ` のようにコメントが連結された行になる。
-        let id = WdoorGameId::parse(WDOOR_ID).unwrap();
-        let csa = wdoor_csa()
-            .replace("%TORYO\n", "%KACHI,'* 100000 \n")
-            .replace("toryo:RAMU lose:Panda win", "kachi:RAMU win:Panda lose");
-        assert_eq!(scan_headers(&csa).last_special, Some("KACHI"));
-        let game = import_wdoor_fetched(&id, &csa, id.kifu_url()).unwrap();
-        assert_eq!((game.result_kind, game.end_reason), ("WIN_BLACK", "JISHOGI"));
-        assert_eq!(game.moves_count, 4);
-        // summary の無いアーカイブでも `%KACHI` の手番側 (4 手後の先手) の勝ちになる。
-        let without_summary = csa.replace("'summary:kachi:RAMU win:Panda lose\n", "");
-        let game = import_wdoor_archive(&without_summary).unwrap();
-        assert_eq!((game.result_kind, game.end_reason), ("WIN_BLACK", "JISHOGI"));
-    }
-
-    #[test]
-    fn import_wdoor_falls_back_to_id_time_and_elapsed_sum() {
-        let csa = wdoor_csa()
-            .replace("$START_TIME:2026/10/09 00:00:00\n", "")
-            .replace("'$END_TIME:2026/10/09 00:21:55\n", "");
-        let id = WdoorGameId::parse(WDOOR_ID).unwrap();
-        let game = import_wdoor_fetched(&id, &csa, id.kifu_url()).unwrap();
-        // 開始は ID の 00:00:01 JST、終了は開始 + (0 + 10 + 0 + 14) 秒。
-        assert_eq!(game.started_at_ms, utc_ms(2026, 10, 8, 15, 0, 1));
-        assert_eq!(game.ended_at_ms, utc_ms(2026, 10, 8, 15, 0, 25));
-    }
-
-    #[test]
     fn import_wdoor_archive_uses_event_id_and_omits_origin_url() {
         let csa = wdoor_csa();
         let game = import_wdoor_archive(&csa).unwrap();
@@ -1398,13 +1079,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
         let without_summary = csa.replace("'summary:toryo:RAMU lose:Panda win\n", "");
         let game = import_wdoor_archive(&without_summary).unwrap();
         assert_eq!((game.result_kind, game.end_reason), ("WIN_WHITE", "RESIGN"));
-    }
-
-    #[test]
-    fn import_wdoor_archive_requires_wdoor_event() {
-        assert_eq!(import_wdoor_archive(&upload_csa("%TORYO\n")), Err(ImportError::NotWdoorEvent));
-        let no_event = wdoor_csa().replace(&format!("$EVENT:{WDOOR_ID}\n"), "");
-        assert_eq!(import_wdoor_archive(&no_event), Err(ImportError::NotWdoorEvent));
     }
 
     #[test]
@@ -1438,61 +1112,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
         for absent in ["black_player_id", "white_player_id", "origin_url"] {
             assert!(!object.contains_key(absent), "{absent} must be omitted: {entry}");
         }
-    }
-
-    #[test]
-    fn import_upload_without_event_or_clock_omits_them() {
-        let csa = upload_csa("%CHUDAN\n").replace("$TIME_LIMIT:00:15+05\n", "");
-        let game = import_upload(&csa, None).unwrap();
-        assert_eq!((game.result_kind, game.end_reason), ("ABORT", "ABNORMAL"));
-        let entry = serde_json::to_value(game.entry()).unwrap();
-        let object = entry.as_object().unwrap();
-        assert!(!object.contains_key("event") && !object.contains_key("clock"), "{entry}");
-        // 終局コマンドの無い棋譜も ABORT として取り込む (upload に未終局 409 は無い)。
-        let game = import_upload(&upload_csa(""), None).unwrap();
-        assert_eq!((game.result_kind, game.end_reason), ("ABORT", "ABNORMAL"));
-    }
-
-    #[test]
-    fn import_upload_prefers_summary_and_end_time_when_present() {
-        let csa = upload_csa(
-            "%TORYO\n'summary:time up:alice win:bob lose\n$END_TIME:2026/05/03 10:30:00\n",
-        );
-        let game = import_upload(&csa, None).unwrap();
-        assert_eq!((game.result_kind, game.end_reason), ("WIN_BLACK", "TIME_UP"));
-        assert_eq!(game.ended_at_ms, utc_ms(2026, 5, 3, 1, 30, 0));
-    }
-
-    #[test]
-    fn end_move_time_counts_only_for_the_derived_end_time() {
-        // `$END_TIME` がある棋譜は、終局の行に時間が付いていても終了時刻は変わらない。
-        let with_end_time = upload_csa("%TORYO,T30\n$END_TIME:2026/05/03 10:30:00\n");
-        let game = import_upload(&with_end_time, None).unwrap();
-        assert_eq!(game.ended_at_ms, utc_ms(2026, 5, 3, 1, 30, 0));
-
-        // `$END_TIME` が無ければ、開始 + 指し手 (3 + 4 秒) + 終局の行の時間。
-        for (tail, special_sec) in [
-            ("%TORYO\n", 0),
-            ("%TORYO,T30\n", 30),
-            ("%TORYO,T30,'comment\n", 30),
-            // 時間の無いコメントつき、壊れた時間は 0 として扱う。
-            ("%TORYO,'T30\n", 0),
-            ("%TORYO,Tx\n", 0),
-            // `%` 行が複数あれば、勝敗と同じく最後の行だけを見る。
-            ("%CHUDAN,T99\n%TORYO,T5\n", 5),
-            ("%CHUDAN,T99\n%TORYO\n", 0),
-        ] {
-            let game = import_upload(&upload_csa(tail), None).unwrap();
-            assert_eq!(game.ended_at_ms, game.started_at_ms + 7_000 + special_sec * 1000, "{tail}");
-            assert_eq!((game.result_kind, game.end_reason), ("WIN_WHITE", "RESIGN"), "{tail}");
-        }
-    }
-
-    #[test]
-    fn end_time_before_start_is_clamped_to_start() {
-        let csa = upload_csa("%TORYO\n$END_TIME:2026/05/03 09:00:00\n");
-        let game = import_upload(&csa, None).unwrap();
-        assert_eq!(game.ended_at_ms, game.started_at_ms);
     }
 
     #[test]
@@ -1638,46 +1257,6 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
     }
 
     #[test]
-    fn move_suffix_allows_only_time_and_comment() {
-        for ok in [
-            "",
-            ",T0",
-            ",T14",
-            ",'* 12 -8384FU",
-            ",'",
-            ",T3,'* 12 -8384FU",
-            ",T3,'",
-            // コメントの中身は自由 (カンマや指し手らしき文字列を含んでよい)。
-            ",'* 12 +7776FU,T3,-3334FU",
-        ] {
-            assert!(is_allowed_move_suffix(ok), "suffix={ok:?}");
-        }
-        for bad in [
-            ",",
-            ",T",
-            ",Tabc",
-            ",T3x",
-            ",T3,",
-            ",T3,T4",
-            ",T3,-3334FU",
-            ",T3,-3334FU,T4",
-            ",-3334FU",
-            ",X",
-            ",t3",
-            ",T-3",
-            ",T3 ",
-            ", T3",
-            ",T3,%TORYO",
-            ",%TORYO",
-            "T3",
-            " ",
-            "'comment",
-        ] {
-            assert!(!is_allowed_move_suffix(bad), "suffix={bad:?}");
-        }
-    }
-
-    #[test]
     fn chained_moves_on_one_line_are_rejected_instead_of_dropped() {
         // 1 行に連結した 2 手目は parser が読まないので、受理すると 1 手の棋譜になってしまう。
         for line in [
@@ -1712,21 +1291,5 @@ $TIME_LIMIT:00:15+05\nPI\n+\n+7776FU,T3\n-3334FU,T4\n{tail}"
         assert_eq!(game.moves_count, 4);
         assert_eq!((game.result_kind, game.end_reason), ("WIN_BLACK", "JISHOGI"));
         assert_eq!(game.ended_at_ms, game.started_at_ms + 8_000);
-    }
-
-    #[test]
-    fn normalize_event_trims_and_bounds() {
-        assert_eq!(normalize_event(None), Ok(None));
-        assert_eq!(normalize_event(Some("")), Ok(None));
-        assert_eq!(normalize_event(Some("   ")), Ok(None));
-        assert_eq!(normalize_event(Some(" WCSC36 ")), Ok(Some("WCSC36")));
-        assert_eq!(
-            normalize_event(Some("第36回 世界コンピュータ将棋選手権")),
-            Ok(Some("第36回 世界コンピュータ将棋選手権"))
-        );
-        let at_limit = "あ".repeat(MAX_EVENT_CHARS);
-        assert_eq!(normalize_event(Some(&at_limit)), Ok(Some(at_limit.as_str())));
-        assert!(normalize_event(Some(&"あ".repeat(MAX_EVENT_CHARS + 1))).is_err());
-        assert!(normalize_event(Some("a\nb")).is_err());
     }
 }

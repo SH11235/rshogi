@@ -15,6 +15,7 @@ on:
       - 'rustfmt.toml'
       - 'clippy.toml'
       - '.cargo/**'
+      - '.config/**'
       - '.github/workflows/rust-ci.yml'
       - '.github/actions/**'
       - 'scripts/check-feature-builds.sh'
@@ -50,16 +51,16 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
     outputs:
-      rust_code: ${{ steps.filter.outputs.rust_code }}
-      # 以下は job がビルドするものの依存に絞った判定。絞るのは PR だけで、main への push と手動実行では
+      # 手動実行では、直前の commit が文書だけでも全 job を動かす。
+      rust_code: ${{ steps.filter.outputs.rust_code == 'true' || github.event_name == 'workflow_dispatch' }}
+      # 以下は job がビルドするものの依存に絞った判定。絞るのは PR だけで、main への push では
       # Rust のコードの変更で必ず true にする (絞り込みの漏れを main で検出し、main だけが保存する
       # cache も更新する)。
-      core: ${{ steps.filter.outputs.core == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
-      engine: ${{ steps.filter.outputs.engine == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
-      workers: ${{ steps.filter.outputs.workers == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
-      dl: ${{ steps.filter.outputs.dl == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
-      windows: ${{ steps.filter.outputs.windows == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
-      macos: ${{ steps.filter.outputs.macos == 'true' || (github.event_name != 'pull_request' && steps.filter.outputs.rust_code == 'true') }}
+      core: ${{ steps.filter.outputs.core == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      engine: ${{ steps.filter.outputs.engine == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      dl: ${{ steps.filter.outputs.dl == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      windows: ${{ steps.filter.outputs.windows == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      macos: ${{ steps.filter.outputs.macos == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -89,6 +90,7 @@ jobs:
             rust_code:
               - *workspace
               - 'rustfmt.toml'
+              - '.config/**'
               - 'crates/**'
               - 'scripts/check-feature-builds.sh'
               - 'scripts/check_fixed_wasm.mjs'
@@ -104,10 +106,6 @@ jobs:
               - 'crates/{rshogi-core,rshogi-book,rshogi-usi,xtask}/**'
               - 'scripts/check_fixed_wasm.mjs'
               - 'scripts/run_wasi.mjs'
-              - *docs
-            workers:
-              - *workspace
-              - 'crates/{rshogi-core,rshogi-csa,rshogi-csa-server,rshogi-csa-server-workers}/**'
               - *docs
             tools_lib: &tools_lib
               - 'crates/{rshogi-core,rshogi-book,rshogi-csa,rshogi-csa-client,rshogi-csa-server,rshogi-dl,rshogi-mcts,rshogi-notation}/**'
@@ -331,11 +329,9 @@ jobs:
         run: >-
           cargo test -p rshogi-core --lib --features "$OPT_IN_FEATURES" -- nnue:: search:: tt:: mate::
       - name: Test rshogi-usi with opt-in features
-        # ビルドしたエンジンを起動して、feature 付きでだけ出る診断出力とパス権の USI の流れを検証する。
+        # ビルドしたエンジンを起動して、パス権の USI の流れを検証する。
         if: ${{ !cancelled() }}
-        run: |
-          cargo test -p rshogi-usi --features "$OPT_IN_FEATURES" \
-            --test allocation_stats --test allocation_tracker --test tt_write_stats
+        run: >-
           cargo test -p rshogi-usi --features "$OPT_IN_FEATURES" --test integration usi_flow::
       - name: Test search without lazy evaluation
         if: ${{ !cancelled() }}
@@ -360,8 +356,10 @@ jobs:
         with:
           tool: cargo-audit
       - name: Run security audit
-        # Cargo.lock を読むだけなので toolchain は要らない。`cargo audit` と呼ぶと rustup が
-        # rust-toolchain.toml の toolchain を導入するため、バイナリを直接起動する。
+        # cargo-audit は crates.io の index を読むために `cargo -V` を呼び、それが失敗すると yank の検査を
+        # 警告だけで飛ばして成功する。runner 同梱の stable を使わせ、固定した toolchain の導入を待たない。
+        env:
+          RUSTUP_TOOLCHAIN: stable
         run: cargo-audit audit --deny warnings
 
   simd-runtime:
@@ -387,7 +385,7 @@ jobs:
     name: SIMD runtime
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.core == 'true'
     # 対象は探索系 2 module を除いた rshogi-core の単体テストのみで短時間。余裕を見た上限。
     timeout-minutes: 20
     env:
@@ -453,7 +451,7 @@ jobs:
     name: Wasm Runtime Test
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.engine == 'true'
     timeout-minutes: 20
     env:
       # wasm32 では host 用 baseline (`-C target-cpu=x86-64-v2`) が無効なので空で上書きする。

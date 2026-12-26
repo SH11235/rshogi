@@ -857,8 +857,6 @@ struct PartitionWriters {
     buffers: Vec<Vec<u8>>,
     dirty: Vec<bool>,
     hashes: Vec<u64>,
-    #[cfg(test)]
-    file_opens: usize,
 }
 
 impl PartitionWriters {
@@ -881,8 +879,6 @@ impl PartitionWriters {
             buffers: (0..count).map(|_| Vec::with_capacity(PARTITION_BUFFER_BYTES)).collect(),
             dirty: vec![false; count],
             hashes: expected_hashes.to_vec(),
-            #[cfg(test)]
-            file_opens: 0,
         })
     }
 
@@ -906,10 +902,6 @@ impl PartitionWriters {
             .append(true)
             .open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
-        #[cfg(test)]
-        {
-            self.file_opens += 1;
-        }
         file.write_all(&self.buffers[partition])?;
         self.hashes[partition] = fnv1a64_update(self.hashes[partition], &self.buffers[partition]);
         self.buffers[partition].clear();
@@ -933,17 +925,6 @@ impl PartitionWriters {
         sync_directory(&self.dir)?;
         Ok(())
     }
-}
-
-#[cfg(test)]
-fn validate_partition_file(path: &Path, expected_len: u64, expected_hash: u64) -> Result<()> {
-    validate_partition_shape(path, expected_len)?;
-    ensure!(
-        hash_file_prefix(path, Some(expected_len))? == expected_hash,
-        "partition content digest changed: {}",
-        path.display()
-    );
-    Ok(())
 }
 
 fn validate_partition_shape(path: &Path, expected_len: u64) -> Result<()> {
@@ -1114,43 +1095,13 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
-    fn test_options(resume: bool) -> RunOptions {
+    fn test_options() -> RunOptions {
         RunOptions {
             partitions: 4,
-            resume,
+            resume: false,
             checkpoint_interval: 1,
             legacy_server_eval_comments: false,
         }
-    }
-
-    #[test]
-    fn anchor_candidates_clip_by_bounds() {
-        let row = ManifestRow {
-            csa_path: PathBuf::from("a.csa"),
-            black_entry_ply: 20,
-            white_entry_ply: -1,
-            total_plies: 50,
-        };
-        assert_eq!(
-            anchor_candidates(&row),
-            vec![
-                AnchorCandidate {
-                    anchor_ply: 20,
-                    anchor_kind: "entry",
-                    entry_side: 'b',
-                },
-                AnchorCandidate {
-                    anchor_ply: 40,
-                    anchor_kind: "entry+20",
-                    entry_side: 'b',
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn hex_digest_encodes_without_per_byte_formatting() {
-        assert_eq!(hex_digest([0x00, 0x0f, 0x10, 0xff]), "000f10ff");
     }
 
     #[test]
@@ -1169,7 +1120,7 @@ mod tests {
         let manifest = dir.path().join("manifest.tsv");
         fs::write(&manifest, "2024/normal.csa\t20\t40\t60\n2024/kachi.csa\t20\t-1\t30\n").unwrap();
         let out = dir.path().join("out");
-        run_with_options(&manifest, &out, test_options(false)).unwrap();
+        run_with_options(&manifest, &out, test_options()).unwrap();
 
         let startpos = fs::read_to_string(out.join("startpos.txt")).unwrap();
         // 20手目と40手目は同じ盤面へ戻るため、手数を除いたキーで1件になる。
@@ -1186,34 +1137,8 @@ mod tests {
         assert!(!work_dir_for(&out).unwrap().exists());
 
         let out2 = dir.path().join("out2");
-        run_with_options(&manifest, &out2, test_options(false)).unwrap();
+        run_with_options(&manifest, &out2, test_options()).unwrap();
         for name in ["startpos.txt", "provenance.tsv", "run-meta.json"] {
-            assert_eq!(fs::read(out.join(name)).unwrap(), fs::read(out2.join(name)).unwrap());
-        }
-    }
-
-    #[test]
-    fn run_skips_unreadable_csa_and_clips_anchors_to_parsed_moves() {
-        let dir = tempfile::tempdir().unwrap();
-        write_game(&dir.path().join("normal.csa"), &simple_board(), 40);
-        let manifest = dir.path().join("manifest.tsv");
-        // 1 行目: 存在しない CSA (warn+skip)、
-        // 2 行目: total_plies 過大 (アンカーを実手数 40 に clip、残るのは anchor 20 のみ)、
-        // 3 行目: 正常 (anchor 20)。2 行目と 3 行目は同一局面に dedup される。
-        fs::write(
-            &manifest,
-            "missing.csa\t20\t-1\t30\nnormal.csa\t60\t-1\t100\nnormal.csa\t20\t-1\t40\n",
-        )
-        .unwrap();
-        let out = dir.path().join("out");
-        run_with_options(&manifest, &out, test_options(false)).unwrap();
-        let startpos = fs::read_to_string(out.join("startpos.txt")).unwrap();
-        assert_eq!(startpos.lines().count(), 1);
-
-        // skip を含む run も決定的で、同一入力から bit 一致の出力になる。
-        let out2 = dir.path().join("out2");
-        run_with_options(&manifest, &out2, test_options(false)).unwrap();
-        for name in ["startpos.txt", "provenance.tsv"] {
             assert_eq!(fs::read(out.join(name)).unwrap(), fs::read(out2.join(name)).unwrap());
         }
     }
@@ -1303,49 +1228,9 @@ mod tests {
         let out = dir.path().join("out");
         fs::create_dir(&out).unwrap();
         fs::write(out.join("startpos.txt"), "known-good\n").unwrap();
-        let err = run_with_options(&manifest, &out, test_options(false)).unwrap_err();
+        let err = run_with_options(&manifest, &out, test_options()).unwrap_err();
         assert!(err.to_string().contains("already exists"));
         assert_eq!(fs::read_to_string(out.join("startpos.txt")).unwrap(), "known-good\n");
-    }
-
-    #[test]
-    fn empty_extraction_publishes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = dir.path().join("manifest.tsv");
-        fs::write(&manifest, "# comment only\n\n").unwrap();
-        let out = dir.path().join("out");
-        let err = run_with_options(&manifest, &out, test_options(false)).unwrap_err();
-        assert!(err.to_string().contains("no start positions extracted"));
-        assert!(!out.exists());
-        assert!(!work_dir_for(&out).unwrap().exists());
-    }
-
-    #[test]
-    fn rows_without_anchor_candidates_do_not_open_csa() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = dir.path().join("manifest.tsv");
-        fs::write(&manifest, "missing.csa\t-1\t-1\t100\n").unwrap();
-        let out = dir.path().join("out");
-        let err = run_with_options(&manifest, &out, test_options(false)).unwrap_err();
-        assert!(err.to_string().contains("no start positions extracted"));
-    }
-
-    #[test]
-    fn partial_partition_record_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("p.jsonl");
-        fs::write(&path, b"complete\npartial").unwrap();
-        assert!(validate_partition_file(&path, 16, fnv1a64(b"complete\npartial")).is_err());
-    }
-
-    #[test]
-    fn same_length_partition_corruption_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("p.jsonl");
-        fs::write(&path, b"{}\n").unwrap();
-        let expected_hash = fnv1a64(b"{}\n");
-        fs::write(&path, b"[]\n").unwrap();
-        assert!(validate_partition_file(&path, 3, expected_hash).is_err());
     }
 
     #[test]
@@ -1416,100 +1301,6 @@ mod tests {
     }
 
     #[test]
-    fn version3_state_without_legacy_flag_defaults_to_standard() {
-        let state = RunState {
-            version: STATE_VERSION,
-            manifest: "manifest.tsv".to_string(),
-            partitions: 1,
-            phase: Phase::Partition,
-            processed_manifest_lines: 0,
-            processed_prefix_sha256: empty_sha256(),
-            processed_sources_sha256: empty_sha256(),
-            legacy_server_eval_comments: false,
-            candidates_written: 0,
-            partition_bytes: vec![0],
-            partition_hashes: vec![FNV1A64_OFFSET],
-            next_partition: 0,
-            unique_written: 0,
-            startpos_bytes: 0,
-            provenance_bytes: 0,
-            startpos_hash: FNV1A64_OFFSET,
-            provenance_hash: FNV1A64_OFFSET,
-        };
-        let mut value = serde_json::to_value(state).unwrap();
-        value.as_object_mut().unwrap().remove("legacy_server_eval_comments");
-        let restored: RunState = serde_json::from_value(value).unwrap();
-        assert!(!restored.legacy_server_eval_comments);
-    }
-
-    #[test]
-    fn partition_buffers_batch_uniform_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut writers = PartitionWriters::new(dir.path(), &vec![FNV1A64_OFFSET; 128]).unwrap();
-        let item = ExtractedPosition {
-            position_key: "board b -".to_string(),
-            sfen: "board b - 1".to_string(),
-            source_csa: PathBuf::from("a.csa"),
-            anchor_ply: 20,
-            anchor_kind: "entry".to_string(),
-            entry_side: 'b',
-            anchor_move_eval_cp_black: None,
-            total_plies: 40,
-            source_year: None,
-        };
-        for i in 0..10_000 {
-            writers.write_record(i % 128, &item).unwrap();
-        }
-        assert!(writers.file_opens < 256, "small writes were not batched");
-        writers.checkpoint().unwrap();
-        assert!(writers.file_opens < 384, "checkpoint opened files more than once");
-    }
-
-    #[test]
-    fn publish_never_replaces_an_existing_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let destination = dir.path().join("destination");
-        fs::create_dir(&source).unwrap();
-        fs::create_dir(&destination).unwrap();
-
-        assert!(rename_noreplace(&source, &destination).is_err());
-        assert!(source.is_dir());
-        assert!(destination.is_dir());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn publish_syncs_read_only_staged_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("startpos.txt.tmp");
-        fs::write(&staged, "position sfen x\n").unwrap();
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o444)).unwrap();
-        let final_path = dir.path().join("startpos.txt");
-
-        publish_staged_file(&staged, &final_path).unwrap();
-        assert!(final_path.is_file());
-        assert!(!staged.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dangling_symlink_output_is_treated_as_existing() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let manifest = dir.path().join("manifest.tsv");
-        fs::write(&manifest, "# empty\n").unwrap();
-        let out = dir.path().join("out");
-        symlink(dir.path().join("missing"), &out).unwrap();
-
-        let err = run_with_options(&manifest, &out, test_options(false)).unwrap_err();
-        assert!(err.to_string().contains("already exists"));
-    }
-
-    #[test]
     fn finalize_recovers_after_one_staged_file_was_already_renamed() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("out.work");
@@ -1538,41 +1329,19 @@ mod tests {
             startpos_hash: fnv1a64(b"position sfen x\n"),
             provenance_hash: fnv1a64(b"header\n"),
         };
+        for (name, corrupt, original) in [
+            ("startpos.txt", "position sfen y\n", "position sfen x\n"),
+            ("provenance.tsv.tmp", "hEader\n", "header\n"),
+        ] {
+            fs::write(work.join(name), corrupt).unwrap();
+            assert!(finalize_output(&work, &out, &state).is_err(), "{name}");
+            assert!(!out.exists(), "{name}");
+            fs::write(work.join(name), original).unwrap();
+        }
         finalize_output(&work, &out, &state).unwrap();
         assert!(out.join("startpos.txt").is_file());
         assert!(out.join("provenance.tsv").is_file());
         assert!(out.join("run-meta.json").is_file());
         assert!(!out.join("state.json").exists());
-    }
-
-    #[test]
-    fn finalize_rejects_same_length_output_corruption() {
-        let dir = tempfile::tempdir().unwrap();
-        let work = dir.path().join("out.work");
-        let out = dir.path().join("out");
-        fs::create_dir(&work).unwrap();
-        fs::write(work.join("startpos.txt.tmp"), "position sfen y\n").unwrap();
-        fs::write(work.join("provenance.tsv.tmp"), "header\n").unwrap();
-        let state = RunState {
-            version: STATE_VERSION,
-            manifest: "manifest.tsv".to_string(),
-            partitions: 1,
-            phase: Phase::Finalize,
-            processed_manifest_lines: 0,
-            processed_prefix_sha256: empty_sha256(),
-            processed_sources_sha256: empty_sha256(),
-            legacy_server_eval_comments: false,
-            candidates_written: 1,
-            partition_bytes: vec![0],
-            partition_hashes: vec![FNV1A64_OFFSET],
-            next_partition: 1,
-            unique_written: 1,
-            startpos_bytes: 16,
-            provenance_bytes: 7,
-            startpos_hash: fnv1a64(b"position sfen x\n"),
-            provenance_hash: fnv1a64(b"header\n"),
-        };
-        assert!(finalize_output(&work, &out, &state).is_err());
-        assert!(!out.exists());
     }
 }

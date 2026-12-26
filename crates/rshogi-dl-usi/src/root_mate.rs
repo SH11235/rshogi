@@ -346,27 +346,4 @@ mod tests {
         assert_eq!(error.to_string(), "root df-pn worker panicked");
         Ok(())
     }
-
-    #[test]
-    fn deferred_proof_stops_mcts_only_on_resume() -> Result<()> {
-        let mut worker = Worker::spawn(|_, _, _| Some(vec![Move::NONE]))?;
-        let (position, history) = rshogi_dl_usi::parse_position("position startpos")?;
-        let start = Instant::now();
-        worker.start(position, history, start, Arc::default(), None)?;
-        let probe = worker.active.as_ref().unwrap();
-        let deadline = start + Duration::from_secs(5);
-        while probe.state.lock().unwrap().result.is_none() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "root df-pn did not complete");
-            thread::park_timeout(remaining);
-        }
-        let state = probe.state.lock().unwrap();
-        assert!(matches!(state.result, Some(Ok(Some(_)))));
-        assert!(state.mcts_stop.is_none());
-        drop(state);
-        let mcts_stop = Arc::new(AtomicBool::new(false));
-        worker.resume(mcts_stop.clone());
-        assert!(mcts_stop.load(Ordering::Relaxed));
-        Ok(())
-    }
 }

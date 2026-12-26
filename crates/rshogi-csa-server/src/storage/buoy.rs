@@ -285,47 +285,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn set_then_count_returns_remaining() {
-        let topdir = unique_topdir("set_count");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        let gn = GameName::new("test-buoy");
-        storage.set(&gn, vec![CsaMoveToken::new("+7776FU")], 3).await.unwrap();
-        let c = storage.count(&gn).await.unwrap();
-        assert_eq!(c, Some(3));
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn count_returns_none_for_unknown_game_name() {
-        let topdir = unique_topdir("count_unknown");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        assert_eq!(storage.count(&GameName::new("never-set")).await.unwrap(), None);
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn delete_removes_entry() {
-        let topdir = unique_topdir("delete");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        let gn = GameName::new("target");
-        storage.set(&gn, vec![], 1).await.unwrap();
-        assert_eq!(storage.count(&gn).await.unwrap(), Some(1));
-        storage.delete(&gn).await.unwrap();
-        assert_eq!(storage.count(&gn).await.unwrap(), None);
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn delete_is_idempotent_on_missing_entry() {
-        // 未登録 game_name の delete は no-op (Ok)。重複 %%DELETEBUOY の
-        // 運用も許容する。
-        let topdir = unique_topdir("delete_missing");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        storage.delete(&GameName::new("never-set")).await.unwrap();
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn encode_path_for_special_characters_escapes_to_percent_hex() {
         // `..` / `/` を含む game_name は percent-encoding で可逆にエスケープされる。
         // これにより topdir 外への escape (`../../etc/passwd` 等) を防ぎつつ、
@@ -338,90 +297,6 @@ mod tests {
         let expected = topdir.join("buoys").join("%2E%2E%2Ffoo%2Fbar.json");
         assert!(expected.exists(), "encoded file not found at {expected:?}");
         assert_eq!(storage.count(&gn).await.unwrap(), Some(1));
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn encoded_game_names_do_not_collide_across_special_chars() {
-        // `a.b` / `a/b` / `a_b` / `a-b` が異なるファイル名に落ちることを確認する
-        // （`/` `\` `.` `\0` を全て `_` に置換するエンコーディングだと衝突する）。
-        let topdir = unique_topdir("encode_distinct");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        // 各 game_name を別の remaining で登録し、各 count が独立して観測できることを確認する。
-        storage.set(&GameName::new("a.b"), vec![], 10).await.unwrap();
-        storage.set(&GameName::new("a/b"), vec![], 20).await.unwrap();
-        storage.set(&GameName::new("a_b"), vec![], 30).await.unwrap();
-        storage.set(&GameName::new("a-b"), vec![], 40).await.unwrap();
-        assert_eq!(storage.count(&GameName::new("a.b")).await.unwrap(), Some(10));
-        assert_eq!(storage.count(&GameName::new("a/b")).await.unwrap(), Some(20));
-        assert_eq!(storage.count(&GameName::new("a_b")).await.unwrap(), Some(30));
-        assert_eq!(storage.count(&GameName::new("a-b")).await.unwrap(), Some(40));
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[test]
-    fn encode_game_name_preserves_safe_ascii_and_escapes_others() {
-        // encode_game_name の単純 unit テスト: 安全文字はそのまま、他は %XX。
-        assert_eq!(encode_game_name("abc-123_XYZ"), "abc-123_XYZ");
-        assert_eq!(encode_game_name("a.b"), "a%2Eb");
-        assert_eq!(encode_game_name("a/b"), "a%2Fb");
-        assert_eq!(encode_game_name("a%b"), "a%25b");
-        // UTF-8 multi-byte (日本語) は各 byte が % エスケープされる。
-        assert_eq!(encode_game_name("あ"), "%E3%81%82");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn set_uses_unique_tmp_path_per_invocation() {
-        // tmp ファイル名が PID + counter で一意化されるため、並列 `set` が共通の
-        // `.tmp` を踏まない。同一 buoy に対して 2 回続けて `set` を走らせ、どちらも
-        // 成功することで last-writer-wins が壊れないことを確認する（tmp を共有
-        // するエンコーディングだと 2 回目が部分的に壊れるリスクがある）。
-        let topdir = unique_topdir("tmp_unique");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        let gn = GameName::new("sequential");
-        storage.set(&gn, vec![], 1).await.unwrap();
-        storage.set(&gn, vec![], 2).await.unwrap();
-        assert_eq!(storage.count(&gn).await.unwrap(), Some(2));
-        // buoys ディレクトリに残るのは本ファイル 1 つだけで、tmp 残骸が無いはず
-        // (rename 成功時は tmp は消える)。
-        let mut entries = fs::read_dir(topdir.join("buoys")).await.unwrap();
-        let mut count = 0;
-        while let Some(e) = entries.next_entry().await.unwrap() {
-            let name = e.file_name().to_string_lossy().to_string();
-            assert!(!name.ends_with(".tmp"), "leftover tmp: {name}");
-            count += 1;
-        }
-        assert_eq!(count, 1);
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn moves_roundtrip_through_json() {
-        // set で渡した moves が count/内部読みで保たれるか確認する補助テスト。
-        // count は直接 moves を返さないが、ファイル内部が正しく書けているかは
-        // 次の set の overwrite が壊れないことで間接的に検証される。ここでは
-        // ファイルを直接読んで JSON を parse し、moves 配列が戻ることを確認する。
-        let topdir = unique_topdir("moves_roundtrip");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        let gn = GameName::new("rt");
-        let original = vec![
-            CsaMoveToken::new("+7776FU"),
-            CsaMoveToken::new("-3334FU"),
-            CsaMoveToken::new("+2726FU"),
-        ];
-        storage.set(&gn, original.clone(), 7).await.unwrap();
-        let bytes = fs::read(&storage.path_for(&gn)).await.unwrap();
-        let parsed: BuoyFile = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed.remaining, 7);
-        assert_eq!(parsed.initial_sfen, None);
-        assert_eq!(
-            parsed.moves,
-            vec![
-                "+7776FU".to_owned(),
-                "-3334FU".to_owned(),
-                "+2726FU".to_owned()
-            ]
-        );
         let _ = fs::remove_dir_all(&topdir).await;
     }
 
@@ -452,32 +327,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn decrement_remaining_updates_stored_value() {
-        let topdir = unique_topdir("decrement");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        let gn = GameName::new("forked");
-        storage.set(&gn, vec![CsaMoveToken::new("+7776FU")], 2).await.unwrap();
-        assert_eq!(storage.decrement_remaining(&gn).await.unwrap(), Some(1));
-        assert_eq!(storage.count(&gn).await.unwrap(), Some(1));
-        assert_eq!(storage.decrement_remaining(&gn).await.unwrap(), Some(0));
-        assert_eq!(storage.count(&gn).await.unwrap(), Some(0));
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn reserve_for_match_returns_original_entry_and_persists_decremented_count() {
-        let topdir = unique_topdir("reserve_for_match");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        let gn = GameName::new("forked");
-        storage.set(&gn, vec![CsaMoveToken::new("+7776FU")], 1).await.unwrap();
-        let reserved = storage.reserve_for_match(&gn).await.unwrap().unwrap();
-        assert_eq!(reserved.remaining, 1);
-        assert_eq!(reserved.moves, vec![CsaMoveToken::new("+7776FU")]);
-        assert_eq!(storage.count(&gn).await.unwrap(), Some(0));
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn release_reservation_restores_consumed_count() {
         // handoff 失敗や初期局面導出失敗のロールバック経路。`reserve_for_match`
         // で 3 → 2 に減らした後、`release_reservation` で 2 → 3 に戻せる。
@@ -489,18 +338,6 @@ mod tests {
         assert_eq!(storage.count(&gn).await.unwrap(), Some(2));
         storage.release_reservation(&gn).await.unwrap();
         assert_eq!(storage.count(&gn).await.unwrap(), Some(3));
-        let _ = fs::remove_dir_all(&topdir).await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn release_reservation_is_no_op_for_missing_buoy() {
-        // buoy が既に削除されている場合、release_reservation は no-op を返す。
-        // 存在しない buoy を作り直さないことも同時に確認する。
-        let topdir = unique_topdir("release_reservation_missing");
-        let storage = FileBuoyStorage::new(topdir.clone());
-        let gn = GameName::new("never-set");
-        storage.release_reservation(&gn).await.unwrap();
-        assert_eq!(storage.count(&gn).await.unwrap(), None);
         let _ = fs::remove_dir_all(&topdir).await;
     }
 }

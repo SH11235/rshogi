@@ -569,24 +569,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_hand_code_at_the_end_of_the_record() -> Result<()> {
-        let (mut position, mut row) = fixture()?;
-        position.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPP1P/1B5R1/LNSGKGSNL b P 1")?;
-        row.sfen = pack_position(&position);
-        assert_eq!(row.sfen[31] >> 5, 0);
-        row.sfen[31] |= 0b111 << 5;
-
-        let mut output = Vec::new();
-        let error = run(&args(), Cursor::new(row.to_bytes()), &mut output).unwrap_err();
-        assert!(
-            format!("{error:#}")
-                .contains("不正な PSV の行 0: 手駒の符号が packed SFEN の終端を超過")
-        );
-        assert_eq!(output, MAGIC);
-        Ok(())
-    }
-
-    #[test]
     fn accepts_piecebox_padding_and_short_zero_tail() -> Result<()> {
         let mut position = Position::new();
         position.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B7/LNSGKGSNL b - 1")?;

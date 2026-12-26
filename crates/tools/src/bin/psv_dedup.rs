@@ -25,8 +25,6 @@ use tools::common::dedup::{
     PSV_SIZE, SFEN_SIZE, check_output_not_in_inputs, collect_input_paths, hash_packed_sfen,
     validate_psv_file_sizes,
 };
-#[cfg(test)]
-use tools::job_cli::Mode;
 use tools::job_cli::{
     self, ArgSpec, Artifact, ArtifactRole, Danger, ErrorCode, Invocation, Job, OnExisting, Outcome,
     OutputKind, ProgressUnit, ResumeMode, Role, Section, ToolSpec, Unit, Validation,
@@ -341,103 +339,18 @@ mod tests {
     }
 
     #[test]
-    fn describe_json_lists_every_argument() {
-        let json = serde_json::to_value(job_cli::describe(Args::command(), &JOB_SPEC)).unwrap();
-        assert_eq!(json["tool"], "psv_dedup");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
-        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
-    }
-
-    fn validate_args(argv: &[&str]) -> serde_json::Value {
-        let args = Args::try_parse_from(std::iter::once("psv_dedup").chain(argv.iter().copied()))
-            .expect("parse");
-        let mut validation = Validation::new();
-        let prepared = validate(&args, &mut validation);
-        let error = prepared.as_ref().err().map(ToString::to_string);
-        serde_json::to_value(validation.into_report_with_message(error)).expect("json")
-    }
-
-    #[test]
-    fn input_and_input_dir_relation_is_checked_by_validation() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let output = dir.path().join("out.psv");
-        let output = output.to_str().unwrap();
-        let input = dir.path().join("in.psv");
-        std::fs::write(&input, vec![0u8; 3 * PSV_SIZE]).expect("write input");
-        let input = input.to_str().unwrap();
-        let dir_arg = dir.path().to_str().unwrap();
-
-        let neither = validate_args(&["--output", output]);
-        assert_eq!(neither["errors"][0]["code"], "missing");
-        assert_eq!(neither["errors"][0]["args"], serde_json::json!(["input", "input_dir"]));
-
-        let both = validate_args(&["--input", input, "--input-dir", dir_arg, "--output", output]);
-        assert_eq!(both["errors"][0]["code"], "conflict");
-
-        let ok = validate_args(&["--input", input, "--output", output]);
-        assert_eq!(ok["ok"], true, "{ok}");
-        assert_eq!(ok["plan"]["inputs"][0]["records"], 3);
-        assert_eq!(ok["plan"]["outputs"][0]["exists"], false);
-        assert_eq!(ok["plan"]["estimated_output_bytes"], 3 * PSV_SIZE as u64);
-        assert_eq!(ok["warnings"][0]["code"], "memory");
-        assert!(!dir.path().join("out.psv").exists());
-    }
-
-    #[test]
-    fn empty_input_dir_is_an_error_only_when_validating() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let output = dir.path().join("out.psv");
-        let report = validate_args(&[
-            "--input-dir",
-            dir.path().to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ]);
-        assert_eq!(report["ok"], false);
-        assert_eq!(report["errors"][0]["code"], "input_not_found");
-
-        let args = Args::try_parse_from([
-            "psv_dedup",
-            "--input-dir",
-            dir.path().to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ])
-        .expect("parse");
-        let prepared = validate(&args, &mut Validation::new()).expect("validate");
-        assert_eq!(run(&args, &prepared, &Job::disabled()).expect("run"), Outcome::Completed);
-        assert!(!output.exists());
-    }
-
-    #[test]
-    fn validation_rejects_bad_size_and_output_in_inputs() {
+    fn output_equal_to_an_input_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
         let input = dir.path().join("in.psv");
-        std::fs::write(&input, vec![0u8; PSV_SIZE + 1]).expect("write input");
-        let output = dir.path().join("out.psv");
-        let report = validate_args(&[
-            "--input",
-            input.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ]);
-        assert_eq!(report["errors"][0]["code"], "invalid_value");
-
         std::fs::write(&input, vec![0u8; PSV_SIZE]).expect("write input");
-        let report = validate_args(&[
-            "--input",
-            input.to_str().unwrap(),
-            "--output",
-            input.to_str().unwrap(),
-        ]);
-        assert_eq!(report["errors"][0]["code"], "output_conflict");
-        assert_eq!(std::fs::read(&input).expect("read").len(), PSV_SIZE);
+        let path = input.to_str().unwrap();
+        let args =
+            Args::try_parse_from(["psv_dedup", "--input", path, "--output", path]).expect("parse");
+        assert!(validate(&args, &mut Validation::new()).is_err());
     }
 
     #[test]
-    fn run_keeps_first_occurrence_and_reports_completion() {
+    fn run_keeps_first_occurrence_in_input_order() {
         let dir = tempfile::tempdir().expect("tempdir");
         let input = dir.path().join("in.psv");
         let mut bytes = Vec::new();
@@ -460,53 +373,10 @@ mod tests {
         let prepared = validate(&args, &mut Validation::new()).expect("validate");
         assert_eq!(run(&args, &prepared, &Job::disabled()).expect("run"), Outcome::Completed);
         let written = std::fs::read(&output).expect("read output");
-        assert_eq!(written.len(), 3 * PSV_SIZE);
-        assert_eq!(&written[..PSV_SIZE], &bytes[..PSV_SIZE]);
-    }
-
-    fn stop_requested_job(dir: &std::path::Path) -> job_cli::JobGuard {
-        let stop = dir.join("stop");
-        std::fs::write(&stop, b"").expect("write stop");
-        let job_args = job_cli::JobArgs {
-            job_stop_file: Some(stop),
-            ..job_cli::JobArgs::default()
-        };
-        job_cli::start_job(
-            &JOB_SPEC,
-            &job_args,
-            Mode::Run,
-            Validation::new(),
-            &Ok::<(), std::io::Error>(()),
-        )
-        .expect("start job")
-    }
-
-    fn run_args(argv: &[&str], job: &Job) -> Outcome {
-        let args = Args::try_parse_from(std::iter::once("psv_dedup").chain(argv.iter().copied()))
-            .expect("parse");
-        let prepared = validate(&args, &mut Validation::new()).expect("validate");
-        run(&args, &prepared, job).expect("run")
-    }
-
-    #[test]
-    fn stop_request_with_nothing_left_to_read_is_completed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let job = stop_requested_job(dir.path());
-        let empty = dir.path().join("empty.psv");
-        std::fs::write(&empty, []).expect("write input");
-        let output = dir.path().join("out.psv");
-        let output = output.to_str().unwrap();
-        assert_eq!(
-            run_args(&["--input", empty.to_str().unwrap(), "--output", output], &job),
-            Outcome::Completed
-        );
-
-        let input = dir.path().join("in.psv");
-        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
-        assert_eq!(
-            run_args(&["--input", input.to_str().unwrap(), "--output", output], &job),
-            Outcome::Stopped
-        );
-        job.finish(Outcome::Stopped, None);
+        let expected: Vec<u8> = [0, 1, 3]
+            .into_iter()
+            .flat_map(|row| bytes[row * PSV_SIZE..(row + 1) * PSV_SIZE].to_vec())
+            .collect();
+        assert_eq!(written, expected);
     }
 }

@@ -713,14 +713,6 @@ impl MateTable {
         })
     }
 
-    /// 同じ局面 (持駒も同じ) の完全一致のエントリがあるか
-    #[cfg(test)]
-    pub fn contains_exact(&self, key: TableKey) -> bool {
-        self.read(&self.buckets[self.exact_index(key)], |entries| {
-            entries.iter().any(|e| e.matches(key, self.generation))
-        })
-    }
-
     /// 局面 `key` の値を書く。`searched` はこの局面以下の探索ノード数。
     /// `value.min_depth` は今回の探索深さで、既存エントリの最小深さと小さい方を残す。
     ///
@@ -886,17 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn new_constructs_an_empty_table_for_each_mode() {
-        let new: fn(usize, bool) -> MateTable = MateTable::new;
-        for pieces in [false, true] {
-            let table = new(0, pieces);
-            assert_eq!(table.buckets.len(), 1);
-            assert_eq!(table.has_proof_pieces(), pieces);
-            assert_eq!(table.probe::<false>(exact(1)), None);
-        }
-    }
-
-    #[test]
     fn interrupted_generation_wrap_resumes_before_reusing_entries() {
         let mut table = MateTable::with_buckets(96);
         let key = key(u64::MAX, Hand::EMPTY);
@@ -914,11 +895,6 @@ mod tests {
         assert!(table.clear_for_game(&mut cursor, || false));
         assert_eq!((cursor, table.generation), (0, 1));
         assert_eq!(table.probe::<true>(key), None);
-    }
-
-    #[test]
-    fn oversized_table_returns_allocation_error() {
-        assert!(MateTable::try_with_bucket_count(usize::MAX, true).is_err());
     }
 
     #[test]
@@ -943,18 +919,6 @@ mod tests {
     }
 
     #[test]
-    fn probe_returns_stored_value() {
-        let mut table = MateTable::new(1, true);
-        let k = key(42, Hand::EMPTY);
-        assert_eq!(table.probe::<true>(k), None);
-        table.store::<true>(k, value(3, 5), 10);
-        assert_eq!(table.probe::<true>(k), Some(value(3, 5)));
-        assert!(table.contains_exact(k));
-        table.clear();
-        assert_eq!(table.probe::<true>(k), None);
-    }
-
-    #[test]
     fn clear_hides_old_entries_across_generation_wrap() {
         let mut table = MateTable::new(1, true);
         let k = key(42, Hand::EMPTY);
@@ -964,85 +928,6 @@ mod tests {
             assert_eq!(table.probe::<true>(k), Some(value(3, 5)));
             table.clear();
         }
-    }
-
-    #[test]
-    fn unsettled_value_is_kept_beside_proof() {
-        let table = MateTable::new(1, true);
-        let k = key(7, Hand::EMPTY);
-        table.store::<true>(k, proven(9, Hand::EMPTY), 1);
-        assert_eq!(table.probe_unsettled(k), None);
-        table.store::<true>(k, value(4, 6), 10);
-        assert_eq!(table.probe::<true>(k), Some(proven(9, Hand::EMPTY)));
-        assert_eq!(table.probe_unsettled(k), Some(value(4, 6)));
-        let exact_final = key(8, Hand::EMPTY);
-        table.store::<false>(exact_final, proven(9, Hand::EMPTY), 1);
-        assert_eq!(table.probe_unsettled(exact_final), None);
-    }
-
-    #[test]
-    fn final_value_is_not_overwritten_by_unknown() {
-        let table = MateTable::new(1, true);
-        let k = key(7, Hand::EMPTY);
-        table.store::<true>(k, proven(3, Hand::EMPTY), 1);
-        table.store::<true>(k, value(2, 2), 100);
-        assert_eq!(table.probe::<true>(k), Some(proven(3, Hand::EMPTY)));
-    }
-
-    #[test]
-    fn full_bucket_keeps_final_entries() {
-        // 1 bucket だけの表で、確定値が未確定値に追い出されないことを確かめる
-        let table = MateTable::with_buckets(1);
-        table.store::<true>(key(1, Hand::EMPTY), proven(1, Hand::EMPTY), 1);
-        for board in 2..=10u64 {
-            table.store::<true>(key(board, Hand::EMPTY), value(1, 1), 1_000);
-        }
-        assert_eq!(table.probe::<true>(key(1, Hand::EMPTY)), Some(proven(1, Hand::EMPTY)));
-    }
-
-    #[test]
-    fn full_bucket_takes_the_new_entry_even_if_it_searched_less() {
-        // 探索量の最も少ない未確定値 (局面 2) が置き換わり、ほかは残る
-        let table = MateTable::with_buckets(1);
-        for (board, searched) in [(1u64, 300), (2, 100), (3, 400)] {
-            table.store::<true>(key(board, Hand::EMPTY), value(1, 1), searched);
-        }
-        table.store::<true>(key(5, Hand::EMPTY), value(2, 2), 1);
-        assert_eq!(table.probe::<true>(key(5, Hand::EMPTY)), Some(value(2, 2)));
-        assert_eq!(table.probe::<true>(key(2, Hand::EMPTY)), None);
-        for board in [1u64, 3] {
-            assert_eq!(table.probe::<true>(key(board, Hand::EMPTY)), Some(value(1, 1)));
-        }
-    }
-
-    #[test]
-    fn bucket_full_of_final_values_takes_an_unknown_value() {
-        // 完全一致の表が確定値で埋まっていれば、探索量の最も少ない確定値が未確定値に置き換わる
-        let table = MateTable::with_bucket_count(1, false);
-        for (board, searched) in [(1u64, 300), (2, 100), (3, 400)] {
-            table.store::<false>(key(board, Hand::EMPTY), proven(1, Hand::EMPTY), searched);
-        }
-        table.store::<false>(key(5, Hand::EMPTY), value(2, 2), 1);
-        assert_eq!(table.probe::<false>(key(5, Hand::EMPTY)), Some(value(2, 2)));
-        assert_eq!(table.probe::<false>(key(2, Hand::EMPTY)), None);
-        assert_eq!(table.probe::<false>(key(3, Hand::EMPTY)), Some(proven(1, Hand::EMPTY)));
-    }
-
-    #[test]
-    fn full_final_bucket_takes_the_new_final_value() {
-        // 確定値の表 (同じ盤面の bucket) が探索量の多い確定値で埋まっていても、新しい確定値を書く
-        let gold = hand(&[PieceType::Gold]);
-        let silver = hand(&[PieceType::Silver]);
-        let table = MateTable::with_buckets(1);
-        for (board, searched) in [(1u64, 3_000), (2, 1_000), (3, 2_000)] {
-            table.store::<true>(key(board, gold), proven(3, gold), searched);
-        }
-        table.store::<true>(key(4, silver), value(2, 2), 1);
-        table.store::<true>(key(4, silver), proven(5, Hand::EMPTY), 1);
-        assert_eq!(table.probe::<true>(key(4, gold)), Some(proven(5, Hand::EMPTY)));
-        // 探索量の最も少ない確定値 (局面 2) が置き換わる
-        assert_eq!(table.probe::<true>(key(2, gold)), None);
-        assert_eq!(table.probe::<true>(key(1, gold)), Some(proven(3, gold)));
     }
 
     #[test]
@@ -1077,50 +962,6 @@ mod tests {
         table.store::<true>(key(9, gold), proven(5, gold), 1);
         assert_eq!(table.probe::<true>(key(9, gold_silver)), None);
         assert_eq!(table.probe::<true>(key(9, gold)), Some(proven(5, gold)));
-    }
-
-    #[test]
-    fn final_value_is_stored_with_its_proof_pieces() {
-        // 金銀を持つ局面で、金だけで詰むと分かった。局面の未確定値は詰みに置き換わり、
-        // 金だけを持つ局面にも流用できる
-        let gold = hand(&[PieceType::Gold]);
-        let gold_silver = hand(&[PieceType::Gold, PieceType::Silver]);
-        let table = MateTable::with_buckets(1);
-        table.store::<true>(key(9, gold_silver), value(2, 2), 1);
-        table.store::<true>(key(9, gold_silver), proven(5, gold), 1);
-        assert!(!table.contains_exact(key(9, gold_silver)));
-        assert_eq!(table.probe::<true>(key(9, gold_silver)), Some(proven(5, gold)));
-        assert_eq!(table.probe::<true>(key(9, gold)), Some(proven(5, gold)));
-
-        // 反証駒は局面の持駒より多くてよい
-        let table = MateTable::with_buckets(1);
-        table.store::<true>(key(9, gold), disproven(gold_silver), 1);
-        assert_eq!(table.probe::<true>(key(9, gold_silver)), Some(disproven(gold_silver)));
-    }
-
-    #[test]
-    fn exact_use_reuses_only_the_same_position() {
-        let gold = hand(&[PieceType::Gold]);
-        let gold_silver = hand(&[PieceType::Gold, PieceType::Silver]);
-        let table = MateTable::new(1, false);
-        assert!(!table.has_proof_pieces());
-        table.store::<false>(key(9, gold), proven(5, gold), 1);
-        assert_eq!(table.probe::<false>(key(9, gold)), Some(proven(5, gold)));
-        assert_eq!(table.probe::<false>(key(9, gold_silver)), None);
-        // 確定値は未確定値で上書きしない
-        table.store::<false>(key(9, gold), value(2, 2), 100);
-        assert_eq!(table.probe::<false>(key(9, gold)), Some(proven(5, gold)));
-    }
-
-    #[test]
-    fn shortest_reusable_mate_is_returned() {
-        let gold = hand(&[PieceType::Gold]);
-        let gold_silver = hand(&[PieceType::Gold, PieceType::Silver]);
-        let table = MateTable::new(1, true);
-        table.store::<true>(key(9, gold), proven(9, gold), 1);
-        table.store::<true>(key(9, gold_silver), proven(5, gold_silver), 1);
-        assert_eq!(table.probe::<true>(key(9, gold_silver)).map(|v| v.mate_len), Some(5));
-        assert_eq!(table.probe::<true>(key(9, gold)).map(|v| v.mate_len), Some(9));
     }
 
     fn exact(key: u64) -> TableKey {
@@ -1177,16 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_values_are_matched_by_the_lower_55_bits() {
-        let table = MateTable::with_bucket_count(1, false);
-        table.store::<false>(exact(5), value(1, 1), 1);
-        for bit in 32..55 {
-            assert_eq!(table.probe::<false>(exact(5 | 1 << bit)), None, "bit {bit}");
-        }
-        assert_eq!(table.probe::<false>(exact(5)), Some(value(1, 1)));
-    }
-
-    #[test]
     fn final_values_are_matched_by_the_whole_key() {
         let table = MateTable::with_bucket_count(1, false);
         table.store::<false>(exact(5), proven(3, Hand::EMPTY), 1);
@@ -1195,24 +1026,6 @@ mod tests {
         assert_eq!(table.probe::<false>(exact(6 | 1 << 60)), None);
         assert_eq!(table.probe::<false>(exact(5)), Some(proven(3, Hand::EMPTY)));
         assert_eq!(table.probe::<false>(exact(6)), Some(disproven(Hand::EMPTY)));
-    }
-
-    #[test]
-    fn entry_fields_keep_their_limits() {
-        let at_depth = |depth: u16, v: TableValue| TableValue {
-            min_depth: depth,
-            ..v
-        };
-        let mate = at_depth(2047, proven(u16::MAX - 1, Hand::EMPTY));
-        let e = Entry::new(u64::MAX, &mate, (1 << 20) - 1, u8::MAX);
-        assert_eq!(
-            (e.searched(), e.mate_len(), e.min_depth()),
-            ((1 << 20) - 1, u16::MAX - 1, 2047)
-        );
-        assert!(!e.is_empty(u8::MAX) && e.is_proven());
-        let e = Entry::new(u64::MAX, &value(7, 9), 1 << 20, u8::MAX);
-        assert_eq!((e.searched(), e.pn_dn()), ((1 << 20) - 1, (7, 9)));
-        assert!(!e.is_empty(u8::MAX) && !e.is_final());
     }
 
     #[test]

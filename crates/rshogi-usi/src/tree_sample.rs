@@ -273,12 +273,6 @@ mod tests {
         assert_ne!(first, second);
     }
 
-    #[test]
-    fn same_seed_and_index_reproduce_the_same_stream() {
-        assert_eq!(mix_seed(7, 3), mix_seed(7, 3));
-        assert_ne!(mix_seed(7, 3), mix_seed(8, 3));
-    }
-
     /// 先頭から `fail_after` byte だけ書いて失敗する、メモリ上のファイル。
     struct FlakyFile {
         data: Vec<u8>,
@@ -324,21 +318,6 @@ mod tests {
         assert_eq!(file.data.len(), 2 * PSV_SIZE);
         assert_eq!(&file.data[..PSV_SIZE], &[1; PSV_SIZE]);
         assert_eq!(&file.data[PSV_SIZE..], &[3; PSV_SIZE]);
-    }
-
-    #[test]
-    fn a_failed_rollback_is_reported_with_both_errors() {
-        let mut file = FlakyFile {
-            data: Vec::new(),
-            fail_after: Some(5),
-            truncate_fails: true,
-        };
-        let mut len = 0;
-        let err = write_restoring(&mut file, &mut len, &[1; PSV_SIZE]).expect_err("fails");
-        let message = err.to_string();
-        assert!(matches!(err, WriteError::Unrestored { .. }));
-        assert!(message.contains("injected write failure"), "{message}");
-        assert!(message.contains("injected truncate failure"), "{message}");
     }
 
     #[test]

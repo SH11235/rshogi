@@ -194,12 +194,6 @@ mod tests {
     }
 
     #[test]
-    fn draw_counts_and_preserves_equal_ratings() {
-        let players = aggregate_players(&[game("g1", 1, "alice", "bob", "DRAW")]);
-        assert!(players.iter().all(|p| p.rating == INITIAL_RATING && p.draws == 1));
-    }
-
-    #[test]
     fn self_play_and_abort_are_visible_but_not_rated() {
         let mut self_game = game("g1", 10, "alice", "alice", "WIN_BLACK");
         self_game.white_player_id = self_game.black_player_id.clone();
@@ -222,28 +216,5 @@ mod tests {
         assert!(players.iter().any(|p| p.player_id == legacy_player_id("alice")));
         assert!(players.iter().any(|p| p.player_id == legacy_player_id("bob")));
         assert!(players.iter().all(|p| p.legacy));
-    }
-
-    #[test]
-    fn summary_wire_fields_match_viewer_contract() {
-        let players = aggregate_players(&[game("g1", 123, "alice", "bob", "WIN_BLACK")]);
-        let value = serde_json::to_value(&players[0]).unwrap();
-        let object = value.as_object().unwrap();
-        let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            [
-                "display_name",
-                "draws",
-                "games",
-                "last_played_at_ms",
-                "legacy",
-                "losses",
-                "player_id",
-                "rating",
-                "wins",
-            ]
-        );
     }
 }

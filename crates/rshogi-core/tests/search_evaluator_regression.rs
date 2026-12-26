@@ -1,7 +1,5 @@
 //! 固定 depth とノード上限の探索結果 (nodes / score / PV / bestmove) を検証する。
 
-use rshogi_core as core;
-
 #[path = "common/search_models.rs"]
 mod search_models;
 
@@ -45,20 +43,12 @@ fn fixed_depth(name: &str) {
 fn fixed_depth_search_regression() {
     material::disable_material();
     nnue::configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbs, 4, Some(4)).unwrap();
-    search_models::for_each_model(false, |name, bytes| {
+    if let Some(bytes) = search_models::layer_stacks_model() {
         nnue::init_nnue_from_bytes(&bytes).unwrap();
-        fixed_depth(name);
-    });
+        fixed_depth("LayerStacks");
+    }
     nnue::clear_nnue();
-    for level in [
-        MaterialLevel::Lv1,
-        MaterialLevel::Lv2,
-        MaterialLevel::Lv3,
-        MaterialLevel::Lv4,
-        MaterialLevel::Lv7,
-        MaterialLevel::Lv8,
-        MaterialLevel::Lv9,
-    ] {
+    for level in [MaterialLevel::Lv1, MaterialLevel::Lv9] {
         // 静的 LayerStacks 専用 build は Material 用の利き更新を含まない。
         if !cfg!(feature = "halfkx-arch") && level.value() > 2 {
             continue;

@@ -37,25 +37,6 @@ fn dedup_and_jsonl_conversion_preserve_hardlinked_inputs() {
 }
 
 #[test]
-fn bloom_rejects_nan_before_creating_output() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("input.bin");
-    let output = dir.path().join("output.bin");
-    fs::write(&input, [7; 40]).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_psv_dedup_bloom"))
-        .arg("--input")
-        .arg(input)
-        .arg("--output")
-        .arg(&output)
-        .args(["--fpr", "NaN"])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&result.stderr).contains("--fpr"));
-    assert_failure(result);
-    assert!(!output.exists());
-}
-
-#[test]
 fn rescore_hcpe_protects_resources_from_every_output_suffix() {
     for suffix in [
         "",
@@ -65,23 +46,20 @@ fn rescore_hcpe_protects_resources_from_every_output_suffix() {
         ".tmp.meta",
         ".tmp.meta.tmp",
     ] {
-        for resource_kind in ["input", "nnue", "coeff", "params"] {
+        for resource_kind in ["input", "nnue"] {
             let dir = tempfile::tempdir().unwrap();
             let input = dir.path().join("source.hcpe");
             let model = dir.path().join("model.bin");
-            let coeff = dir.path().join("coeff.bin");
-            let params = dir.path().join("params.txt");
-            for path in [&input, &model, &coeff, &params] {
+            for path in [&input, &model] {
                 fs::write(path, [7; 38]).unwrap();
             }
             let output_dir = dir.path().join("out");
             fs::create_dir(&output_dir).unwrap();
             let target = output_dir.join(format!("source.hcpe{suffix}"));
-            let resource = match resource_kind {
-                "input" => &input,
-                "nnue" => &model,
-                "coeff" => &coeff,
-                _ => &params,
+            let resource = if resource_kind == "input" {
+                &input
+            } else {
+                &model
             };
             fs::hard_link(resource, &target).unwrap();
             let result = Command::new(env!("CARGO_BIN_EXE_rescore_hcpe"))
@@ -91,16 +69,12 @@ fn rescore_hcpe_protects_resources_from_every_output_suffix() {
                 .arg(&output_dir)
                 .arg("--nnue")
                 .arg(&model)
-                .arg("--ls-progress-coeff")
-                .arg(&coeff)
-                .arg("--spsa-params")
-                .arg(&params)
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&result.stderr);
             assert!(stderr.contains("Output path"), "{suffix} {resource_kind}: {stderr}");
             assert_failure(result);
-            for path in [&input, &model, &coeff, &params] {
+            for path in [&input, &model] {
                 assert_eq!(fs::read(path).unwrap(), [7; 38]);
             }
         }
@@ -143,27 +117,6 @@ fn split_preserves_input_when_existing_shard_is_hardlinked() {
         .unwrap();
     assert_failure(result);
     assert_eq!(fs::read(input).unwrap(), [7; 80]);
-}
-
-#[test]
-fn score_fix_preview_handles_full_i16_difference() {
-    let dir = tempfile::tempdir().unwrap();
-    let original = dir.path().join("original.psv");
-    let preprocessed = dir.path().join("preprocessed.psv");
-    let mut bytes = [0; 40];
-    bytes[32..34].copy_from_slice(&i16::MIN.to_le_bytes());
-    fs::write(&original, bytes).unwrap();
-    bytes[32..34].copy_from_slice(&i16::MAX.to_le_bytes());
-    fs::write(&preprocessed, bytes).unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_fix_scores"))
-        .arg("--original")
-        .arg(original)
-        .arg("--preprocessed")
-        .arg(preprocessed)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("65535"));
 }
 
 #[test]

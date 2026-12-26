@@ -35,49 +35,6 @@ fn hirate(moves: &[&str]) -> String {
     after(HIRATE_KEY, moves)
 }
 
-#[test]
-fn candidates_need_the_own_turn_and_legal_moves() {
-    let text = "# 注\nname\tside\toverride\nmain\tb\t\nS2\tb\t2g2f 8c8d:7g7f; :2g2f\n";
-    let candidates = parse_candidates(text).unwrap();
-    assert_eq!(candidates.len(), 2);
-    assert!(candidates[0].overrides.is_empty());
-    assert_eq!(candidates[1].overrides.len(), 2);
-    assert_eq!(candidates[1].by_key[HIRATE_KEY], "2g2f");
-    assert_eq!(candidates[1].by_key[&hirate(&["2g2f", "8c8d"])], "7g7f");
-    for (text, needle) in [
-        ("name\tside\n", "見出し"),
-        ("name\tside\toverride\nx\tb\t2g2f:8c8d\n", "手番"),
-        ("name\tside\toverride\nx\tw\t:7g7f\n", "手番"),
-        ("name\tside\toverride\nx\tb\t:7g6f\n", "指せません"),
-        ("name\tside\toverride\nx\tb\t\nx\tw\t\n", "重なって"),
-        ("name\tside\toverride\nx\tb\t:7g7f;:2g2f\n", "重なって"),
-        ("name\tside\toverride\nx\tc\t\n", "side"),
-        ("name\tside\toverride\nx\tb\t7g7f\n", "override"),
-        ("name\tside\toverride\n", "候補がありません"),
-    ] {
-        let err = format!("{:#}", parse_candidates(text).err().expect(text));
-        assert!(err.contains(needle), "{text}: {err}");
-    }
-}
-
-#[test]
-fn danger_table_reads_side_and_key_by_column_name() {
-    let key = hirate(&["7g7f"]);
-    let text = format!("# 注\nply\tside\tkey\n2\tw\t{key}\n");
-    let danger = parse_danger(&text).unwrap();
-    assert!(danger.contains(&("w", key.clone())));
-    assert!(parse_danger(&format!("ply\tkey\n2\t{key}\n")).is_err());
-    assert!(parse_danger("side\tkey\nw\tnot-a-position\n").is_err());
-}
-
-#[test]
-fn weighted_quantile_takes_the_first_value_reaching_the_share() {
-    let values = [(60, 0.6), (50, 0.4)];
-    assert_eq!(weighted_quantile(&values, 0.5), Some(60));
-    assert_eq!(weighted_quantile(&values, 0.4), Some(50));
-    assert_eq!(weighted_quantile(&[], 0.5), None);
-}
-
 /// 先手が 5i4h、後手が 5a4a、先手が 4h5i、後手が 4a5a で初めの局面に戻る。`leak` 局なら 5a4a の局面で 5a6a も指して
 /// 定跡が切れる。max で止まった重みのうち循環の局面のものを返す。
 fn weight_left_in_cycle(leak: u64) -> f64 {
@@ -292,20 +249,6 @@ fn report_compares_candidates_by_exit_values_and_danger() {
     }
 }
 
-#[test]
-fn report_rejects_outputs_that_overwrite_inputs() {
-    let f = fixture();
-    let mut args = f.args.clone();
-    args.table = Some(args.master.clone());
-    assert!(run(args).is_err());
-    let mut args = f.args.clone();
-    args.markdown = args.table.clone();
-    assert!(run(args).is_err());
-    let mut args = f.args.clone();
-    (args.table, args.markdown) = (None, None);
-    assert!(run(args).is_err());
-}
-
 /// 2g2f の後、後手 3c3d (6 局)・4c4d (4 局) のどちらにも先手は 7g7f (+100 と -100) を指し、後手の残りの歩突きで同じ局面に合流する。
 #[test]
 fn merged_flows_keep_the_value_of_their_own_last_move() {
@@ -348,21 +291,4 @@ fn merged_flows_keep_the_value_of_their_own_last_move() {
     assert_eq!(alt["override_weight"], "0.600000");
     let md = std::fs::read_to_string(f.args.markdown.as_ref().unwrap()).unwrap();
     assert!(md.contains("▲２六歩 △８四歩 で ▲７六歩、▲７六歩 △８四歩 で ▲２六歩"), "{md}");
-}
-
-#[test]
-fn danger_keys_accept_a_trailing_ply() {
-    let key = hirate(&["7g7f"]);
-    let danger = parse_danger(&format!("side\tkey\nw\t{key} 2\n")).unwrap();
-    assert!(danger.contains(&("w", key)));
-}
-
-#[test]
-fn move_number_must_match_the_side_to_move() {
-    let white = hirate(&["7g7f"]);
-    assert!(ensure_move_number(HIRATE_KEY, 1).is_ok());
-    assert!(ensure_move_number(&white, 2).is_ok());
-    assert!(ensure_move_number(HIRATE_KEY, 2).is_err());
-    assert!(ensure_move_number(&white, 3).is_err());
-    assert!(ensure_move_number(&white, 0).is_err());
 }

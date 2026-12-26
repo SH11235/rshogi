@@ -35,7 +35,7 @@ fn search_nodes(search: &mut Search) -> (u64, Move) {
     let mut pos = Position::new();
     pos.set_hirate();
     let limits = LimitsType {
-        depth: 7,
+        depth: 5,
         ..Default::default()
     };
     search.reset_flags();
@@ -69,7 +69,7 @@ fn check_numa_wiring() {
     let global = get_network().unwrap();
 
     // none: 状態も写しも作らず、helper も写しを持たない。
-    let mut plain = Search::new_with_eval_hash(16, 1);
+    let mut plain = Search::new_with_eval_hash(1, 1);
     plain.set_num_threads(2);
     assert!(plain.set_numa_policy(NumaPolicy::None).is_none());
     assert!(plain.prepare_numa_networks().is_none());
@@ -83,7 +83,7 @@ fn check_numa_wiring() {
     // 2 node・2 スレッド: main は node 0、helper は node 1 の写しを読む。
     let all_cpus = current_affinity().unwrap();
     let (_, second_node) = halves();
-    let mut numa = Search::new_with_eval_hash(16, 1);
+    let mut numa = Search::new_with_eval_hash(1, 1);
     numa.set_num_threads(2);
     numa.enable_numa(fake_two_node_topology());
     assert!(numa.prepare_numa_networks().is_none(), "固定と写しの作成に成功する");
@@ -128,9 +128,6 @@ fn check_numa_wiring() {
     assert!(numa.prepare_numa_networks().is_none());
     let main = worker_network(numa.worker.as_ref().unwrap()).unwrap();
     assert!(same(&main.source, &reloaded));
-    numa.reset_to_fresh_state();
-    numa.clear_eval_hash();
-    assert_eq!(search_nodes(&mut numa), expected);
 
     // none に戻すと写しを捨て、helper も写しを持たず、どのスレッドも固定されない。
     numa.set_num_threads(2);

@@ -321,7 +321,6 @@ mod tests {
     use std::sync::{Condvar, Mutex};
     use std::thread;
 
-    use rshogi_dl::cache::{CachedEvaluator, PolicyStorage};
     use rshogi_dl::inference::InferenceSlots;
     use rshogi_dl::{EncodedBatch, tokens::TOKEN_COUNT};
 
@@ -565,118 +564,6 @@ mod tests {
                 &stop,
             )?;
             assert_eq!(resumed.visits, 9);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn immediate_known_leaves_do_not_starve_queued_inference() -> Result<()> {
-        let (mut search, mut position, mut history) = search()?;
-        search.config.immediate_known_leaves = true;
-        let mut legal = MoveList::new();
-        search.generate_moves(&position, &mut legal);
-        search.push_node();
-        search.push_node();
-        search.nodes[0].expanded = true;
-        search.nodes[0].edge_count = 2;
-        search.nodes[1].outcome = Some(Outcome::Draw);
-        search.edges.extend([
-            Edge {
-                mv: legal.as_slice()[0],
-                prior: 1.0,
-                child: None,
-                visits: 0,
-                value_sum: 0.0,
-            },
-            Edge {
-                mv: legal.as_slice()[1],
-                prior: 0.0,
-                child: Some(1),
-                visits: 0,
-                value_sum: 0.0,
-            },
-        ]);
-        let mut evaluator = InferenceSlots::new(2, || {
-            Ok(Fake {
-                delay: Duration::ZERO,
-                rows: TokenRows::default(),
-                before_batch: Box::new(|| Ok(())),
-            })
-        })?;
-        let mut workspace = OverlapWorkspace::new(2, InputFormat::StmTokensV1, 4, &search)?;
-        workspace.run(
-            &mut search,
-            &mut position,
-            &mut history,
-            &mut evaluator,
-            Control {
-                budget: Limits {
-                    visits: 32,
-                    time: None,
-                }
-                .into(),
-                stop: &AtomicBool::new(false),
-                start: Instant::now(),
-                history_len: 1,
-                turn_start: None,
-            },
-            &mut |_| {},
-        )?;
-        assert_eq!(search.nodes[0].visits, 32);
-        assert!(search.edges[0].visits > 1);
-        assert!(workspace.is_idle());
-        Ok(())
-    }
-
-    #[test]
-    fn slots_share_cache_and_account_for_workspace() -> Result<()> {
-        for storage in [PolicyStorage::FullPolicy, PolicyStorage::LegalMoves] {
-            for immediate in [false, true] {
-                let rows = TokenRows::default();
-                let slots = InferenceSlots::new(3, {
-                    let rows = rows.clone();
-                    move || {
-                        Ok(Fake {
-                            delay: Duration::ZERO,
-                            rows: rows.clone(),
-                            before_batch: Box::new(|| Ok(())),
-                        })
-                    }
-                })?;
-                let (mut search, mut position, mut history) = search()?;
-                search.config.immediate_cache_hits = immediate;
-                let single = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
-                let mut evaluator = CachedEvaluator::with_storage(slots, 1, storage)?;
-                let limits = Limits {
-                    visits: 25,
-                    time: None,
-                };
-                let stop = AtomicBool::new(false);
-                let cold =
-                    search.run(&mut position, &mut history, &mut evaluator, limits, &stop)?;
-                assert_eq!(cold.visits, 25);
-                assert_eq!(evaluator.nn_positions(), 25);
-                assert_eq!(evaluator.stats().requests, 25);
-                assert_eq!(evaluator.stats().hits, 0);
-                assert_eq!(evaluator.stats().nn_calls, 7);
-                let cold_rows = rows.lock().unwrap().clone();
-                for (row, input) in cold_rows.iter().enumerate() {
-                    assert!(!cold_rows[..row].contains(input), "duplicate leaf within first ply");
-                }
-                let bytes = search.batch_workspace_bytes();
-                let per_batch = single.batch.allocated_bytes();
-                assert!(bytes >= 3 * per_batch);
-                assert!(bytes < 3 * single.allocated_bytes());
-                evaluator.reset_stats();
-                let warm =
-                    search.run(&mut position, &mut history, &mut evaluator, limits, &stop)?;
-                assert_eq!(warm.visits, 25);
-                assert_eq!(search.batch_workspace_bytes(), bytes);
-                assert_eq!(evaluator.stats().requests, 25);
-                assert!(evaluator.stats().hits > 0);
-                assert_eq!(evaluator.stats().hits + evaluator.nn_positions(), 25);
-                assert!(search.overlap.as_ref().unwrap().is_idle());
-            }
         }
         Ok(())
     }

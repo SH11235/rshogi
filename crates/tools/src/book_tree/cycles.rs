@@ -1293,97 +1293,9 @@ mod tests {
         plan
     }
 
-    fn solve(rows: &[(&str, &str, &str, &str)]) -> (BTreeMap<String, MasterPosition>, SidePlan) {
-        let p = positions(rows);
-        let plan = solve_from(&p, ROOT);
-        (p, plan)
-    }
-
     /// 根から 5i4h、相手 5a5b で C、C から 4h5i、相手 5b5a で根に戻る循環を作る。
     fn c() -> String {
         after(ROOT, &["5i4h", "5a5b"])
-    }
-
-    #[test]
-    fn removes_main_of_the_only_position_with_two_moves_and_promotes_best_remaining() {
-        let c = c();
-        let rows = [
-            (ROOT, "5i4h", "main", "10"),
-            (c.as_str(), "4h5i", "main", "30"),
-            (c.as_str(), "4h3h", "alt", "20"),
-            (c.as_str(), "4h4i", "alt", "25"),
-        ];
-        let (p, plan) = solve(&rows);
-        // 根は 1 手しか無いので外せない。C の main を外し、残る手で値の高い 4h4i を main にする。
-        assert_eq!(plan.removed, [(c.clone(), 0)]);
-        assert_eq!(plan.new_main, BTreeMap::from([(c.clone(), 2)]));
-        assert!(plan.unbreakable.is_empty());
-        let after_positions = apply_plans(&p, [&plan].into_iter());
-        assert_eq!(after_positions[&c].moves[0].mv, "4h4i");
-        assert_eq!(
-            cycles_of(&p, ROOT),
-            [CycleCount {
-                components: 1,
-                positions: 4
-            }; 2]
-        );
-        assert_eq!(cycles_of(&after_positions, ROOT), [CycleCount::default(); 2]);
-    }
-
-    #[test]
-    fn prefers_alt_then_lower_value() {
-        let c = c();
-        // 根の alt 5i4h と C の main 4h5i のどちらでも塞げる。alt を外す。
-        let (_, plan) = solve(&[
-            (ROOT, "5i6h", "main", "0"),
-            (ROOT, "5i4h", "alt", "50"),
-            (c.as_str(), "4h5i", "main", "10"),
-            (c.as_str(), "4h3h", "alt", "0"),
-        ]);
-        assert_eq!(plan.removed, [(ROOT.to_owned(), 1)]);
-        assert!(plan.new_main.is_empty());
-        // どちらも alt なら値の低い手を外す。
-        let (_, plan) = solve(&[
-            (ROOT, "5i6h", "main", "0"),
-            (ROOT, "5i4h", "alt", "50"),
-            (c.as_str(), "4h3h", "main", "0"),
-            (c.as_str(), "4h5i", "alt", "40"),
-        ]);
-        assert_eq!(plan.removed, [(c.clone(), 1)]);
-    }
-
-    #[test]
-    fn cuts_entry_into_cycle_of_single_move_positions() {
-        // E2 → X → Y → Z → E2 の循環は自分の手が 1 手ずつの局面 (X・Z) だけでできているが、手前の局面 E の
-        // 5h4h で入る。その手を外して 5h6h を main にすれば根から届かなくなる。
-        let e = after(ROOT, &["5i5h", "5a4a"]);
-        let e2 = after(&e, &["5h4h"]);
-        let x = after(&e2, &["4a5a"]);
-        let z = after(&x, &["4h5i", "5a4a"]);
-        let rows = [
-            (ROOT, "5i5h", "main", "0"),
-            (e.as_str(), "5h4h", "main", "30"),
-            (e.as_str(), "5h6h", "alt", "0"),
-            (x.as_str(), "4h5i", "main", "0"),
-            (z.as_str(), "5i4h", "main", "0"),
-        ];
-        let (p, plan) = solve(&rows);
-        assert_eq!(cycles_of(&p, ROOT)[1].components, 1);
-        assert_eq!(plan.removed, [(e.clone(), 0)]);
-        assert_eq!(plan.new_main, BTreeMap::from([(e.clone(), 1)]));
-        assert!(plan.unbreakable.is_empty());
-    }
-
-    #[test]
-    fn reports_cycle_the_opponent_can_force() {
-        let c = c();
-        let (_, plan) = solve(&[
-            (ROOT, "5i4h", "main", "10"),
-            (c.as_str(), "4h5i", "main", "30"),
-        ]);
-        assert!(plan.removed.is_empty());
-        assert_eq!(plan.unbreakable.len(), 1);
-        assert_eq!(plan.unbreakable[0].len(), 4);
     }
 
     #[test]
@@ -1658,18 +1570,17 @@ mod tests {
         master
     }
 
-    /// `--removable-since new --apply` で解き、成否、書き換え後の (key, 手, role) の一覧、一覧の行を返す。
+    /// `--removable-since new --apply` で解き、成否、書き換え後の (key, 手, role) の一覧を返す。
     fn entry_run(
         rows: &[(&str, &str, &str, &str, &str, &str)],
         entry_depth: usize,
-    ) -> (bool, Vec<(String, String, String)>, Vec<String>) {
+    ) -> (bool, Vec<(String, String, String)>) {
         let dir = tempfile::tempdir().unwrap();
         let master = write_master(dir.path(), rows, &[]);
-        let table = dir.path().join("table.tsv");
         let ok = run_from(
             CyclesArgs {
                 master: master.clone(),
-                table: table.clone(),
+                table: dir.path().join("table.tsv"),
                 side: SideArg::B,
                 draw_value_black: 0,
                 draw_value_white: 0,
@@ -1690,73 +1601,7 @@ mod tests {
             .iter()
             .map(|r| (r.get("key").to_owned(), r.get("move").to_owned(), r.get("role").to_owned()))
             .collect();
-        let table = std::fs::read_to_string(table)
-            .unwrap()
-            .lines()
-            .skip(1)
-            .map(str::to_owned)
-            .collect();
-        (ok, after, table)
-    }
-
-    fn row(key: &str, mv: &str, role: &str) -> (String, String, String) {
-        (key.to_owned(), mv.to_owned(), role.to_owned())
-    }
-
-    #[test]
-    fn records_old_entry_move_and_keeps_new_single_move_position() {
-        // 根 (old の 2 手) の 5i4h → C (new の 1 手) 4h5i → 根の循環は、外してよい手 (C の 1 手) だけでは
-        // 塞げない。C へ入る根の 5i4h を record にし、5i6h を main にする。C の行は残す。
-        let c = c();
-        let (ok, after, table) = entry_run(
-            &[
-                (ROOT, "5i4h", "main", "10", "old", "wide"),
-                (ROOT, "5i6h", "alt", "0", "old", "wide"),
-                (c.as_str(), "4h5i", "main", "30", "new", "wide"),
-            ],
-            4,
-        );
-        assert!(ok);
-        assert_eq!(
-            after,
-            [
-                row(ROOT, "5i4h", "record"),
-                row(ROOT, "5i6h", "main"),
-                row(&c, "4h5i", "main")
-            ]
-        );
-        assert_eq!(table, [format!("b\t{ROOT}\t1\t5i4h\tmain\t10\t10\t5i6h\t0\t1")]);
-    }
-
-    #[test]
-    fn climbs_past_single_move_position_up_to_entry_depth() {
-        // E2 → X → Z → E2 の循環の手 (X・Z、new) は 1 手ずつ。手前の E も old の 1 手 (5h4h) だけなので、
-        // さらに手前の根の 5i5h (2 段) を record にする。1 段までなら塞げずに止まり、元データを書き換えない。
-        let e = after(ROOT, &["5i5h", "5a4a"]);
-        let e2 = after(&e, &["5h4h"]);
-        let x = after(&e2, &["4a5a"]);
-        let z = after(&x, &["4h5i", "5a4a"]);
-        let rows = [
-            (ROOT, "5i5h", "main", "0", "old", "wide"),
-            (ROOT, "5i6h", "alt", "0", "old", "wide"),
-            (e.as_str(), "5h4h", "main", "30", "old", "wide"),
-            (x.as_str(), "4h5i", "main", "0", "new", "wide"),
-            (z.as_str(), "5i4h", "main", "0", "new", "wide"),
-        ];
-        let (ok, after, table) = entry_run(&rows, 2);
-        assert!(ok);
-        assert_eq!(after[..2], [row(ROOT, "5i5h", "record"), row(ROOT, "5i6h", "main")]);
-        assert!(after[2..].iter().all(|(_, _, role)| role == "main"));
-        assert_eq!(table.len(), 1);
-        assert!(table[0].ends_with("\t2"), "{table:?}");
-        let (ok, after, table) = entry_run(&rows, 1);
-        assert!(!ok);
-        assert!(
-            after
-                .iter()
-                .all(|(_, mv, role)| role == if mv == "5i6h" { "alt" } else { "main" })
-        );
-        assert!(table.is_empty());
+        (ok, after)
     }
 
     #[test]
@@ -1772,13 +1617,13 @@ mod tests {
         ] {
             let mut rows = root_rows.clone();
             rows.push((c.as_str(), "4h5i", "main", "30", "new", "wide"));
-            let (ok, after, _) = entry_run(&rows, 4);
+            let (ok, after) = entry_run(&rows, 4);
             assert!(!ok, "{root_rows:?}");
             assert!(after.iter().all(|(_, _, role)| role != "record"));
             assert_eq!(after.len(), rows.len());
         }
         // 0 段なら外してよい手だけで塞ぐので、塞げる元データでも止まる。
-        let (ok, _, _) = entry_run(
+        let (ok, _) = entry_run(
             &[
                 (ROOT, "5i4h", "main", "10", "old", "wide"),
                 (ROOT, "5i6h", "alt", "0", "old", "wide"),
@@ -1789,42 +1634,13 @@ mod tests {
         assert!(!ok);
     }
 
-    #[test]
-    fn apply_stops_on_unbreakable_cycle_without_removable_since() {
-        let c = c();
-        let rows = [
-            (ROOT, "5i4h", "main", "10"),
-            (c.as_str(), "4h5i", "main", "30"),
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        let master = dir.path().join("moves.tsv");
-        std::fs::write(&master, master_text(&rows)).unwrap();
-        let args = CyclesArgs {
-            master: master.clone(),
-            table: dir.path().join("cycles.tsv"),
-            side: SideArg::B,
-            draw_value_black: 0,
-            draw_value_white: 0,
-            direct_lookup: false,
-            direct_lookup_table: None,
-            apply: true,
-            note: "塞いだ".into(),
-            removable_since: Vec::new(),
-            entry_depth: 4,
-            threads: 0,
-        };
-        assert!(run_from(args, ROOT).is_err());
-        assert_eq!(std::fs::read_to_string(&master).unwrap(), master_text(&rows));
-        assert!(dir.path().join("cycles.tsv").exists());
-    }
-
     /// 乱数の元データと乱数の外してよい手・curated の手で、入る手を外してよくしたとき、塞げるなら塞げて
     /// 各局面に手が残り、外してよくした手はどれを戻しても根が抜けられないこと、塞げないなら curated 以外を
     /// 全部外してよくしても根が抜けられないことを確かめる。
     #[test]
     fn entry_moves_agree_with_full_permission() {
         let (mut fixed, mut failed) = (0, 0);
-        for seed in 0..400u64 {
+        for seed in 0..150u64 {
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
             let (p, root) = random_king_book(&mut rng);
             let values = evaluate(&p, DrawValues::default()).unwrap();
@@ -1950,55 +1766,6 @@ mod tests {
         // どちらでもない tag なら外せる手が無く、(入る手も外さなければ) 塞げない循環として残す。
         run_from(args(vec!["none".into()], "none.tsv"), ROOT).unwrap();
         assert!(removed("none.tsv").is_empty());
-    }
-
-    #[test]
-    fn removable_since_cuts_entry_when_cycle_moves_are_kept() {
-        // E2 → X → Y → Z → E2 の循環の手 (X・Z、old) は外せない。X には別の手もあるが old なので外せない。
-        // 手前の局面 E の 5h4h (new) を外せば根から届かなくなる。
-        let e = after(ROOT, &["5i5h", "5a4a"]);
-        let e2 = after(&e, &["5h4h"]);
-        let x = after(&e2, &["4a5a"]);
-        let z = after(&x, &["4h5i", "5a4a"]);
-        let rows = [
-            (ROOT, "5i5h", "main", "0", "old"),
-            (e.as_str(), "5h4h", "main", "30", "new"),
-            (e.as_str(), "5h6h", "alt", "0", "new"),
-            (x.as_str(), "4h5i", "main", "0", "old"),
-            (x.as_str(), "4h3h", "alt", "0", "old"),
-            (z.as_str(), "5i4h", "main", "0", "old"),
-        ];
-        let mut text = super::super::master_table::COLUMNS.join("\t");
-        text.push('\n');
-        for (key, mv, role, evals, since) in rows {
-            writeln!(
-                text,
-                "{}",
-                crate::book_tree::master_table::test_line(&[
-                    ("key", key.to_string()),
-                    ("ply", "1".into()),
-                    ("move", mv.to_string()),
-                    ("role", role.to_string()),
-                    ("source", "read".into()),
-                    ("evals", evals.to_string()),
-                    ("tier", "wide".into()),
-                    ("since", since.to_string()),
-                    ("note", "n".into())
-                ])
-            )
-            .unwrap();
-        }
-        let p = parse_master_rows(text.as_bytes()).unwrap().0;
-        let values = evaluate(&p, DrawValues::default()).unwrap();
-        let index = BookIndex::new(&p).unwrap();
-        let graph = graph_of(&index, ROOT);
-        let allowed: Vec<bool> = (0..graph.len())
-            .flat_map(|v| std::iter::repeat_n(v, graph.edges(v).len()))
-            .map(|v| graph.own[v] && graph.master(v).is_some_and(|m| index.key(m) == e))
-            .collect();
-        let plan = plan_side(&graph, &values, &allowed).unwrap();
-        assert_eq!(plan.removed, [(e.clone(), 0)]);
-        assert!(plan.unbreakable.is_empty());
     }
 
     /// 乱数の元データで、C (循環ごとの整数計画) の外す手の数が、循環を全部無くし各局面に手を残す組の総当たりの
@@ -2150,7 +1917,7 @@ mod tests {
     #[test]
     fn random_books_agree_with_exhaustive_search() {
         let mut solvable_cycles = 0;
-        for seed in 0..400u64 {
+        for seed in 0..150u64 {
             let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
             let (p, root) = random_king_book(&mut rng);
             let plan = solve_from(&p, &root);

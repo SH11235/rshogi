@@ -604,6 +604,7 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 `--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。設定batchサイズを満たし、各micro-batchの合法手列が512以下の更新が対象です。方策を付けた PSV または PSV と HCPE3 の混合 manifest では、更新全体に方策教師が1行以上あれば、教師あり行の数が変わっても同じgraphでリプレイできます。全行に方策教師があるbatchも対象です。その他の入力では全行に方策教師がある更新が対象です。
 
 対象の更新を4回実行して準備した後、勾配累積時はmicro-batchの順逆伝播と勾配加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。端数batchなど条件を満たさない更新はeagerで実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
+開始・再開後の最初の256更新を終えた時点で、graphを使用した更新が準備の4回を除く252回の半分（126回）に満たなければ、標準エラーに一度だけ警告を出して学習を続けます。
 
 `--execution cuda-graph-fused-norm` は上記と同じ条件で、attention直後の残差加算とLayerNormもInductorでまとめます。起動時にコンパイルがかかるため、学習時間全体で効果を確認してください。評価・ONNX出力には通常のモデル演算を使います。
 

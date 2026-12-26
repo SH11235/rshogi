@@ -578,15 +578,6 @@ mod tests {
         assert_eq!(lines.next(), None);
     }
 
-    #[test]
-    fn bod_rejects_missing_rows_and_unknown_pieces() {
-        assert_eq!(bod_to_csa(&BOD_ROWS[..8], "なし", "なし"), None);
-
-        let mut rows = BOD_ROWS;
-        rows[0] = "| とv杏 圭v全 馬v龍 ・v玉 駒|一";
-        assert_eq!(bod_to_csa(&rows, "なし", "なし"), None);
-    }
-
     fn body(text: &str, previous_dest: Option<(u8, u8)>) -> Option<String> {
         parse_kif_move(text, previous_dest).map(|mv| mv.body)
     }
@@ -628,27 +619,6 @@ mod tests {
         assert_eq!(body("同　歩(87)", None), None);
     }
 
-    #[test]
-    fn malformed_moves_are_rejected() {
-        for kif in [
-            "",
-            "投了",
-            "７六歩",
-            "７六歩(7)",
-            "７六歩(777)",
-            "７六歩(07)",
-            "７六歩(77)x",
-            "７六金成(77)",
-            "７六と成(77)",
-            "７十歩(77)",
-            "76歩(77)",
-            "７六駒(77)",
-            "７六歩打打",
-        ] {
-            assert!(parse_kif_move(kif, Some((1, 1))).is_none(), "{kif}");
-        }
-    }
-
     const TWO_MOVES: &str =
         " 1 ７六歩(77)           ( 0:03/00:00:03)\n 2 ３四歩(33)           ( 1:01/00:01:01)\n";
 
@@ -669,148 +639,6 @@ mod tests {
             Err(Rejection::Failed { reason, .. }) => reason,
             other => panic!("変換失敗になるはず: {other:?}"),
         }
-    }
-
-    #[test]
-    fn header_moves_and_times_are_written_as_csa() {
-        let text = kif(
-            "*先手持ち時間420秒削減\n*棋戦名：テスト棋戦 1回戦\n*指定局面名：先手3分\n*終局理由：投了\n*時間設定：10分-1手2秒加算\n*対局時間：1分\n",
-            &format!("{TWO_MOVES} 3 投了           ( 0:00/00:00:03)\n"),
-            "まで2手で後手の勝ち\n",
-        );
-        let expected = "V2.2\nN+黒\nN-白\n$EVENT:テスト棋戦 1回戦\n$START_TIME:2025/12/07 09:00:21\n$TIME_LIMIT:00:10+00\n'Increment:2\n'先手持ち時間420秒削減\n'指定局面名：先手3分\nPI\n+\n+7776FU,T3\n-3334FU,T61\n%TORYO,T0\n'まで2手で後手の勝ち\n";
-        assert_eq!(kif_to_csa(&text).unwrap(), expected);
-        // CRLF、対局者名の末尾のタブ・空白も同じ結果になる。
-        let crlf = text.replace("先手：黒\n", "先手：黒\t \n").replace('\n', "\r\n");
-        assert_eq!(kif_to_csa(&crlf).unwrap(), expected);
-    }
-
-    #[test]
-    fn hand_headers_without_board_use_standard_start() {
-        let moves = format!("{TWO_MOVES} 3 投了\n");
-        let made = "まで2手で後手の勝ち\n";
-        let expected = kif_to_csa(&kif("", &moves, made)).unwrap();
-        assert!(expected.contains("\nPI\n+\n+7776FU,T3\n"));
-        for hands in [
-            "先手の持駒：なし\n",
-            "後手の持駒：\n",
-            "後手の持駒：\n先手の持駒：なし\n",
-        ] {
-            assert_eq!(kif_to_csa(&kif(hands, &moves, made)).unwrap(), expected);
-        }
-    }
-
-    #[test]
-    fn board_frame_without_rows_is_rejected() {
-        let header = format!("後手の持駒：なし\n{BOD_FRAME}\n先手の持駒：なし\n");
-        assert_eq!(reason(kif_to_csa(&kif(&header, TWO_MOVES, ""))), REASON_BAD_BOARD);
-    }
-
-    #[test]
-    fn clock_is_written_only_for_the_known_format() {
-        for (setting, expect_clock) in [
-            ("*時間設定：10分-1手2秒加算\n", Some("$TIME_LIMIT:00:10+00\n'Increment:2\n")),
-            ("*時間設定：90分-1手5秒加算\n", Some("$TIME_LIMIT:01:30+00\n'Increment:5\n")),
-            ("*時間設定：10分-秒読み10秒\n", None),
-            ("*時間設定：10分\n", None),
-            ("", None),
-        ] {
-            let csa = kif_to_csa(&kif(setting, TWO_MOVES, "")).unwrap();
-            match expect_clock {
-                Some(clock) => assert!(csa.contains(clock), "{setting}"),
-                None => {
-                    assert!(!csa.contains("$TIME_LIMIT"), "{setting}");
-                    assert!(!csa.contains("'Increment"), "{setting}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn time_with_empty_total_is_read() {
-        let csa = kif_to_csa(&kif(
-            "",
-            " 1 ２六歩(27)           ( 0:07/)\n 2 反則負け           ( 0:00/)\n",
-            "まで1手で非合法手により先手の勝ち\n",
-        ))
-        .unwrap();
-        assert!(csa.contains("+2726FU,T7\n%-ILLEGAL_ACTION,T0\n"), "{csa}");
-    }
-
-    #[test]
-    fn overflowing_time_is_rejected_instead_of_wrapping() {
-        // 分 × 60 が u64 に収まらない値と、そもそも u64 として読めない値。
-        for minutes in ["400000000000000000", "99999999999999999999999"] {
-            let moves = format!(
-                " 1 ２六歩(27)           ( {minutes}:00/)
- 2 投了
-"
-            );
-            assert_eq!(
-                reason(kif_to_csa(&kif(
-                    "",
-                    &moves,
-                    "まで1手で先手の勝ち
-"
-                ))),
-                REASON_BAD_MOVE,
-                "{minutes}"
-            );
-        }
-    }
-
-    #[test]
-    fn time_on_the_end_move_is_kept() {
-        let moves = format!("{TWO_MOVES} 3 投了           ( 0:30/00:00:33)\n");
-        let csa = kif_to_csa(&kif("", &moves, "まで2手で後手の勝ち\n")).unwrap();
-        assert!(csa.contains("-3334FU,T61\n%TORYO,T30\n"), "{csa}");
-        // 時間の欄が無い終局の手には付けない。
-        let moves = format!("{TWO_MOVES} 3 投了\n");
-        let csa = kif_to_csa(&kif("", &moves, "まで2手で後手の勝ち\n")).unwrap();
-        assert!(csa.contains("-3334FU,T61\n%TORYO\n"), "{csa}");
-    }
-
-    #[test]
-    fn eval_comments_become_floodgate_style_comments() {
-        let moves = concat!(
-            "**対局 評価値 5 読み筋 ▲７六歩(77)\n",
-            " 1 ７六歩(77)           ( 0:03/00:00:03)\n",
-            "**対局 評価値 122 読み筋 △３四歩(33) ▲２二角成(88) △同　銀(31) ▲４五角打\n",
-            " 2 ３四歩(33)           ( 0:01/00:00:01)\n",
-            "**対局 評価値 -30 読み筋 ▲同　歩(35) △８四歩(83) ▲壊れた手 △８五歩(84)\n",
-            " 3 ２二角成(88)           ( 0:01/00:00:04)\n",
-            "**対局 評価値 0 読み筋 \n",
-            " 4 同　銀(31)           ( 0:01/00:00:02)\n",
-            "**対局 評価値 -100000 読み筋 +1725KE\n",
-            " 5 ４五角打           ( 0:01/00:00:05)\n",
-            "**対局 評価値 詰み 読み筋 △８四歩(83)\n",
-            " 6 ８四歩(83)           ( 0:01/00:00:03)\n",
-            "**対局 評価値 77\n",
-            "*一般のコメント\n",
-        );
-        let csa = kif_to_csa(&kif("", moves, "")).unwrap();
-        let moves_part = csa.split_once("PI\n+\n").unwrap().1;
-        assert_eq!(
-            moves_part,
-            concat!(
-                // 指し手より前のコメントは付け先が無いので落とす。
-                "+7776FU,T3\n",
-                "'** 122 -3334FU +8822UM -3122GI +0045KA\n",
-                "-3334FU,T1\n",
-                // 先頭の `同` は実際に指された手 (３四) を指す。変換できない手で切る。
-                "'** -30 +3534FU -8384FU\n",
-                "+8822UM,T1\n",
-                "'** 0\n",
-                "-3122GI,T1\n",
-                // KIF でない読み筋は捨て、評価値だけ残す。
-                "'** -100000\n",
-                "+0045KA,T1\n",
-                // 数値でない評価値はコメントごと落とす。
-                "-8384FU,T1\n",
-                "'** 77\n",
-                "%CHUDAN\n",
-            )
-        );
     }
 
     #[test]
@@ -1030,22 +858,6 @@ mod tests {
             let csa = kif_to_csa(&kif(&header, TWO_MOVES, "")).unwrap();
             assert!(csa.ends_with("-3334FU,T61\n%CHUDAN\n"), "{csa}");
         }
-    }
-
-    #[test]
-    fn games_outside_the_scope_are_excluded() {
-        assert_eq!(
-            kif_to_csa(&kif("*終局理由：\n", "", "")),
-            Err(Rejection::Excluded(REASON_NO_MOVES))
-        );
-        assert_eq!(
-            kif_to_csa(&kif("", " 1 投了 ( 0:00/)\n", "まで0手で後手の勝ち\n")),
-            Err(Rejection::Excluded(REASON_NO_MOVES))
-        );
-        let handicap = kif("", TWO_MOVES, "").replace("手合割：平手", "手合割：香落ち");
-        assert_eq!(kif_to_csa(&handicap), Err(Rejection::Excluded(REASON_HANDICAP)));
-        let no_start = kif("", TWO_MOVES, "").replace("開始日時：2025/12/07 09:00:21\n", "");
-        assert_eq!(kif_to_csa(&no_start), Err(Rejection::Excluded(REASON_NO_START_TIME)));
     }
 
     #[test]

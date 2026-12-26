@@ -37,6 +37,7 @@ from ._optimizers import (
 )
 from ._policy_grad import clear_unused_policy_head_gradients, has_policy_targets
 from ._residual_norm import compiled_residual_forward
+from ._step_graph import _WARMUP_STEPS as _GRAPH_WARMUP_STEPS
 from ._step_graph import AccumulatingStepGraph, StepGraph, tensor_norm
 from ._tuned_blocks import tuned_training_forward
 from ._weight_average import WeightAverage
@@ -78,6 +79,8 @@ _OPTIMIZERS = ("adamw", "nadam", "sgd", "muon", "batched-muon")
 COMPILE_MODES = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
 _CUDAGRAPH_MODES = ("reduce-overhead", "max-autotune")
 _STEP_GRAPH_EXECUTIONS = ("cuda-graph", "cuda-graph-fused-norm")
+_GRAPH_CHECK_STEPS = 256
+_MIN_GRAPH_REPLAY_FRACTION = 0.5
 _EXECUTIONS = ("eager", "compile", *_STEP_GRAPH_EXECUTIONS)
 
 
@@ -985,6 +988,15 @@ def _initialize_weights(model: SquareTransformer, checkpoint_path: str | Path) -
     return {"path": str(path), "sha256": digest}
 
 
+def _graph_replay_warning(replays: int, steps: int) -> str | None:
+    if replays >= (steps - _GRAPH_WARMUP_STEPS) * _MIN_GRAPH_REPLAY_FRACTION:
+        return None
+    return (
+        f"CUDA graph replayed only {replays} of the first {steps} updates in this run. "
+        "Batch size, missing policy targets or too many legal moves may have caused eager fallback."
+    )
+
+
 def run_training(
     train_path: str | Path,
     validation_path: str | Path,
@@ -1550,6 +1562,10 @@ def run_training(
                     gradient_norm = graph.gradient_norm()
                 rolling_steps += 1
                 progress["step"] += 1
+                if graph is not None and progress["step"] - initial_step == _GRAPH_CHECK_STEPS:
+                    warning = _graph_replay_warning(graph_replays + graph.replays, _GRAPH_CHECK_STEPS)
+                    if warning:
+                        print(f"warning: {warning}", file=sys.stderr)
                 if average is not None:
                     average.sample(progress["step"])
                 progress["sample_cursor"] += samples

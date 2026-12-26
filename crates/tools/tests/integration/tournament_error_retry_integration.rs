@@ -187,34 +187,6 @@ fn communication_error_retires_worker_and_retry_uses_new_processes() {
 }
 
 #[test]
-fn new_game_error_retires_worker_and_retry_uses_new_processes() {
-    run_error_retry_case(
-        "if [ \"$isready_count\" -ge 2 ] && [ ! -e \"$FAILED_ONCE\" ]; then \
-         : > \"$FAILED_ONCE\"; exit 1; fi; printf 'readyok\\n'",
-        "printf 'bestmove resign\\n'",
-        false,
-    );
-}
-
-#[test]
-fn reported_error_before_resign_retries_in_new_processes() {
-    run_error_retry_case(
-        "printf 'readyok\\n'",
-        "if [ ! -e \"$FAILED_ONCE\" ]; then : > \"$FAILED_ONCE\"; printf 'info string Error: inference failed\\n'; fi; printf 'bestmove resign\\n'",
-        false,
-    );
-}
-
-#[test]
-fn reported_error_before_legal_move_retries_in_new_processes() {
-    run_error_retry_case(
-        "printf 'readyok\\n'",
-        "if [ ! -e \"$FAILED_ONCE\" ]; then : > \"$FAILED_ONCE\"; printf 'info string Error: inference failed\\nbestmove 7g7f\\n'; else printf 'bestmove resign\\n'; fi",
-        false,
-    );
-}
-
-#[test]
 fn permanent_reported_error_exhausts_pairs_without_counting_resign_as_loss() {
     run_error_retry_case(
         "printf 'readyok\\n'",

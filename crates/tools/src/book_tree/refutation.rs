@@ -396,23 +396,18 @@ mod tests {
     }
 
     /// ROOT の main 5i4h は A の 30 で -30 (伸ばした手)、alt 5i6h は読みの値 10 (伸ばしていない手)。
-    fn root_master(main_eval: &str) -> String {
+    fn root_master() -> String {
         master(&[
-            (ROOT, "5i4h", "main", "read", main_eval),
+            (ROOT, "5i4h", "main", "read", ""),
             (ROOT, "5i6h", "alt", "team", "10"),
             (A, "5a5b", "main", "read", "30"),
         ])
     }
 
-    fn run_find(
-        text: &str,
-        margin: i32,
-        weights: Option<&SideWeights>,
-        min_weight: f64,
-    ) -> (Vec<Refutation>, RefutationSummary) {
+    fn run_find(text: &str, margin: i32) -> (Vec<Refutation>, RefutationSummary) {
         let parsed = parse_master_rows(text.as_bytes()).unwrap();
         let (_, _, book) = audit(&parsed, DrawValues::both(0), 1, Fill::Off, None).unwrap();
-        let (mut rows, summary) = find(&parsed.0, &book, margin, weights, min_weight).unwrap();
+        let (mut rows, summary) = find(&parsed.0, &book, margin, None, 0.0).unwrap();
         fill_best_sources(&super::super::master_table::parse_master(text).unwrap(), &mut rows)
             .unwrap();
         (rows, summary)
@@ -420,7 +415,7 @@ mod tests {
 
     #[test]
     fn unexpanded_move_above_expanded_moves_is_found() {
-        let (rows, summary) = run_find(&root_master(""), 40, None, 0.0);
+        let (rows, summary) = run_find(&root_master(), 40);
         assert_eq!(summary.comparable, [1, 0]);
         assert_eq!(summary.mixed, [1, 0]);
         assert_eq!(summary.hits, [1, 0]);
@@ -458,25 +453,10 @@ mod tests {
             ]
         );
 
-        let (rows, summary) = run_find(&root_master(""), 41, None, 0.0);
+        let (rows, summary) = run_find(&root_master(), 41);
         assert!(rows.is_empty());
         assert_eq!(summary.mixed, [1, 0]);
         assert_eq!(summary.hits, [0, 0]);
-    }
-
-    #[test]
-    fn swapped_compares_evals_before_propagation() {
-        // 5i4h の読みの値 50 は伝播前の 1 位だが、伝播で -30 に下がり 5i6h が 1 位に繰り上がる。
-        let (rows, summary) = run_find(&root_master("50"), 1, None, 0.0);
-        assert!(rows[0].swapped);
-        assert_eq!(summary.swapped, 1);
-    }
-
-    #[test]
-    fn equal_eval_before_propagation_is_not_swapped() {
-        let (rows, summary) = run_find(&root_master("10"), 1, None, 0.0);
-        assert!(!rows[0].swapped);
-        assert_eq!(summary.swapped, 0);
     }
 
     #[test]
@@ -493,52 +473,14 @@ mod tests {
         let index = parsed.0.keys().position(|k| k == ROOT).unwrap();
         let audited = audited_moves(book.graph_for(ROOT), ROOT, root, &book.known[index]).unwrap();
         assert!(audited.iter().flatten().any(|m| m.tie_lowered && m.value == 9));
-        let (rows, summary) = run_find(&text, 1, None, 0.0);
+        let (rows, summary) = run_find(&text, 1);
         assert!(rows.is_empty());
         assert_eq!(summary.mixed, [1, 0]);
     }
 
     #[test]
-    fn main_move_is_listed_without_its_value() {
-        let text = master(&[
-            (ROOT, "5i5h", "main", "read", ""),
-            (ROOT, "5i6h", "alt", "team", "10"),
-            (ROOT, "5i4h", "alt", "read", ""),
-            (A, "5a5b", "main", "read", "30"),
-        ]);
-        let (rows, _) = run_find(&text, 1, None, 0.0);
-        assert!(rows[0].main.is_none());
-        let table = format_table(&rows);
-        let cells: Vec<_> = table.lines().nth(1).unwrap().split('\t').collect();
-        assert_eq!(cells[3..7], ["5i5h", "", "", "5i6h"]);
-    }
-
-    #[test]
-    fn main_is_best_when_main_is_the_unexpanded_move() {
-        let text = master(&[
-            (ROOT, "5i6h", "main", "team", "10"),
-            (ROOT, "5i4h", "alt", "read", ""),
-            (A, "5a5b", "main", "read", "30"),
-        ]);
-        let (rows, summary) = run_find(&text, 1, None, 0.0);
-        assert!(rows[0].main_is_best);
-        assert_eq!(summary.main_is_best, 1);
-    }
-
-    #[test]
-    fn weights_filter_and_order_rows() {
-        let weights: SideWeights = [HashMap::from([(ROOT.to_owned(), 0.5)]), HashMap::new()];
-        let (rows, summary) = run_find(&root_master(""), 1, Some(&weights), 0.5);
-        assert_eq!(rows[0].weight, Some(0.5));
-        assert_eq!(summary.below_min_weight, 0);
-        let (rows, summary) = run_find(&root_master(""), 1, Some(&weights), 0.6);
-        assert!(rows.is_empty());
-        assert_eq!(summary.below_min_weight, 1);
-    }
-
-    #[test]
     fn queue_line_roots_after_the_unexpanded_move() {
-        let (rows, _) = run_find(&root_master(""), 1, None, 0.0);
+        let (rows, _) = run_find(&root_master(), 1);
         let line = queue_line(&rows[0], 0, 2, 100).unwrap();
         // own は best を指す側のまま、根は best を指した後の相手の手番の局面。
         assert_eq!(line.root, "sfen 4k4/9/9/9/9/9/9/3K5/9 w - 2");

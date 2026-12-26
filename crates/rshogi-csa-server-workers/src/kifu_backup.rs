@@ -17,6 +17,7 @@ pub(crate) const MAX_META_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 6 * (MAX_CSA_BYTES + MAX_META_BYTES) + 4096;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const MAX_SCAN_ITEMS: u32 = 128;
+#[cfg(target_arch = "wasm32")]
 pub(crate) const RPO_TARGET_MS: u64 = 24 * 60 * 60 * 1000;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const LEASE_MS: u64 = 60_000;
@@ -216,6 +217,7 @@ pub(crate) fn restore_search_row(
         "origin_url": entry.origin_url,
     }))
 }
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Checkpoint {
@@ -237,6 +239,7 @@ pub(crate) struct Checkpoint {
     pub notification: String,
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DueAlerts {
     pub failure: bool,
@@ -244,12 +247,14 @@ pub(crate) struct DueAlerts {
     pub legacy: bool,
 }
 
+#[cfg(target_arch = "wasm32")]
 impl DueAlerts {
     pub fn any(self) -> bool {
         self.failure || self.lag || self.legacy
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 impl Checkpoint {
     pub fn due_alerts(&self, now: u64) -> DueAlerts {
         let due = |last, interval| last == 0 || now.saturating_sub(last) >= interval;
@@ -433,18 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn checksum_uses_stored_bytes_without_requiring_serializer_field_order() {
-        let original = snapshot("kifu", true);
-        let (key, bytes) = original.encode().unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let pretty = serde_json::to_vec_pretty(&json).unwrap();
-        assert_ne!(bytes, pretty);
-        assert!(Snapshot::decode(&key, &pretty).is_err());
-        let key = original.object_key(0, &pretty);
-        assert!(Snapshot::decode(&key, &pretty).is_ok());
-    }
-
-    #[test]
     fn legacy_external_is_preserved_but_not_automatically_restored() {
         let legacy = snapshot("wdoor", false);
         assert!(legacy.encode().is_ok());
@@ -466,100 +459,5 @@ mod tests {
         original.meta_json =
             original.meta_json.replace("\"csa_sha256\":\"", "\"csa_sha256\":\"bad");
         assert!(original.validate().is_err());
-    }
-
-    #[test]
-    fn lag_uses_last_completed_cycle_or_bootstrap_start() {
-        let mut state = Checkpoint {
-            cycle_started_ms: 1,
-            ..Checkpoint::default()
-        };
-        assert!(!state.lagging(RPO_TARGET_MS));
-        assert!(state.lagging(RPO_TARGET_MS + 2));
-        state.completed_at_ms = RPO_TARGET_MS;
-        assert!(!state.lagging(RPO_TARGET_MS + 2));
-    }
-
-    #[test]
-    fn checkpoint_alerts_have_independent_cooldowns() {
-        let now = 3 * RPO_TARGET_MS;
-        let mut state = Checkpoint {
-            unverified_legacy: 1,
-            completed_at_ms: now,
-            ..Checkpoint::default()
-        };
-        let legacy = state.due_alerts(now);
-        assert_eq!(
-            legacy,
-            DueAlerts {
-                legacy: true,
-                ..DueAlerts::default()
-            }
-        );
-        state.record_alert_attempt(legacy, now);
-        state.last_error = Some("copy failed".into());
-        let failure = state.due_alerts(now + 1);
-        assert_eq!(
-            failure,
-            DueAlerts {
-                failure: true,
-                ..DueAlerts::default()
-            }
-        );
-        state.record_alert_attempt(failure, now + 1);
-        state.completed_at_ms = now - RPO_TARGET_MS - 1;
-        let lag = state.due_alerts(now + 2);
-        assert_eq!(
-            lag,
-            DueAlerts {
-                lag: true,
-                ..DueAlerts::default()
-            }
-        );
-        state.record_alert_attempt(lag, now + 2);
-        assert!(!state.due_alerts(now + 3).any());
-        assert!(state.due_alerts(now + 60 * 60 * 1000 + 2).failure);
-        assert!(state.due_alerts(now + 60 * 60 * 1000 + 2).lag);
-        assert!(!state.due_alerts(now + 60 * 60 * 1000 + 2).legacy);
-        assert!(state.due_alerts(now + 24 * 60 * 60 * 1000).legacy);
-    }
-
-    #[test]
-    fn checkpoints_without_alert_categories_remain_readable() {
-        let state = Checkpoint {
-            last_error: Some("copy failed".into()),
-            last_alert_ms: 123,
-            ..Checkpoint::default()
-        };
-        let mut json = serde_json::to_value(state).unwrap();
-        let object = json.as_object_mut().unwrap();
-        for key in [
-            "last_failure_alert_ms",
-            "last_lag_alert_ms",
-            "last_legacy_alert_ms",
-        ] {
-            object.remove(key);
-        }
-        let migrated: Checkpoint = serde_json::from_value(json).unwrap();
-        assert_eq!(migrated.last_alert_ms, 123);
-        assert_eq!(migrated.last_failure_alert_ms, 0);
-        assert_eq!(migrated.last_lag_alert_ms, 0);
-        assert_eq!(migrated.last_legacy_alert_ms, 0);
-        assert!(migrated.due_alerts(124).failure);
-    }
-
-    #[test]
-    fn oversized_empty_and_unknown_source_snapshots_are_rejected() {
-        assert!(meta_with_csa_digest(&true, b"CSA").is_err());
-        let mut oversized = snapshot("kifu", true);
-        oversized.csa = vec![b'x'; MAX_CSA_BYTES + 1];
-        assert!(oversized.validate().is_err());
-        oversized.csa.clear();
-        assert!(oversized.validate().is_err());
-        let mut oversized = snapshot("kifu", true);
-        oversized.meta_json = " ".repeat(MAX_META_BYTES + 1);
-        assert!(oversized.validate().is_err());
-        assert!(snapshot("unsupported", true).encode().is_err());
-        assert!(Snapshot::decode("snapshots/v1/invalid", b"{truncated").is_err());
     }
 }

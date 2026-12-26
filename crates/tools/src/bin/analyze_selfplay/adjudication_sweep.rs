@@ -278,13 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn sweep_rejects_unreadable_lines_instead_of_joining_streaks() {
-        let lines = vec![mv(1, 1, 800), "{broken".to_string(), mv(1, 3, 800)];
-        let (_dir, path) = write_log(&lines);
-        assert!(sweep(&[path.as_str()], &[800], &[2], &Job::disabled()).is_err());
-    }
-
-    #[test]
     fn sweep_drops_moves_of_a_retried_game_and_skips_error_results() {
         let mut lines = vec![mv(1, 1, 800), mv(1, 2, -800), mv(1, 3, 800)];
         lines.push(

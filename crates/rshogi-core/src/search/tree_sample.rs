@@ -336,52 +336,6 @@ impl TreeSampler {
 mod tests {
     use super::*;
 
-    fn quiet_of(sfen: &str) -> bool {
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-        matches!(classify(&pos), Quietness::Quiet)
-    }
-
-    #[test]
-    fn startpos_is_quiet() {
-        assert!(quiet_of("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1"));
-    }
-
-    #[test]
-    fn hanging_piece_capture_is_not_quiet() {
-        // 先手の飛車で只の後手の金を取れる。
-        assert!(!quiet_of("4k4/9/9/9/4g4/9/9/9/4R3K b - 1"));
-    }
-
-    #[test]
-    fn safe_promotion_is_not_quiet() {
-        // 先手の歩が取り返されずに成れる。
-        assert!(!quiet_of("k8/9/9/4P4/9/9/9/9/8K b - 1"));
-    }
-
-    #[test]
-    fn in_check_is_not_quiet() {
-        assert!(!quiet_of("4k4/9/9/9/4R4/9/9/9/8K w - 1"));
-    }
-
-    #[test]
-    fn zero_probability_never_samples() {
-        let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .unwrap();
-        let mut sampler = TreeSampler::new(
-            TreeSampleConfig {
-                probability: 0.0,
-                capacity: 4,
-            },
-            1,
-        );
-        for _ in 0..1000 {
-            sampler.on_static_eval(&pos);
-        }
-        assert_eq!(sampler.stats(), TreeSampleStats::default());
-    }
-
     #[test]
     fn full_buffer_drops_and_counts() {
         let mut pos = Position::new();

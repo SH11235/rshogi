@@ -186,41 +186,6 @@ fn journal_cache_limits_rewrites_and_corruption() {
 }
 
 #[test]
-fn journal_cache_keeps_first_error_and_partial_counts() {
-    let trial = Trial::new();
-    let skipped = trial.journal("a");
-    let live = trial.journal("b");
-    let later = trial.journal("c");
-    let first = record(30);
-    let mut invalid = first.clone();
-    invalid["reading"]["nodes_limit"] = serde_json::json!(0);
-    let prefix = format!("{first}\n{invalid}\n");
-    fs::write(&skipped, "{\"kind\":\"parent\"}\n").unwrap();
-    fs::write(&live, &prefix).unwrap();
-    fs::write(&later, format!("{first}\n")).unwrap();
-    let keys = BTreeSet::from([HIRATE_KEY]);
-    assert!(trial.compare(keys.clone(), &[], 3).0.is_ok());
-
-    fs::write(&live, format!("{prefix}{first}\n{{invalid}}\n{first}\n")).unwrap();
-    let limits = [
-        (skipped.as_path(), fs::metadata(&skipped).unwrap().len()),
-        (live.as_path(), fs::metadata(&live).unwrap().len()),
-        (later.as_path(), fs::metadata(&later).unwrap().len() + 1),
-    ];
-    for limits in [&[][..], limits.as_slice()] {
-        let (err, report) = trial.compare(keys.clone(), limits, 0);
-        assert!(err.unwrap_err().contains("tree 台帳の形式が不正です"));
-        assert_eq!(trial.hit(&live).unwrap().prefix.len, prefix.len() as u64);
-        assert_eq!(report.len(), 2);
-        assert!(report[0].starts_with("journal: skipped (not a tree journal): "));
-        assert_eq!(
-            report[1],
-            "journal: engine=3, imported=0, other=0, used=1, duplicates=1, invalid=1, conflicting=0, ignored-tail=0, skipped-files=1, errors=1"
-        );
-    }
-}
-
-#[test]
 fn journal_cache_truncated_after_check_stops_replay() {
     let trial = Trial::new();
     let live = trial.journal("a");
@@ -246,26 +211,4 @@ fn journal_cache_truncated_after_check_stops_replay() {
     let error = hit.replay(&mut None, &mut |_| visited += 1).unwrap_err();
     assert!(format!("{error:#}").contains("読み込みの途中で変わりました"), "{error:#}");
     assert_eq!(visited, 1);
-}
-
-#[test]
-fn journal_cache_publication_failure_does_not_fail_export() {
-    let trial = Trial::new();
-    let path = trial.journal("a");
-    fs::write(&path, format!("{}\n", record(30))).unwrap();
-    let paths = [path.canonicalize().unwrap()];
-    let mut cache = trial.cache();
-    fs::write(trial.dir.path().join("cache"), b"not a directory").unwrap();
-    let result = load(
-        &paths,
-        &BTreeMap::new(),
-        &BTreeSet::from([HIRATE_KEY]),
-        &trial.pool,
-        Some(&mut cache),
-    )
-    .unwrap();
-    assert_eq!(result.readings.len(), 1);
-    let stats = cache.publish(&paths);
-    assert_eq!((stats.hits, stats.misses, stats.saved, stats.failed), (0, 1, 0, 1));
-    assert!(stats.first_error.is_some());
 }

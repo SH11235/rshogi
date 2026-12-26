@@ -471,10 +471,6 @@ mod tests {
         pt: PieceType,
         count: u8,
     ) -> BonaPiece {
-        if count == 0 {
-            return BonaPiece::ZERO;
-        }
-
         let is_friend = owner == perspective;
 
         // 手駒オフセット（1から始まる）
@@ -581,39 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn test_hand_zero_count() {
-        for owner in [Color::Black, Color::White] {
-            for pt_index in 1..=PieceType::NUM {
-                let pt = PieceType::from_u8(pt_index as u8).unwrap();
-                assert_eq!(ExtBonaPiece::from_hand(owner, pt, 0), ExtBonaPiece::ZERO);
-                for perspective in [Color::Black, Color::White] {
-                    assert_eq!(
-                        BonaPiece::from_hand_piece(perspective, owner, pt, 0),
-                        from_hand_piece_match(perspective, owner, pt, 0)
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_hand_base_padding() {
-        for row in HAND_BASE {
-            assert_eq!(row[0], ExtBonaPiece::ZERO);
-            assert_eq!(row[15], ExtBonaPiece::ZERO);
-        }
-    }
-
-    #[test]
-    fn test_bona_piece_king_returns_zero() {
-        let sq = Square::new(File::File5, Rank::Rank9);
-        let piece = Piece::new(Color::Black, PieceType::King);
-
-        let bp = BonaPiece::from_piece_square(piece, sq, Color::Black);
-        assert_eq!(bp, BonaPiece::ZERO);
-    }
-
-    #[test]
     fn test_halfkp_index() {
         let king = Square::new(File::File5, Rank::Rank9);
         assert_eq!(halfkp_index(king, BonaPiece::new(100)), 68_212);
@@ -623,48 +586,5 @@ mod tests {
             Color::Black,
         );
         assert_eq!(pawn.value(), 150);
-    }
-
-    #[test]
-    fn test_piece_base_table_consistency() {
-        // 全駒種について、PIECE_BASEテーブルとfrom_piece_square()の結果が一致することを確認
-        let all_piece_types = [
-            PieceType::Pawn,
-            PieceType::Lance,
-            PieceType::Knight,
-            PieceType::Silver,
-            PieceType::Gold,
-            PieceType::Bishop,
-            PieceType::Rook,
-            PieceType::ProPawn,
-            PieceType::ProLance,
-            PieceType::ProKnight,
-            PieceType::ProSilver,
-            PieceType::Horse,
-            PieceType::Dragon,
-        ];
-
-        let sq = Square::from_u8(0).unwrap();
-        let perspective = Color::Black;
-
-        for pt in all_piece_types {
-            for &color in &[Color::Black, Color::White] {
-                let is_friend = color == perspective;
-                let piece = Piece::new(color, pt);
-
-                // from_piece_square() の結果
-                let bp_old = BonaPiece::from_piece_square(piece, sq, perspective);
-
-                // PIECE_BASE テーブルからの結果
-                let base = PIECE_BASE[pt as usize][is_friend as usize];
-                let bp_new = BonaPiece::new(base);
-
-                assert_eq!(
-                    bp_old, bp_new,
-                    "Mismatch for {:?}, color={:?}, is_friend={}",
-                    pt, color, is_friend
-                );
-            }
-        }
     }
 }

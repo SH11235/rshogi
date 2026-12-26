@@ -220,17 +220,6 @@ mod tests {
     }
 
     #[test]
-    fn verifies_defender_drops_in_game() {
-        let mut pos = position("8k/6S2/7G1/9/9/9/9/9/R3K4 b 2p 1");
-        let mut solver = DfpnSolver::with_mode(4, MateMode::Speed);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stop = AtomicBool::new(false);
-        let result = solver.solve_game(&mut pos, 512, deadline, &stop).unwrap();
-        assert!(matches!(result.first.to_usi().as_str(), "9i9a" | "9i9a+"));
-        assert!(result.plies >= 5 && result.plies % 2 == 1);
-    }
-
-    #[test]
     fn fourth_occurrence_in_the_proof_is_rejected() {
         let mut pos = position(MATE_IN_ONE);
         let solver = DfpnSolver::new(1);

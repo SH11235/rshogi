@@ -21,7 +21,12 @@ impl From<super::accumulator::AlignedBox<i16>> for PieceWeights {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(
+    test,
+    not(feature = "nnue-effect-bucket"),
+    target_arch = "x86_64",
+    target_feature = "avx2"
+))]
 impl PieceWeights {
     pub(super) fn make_mut(&mut self) -> &mut [i16] {
         match self {
@@ -39,7 +44,7 @@ pub(super) const LANES: usize =
         16
     };
 
-#[cfg(any(test, all(target_arch = "x86_64", target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 fn can_pack(weights: &[i16]) -> bool {
     weights.iter().all(|&w| (-127..=127).contains(&w))
 }
@@ -185,14 +190,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packed8_eligibility_requires_in_range_weights() {
-        assert!(can_pack(&[-127, -1, 0, 1, 127]));
-        for weight in [-128, 128, i16::MIN, i16::MAX] {
-            assert!(!can_pack(&[0, 126, weight]), "weight {weight}");
-        }
-    }
-
-    #[test]
     fn packed8_selection_preserves_coefficients() {
         use super::super::accumulator::AlignedBox;
 
@@ -206,36 +203,5 @@ mod tests {
             assert_eq!(coefficient(&weights, 2), value);
             assert!(coefficients(&weights).eq(expected));
         }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx2"))]
-    #[test]
-    fn packed8_selection_keeps_int8_when_sharing_is_disabled() {
-        const CHILD: &str = "RSHOGI_PACKED8_SHARING_DISABLED_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            let mut weights = super::super::accumulator::AlignedBox::new_zeroed(3);
-            weights.copy_from_slice(&[-127, 0, 127]);
-            let weights = select(weights.into(), Some("FT weights"));
-            assert_eq!(storage(&weights), "int8");
-            assert!(coefficients(&weights).eq([-127, 0, 127]));
-            return;
-        }
-
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "nnue::piece_weights::tests::packed8_selection_keeps_int8_when_sharing_is_disabled",
-                "--test-threads=1",
-            ])
-            .env(CHILD, "1")
-            .env("RSHOGI_NNUE_SHARED_WEIGHTS", "off")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }

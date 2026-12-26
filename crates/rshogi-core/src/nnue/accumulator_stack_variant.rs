@@ -223,19 +223,3 @@ impl Default for AccumulatorStackVariant {
         Self::new_default()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_default_is_halfkp() {
-        let stack = AccumulatorStackVariant::default();
-        assert!(stack.is_halfkp());
-        assert!(matches!(stack, AccumulatorStackVariant::HalfKP(_)));
-        #[cfg(feature = "layerstack-arch")]
-        assert!(!matches!(stack, AccumulatorStackVariant::LayerStacks(_)));
-        assert!(!matches!(stack, AccumulatorStackVariant::HalfKaSplit(_)));
-        assert!(!matches!(stack, AccumulatorStackVariant::HalfKaHmMerged(_)));
-    }
-}

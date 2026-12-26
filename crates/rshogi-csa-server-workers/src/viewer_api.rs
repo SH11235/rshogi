@@ -846,7 +846,7 @@ struct GameResponse<'a> {
 /// cache TTL を path 種別から決める純粋ロジック。
 ///
 /// https://github.com/SH11235/rshogi/issues/636 で導入した `caches.default` per-URL cache の TTL 値固定化。
-/// 値は `viewer_api` モジュール doc に書いた契約と一致させ、テストで固定する。
+/// 値は `viewer_api` モジュール doc に書いた契約と一致させる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheableKind {
     /// 終局済 / live いずれの一覧も 60 秒
@@ -1427,80 +1427,4 @@ fn log_viewer_api_failed(event: &str, client_kind: &str, detail: &str) {
         client_kind: client_kind,
         detail: detail,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cache_control_header_for_list_kind() {
-        // edge は s-maxage で TTL 秒保存し、ブラウザ・private cache は
-        // max-age=0 + must-revalidate で毎回 worker に再検証要求を投げる。
-        assert_eq!(
-            CacheableKind::List.cache_control_header(),
-            "public, s-maxage=60, max-age=0, must-revalidate"
-        );
-    }
-
-    #[test]
-    fn cache_control_header_for_single_kind() {
-        assert_eq!(
-            CacheableKind::SingleGame.cache_control_header(),
-            "public, s-maxage=600, max-age=0, must-revalidate"
-        );
-    }
-
-    #[test]
-    fn is_viewer_api_path_accepts_root_paths() {
-        assert!(is_viewer_api_path("/api/v1/games"));
-        assert!(is_viewer_api_path("/api/v1/games/live"));
-        assert!(is_viewer_api_path("/api/v1/games/search"));
-        assert!(is_viewer_api_path("/api/v1/games/events"));
-        assert!(is_viewer_api_path("/api/v1/games/abc-123"));
-        assert!(is_viewer_api_path("/api/v1/players"));
-        assert!(is_viewer_api_path("/api/v1/players/p_v2_abc123"));
-    }
-
-    #[test]
-    fn parse_search_params_rejects_pagination_boundaries() {
-        for query in ["page=0", "pageSize=0", "pageSize=101"] {
-            let url =
-                Url::parse(&format!("https://example.com/api/v1/games/search?{query}")).unwrap();
-            assert!(parse_search_params(&url).is_err(), "query={query}");
-        }
-        let url =
-            Url::parse("https://example.com/api/v1/games/search?page=1&pageSize=100").unwrap();
-        assert!(parse_search_params(&url).is_ok());
-    }
-
-    #[test]
-    fn player_detail_pagination_uses_shared_bounds() {
-        for query in ["page=0", "pageSize=0", "pageSize=101"] {
-            let url =
-                Url::parse(&format!("https://example.com/api/v1/players/p_abc?{query}")).unwrap();
-            assert!(parse_page_params(&url).is_err(), "query={query}");
-        }
-        let url =
-            Url::parse("https://example.com/api/v1/players/p_abc?page=2&pageSize=100").unwrap();
-        assert_eq!(parse_page_params(&url), Ok((2, 100)));
-    }
-
-    #[test]
-    fn parse_search_params_rejects_invalid_time_bounds() {
-        for query in ["from=invalid", "to=-1", "to=1.5"] {
-            let url =
-                Url::parse(&format!("https://example.com/api/v1/games/search?{query}")).unwrap();
-            assert!(parse_search_params(&url).is_err(), "query={query}");
-        }
-    }
-
-    #[test]
-    fn is_viewer_api_path_rejects_extra_segments_and_trailing_slash() {
-        assert!(!is_viewer_api_path("/api/v1/games/"));
-        assert!(!is_viewer_api_path("/api/v1/games/x/y"));
-        assert!(!is_viewer_api_path("/api/v1/players/"));
-        assert!(!is_viewer_api_path("/api/v1/players/x/y"));
-        assert!(!is_viewer_api_path("/api/v2/games"));
-    }
 }

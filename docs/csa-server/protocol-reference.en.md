@@ -103,7 +103,7 @@ In UTF-8 byte count, the condition is `message.len() + handle.len() + 12 <= 6553
 When exceeded, the server returns `##[CHAT] TOO_LONG` and `##[CHAT] END` to the sender, and neither truncates nor broadcasts the body.
 Connections for the sender and other spectators remain open. This limit applies to the TCP frontend.
 
-`%%HELP` is implemented under the `advertise == accept` principle, so the one-line summaries in `%%HELP` always match the commands listed in this table (the list in `info.rs::help_lines` and the `match` arms in `command.rs::parse_x1` are tied together by `info.rs::tests::help_lines_cover_currently_wired_commands`). Note that because only the TCP frontend responds to `%%HELP`, do not treat the advertise list in `info::help_lines` as a direct wire contract on Workers.
+`%%HELP` is implemented under the `advertise == accept` principle, so the one-line summaries in `%%HELP` must match the commands listed in this table (when adding a command, update both the list in `info.rs::help_lines` and the `match` arms in `command.rs::parse_x1`). Note that because only the TCP frontend responds to `%%HELP`, do not treat the advertise list in `info::help_lines` as a direct wire contract on Workers.
 
 ## 6. Server Response Framing
 

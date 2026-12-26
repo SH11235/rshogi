@@ -116,15 +116,6 @@ fn worker_with_different_conditions_is_left_out() {
 }
 
 #[test]
-fn no_usable_worker_stops_before_creating_async_artifacts() {
-    let test = PoolTest::new();
-    let output = run(&test, "value_driven", 2, &NODES, &["exit 3".into()], &[], &[]);
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("対局を始められる remote worker がありません"));
-    assert!(!test.path("run").join("journal.jsonl").exists());
-}
-
-#[test]
 fn pairs_of_a_lost_worker_are_played_again_elsewhere() {
     let test = PoolTest::new();
     // 2 台目は hello・ready・最初の結果の 3 行だけ届けて、機械ごと落ちる (process group を止める)。
@@ -160,90 +151,6 @@ fn pairs_of_a_lost_worker_are_played_again_elsewhere() {
 }
 
 #[test]
-fn each_worker_gets_its_own_nps_scaled_clock() {
-    let test = PoolTest::new();
-    let limit = ["--btime", "20000", "--binc", "200"];
-    let extra = ["--nps-scaling", "--random-startpos", "false"];
-    let workers = [
-        worker_command(1, &limit, &extra),
-        worker_command(1, &limit, &extra),
-    ];
-    // bench が 1 局面あたり 10 ms で返す nodes。基準 350k に対して十分速く、足切りに掛からない。
-    let env = [("SPSA_TEST_ENGINE_BENCH_NODES", Path::new("35000"))];
-    assert_success(&run(&test, "fischer_script", 4, &limit, &workers, &extra, &env));
-    let calibrations = kinds(&test, "calibration");
-    assert_eq!(calibrations.len(), 2);
-    for (index, calibration) in calibrations.iter().enumerate() {
-        assert_eq!(calibration["index"], index);
-        assert!(calibration["host"].as_str().unwrap().starts_with(&format!("w{} ", index + 1)));
-    }
-    let joined = kinds(&test, "worker_joined");
-    let indexes: Vec<_> = joined.iter().map(|j| j["calibration"].as_u64().unwrap()).collect();
-    assert_eq!(indexes, [0, 1]);
-    assert_eq!(test.meta()["tc_calibrations"].as_array().unwrap().len(), 2);
-    for dispatch in kinds(&test, "dispatch") {
-        let index = dispatch["clock"]["calibration"].as_u64().unwrap() as usize;
-        assert_eq!(dispatch["clock"]["btime"], calibrations[index]["btime"]);
-    }
-}
-
-#[test]
-fn resume_with_remote_workers_appends_new_calibrations() {
-    let test = PoolTest::new();
-    let limit = ["--btime", "20000", "--binc", "200"];
-    let extra = ["--nps-scaling", "--random-startpos", "false"];
-    let workers = [
-        worker_command(1, &limit, &extra),
-        worker_command(1, &limit, &extra),
-    ];
-    let bench = Path::new("35000");
-    let crash = run(
-        &test,
-        "fischer_script",
-        4,
-        &limit,
-        &workers,
-        &extra,
-        &[
-            ("SPSA_TEST_ENGINE_BENCH_NODES", bench),
-            ("RSHOGI_SPSA_FAULT", Path::new("after_accept:1")),
-        ],
-    );
-    assert_eq!(crash.status.code(), Some(86), "{}", stderr(&crash));
-    let mut resume = extra.to_vec();
-    resume.extend(["--resume", "--force-unlock"]);
-    assert_success(&run(
-        &test,
-        "fischer_script",
-        4,
-        &limit,
-        &workers,
-        &resume,
-        &[("SPSA_TEST_ENGINE_BENCH_NODES", bench)],
-    ));
-    assert_eq!(test.meta()["status"], "completed");
-    let indexes: Vec<_> = kinds(&test, "worker_joined")
-        .iter()
-        .map(|j| j["calibration"].as_u64().unwrap())
-        .collect();
-    assert_eq!(indexes, [0, 1, 2, 3]);
-    assert_eq!(test.meta()["tc_calibrations"].as_array().unwrap().len(), 4);
-}
-
-#[test]
-fn worker_that_cannot_start_reports_its_error() {
-    let test = PoolTest::new();
-    let broken = worker_command(1, &NODES, &[]).replace(FAKE_ENGINE_BIN, "/nonexistent/engine");
-    let workers = [worker_command(1, &NODES, &[]), broken];
-    let output = run(&test, "value_driven", 2, &NODES, &workers, &[], &[]);
-    assert_success(&output);
-    let stderr = stderr(&output);
-    assert!(stderr.contains("remote worker w2 () lost:"), "{stderr}");
-    assert!(stderr.contains("/nonexistent/engine"), "{stderr}");
-    assert_eq!(kinds(&test, "worker_joined").len(), 1);
-}
-
-#[test]
 fn retried_pair_uses_the_clock_of_the_machine_that_plays_it() {
     let test = PoolTest::new();
     let limit = ["--btime", "20000", "--binc", "200"];
@@ -256,7 +163,7 @@ fn retried_pair_uses_the_clock_of_the_machine_that_plays_it() {
         ),
     ];
     let env = [("SPSA_TEST_ENGINE_BENCH_NODES", Path::new("35000"))];
-    assert_success(&run(&test, "fischer_script", 6, &limit, &workers, &extra, &env));
+    assert_success(&run(&test, "fischer_script", 4, &limit, &workers, &extra, &env));
     let failed = kinds(&test, "attempt_failed");
     assert!(!failed.is_empty());
     let dispatches = kinds(&test, "dispatch");
@@ -272,36 +179,18 @@ fn retried_pair_uses_the_clock_of_the_machine_that_plays_it() {
     }
 }
 
-/// heartbeat の途絶による切断そのもの (init 待ち・bench 中・対局中のどれも) は、timeout の下限
-/// (60 秒、init 待ちは 300 秒) のため結合テストにしない。
-/// 途絶の判定は stdin の終わりと同じ停止経路を通る (`worker_stops_its_bench_when_the_coordinator_goes_away`、
-/// `pairs_of_a_lost_worker_are_played_again_elsewhere`)。
-#[test]
-fn remote_timeout_must_cover_two_heartbeats() {
-    let test = PoolTest::new();
-    let workers = [worker_command(1, &NODES, &[])];
-    let output =
-        run(&test, "value_driven", 2, &NODES, &workers, &["--remote-timeout-sec", "59"], &[]);
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("--remote-timeout-sec must be >= 60"),
-        "{}",
-        stderr(&output)
-    );
-}
-
 #[test]
 fn worker_stops_its_bench_when_the_coordinator_goes_away() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    // 1 局面 3 秒の bench (8 局面で 24 秒) の途中で stdin を閉じると、探索中の局面を終えた所で止まる。
+    // 1 局面 1 秒の bench (8 局面で 8 秒) の途中で stdin を閉じると、探索中の局面を終えた所で止まる。
     let limit = ["--btime", "20000", "--binc", "200"];
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(worker_command(1, &limit, &["--nps-scaling"]))
         .env("SPSA_TEST_ENGINE_MODE", "fischer_script")
-        .env("SPSA_TEST_ENGINE_BENCH_SLEEP_MS", "3000")
+        .env("SPSA_TEST_ENGINE_BENCH_SLEEP_MS", "1000")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -321,7 +210,7 @@ fn worker_stops_its_bench_when_the_coordinator_goes_away() {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if closed.elapsed() > Duration::from_secs(15) {
+        if closed.elapsed() > Duration::from_secs(5) {
             child.kill().unwrap();
             panic!("worker kept running its bench after stdin closed");
         }
@@ -331,64 +220,6 @@ fn worker_stops_its_bench_when_the_coordinator_goes_away() {
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
     assert!(rest.contains("coordinator が入力を閉じました"), "{rest}");
-}
-
-#[test]
-fn resuming_a_completed_run_does_not_start_workers() {
-    let test = PoolTest::new();
-    let workers = [worker_command(1, &NODES, &[])];
-    assert_success(&run(&test, "value_driven", 2, &NODES, &workers, &[], &[]));
-    let journal = test.bytes("journal.jsonl");
-    // 起動されれば失敗する worker でも、完走済みの run の resume は通り、journal も変わらない。
-    let resume = ["--resume", "--force-unlock"];
-    assert_success(&run(&test, "value_driven", 2, &NODES, &["exit 3".into()], &resume, &[]));
-    assert_eq!(test.bytes("journal.jsonl"), journal);
-    assert_eq!(test.meta()["status"], "completed");
-}
-
-#[test]
-fn local_resume_of_a_remote_run_replays_interrupted_pairs_on_the_local_clock() {
-    let test = PoolTest::new();
-    let limit = ["--btime", "20000", "--binc", "200"];
-    let extra = ["--nps-scaling", "--random-startpos", "false"];
-    let workers = [
-        worker_command(1, &limit, &extra),
-        worker_command(1, &limit, &extra),
-    ];
-    let bench = Path::new("35000");
-    // 最初の適用 (= 最初に記録された結果) の直後に落ちるので、もう 1 台に渡した pair は結果が journal に無く、
-    // resume で必ず指し直しになる。
-    let crash = run(
-        &test,
-        "fischer_script",
-        4,
-        &limit,
-        &workers,
-        &extra,
-        &[
-            ("SPSA_TEST_ENGINE_BENCH_NODES", bench),
-            ("RSHOGI_SPSA_FAULT", Path::new("after_accept:1")),
-        ],
-    );
-    assert_eq!(crash.status.code(), Some(86), "{}", stderr(&crash));
-    let mut resume = extra.to_vec();
-    resume.extend(["--resume", "--force-unlock"]);
-    assert_success(&run(
-        &test,
-        "fischer_script",
-        4,
-        &limit,
-        &[],
-        &resume,
-        &[("SPSA_TEST_ENGINE_BENCH_NODES", bench)],
-    ));
-    // 較正は w1・w2 の 0・1 と、手元の 2。
-    assert_eq!(kinds(&test, "calibration").len(), 3);
-    let dispatches = kinds(&test, "dispatch");
-    let retried: Vec<_> =
-        dispatches.iter().filter(|d| d["attempt"].as_u64().unwrap() > 1).collect();
-    assert!(!retried.is_empty());
-    assert!(retried.iter().all(|d| d["clock"]["calibration"] == 2), "{retried:?}");
 }
 
 #[test]

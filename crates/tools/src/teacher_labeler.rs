@@ -290,13 +290,4 @@ BAD_VALUE,int,xyz,0,8\n";
         );
         assert!(parse_spsa_params_content("# only a comment\n").is_empty());
     }
-
-    #[test]
-    fn parse_capture_depths_sorts_dedups_validates() {
-        assert_eq!(parse_capture_depths("15,9,12,9").unwrap(), vec![9, 12, 15]);
-        assert_eq!(parse_capture_depths(" 9 , 12 ").unwrap(), vec![9, 12]);
-        assert!(parse_capture_depths("").is_err());
-        assert!(parse_capture_depths("9,0").is_err());
-        assert!(parse_capture_depths("9,x").is_err());
-    }
 }

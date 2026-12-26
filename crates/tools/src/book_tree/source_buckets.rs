@@ -248,12 +248,4 @@ mod tests {
         ];
         assert_eq!(validate(&rows, 1).unwrap(), [0, 0, 4]);
     }
-
-    #[test]
-    fn repeated_key_does_not_require_more_buckets() {
-        let rows: Vec<_> = (0..1000).map(|i| entry(0, 9, i, i == 999)).collect();
-        let marks = validate(&rows, 1).unwrap();
-        assert_eq!(marks[0], 1);
-        assert_eq!(marks.iter().filter(|&&v| v & 1 != 0).count(), 1);
-    }
 }

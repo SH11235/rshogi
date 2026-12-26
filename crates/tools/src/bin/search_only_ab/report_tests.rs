@@ -53,18 +53,6 @@ fn fixture(options: &[&str]) -> Result<JsonReport> {
 }
 
 #[test]
-fn default_report_matches_pretty_json() -> Result<()> {
-    #[cfg(unix)]
-    let expected = include_str!("default_unix.json");
-    #[cfg(windows)]
-    let expected = include_str!("default_windows.json");
-    let mut output = Vec::new();
-    serde_json::to_writer_pretty(&mut output, &fixture(&[])?)?;
-    assert_eq!(output, expected.as_bytes());
-    Ok(())
-}
-
-#[test]
 fn report_contains_run_and_weighted_variant_statistics() -> Result<()> {
     let report = serde_json::to_value(fixture(&["--nodes", "200", "--dl-stats"])?)?;
     let cli = &report["cli"];

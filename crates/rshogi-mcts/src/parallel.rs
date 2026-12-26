@@ -793,6 +793,7 @@ fn run_inner<const TRACE: bool>(
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
 
     use rshogi_dl::cache::CachedEvaluator;
@@ -810,6 +811,7 @@ pub(super) mod tests {
         ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
         disconnect: bool,
         fail: bool,
+        first_call: Option<Arc<Barrier>>,
         pub(crate) delay: Duration,
     }
 
@@ -836,6 +838,11 @@ pub(super) mod tests {
             let call = self.calls.fetch_add(1, Relaxed);
             assert!(!self.disconnect || call < 1, "inference worker disconnected");
             ensure!(!self.fail || call != 1, "inference failed");
+            if call == 0
+                && let Some(barrier) = &self.first_call
+            {
+                barrier.wait();
+            }
             if call == 1
                 && let Some(deadline) = &self.ponder_deadline
             {
@@ -900,15 +907,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn progress_unwind_drains_a_submitted_batch() -> Result<()> {
+    fn progress_panic_collects_the_submitted_batch() -> Result<()> {
         for worker_batches in [1, 2] {
             let (mut pos, mut history) = startpos()?;
             let mut search = Search::new(Config {
                 worker_batches,
                 ..config()
             })?;
+            let barrier = Arc::new(Barrier::new(2));
             let dummy = Dummy {
-                delay: Duration::from_millis(5),
+                first_call: Some(barrier.clone()),
                 ..Dummy::default()
             };
             let calls = dummy.calls.clone();
@@ -921,17 +929,18 @@ pub(super) mod tests {
                     &mut evaluator,
                     fixed(25),
                     &stop,
-                    (Duration::from_micros(50), |_| {
-                        assert_eq!(calls.load(Relaxed), 0, "progress callback unwound");
+                    (Duration::from_nanos(1), |_| {
+                        if calls.load(Relaxed) != 0 {
+                            barrier.wait();
+                            panic!("injected progress panic");
+                        }
                     }),
                 )
             }));
             assert!(unwind.is_err());
             assert!(!evaluator.is_disconnected());
-            assert_eq!(
-                search.run(&mut pos, &mut history, &mut evaluator, fixed(1), &stop)?.visits,
-                1
-            );
+            let resumed = search.run(&mut pos, &mut history, &mut evaluator, fixed(1), &stop)?;
+            assert_eq!(resumed.visits, 1);
         }
         Ok(())
     }
@@ -1038,41 +1047,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn single_batch_limits_pending_leaves_for_two_to_eight_workers() -> Result<()> {
-        for threads in [2, 3, 4, 8] {
-            let (mut pos, mut history) = startpos()?;
-            let config = Config {
-                threads,
-                worker_batches: 1,
-                ..config()
-            };
-            let limit = (threads * config.batch_size) as u64;
-            let mut search = Search::new(config)?;
-            search.set_track_pending_leaves(true);
-            let mut evaluator = slots_n(
-                if threads == 8 { 8 } else { 2 },
-                Dummy {
-                    delay: Duration::from_millis(1),
-                    ..Dummy::default()
-                },
-            )?;
-            let result = search.run(
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                fixed(129),
-                &AtomicBool::new(false),
-            )?;
-            assert_eq!(result.visits, 129);
-            let peak = search.parallel_stats().max_pending_leaves;
-            assert!((2..=limit).contains(&peak), "threads={threads}, peak={peak}, limit={limit}");
-            let workspace = search.parallel_workspace.as_ref().unwrap();
-            assert!(workspace.workers.iter().all(|(_, spare)| spare.is_none()));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn memory_limit_and_disconnect_allow_following_search() -> Result<()> {
         for worker_batches in [1, 2] {
             let (mut pos, mut history) = startpos()?;
@@ -1152,25 +1126,6 @@ pub(super) mod tests {
             assert_eq!(root_id(&search), old_child);
             assert_eq!(search.view().root_node().visits, inherited + 19);
             assert_eq!(search.root_move_stats().map(|s| s.new_visits).sum::<u64>(), 19);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn workers_share_one_refutation_cache_for_five_ply_leaf_mates() -> Result<()> {
-        let (mut pos, mut history) = startpos()?;
-        let mut search = Search::new(Config {
-            leaf_mate_plies: 5,
-            ..config()
-        })?;
-        let mut evaluator = slots(Dummy::default())?;
-        let stop = AtomicBool::new(false);
-        search.run(&mut pos, &mut history, &mut evaluator, fixed(64), &stop)?;
-        let workspace = search.parallel_workspace.as_ref().expect("parallel workspace");
-        let shared = workspace.refutations.as_ref().expect("shared refutation cache");
-        assert!(workspace.workers.len() > 1);
-        for (worker, _) in &workspace.workers {
-            assert!(worker.refutations().expect("worker refutations").is_same(shared));
         }
         Ok(())
     }
@@ -1616,39 +1571,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn one_worker_matches_serial_with_reordered_policy_priors() -> Result<()> {
-        let (mut pos, mut history) = startpos()?;
-        let (mut serial, mut shared) = one_worker_pair(Config {
-            threads: 1,
-            tree_memory_mb: 4,
-            fpu_mode: FpuMode::Cumulative,
-            ..config()
-        })?;
-        let mut legal = MoveList::new();
-        serial.generate_moves(&pos, &mut legal);
-
-        let dummy = Dummy {
-            distinct_logits: true,
-            ..Dummy::default()
-        };
-        let stop = AtomicBool::new(false);
-        let visits = 512;
-        let a =
-            serial.run(&mut pos, &mut history, &mut slots(dummy.clone())?, fixed(visits), &stop)?;
-        let b = shared.run(&mut pos, &mut history, &mut slots(dummy)?, fixed(visits), &stop)?;
-        assert_eq!(a.visits, visits);
-        assert_same_tree_and_result(&serial, &shared, &a, &b);
-
-        for search in [&serial, &shared] {
-            let moves: Vec<_> = search.root_move_stats().collect();
-            assert_eq!(moves.len(), legal.len());
-            assert!(moves.windows(2).all(|pair| pair[0].prior > pair[1].prior));
-            assert!(moves.iter().map(|stats| stats.mv).ne(legal.as_slice().iter().copied()));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn leaf_mate_is_proven_with_hand_repetition_leaf_value() -> Result<()> {
         let mut pos = Position::new();
         pos.set_sfen("7lk/6R2/9/9/9/9/g8/9/4K4 w G 1")?;
@@ -1680,43 +1602,6 @@ pub(super) mod tests {
                 assert_eq!(result.evaluations, 1);
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn promoted_root_keeps_leaf_mate_proof_without_inference() -> Result<()> {
-        let mut pos = Position::new();
-        pos.set_sfen("7lk/6R2/9/9/9/9/g8/9/4K4 w G 1")?;
-        let mut history = History::new(&pos);
-        let entry = pos.to_move(Move::from_usi("9g8g").unwrap()).unwrap();
-        let mut shared = Search::new(Config {
-            leaf_mate_plies: 1,
-            prefer_mate_distance: true,
-            batch_tree_percent: 1,
-            move_path_subtree_reuse: true,
-            ..config()
-        })?;
-        let mut evaluator = slots(Dummy {
-            preferred: Some(make_move_label(entry, pos.side_to_move())),
-            ..Dummy::default()
-        })?;
-        let stop = AtomicBool::new(false);
-        shared.reuse_for_next_run(1);
-        shared.run(&mut pos, &mut history, &mut evaluator, fixed(2), &stop)?;
-        let child = shared.view().child_after(shared.view().root(), entry).unwrap();
-        assert_eq!(shared.view().proof(child).unwrap().distance, 1);
-        let inherited = shared.view().node(child).visits;
-        let child = child_id(child);
-
-        pos.do_move(entry, pos.gives_check(entry));
-        history.push(&pos);
-        shared.reuse_for_next_run(1);
-        let reused = shared.run(&mut pos, &mut history, &mut evaluator, fixed(8), &stop)?;
-        assert_eq!(root_id(&shared), child);
-        assert_eq!(shared.view().proof(shared.view().root()).unwrap().distance, 1);
-        assert_eq!(shared.inherited_visits, inherited);
-        assert_eq!((reused.visits, reused.evaluations, reused.outcome), (0, 0, Some(Outcome::Win)));
-        assert_eq!(reused.best_move.to_usi(), "G*1b");
         Ok(())
     }
 

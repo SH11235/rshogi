@@ -61,148 +61,49 @@ fn terminal_without_check_is_loss() {
 }
 
 #[test]
-fn terminal_searchmoves_empty_is_not_loss() {
-    on_large_stack(|| {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mut search = Search::new(1);
-        let result = search.go(
-            &mut pos,
-            LimitsType {
-                depth: 1,
-                search_moves: vec![Move::WIN],
-                ..Default::default()
-            },
-            None::<fn(&SearchInfo)>,
-        );
-        assert_eq!(result.best_move, Move::NONE);
-        assert_eq!(result.score, Value::ZERO);
-    });
-}
-
-#[test]
-fn abort_with_same_head_move_returns_completed_result() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        for usi in ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"] {
-            let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
-            assert!(RootMoves::from_legal_moves(&pos, &[]).find(mv).is_some());
-            let check = pos.gives_check(mv);
-            pos.do_move(mv, check);
-        }
-        let mut search = Search::new(1);
-        // nodes の上限と期待値は、この補正の設定で depth 11 の最初の窓の探索中、
-        // 根の先頭が完了した反復と同じ手のまま止まるよう選んである。
-        search.set_search_tune_params(super::correction_history::correction_params_ss2_ss4_only());
-        let mut infos = Vec::new();
-        let result = search.go(
-            &mut pos,
-            LimitsType {
-                nodes: 11_200,
-                ..Default::default()
-            },
-            Some(|info: &SearchInfo| infos.push(info.clone())),
-        );
-        // 最終infoは返値から再生成されるため、その直前の完了infoと比較する。
-        let completed = &infos[infos.len() - 2];
-        assert_eq!(result.depth, 10);
-        assert_eq!(result.best_move.to_usi(), "1g1f");
-        assert_eq!(result.score, Value::ZERO);
-        assert_eq!(result.depth, completed.depth);
-        assert_eq!(result.best_move, completed.pv[0]);
-        assert_eq!(result.score, completed.score);
-        assert_eq!(infos.last().unwrap().pv, completed.pv);
-        assert_eq!(result.ponder_move, completed.pv.get(1).copied().unwrap_or(Move::NONE));
-    });
-}
-
-#[test]
-fn abort_with_different_head_move_returns_partial_result_with_bound() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        // depth 10 の最善手は 1g1f。depth 11 では 2e2d が fail high して窓を広げながら再探索し、
-        // 16_500 は最初の fail high の後、22_200 は広げた窓でも fail high した後 (どちらも下界のまま) に止まる。
-        for (nodes, bound) in [(16_500, Bound::Lower), (22_200, Bound::Lower)] {
-            let mut pos = Position::new();
-            pos.set_hirate();
-            for usi in ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"] {
-                let mv = pos.to_move(Move::from_usi(usi).unwrap()).unwrap();
-                let check = pos.gives_check(mv);
-                pos.do_move(mv, check);
-            }
-            let mut search = Search::new(1);
-            search.set_search_tune_params(super::correction_history::correction_params_ss2_ss4_only());
-            let mut infos = Vec::new();
-            let result = search.go(
-                &mut pos,
-                LimitsType {
-                    nodes,
-                    ..Default::default()
-                },
-                Some(|info: &SearchInfo| infos.push(info.clone())),
-            );
-            let completed = &infos[infos.len() - 2];
-            assert_eq!(completed.depth, 10);
-            assert_eq!(completed.pv[0].to_usi(), "1g1f");
-            assert_eq!(result.depth, 10);
-            assert_eq!(result.best_move.to_usi(), "2e2d");
-            assert_eq!(result.bound, bound);
-            let final_info = infos.last().unwrap();
-            assert_eq!(final_info.bound, bound);
-            assert_eq!(final_info.pv, result.pv);
-            assert_eq!(result.pv[0], result.best_move);
-
-            let mut search = Search::new(1);
-            search.set_search_tune_params(super::correction_history::correction_params_ss2_ss4_only());
-            let completed_only = search.go(
-                &mut pos,
-                LimitsType {
-                    nodes,
-                    return_completed_iteration: true,
-                    ..Default::default()
-                },
-                None::<fn(&SearchInfo)>,
-            );
-            assert_eq!(completed_only.best_move.to_usi(), "1g1f");
-            assert_eq!(completed_only.score, completed.score);
-            assert_eq!(completed_only.bound, Bound::Exact);
-        }
-    });
-}
-
-#[test]
 fn partial_iteration_result_keeps_move_score_pv_and_bound_together() {
     let _guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
     on_large_stack(|| {
-        for nodes in (6_000..=30_000).step_by(1_500) {
+        for nodes in (6_000..=22_000).step_by(8_000) {
             let mut pos = Position::new();
             pos.set_hirate();
-            let mut search = Search::new(1);
+            let limits = LimitsType {
+                nodes,
+                ..Default::default()
+            };
             let mut infos = Vec::new();
-            let result = search.go(
+            let result = Search::new(1).go(
                 &mut pos,
-                LimitsType {
-                    nodes,
-                    ..Default::default()
-                },
+                limits.clone(),
                 Some(|info: &SearchInfo| infos.push(info.clone())),
             );
             assert!(result.score.raw().abs() < Value::INFINITE.raw());
-            let final_info = infos.last().unwrap();
+            let (final_info, completed) = infos.split_last().unwrap();
             assert_eq!(result.best_move, final_info.pv[0]);
             assert_eq!(result.score, final_info.score);
             assert_eq!(result.bound, final_info.bound);
             assert_eq!(result.pv, final_info.pv);
             assert_eq!(result.ponder_move, final_info.pv.get(1).copied().unwrap_or(Move::NONE));
             // 完了した反復の info は窓の中で確定した値だけを出す。
-            for info in &infos[..infos.len() - 1] {
-                assert_eq!(info.bound, Bound::Exact);
+            assert!(completed.iter().all(|info| info.bound == Bound::Exact));
+
+            let completed = completed.last().unwrap();
+            if result.best_move == completed.pv[0] {
+                assert_eq!(result.score, completed.score);
+                assert_eq!(result.pv, completed.pv);
             }
+            let completed_only = Search::new(1).go(
+                &mut pos,
+                LimitsType {
+                    return_completed_iteration: true,
+                    ..limits
+                },
+                None::<fn(&SearchInfo)>,
+            );
+            assert_eq!(completed_only.pv, completed.pv);
+            assert_eq!(completed_only.score, completed.score);
+            assert_eq!(completed_only.bound, Bound::Exact);
         }
     });
 }

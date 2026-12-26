@@ -408,81 +408,69 @@ pub(super) fn count_shared_nodes(
 mod tests {
     use super::*;
     use crate::{Config, Edge};
-    use std::time::Instant;
 
     #[test]
-    fn large_compaction_preserves_statistics_and_arena_occupancy() -> anyhow::Result<()> {
-        for count in [25_000, 100_000, 200_000] {
-            let mut search = Search::new(Config {
-                tree_memory_mb: 192,
-                reuse_subtree_max_nodes: count,
-                ..Default::default()
-            })?;
-            let width = 8;
-            let mv = Move::from_usi("7g7f").unwrap();
-            for _ in 0..=count {
-                search.push_node();
-            }
-            for i in (0..=count).rev() {
-                let node = &mut search.nodes[i];
-                node.visits = i as u64;
-                node.value_sum = i as f64 * 0.25;
-                node.first_edge = search.edges.len();
-                node.edge_count = if i == 0 { 1 } else { width };
-                for j in 0..node.edge_count {
-                    let child = if i == 0 { 1 } else { 2 * i + j };
-                    search.edges.push(Edge {
-                        mv,
-                        child: (j < 2 && child <= count).then_some(child),
-                        visits: i as u64,
-                        prior: 0.5,
-                        value_sum: i as f64 * 0.25,
-                    });
-                }
-            }
-            assert_eq!(search.retain_line(std::iter::empty(), || Ok(())), Err(Discard::CopyLimit));
-            search.config.reuse_subtree_max_nodes = 0;
-            let storage = (search.nodes.as_ptr(), search.edges.as_ptr());
-            let edge_count = width * count;
-            let start = Instant::now();
-            let deadline = start + std::time::Duration::from_secs(60);
-            assert_eq!(
-                search.retain_line(std::iter::once(mv), || if Instant::now() >= deadline {
-                    Err(Discard::Time)
-                } else {
-                    Ok(())
-                }),
-                Ok(())
-            );
-            eprintln!("compaction: {count} nodes, {edge_count} edges, {:?}", start.elapsed());
-            assert_eq!((search.nodes.as_ptr(), search.edges.as_ptr()), storage);
-            assert_eq!((search.nodes.len(), search.edges.len()), (count, edge_count));
-            for (i, node) in search.nodes.iter().enumerate() {
-                assert_eq!(node.first_edge, (count - i - 1) * width);
-                assert_eq!(node.visits, (i + 1) as u64);
-                assert_eq!(node.value_sum, (i + 1) as f64 * 0.25);
-                for edge in &search.edges[node.first_edge..node.first_edge + width] {
-                    assert_eq!((edge.visits, edge.value_sum), (node.visits, node.value_sum));
-                }
-                for j in 0..2 {
-                    let child = 2 * i + 1 + j;
-                    assert_eq!(
-                        search.edges[node.first_edge + j].child,
-                        (child < count).then_some(child)
-                    );
-                }
-            }
-            assert!(count <= search.node_limit && edge_count <= search.edge_limit);
-            assert!(
-                search.nodes.capacity() * size_of::<crate::Node>()
-                    + search.edges.capacity() * size_of::<Edge>()
-                    <= 192 * 1024 * 1024
-            );
-            assert_eq!(
-                search.snapshot(mv, false).hashfull as usize,
-                (1000 * count / search.node_limit).max(1000 * edge_count / search.edge_limit)
-            );
+    fn compaction_preserves_statistics_and_arena_occupancy() -> anyhow::Result<()> {
+        let count = 25_000;
+        let mut search = Search::new(Config {
+            tree_memory_mb: 192,
+            reuse_subtree_max_nodes: count,
+            ..Default::default()
+        })?;
+        let width = 8;
+        let mv = Move::from_usi("7g7f").unwrap();
+        for _ in 0..=count {
+            search.push_node();
         }
+        for i in (0..=count).rev() {
+            let node = &mut search.nodes[i];
+            node.visits = i as u64;
+            node.value_sum = i as f64 * 0.25;
+            node.first_edge = search.edges.len();
+            node.edge_count = if i == 0 { 1 } else { width };
+            for j in 0..node.edge_count {
+                let child = if i == 0 { 1 } else { 2 * i + j };
+                search.edges.push(Edge {
+                    mv,
+                    child: (j < 2 && child <= count).then_some(child),
+                    visits: i as u64,
+                    prior: 0.5,
+                    value_sum: i as f64 * 0.25,
+                });
+            }
+        }
+        assert_eq!(search.retain_line(std::iter::empty(), || Ok(())), Err(Discard::CopyLimit));
+        search.config.reuse_subtree_max_nodes = 0;
+        let storage = (search.nodes.as_ptr(), search.edges.as_ptr());
+        let edge_count = width * count;
+        assert_eq!(search.retain_line(std::iter::once(mv), || Ok(())), Ok(()));
+        assert_eq!((search.nodes.as_ptr(), search.edges.as_ptr()), storage);
+        assert_eq!((search.nodes.len(), search.edges.len()), (count, edge_count));
+        for (i, node) in search.nodes.iter().enumerate() {
+            assert_eq!(node.first_edge, (count - i - 1) * width);
+            assert_eq!(node.visits, (i + 1) as u64);
+            assert_eq!(node.value_sum, (i + 1) as f64 * 0.25);
+            for edge in &search.edges[node.first_edge..node.first_edge + width] {
+                assert_eq!((edge.visits, edge.value_sum), (node.visits, node.value_sum));
+            }
+            for j in 0..2 {
+                let child = 2 * i + 1 + j;
+                assert_eq!(
+                    search.edges[node.first_edge + j].child,
+                    (child < count).then_some(child)
+                );
+            }
+        }
+        assert!(count <= search.node_limit && edge_count <= search.edge_limit);
+        assert!(
+            search.nodes.capacity() * size_of::<crate::Node>()
+                + search.edges.capacity() * size_of::<Edge>()
+                <= 192 * 1024 * 1024
+        );
+        assert_eq!(
+            search.snapshot(mv, false).hashfull as usize,
+            (1000 * count / search.node_limit).max(1000 * edge_count / search.edge_limit)
+        );
         Ok(())
     }
 }

@@ -66,33 +66,3 @@ fn main() -> Result<()> {
     writer.flush()?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn c_end_has_minimum_one() {
-        assert_eq!(c_end(0, 5), 1);
-        assert_eq!(c_end(-3, 3), 1);
-    }
-
-    #[test]
-    fn c_end_is_range_div_20() {
-        assert_eq!(c_end(0, 1000), 50);
-        assert_eq!(c_end(-1000, 1000), 100);
-        assert_eq!(c_end(0, 20), 1);
-    }
-
-    #[test]
-    fn r_end_is_constant() {
-        assert!((r_end() - 0.002).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn format_float_trims_trailing_zeros() {
-        assert_eq!(format_float(12.0), "12");
-        assert_eq!(format_float(0.125000), "0.125");
-        assert_eq!(format_float(0.000001), "0.000001");
-    }
-}

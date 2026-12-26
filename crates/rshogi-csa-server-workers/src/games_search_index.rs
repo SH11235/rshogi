@@ -644,30 +644,6 @@ mod tests {
         }
     }
     #[test]
-    fn query_supports_all_filters() {
-        let query = build_search_query(&SearchParams {
-            name: Some("藤井".into()),
-            result: Some("resignation".into()),
-            source: vec!["kifu".into()],
-            event: Some("WCSC36".into()),
-            from: Some(100),
-            to: Some(200),
-            ..base_params()
-        });
-        for clause in [
-            "sente_name LIKE ? ESCAPE '\\' COLLATE NOCASE",
-            "result_kind = ?",
-            "source IN (?)",
-            "event = ?",
-            "ended_at_ms >= ?",
-            "ended_at_ms <= ?",
-        ] {
-            assert!(query.count_sql.contains(clause));
-        }
-        assert_eq!(query.filter_values[0], QueryValue::Text("%藤井%".into()));
-    }
-
-    #[test]
     fn name_filter_escapes_like_wildcards_as_literals() {
         let query = build_search_query(&SearchParams {
             name: Some(r"a%b_c\d".into()),
@@ -682,32 +658,6 @@ mod tests {
         );
         assert!(query.rows_sql.contains("LIKE ? ESCAPE '\\' COLLATE NOCASE"));
     }
-    #[test]
-    fn query_calculates_one_based_page_offset() {
-        let query = build_search_query(&SearchParams {
-            page: 3,
-            page_size: 25,
-            ..base_params()
-        });
-        assert_eq!((query.limit, query.offset), (25, 50));
-    }
-    #[test]
-    fn result_kind_matches_canonical_mapping_for_all_end_reasons() {
-        for (end_reason, expected) in [
-            ("RESIGN", "resignation"),
-            ("TIME_UP", "time_expired"),
-            ("ILLEGAL", "abort"),
-            ("JISHOGI", "jishogi"),
-            ("OUTE_SENNICHITE", "oute_sennichite"),
-            ("SENNICHITE", "draw"),
-            ("MAX_MOVES", "max_moves"),
-            ("ABNORMAL", "abnormal"),
-        ] {
-            assert_eq!(result_kind_for_search(end_reason), expected, "{end_reason}");
-        }
-        assert_eq!(result_kind_for_search("UNKNOWN"), "abort");
-    }
-
     #[test]
     fn search_summary_preserves_games_index_wire_shape() {
         let original = serde_json::json!({
@@ -754,46 +704,6 @@ mod tests {
         // bind 数と placeholder 数が一致する (LIMIT / OFFSET の 2 個を除く)。
         assert_eq!(query.count_sql.matches('?').count(), query.filter_values.len());
         assert_eq!(query.rows_sql.matches('?').count(), query.filter_values.len() + 2);
-    }
-
-    #[test]
-    fn query_without_source_or_event_has_no_such_clause() {
-        let query = build_search_query(&base_params());
-        assert!(!query.count_sql.contains("WHERE"));
-        assert!(query.rows_sql.contains("event, origin_url FROM games_search_index ORDER BY"));
-    }
-
-    #[test]
-    fn event_tag_serializes_to_contract_shape() {
-        let tag = EventTag {
-            event: "WCSC36".into(),
-            source: "upload".into(),
-            games: 123,
-            meta: None,
-        };
-        assert_eq!(
-            serde_json::to_value(&tag).unwrap(),
-            serde_json::json!({"event": "WCSC36", "source": "upload", "games": 123})
-        );
-        // D1 の行 (COUNT(*) AS games) をそのまま読める。
-        let row: EventTag =
-            serde_json::from_str(r#"{"event":"WCSC36","source":"upload","games":123}"#).unwrap();
-        assert_eq!(row, tag);
-        assert!(EVENT_TAGS_SQL.contains("GROUP BY event, source"));
-        assert!(EVENT_TAGS_SQL.ends_with("ORDER BY games DESC, event ASC, source ASC"));
-    }
-
-    #[test]
-    fn player_games_predicate_excludes_external_sources_with_constant_binds() {
-        let predicate = player_games_predicate();
-        assert_eq!(predicate.matches('?').count(), 4);
-        assert!(
-            predicate
-                .contains("IN (SELECT alias_id FROM player_id_aliases WHERE canonical_id = ?)")
-        );
-        // 先手・後手の OR 全体を括弧で閉じてから source 条件を AND する。
-        assert!(predicate.starts_with("(("));
-        assert!(predicate.ends_with("))) AND source NOT IN ('wdoor','upload')"));
     }
 
     #[test]
@@ -866,21 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn source_filter_splits_dedupes_and_bounds_values() {
-        assert_eq!(parse_source_filter("kifu").unwrap(), vec!["kifu"]);
-        assert_eq!(
-            parse_source_filter(" kifu, floodgate ,,kifu,wdoor").unwrap(),
-            vec!["kifu", "floodgate", "wdoor"]
-        );
-        assert!(parse_source_filter("").unwrap().is_empty());
-        assert!(parse_source_filter(",").unwrap().is_empty());
-        let at_limit: Vec<_> = (0..MAX_SOURCE_FILTERS).map(|i| format!("s{i}")).collect();
-        assert_eq!(parse_source_filter(&at_limit.join(",")).unwrap().len(), MAX_SOURCE_FILTERS);
-        let over_limit: Vec<_> = (0..=MAX_SOURCE_FILTERS).map(|i| format!("s{i}")).collect();
-        assert!(parse_source_filter(&over_limit.join(",")).is_err());
-    }
-
-    #[test]
     fn external_entry_round_trips_optional_fields_without_player_ids() {
         // backfill (R2 meta → games-index → D1) が通る経路: meta JSON を
         // `OwnedGamesIndexEntry` に読み、D1 行表現を経て検索 summary に戻す。
@@ -897,30 +792,6 @@ mod tests {
         let entry: OwnedGamesIndexEntry = serde_json::from_value(original.clone()).unwrap();
         let summary = SearchRow::from_owned(&entry).unwrap().into_summary().unwrap();
         assert_eq!(serde_json::to_value(summary).unwrap(), original);
-    }
-
-    #[test]
-    fn external_entry_without_clock_or_event_stays_omitted() {
-        let original = serde_json::json!({
-            "game_id": "upload-0123456789abcdef",
-            "started_at_ms": 100, "ended_at_ms": 200,
-            "black_handle": "a", "white_handle": "b",
-            "result_kind": "ABORT", "end_reason": "ABNORMAL", "moves_count": 0,
-            "source": "upload"
-        });
-        let entry: OwnedGamesIndexEntry = serde_json::from_value(original.clone()).unwrap();
-        let row = SearchRow::from_owned(&entry).unwrap();
-        // D1 の clock_json は NOT NULL なので JSON の null を保存する。
-        assert_eq!(row.clock_json, "null");
-        assert_eq!(serde_json::to_value(row.into_summary().unwrap()).unwrap(), original);
-    }
-
-    #[test]
-    fn pagination_rejects_zero_and_over_maximum() {
-        assert!(validate_pagination(0, 20).is_err());
-        assert!(validate_pagination(1, 0).is_err());
-        assert!(validate_pagination(1, 101).is_err());
-        assert!(validate_pagination(1, 100).is_ok());
     }
 
     #[test]

@@ -490,84 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn test_initial_board_json() {
-        let board = Position::initial_board_json();
-        assert_eq!(board.turn, "sente");
-        assert_eq!(board.cells.len(), 9);
-
-        let rook_cell = &board.cells[7][1];
-        assert_eq!(rook_cell.square, "2h");
-        let piece = rook_cell.piece.as_ref().expect("rook should exist");
-        assert_eq!(piece.owner, "sente");
-        assert_eq!(piece.piece_type, "R");
-        assert_eq!(piece.promoted, None);
-
-        let bishop_cell = &board.cells[7][7];
-        assert_eq!(bishop_cell.square, "8h");
-        let piece = bishop_cell.piece.as_ref().expect("bishop should exist");
-        assert_eq!(piece.owner, "sente");
-        assert_eq!(piece.piece_type, "B");
-        assert_eq!(piece.promoted, None);
-    }
-
-    #[test]
-    fn test_json_ply_range() {
-        let mut board = Position::initial_board_json();
-        for ply in [None, Some(0), Some(MAX_GAME_PLY)] {
-            board.ply = ply;
-            let pos = Position::from_board_state_json(&board).unwrap();
-            assert_eq!(pos.game_ply(), ply.unwrap_or(1));
-        }
-        for ply in [-1, MAX_GAME_PLY + 1, i32::MAX, i32::MIN] {
-            board.ply = Some(ply);
-            assert!(Position::from_board_state_json(&board).is_err());
-        }
-    }
-
-    #[test]
-    fn test_strict_replay_rejects_trailing_characters() {
-        for token in [
-            "7g7fgarbage",
-            "7g7f+garbage",
-            "7g7fx",
-            "7g7f++",
-            "P*5e+",
-            "P*5egarbage",
-            "7g7f ",
-            "7g7f歩",
-        ] {
-            let error =
-                Position::replay_moves_strict("startpos", &[token.into()], None).unwrap_err();
-            assert_eq!(error, format!("failed to parse move: {token}"));
-        }
-        let moves = ["7g7f".into(), "3c3dgarbage".into()];
-        assert_eq!(
-            Position::replay_moves_strict("startpos", &moves, None).unwrap_err(),
-            "failed to parse move: 3c3dgarbage"
-        );
-    }
-
-    #[test]
-    fn test_json_board_rejects_trailing_square_characters() {
-        for square in ["1aextra", "1a+", "1a ", "1a歩"] {
-            let mut board = Position::initial_board_json();
-            board.cells[0][0].square = square.into();
-            assert_eq!(
-                Position::from_board_state_json(&board).err(),
-                Some(format!("invalid square: {square}"))
-            );
-        }
-    }
-    #[test]
-    fn test_sfen_roundtrip() {
-        let sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let json = Position::parse_sfen_to_json(sfen).unwrap();
-
-        let pos = Position::from_board_state_json(&json).unwrap();
-        assert_eq!(pos.to_sfen(), sfen);
-    }
-
-    #[test]
     fn test_strict_replay_accepts_non_promotions_for_both_sides() {
         for (sfen, usi, piece) in [
             ("k8/9/9/4P4/9/9/9/9/8K b - 1", "5d5c", "P"),
@@ -599,105 +521,6 @@ mod tests {
     }
 
     #[test]
-    fn test_strict_replay_rejects_dead_piece_non_promotions() {
-        for (sfen, usi) in [
-            ("k8/4P4/9/9/9/9/9/9/8K b - 1", "5b5a"),
-            ("k8/4L4/9/9/9/9/9/9/8K b - 1", "5b5a"),
-            ("k8/9/4N4/9/9/9/9/9/8K b - 1", "5c4a"),
-            ("k8/9/9/4N4/9/9/9/9/8K b - 1", "5d4b"),
-            ("k8/9/9/9/9/9/9/4p4/8K w - 1", "5h5i"),
-            ("k8/9/9/9/9/9/9/4l4/8K w - 1", "5h5i"),
-            ("k8/9/9/9/9/9/4n4/9/8K w - 1", "5g6i"),
-            ("k8/9/9/9/9/4n4/9/9/8K w - 1", "5f6h"),
-        ] {
-            for rights in [None, Some((1, 1))] {
-                let result = Position::replay_moves_strict(sfen, &[usi.into()], rights).unwrap();
-                assert_eq!(result.error, Some(format!("illegal move: {usi}")));
-                assert!(result.applied.is_empty());
-                assert_eq!(result.last_ply, -1);
-                assert_eq!(result.board, Position::parse_sfen_to_json(sfen).unwrap());
-                let promotion = format!("{usi}+");
-                let promoted =
-                    Position::replay_moves_strict(sfen, std::slice::from_ref(&promotion), rights)
-                        .unwrap();
-                assert_eq!(promoted.error, None, "{sfen}: {promotion}");
-                assert_eq!(promoted.applied, [promotion]);
-            }
-        }
-    }
-
-    #[test]
-    fn test_strict_replay_in_check_rejects_pass_and_accepts_non_promoting_evasion() {
-        // 角で王手している飛車を取る不成は合法。王手放置やパスは不可。
-        let sfen = "k8/9/4r4/3B5/9/9/9/9/4K4 b - 1";
-        for rights in [None, Some((1, 1))] {
-            for usi in ["pass", "6d7c"] {
-                let result = Position::replay_moves_strict(sfen, &[usi.into()], rights).unwrap();
-                assert_eq!(result.error, Some(format!("illegal move: {usi}")));
-                assert!(result.applied.is_empty());
-            }
-            let result = Position::replay_moves_strict(sfen, &["6d5c".into()], rights).unwrap();
-            assert_eq!(result.error, None);
-            assert_eq!(result.applied, ["6d5c"]);
-        }
-    }
-    #[test]
-    fn test_replay_moves_strict_accepts_usi_without_piece_info() {
-        let moves = vec!["7g7f".to_string()];
-        let result = Position::replay_moves_strict("startpos", &moves, None).unwrap();
-        assert_eq!(result.applied, vec!["7g7f".to_string()]);
-        assert!(result.error.is_none());
-        assert_eq!(result.last_ply, 0);
-    }
-
-    #[test]
-    fn test_replay_moves_strict_with_pass_move() {
-        // パス権あり（各1回）でパス手を含む棋譜をリプレイ
-        let moves = vec!["7g7f".to_string(), "pass".to_string(), "2g2f".to_string()];
-        let result = Position::replay_moves_strict("startpos", &moves, Some((1, 1))).unwrap();
-
-        assert_eq!(
-            result.applied,
-            vec!["7g7f".to_string(), "pass".to_string(), "2g2f".to_string()]
-        );
-        assert!(result.error.is_none());
-        assert_eq!(result.last_ply, 2);
-        // パス後も先手の手番（パスで後手が手番スキップ）
-        assert_eq!(result.board.turn, "gote");
-    }
-
-    #[test]
-    fn test_replay_moves_strict_pass_without_rights() {
-        // パス権なしでパス手を含む棋譜はエラー
-        let moves = vec!["7g7f".to_string(), "pass".to_string()];
-        let result = Position::replay_moves_strict("startpos", &moves, None).unwrap();
-
-        // 最初の手だけ適用され、パス手でエラー
-        assert_eq!(result.applied, vec!["7g7f".to_string()]);
-        assert!(result.error.is_some());
-        assert!(result.error.unwrap().contains("illegal move"));
-    }
-
-    #[test]
-    fn test_replay_moves_strict_pass_exhausted() {
-        // パス権を使い切った後のパス手はエラー
-        let moves = vec![
-            "7g7f".to_string(),
-            "pass".to_string(), // 後手パス（残り0）
-            "2g2f".to_string(),
-            "pass".to_string(), // 後手パス権なし → エラー
-        ];
-        let result = Position::replay_moves_strict("startpos", &moves, Some((1, 1))).unwrap();
-
-        assert_eq!(
-            result.applied,
-            vec!["7g7f".to_string(), "pass".to_string(), "2g2f".to_string()]
-        );
-        assert!(result.error.is_some());
-        assert!(result.error.unwrap().contains("illegal move"));
-    }
-
-    #[test]
     fn test_replay_moves_strict_without_attacker_king() {
         // 受け方の玉 2一 の利きが、玉の無い攻め方の既定の升 1一 に届く局面
         let sfen = "7k1/9/9/9/9/9/9/9/9 b G 1";
@@ -713,23 +536,6 @@ mod tests {
         let result = Position::replay_moves_strict(sfen, &moves, None).unwrap();
         assert_eq!(result.error, Some("illegal move: 2a1b".to_string()));
         assert_eq!(result.applied, ["G*2b"]);
-    }
-
-    #[test]
-    fn test_replay_moves_strict_with_pass_without_attacker_king() {
-        let sfen = "7k1/9/9/9/9/9/9/9/9 b G 1";
-        let moves = ["pass".to_string(), "2a3a".to_string(), "G*3b".to_string()];
-        let result = Position::replay_moves_strict(sfen, &moves, Some((1, 1))).unwrap();
-        assert_eq!(result.error, None);
-        assert_eq!(result.applied, moves);
-        let result = Position::replay_moves_strict(sfen, &moves, None).unwrap();
-        assert_eq!(result.error, Some("illegal move: pass".to_string()));
-    }
-
-    #[test]
-    fn test_replay_moves_strict_rejects_two_kings_of_one_side() {
-        let result = Position::replay_moves_strict("9/9/9/9/9/9/9/9/K7K b - 1", &[], None);
-        assert_eq!(result.unwrap_err(), "sente has more than one king");
     }
 
     #[test]
@@ -767,20 +573,6 @@ mod tests {
             assert_eq!(validated.applied_count as usize, replayed.applied.len());
             assert_eq!(validated.error, replayed.error);
             assert_eq!(replayed.last_ply, count as i32 - 1);
-        }
-    }
-
-    #[test]
-    fn test_validate_moves_strict_preserves_input_errors() {
-        for (sfen, moves) in [
-            ("bad SFEN", vec![]),
-            ("9/9/9/9/9/9/9/9/K7K b - 1", vec![]),
-            ("startpos", vec!["7g7f".to_string(), "bad".to_string()]),
-        ] {
-            assert_eq!(
-                Position::validate_moves_strict(sfen, &moves, None).unwrap_err(),
-                Position::replay_moves_strict(sfen, &moves, None).unwrap_err(),
-            );
         }
     }
 

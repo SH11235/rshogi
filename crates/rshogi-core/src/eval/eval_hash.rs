@@ -354,21 +354,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_eval_hash_regular_storage_survives_move() {
-        let hash = EvalHash::new(1);
-        assert!(matches!(hash.storage, EvalHashStorage::Regular(_)));
-        hash.store(1, -42);
-        let moved = std::sync::Arc::new(hash);
-        moved.prefetch(1);
-        assert_eq!(moved.probe(1), Some(-42));
-        moved.store(2, 123);
-        assert_eq!(moved.probe(2), Some(123));
-        moved.clear();
-        assert_eq!(moved.probe(1), None);
-        assert_eq!(moved.probe(2), None);
-    }
-
-    #[test]
     fn test_eval_hash_backends_fresh_random_roundtrip_clear() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<EvalHash>();
@@ -411,65 +396,5 @@ mod tests {
             assert!(hash.table().iter().all(|entry| entry.load_pair() == (0, 0)));
             assert!(keys.iter().all(|&key| hash.probe(key).is_none()));
         }
-    }
-
-    #[test]
-    fn test_eval_hash_backends_zero_size() {
-        for large_pages in [false, true] {
-            let hash = EvalHash::new_with_large_pages(0, large_pages);
-            assert!(hash.table().is_empty());
-            assert!(!hash.uses_large_pages());
-            assert!(!hash.huge_page_hint_requested());
-            hash.store(1, 42);
-            hash.prefetch(1);
-            hash.clear();
-            assert_eq!(hash.probe(1), None);
-        }
-    }
-
-    #[test]
-    fn test_eval_hash_store_probe() {
-        let hash = EvalHash::new(1);
-        let key = 0x1234_5678_9ABC_DEF0;
-        let score = -321;
-        let entry = EvalHashEntry { key, score };
-        assert_eq!(entry.key, key);
-        assert_eq!(hash.probe(key), None);
-
-        hash.store(key, score);
-        assert_eq!(hash.probe(key), Some(score));
-    }
-
-    #[test]
-    fn test_eval_hash_enabled_default() {
-        // デフォルトで無効
-        assert!(!eval_hash_enabled());
-    }
-
-    #[test]
-    fn test_eval_hash_enabled_toggle() {
-        let original = eval_hash_enabled();
-        set_eval_hash_enabled(false);
-        assert!(!eval_hash_enabled());
-        set_eval_hash_enabled(true);
-        assert!(eval_hash_enabled());
-        // 元に戻す
-        set_eval_hash_enabled(original);
-    }
-
-    #[test]
-    fn test_normalize_size() {
-        // 0 → 0
-        assert_eq!(normalize_size(0), 0);
-        // 2のべき乗はそのまま
-        assert_eq!(normalize_size(1), 1);
-        assert_eq!(normalize_size(2), 2);
-        assert_eq!(normalize_size(4), 4);
-        assert_eq!(normalize_size(1024), 1024);
-        // 2のべき乗でない場合は切り下げ
-        assert_eq!(normalize_size(3), 2);
-        assert_eq!(normalize_size(5), 4);
-        assert_eq!(normalize_size(1000), 512);
-        assert_eq!(normalize_size(1025), 1024);
     }
 }

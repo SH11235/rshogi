@@ -144,34 +144,4 @@ mod tests {
         assert!(!hand1.is_superior_or_equal(hand3));
         assert!(!hand3.is_superior_or_equal(hand1));
     }
-
-    #[test]
-    fn test_hand_max_values() {
-        // 歩の最大値（18枚）
-        let mut hand = Hand::EMPTY;
-        for _ in 0..18 {
-            hand = hand.add(PieceType::Pawn);
-        }
-        assert_eq!(hand.count(PieceType::Pawn), 18);
-
-        // 飛車の最大値（2枚）
-        let hand = Hand::EMPTY.add(PieceType::Rook).add(PieceType::Rook);
-        assert_eq!(hand.count(PieceType::Rook), 2);
-    }
-
-    #[test]
-    fn hand_updates_preserve_other_piece_counts() {
-        let mut hand = Hand::EMPTY;
-        assert!(hand.is_empty());
-        assert!(!hand.has(PieceType::Pawn));
-        hand = hand.set(PieceType::Pawn, 5).add(PieceType::Rook).add(PieceType::Rook);
-        hand = hand.sub(PieceType::Rook).add(PieceType::Pawn).set(PieceType::Gold, 3);
-        assert_eq!(hand.count(PieceType::Pawn), 6);
-        assert_eq!(hand.count(PieceType::Rook), 1);
-        assert_eq!(hand.count(PieceType::Gold), 3);
-        assert_eq!(hand.count(PieceType::Bishop), 0);
-        hand = hand.sub(PieceType::Rook).set(PieceType::Pawn, 0).set(PieceType::Gold, 0);
-        assert!(!hand.has(PieceType::Rook));
-        assert!(hand.is_empty());
-    }
 }

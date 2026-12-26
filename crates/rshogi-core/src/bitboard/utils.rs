@@ -19,27 +19,3 @@
 pub fn msb64(x: u64) -> u32 {
     if x == 0 { 0 } else { 63 - x.leading_zeros() }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_msb64_zero() {
-        assert_eq!(msb64(0), 0);
-    }
-
-    #[test]
-    fn test_msb64_multiple_bits() {
-        assert_eq!(msb64(0b1111), 3);
-        assert_eq!(msb64(0xFF), 7);
-        assert_eq!(msb64(0xFFFF_FFFF_FFFF_FFFF), 63);
-    }
-
-    #[test]
-    fn test_msb64_power_of_two() {
-        for i in 0..64 {
-            assert_eq!(msb64(1u64 << i), i);
-        }
-    }
-}

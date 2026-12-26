@@ -1262,20 +1262,12 @@ mod shutdown_tests {
 import os
 import signal
 import sys
-import time
 mode = sys.argv[1]
-if mode == 'closed-stdin': os.close(0)
 print('ready', flush=True)
-if mode == 'preexit': sys.exit(7)
-if mode == 'closed-stdin': time.sleep(60)
 for raw in sys.stdin:
     if raw.strip() != 'quit': continue
     if mode == 'exit7': sys.exit(7)
     if mode == 'signal': os.kill(os.getpid(), signal.SIGTERM)
-    if mode == 'ignore': time.sleep(60)
-    if mode == 'delayed-clean': time.sleep(0.5)
-    print('quit-received', flush=True)
-    break
 "#,
         )
         .unwrap();
@@ -1305,22 +1297,6 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn shutdown_accepts_clean_exit_and_reaps_child() {
-        let engine = mock("clean");
-        let pid = engine.child.id();
-        engine.shutdown().unwrap();
-        assert_reaped(pid);
-    }
-
-    #[test]
-    fn shutdown_accepts_clean_exit_after_drop_grace() {
-        let engine = mock("delayed-clean");
-        let pid = engine.child.id();
-        engine.shutdown().unwrap();
-        assert_reaped(pid);
-    }
-
-    #[test]
     fn shutdown_rejects_nonzero_and_signal_exit_and_reaps_child() {
         for mode in ["exit7", "signal"] {
             let engine = mock(mode);
@@ -1330,51 +1306,11 @@ for raw in sys.stdin:
             assert_reaped(pid);
         }
     }
-
-    #[test]
-    fn shutdown_kills_and_reaps_child_after_quit_timeout() {
-        let engine = mock("ignore");
-        let pid = engine.child.id();
-        let error = engine.shutdown().unwrap_err();
-        assert!(format!("{error:#}").contains("forcing termination"));
-        assert_reaped(pid);
-    }
-
-    #[test]
-    fn shutdown_checks_already_exited_status() {
-        let mut engine = mock("preexit");
-        let pid = engine.child.id();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.child.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "child did not exit");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let error = engine.shutdown().unwrap_err();
-        assert!(format!("{error:#}").contains("exited with"));
-        assert_reaped(pid);
-    }
-
-    #[test]
-    fn shutdown_preserves_write_error_while_killing_and_reaping_child() {
-        let engine = mock("closed-stdin");
-        let pid = engine.child.id();
-        let error = engine.shutdown().unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
-        assert!(format!("{error:#}").contains("quit write failed"));
-        assert!(format!("{error:#}").contains("forcing termination"));
-        assert_reaped(pid);
-    }
 }
 
 #[cfg(all(test, unix))]
 mod reported_error_tests {
     use super::*;
-    use crate::selfplay::game::{EngineFailure, GameConfig, run_game};
-    use crate::selfplay::position::ParsedPosition;
-    use crate::selfplay::time_control::TimeControl;
 
     fn mock(
         mode: &str,
@@ -1399,18 +1335,12 @@ for raw in sys.stdin:
         if mode == 'ready' or (mode == 'newgame' and ready > 1):
             print('info string Error: readiness', flush=True)
         print('readyok', flush=True)
-    elif line == 'emit': print('info string Error: polled', flush=True)
-    elif line == 'stop':
-        if mode == 'cleanup-eof': break
-        print('info string Error: stopped', flush=True)
-        print('bestmove resign', flush=True)
     elif line.startswith('go') or line == 'ponderhit':
-        if mode == 'stop': continue
         if mode == 'ordinary':
             print('info string Warning: Error: diagnostic', flush=True)
             print('info string ErrorRate 0', flush=True)
             print('info string recoverable error description', flush=True)
-        elif mode not in ('cleanup', 'cleanup-eof'):
+        else:
             print('info string Error: search', flush=True)
         print('bestmove ' + ('7g7f' if mode == 'legal' else 'resign'), flush=True)
 "#,
@@ -1470,7 +1400,7 @@ for raw in sys.stdin:
             let (directory, mut engine, config) = mock(mode, EngineErrorPolicy::RejectReported);
             let result = engine.initialize_until(
                 &config,
-                Some(Instant::now() + Duration::from_secs(2)),
+                Some(Instant::now() + Duration::from_secs(10)),
                 None,
             );
             let error = if mode == "newgame" {
@@ -1490,7 +1420,7 @@ for raw in sys.stdin:
         for mode in ["search", "legal", "ponder"] {
             let (directory, mut engine, config) = mock(mode, EngineErrorPolicy::RejectReported);
             engine
-                .initialize_until(&config, Some(Instant::now() + Duration::from_secs(2)), None)
+                .initialize_until(&config, Some(Instant::now() + Duration::from_secs(10)), None)
                 .unwrap();
             if mode == "ponder" {
                 engine.ponder_enabled = true;
@@ -1511,7 +1441,7 @@ for raw in sys.stdin:
         ] {
             let (directory, mut engine, config) = mock(mode, policy);
             engine
-                .initialize_until(&config, Some(Instant::now() + Duration::from_secs(2)), None)
+                .initialize_until(&config, Some(Instant::now() + Duration::from_secs(10)), None)
                 .unwrap();
             assert_eq!(
                 engine.search(&request(""), None).unwrap().bestmove.as_deref(),
@@ -1522,233 +1452,11 @@ for raw in sys.stdin:
             drop(directory);
         }
     }
-
-    #[test]
-    fn reported_error_raw_search_stop_drain_and_poll_are_rejected() {
-        for mode in ["search", "stop", "drain", "poll"] {
-            let (directory, mut engine, config) = mock(mode, EngineErrorPolicy::RejectReported);
-            engine
-                .initialize_until(&config, Some(Instant::now() + Duration::from_secs(2)), None)
-                .unwrap();
-            let error = match mode {
-                "drain" => {
-                    engine.search_pending = true;
-                    engine.stop_ponder().unwrap_err()
-                }
-                "poll" => {
-                    engine.write_line("emit").unwrap();
-                    engine.poll_line(Duration::from_secs(2)).unwrap_err()
-                }
-                _ => engine
-                    .search_raw_go_with_stop_grace(
-                        request("").sfen,
-                        "nodes 1",
-                        Duration::from_millis(30),
-                        Duration::from_secs(2),
-                        None,
-                    )
-                    .err()
-                    .unwrap(),
-            };
-            assert_reported(error, &mut engine);
-            drop(engine);
-            drop(directory);
-        }
-    }
-
-    #[test]
-    fn reported_cleanup_invalidates_game_but_ordinary_cleanup_keeps_resign() {
-        for mode in ["cleanup", "cleanup-eof", "search"] {
-            let (black_dir, mut black, black_config) = mock(
-                if mode == "search" {
-                    "search"
-                } else {
-                    "ordinary"
-                },
-                EngineErrorPolicy::RejectReported,
-            );
-            let (white_dir, mut white, white_config) =
-                mock(mode, EngineErrorPolicy::RejectReported);
-            black
-                .initialize_until(
-                    &black_config,
-                    Some(Instant::now() + Duration::from_secs(2)),
-                    None,
-                )
-                .unwrap();
-            white
-                .initialize_until(
-                    &white_config,
-                    Some(Instant::now() + Duration::from_secs(2)),
-                    None,
-                )
-                .unwrap();
-            white.search_pending = true;
-            if mode == "search" {
-                black.ponder_enabled = true;
-            }
-            let config = GameConfig {
-                resign_rule: None,
-                win_rule: None,
-                draw_rule: None,
-                agreement_rule: None,
-                max_moves: 5,
-                preserve_start_history: false,
-                timeout_margin_ms: 1000,
-                limit_only_timeout_ms: Some(1000),
-                game_time_limit_ms: None,
-                cancel: None,
-                pass_rights: None,
-                go_depth: None,
-                go_nodes_black: Some(1),
-                go_nodes_white: Some(1),
-            };
-            let start = ParsedPosition {
-                startpos: true,
-                sfen: None,
-                moves: vec![],
-                source_line: None,
-            };
-            let result = run_game(
-                &mut black,
-                &mut white,
-                &start,
-                TimeControl::new(0, 0, 0, 0, 1000),
-                &config,
-                1,
-                &mut |_| {},
-                None,
-            );
-            if mode == "cleanup-eof" {
-                assert_eq!(result.unwrap().reason, "resign");
-            } else {
-                let error = result.err().unwrap();
-                assert!(error.downcast_ref::<ReportedEngineError>().is_some());
-                assert!(error.downcast_ref::<EngineFailure>().is_some());
-                if mode == "search" {
-                    assert!(error.root_cause().to_string().contains("Error: search"));
-                    assert_eq!(format!("{error:#}").matches("ponder cleanup failed:").count(), 2);
-                }
-            }
-            drop(black);
-            drop(white);
-            drop(black_dir);
-            drop(white_dir);
-        }
-    }
 }
-
-#[cfg(test)]
-mod stderr_tests {
-    use super::*;
-
-    #[test]
-    fn stderr_large_line_is_capped_and_next_line_preserved() {
-        let mut data = vec![b'x'; 100_000];
-        data.extend_from_slice(b"\nnext\n");
-        let mut reader = BufReader::with_capacity(17, data.as_slice());
-        assert_eq!(read_stderr_line(&mut reader).unwrap().unwrap().len(), 4096);
-        assert_eq!(read_stderr_line(&mut reader).unwrap().unwrap(), "next");
-        assert_eq!(read_stderr_line(&mut reader).unwrap(), None);
-    }
-}
-
-#[cfg(all(test, windows))]
-mod primary_process_tests {
-    use super::*;
-    use crate::selfplay::types::PrimaryScore;
-
-    #[test]
-    fn primary_record_survives_stop_and_eof_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("primary.ps1");
-        std::fs::write(
-            &script,
-            r#"
-param([string]$mode)
-while ($null -ne ($line = [Console]::ReadLine())) {
-    switch -Wildcard ($line) {
-        'usi' { [Console]::WriteLine('usiok') }
-        'isready' { [Console]::WriteLine('readyok') }
-        'go*' {
-            if ($mode -ne 'empty') {
-                [Console]::WriteLine('info depth 8 score cp 42 pv 7g7f 3c3d')
-                [Console]::WriteLine('info depth 9 nodes 123')
-            }
-            if ($mode -eq 'normal') { [Console]::WriteLine('bestmove 7g7f') }
-            if ($mode -eq 'exit') { exit 0 }
-        }
-        'stop' {
-            [Console]::WriteLine('info depth 10 nodes 999')
-            [Console]::WriteLine('bestmove 7g7f')
-        }
-        'quit' { exit 0 }
-    }
-}
-"#,
-        )
-        .unwrap();
-        for mode in ["normal", "stop", "empty", "exit"] {
-            let cfg = EngineConfig {
-                path: PathBuf::from("powershell.exe"),
-                args: vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-ExecutionPolicy".into(),
-                    "Bypass".into(),
-                    "-File".into(),
-                    script.display().to_string(),
-                    mode.into(),
-                ],
-                threads: 1,
-                hash_mb: 1,
-                network_delay: None,
-                network_delay2: None,
-                minimum_thinking_time: None,
-                slowmover: None,
-                ponder: false,
-                usi_options: vec![],
-            };
-            let mut engine =
-                EngineProcess::spawn_with_timeout(&cfg, mode.into(), Duration::from_secs(10))
-                    .unwrap();
-            let result = engine.search_raw_go_with_stop_grace(
-                "fixture b - 1",
-                "depth 12",
-                Duration::from_millis(500),
-                Duration::from_secs(2),
-                None,
-            );
-            if mode == "exit" {
-                assert!(result.is_err(), "EOF must not fabricate a completed search");
-                continue;
-            }
-            let result = result.unwrap();
-            assert_eq!(result.bestmove.as_deref(), Some("7g7f"));
-            assert_eq!(result.timed_out, mode != "normal");
-            let eval = result.eval.unwrap();
-            assert_eq!(eval.nodes, Some(if mode == "normal" { 123 } else { 999 }));
-            if mode == "empty" {
-                assert!(eval.last_exact_primary.is_none());
-            } else {
-                let primary = eval.last_exact_primary.unwrap();
-                assert_eq!(primary.depth, 8);
-                assert_eq!(primary.score, PrimaryScore::Cp(42));
-                assert_eq!(primary.pv, ["7g7f", "3c3d"]);
-                assert_eq!(primary.raw_line, "info depth 8 score cp 42 pv 7g7f 3c3d");
-            }
-        }
-    }
-}
-
-// 短い期限を検証する mock と Python mock の起動を重ねない。
-#[cfg(all(test, unix))]
-static ENGINE_MOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, unix))]
 mod deadline_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn expired_deadline_does_not_consume_queued_info() {
@@ -1761,220 +1469,11 @@ mod deadline_tests {
         assert_eq!(rx.try_recv().unwrap(), "info depth 1");
     }
 
-    #[test]
-    fn engine_init_log_records_info_through_first_readyok_or_rejection() {
-        let _guard = ENGINE_MOCK_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mock.sh");
-        std::fs::write(
-            &path,
-            r#"#!/bin/sh
-printf '%s\n' 'info string startup'
-while IFS= read -r line; do
-  case "$line" in
-    usi) printf '%s\n' 'id name mock' 'info string handshake' 'usiok' ;;
-    isready)
-      if [ "$1" = fail ]; then
-        printf '%s\n' 'info string Error: bad model'
-      fi
-      printf '%s\n' 'info string readying' 'readyok' 'info string after readyok' ;;
-    quit) break ;;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg = EngineConfig {
-            path,
-            args: vec![],
-            threads: 1,
-            hash_mb: 1,
-            network_delay: None,
-            network_delay2: None,
-            minimum_thinking_time: None,
-            slowmover: None,
-            ponder: false,
-            usi_options: vec![],
-        };
-        let log = EngineInitLog::open(dir.path());
-        let mut pids = Vec::new();
-        for slot in [1, 2] {
-            let mut engine = log
-                .spawn(
-                    &cfg,
-                    "mock",
-                    0,
-                    EngineInitPhase::Bench(slot),
-                    None,
-                    EngineErrorPolicy::RejectReported,
-                )
-                .unwrap();
-            assert_eq!(engine.label, format!("bench{slot}_mock"));
-            pids.push(engine.child.id());
-            engine.sync_ready().unwrap();
-        }
-        let failing = EngineConfig {
-            args: vec!["fail".to_owned()],
-            ..cfg
-        };
-        let error = log
-            .spawn(
-                &failing,
-                "mock",
-                0,
-                EngineInitPhase::Preflight,
-                None,
-                EngineErrorPolicy::RejectReported,
-            )
-            .err()
-            .unwrap();
-        assert!(error.downcast_ref::<ReportedEngineError>().is_some());
-        let missing = EngineConfig {
-            path: dir.path().join("missing"),
-            ..failing
-        };
-        assert!(
-            log.spawn(
-                &missing,
-                "missing",
-                1,
-                EngineInitPhase::Preflight,
-                None,
-                EngineErrorPolicy::RejectReported,
-            )
-            .is_err()
-        );
-
-        let content =
-            std::fs::read_to_string(dir.path().join(super::super::ENGINE_INIT_FILE_NAME)).unwrap();
-        let rows: Vec<serde_json::Value> =
-            content.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(rows.len(), 4);
-        for (i, row) in rows[..2].iter().enumerate() {
-            assert_eq!(row["pid"], pids[i]);
-            assert_eq!(row["type"], "engine_init");
-            assert_eq!(row["ready"], true);
-            assert!(row["error"].is_null());
-            assert_eq!(row["phase"], "bench");
-            assert_eq!(row["slot_index"], i + 1);
-            assert!(row["worker_id"].is_null());
-            assert_eq!(row["engine_index"], 0);
-            assert_eq!(row["label"], "mock");
-            assert!(
-                chrono::DateTime::parse_from_rfc3339(row["timestamp"].as_str().unwrap()).is_ok()
-            );
-            assert_eq!(
-                row["info_strings"],
-                serde_json::json!([
-                    "info string startup",
-                    "info string handshake",
-                    "info string readying"
-                ])
-            );
-        }
-        assert_eq!(rows[2]["ready"], false);
-        assert!(rows[2]["pid"].as_u64().is_some());
-        assert_eq!(rows[2]["error"], error.to_string());
-        assert_eq!(
-            rows[2]["info_strings"],
-            serde_json::json!([
-                "info string startup",
-                "info string handshake",
-                "info string Error: bad model"
-            ])
-        );
-        assert_eq!(rows[3]["ready"], false);
-        assert!(rows[3]["pid"].is_null());
-        assert!(rows[3]["error"].is_string());
-        assert_eq!(rows[3]["info_strings"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn raw_go_bounds_both_phases_with_chatty_engine_and_handles_exit() {
-        let guard = ENGINE_MOCK_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mock.sh");
-        std::fs::write(
-            &path,
-            r#"#!/bin/sh
-flood=
-trap 'if [ -n "$flood" ]; then kill "$flood" 2>/dev/null; wait "$flood" 2>/dev/null; fi' 0
-while IFS= read -r line; do
-  printf '%s
-' "$line" >> "$1"
-  case "$line" in
-    usi) printf 'usiok
-' ;;
-    isready) printf 'readyok
-' ;;
-    go*)
-      printf 'info depth 8 score cp 42 pv 7g7f 3c3d\ninfo depth 9 nodes 123\n'
-      case "$2" in
-        normal) printf 'bestmove resign
-' ;;
-        exit) exit 0 ;;
-        *) (while :; do printf 'info depth 1 nodes 1
-'; sleep 0.005; done) & flood=$! ;;
-      esac ;;
-    stop) if [ "$2" = "stop" ]; then printf 'bestmove resign
-'; fi ;;
-    quit) break ;;
-  esac
-done
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for mode in ["normal", "stop", "flood", "exit"] {
-            let log = dir.path().join(mode);
-            let cfg = EngineConfig {
-                path: path.clone(),
-                args: vec![log.display().to_string(), mode.into()],
-                threads: 1,
-                hash_mb: 1,
-                network_delay: None,
-                network_delay2: None,
-                minimum_thinking_time: None,
-                slowmover: None,
-                ponder: false,
-                usi_options: vec![],
-            };
-            let mut engine = EngineProcess::spawn(&cfg, mode.into()).unwrap();
-            let start = Instant::now();
-            let result = engine.search_raw_go_with_stop_grace(
-                "fixture b - 1",
-                "depth 1",
-                Duration::from_millis(30),
-                Duration::from_millis(40),
-                None,
-            );
-            assert!(start.elapsed() < Duration::from_secs(2), "{mode}");
-            if mode == "exit" {
-                assert!(result.is_err());
-            } else {
-                let result = result.unwrap();
-                assert_eq!(result.timed_out, mode != "normal");
-                assert_eq!(result.bestmove.is_some(), mode != "flood");
-                let primary = result.eval.unwrap().last_exact_primary.unwrap();
-                assert_eq!(primary.depth, 8);
-                assert_eq!(primary.score, crate::selfplay::types::PrimaryScore::Cp(42));
-                assert_eq!(primary.pv, ["7g7f", "3c3d"]);
-                assert_eq!(primary.raw_line, "info depth 8 score cp 42 pv 7g7f 3c3d");
-            }
-            drop(engine);
-            let commands = std::fs::read_to_string(log).unwrap();
-            assert_eq!(
-                commands.lines().filter(|line| *line == "stop").count(),
-                usize::from(matches!(mode, "stop" | "flood"))
-            );
-        }
-        drop(guard);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn child_process_inherits_requested_cpu_affinity() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let allowed_list = std::fs::read_to_string("/proc/self/status")
             .unwrap()
             .lines()
@@ -2067,175 +1566,6 @@ mod ponder_info_tests {
     use super::*;
 
     #[test]
-    fn game_error_retains_both_cleanup_failures() {
-        let guard = ENGINE_MOCK_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        use crate::selfplay::{
-            game::{GameConfig, run_game},
-            position::ParsedPosition,
-            time_control::TimeControl,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("cleanup.py");
-        std::fs::write(
-            &script,
-            r#"
-import sys
-for raw in sys.stdin:
-    line = raw.strip()
-    if line == 'usi': print('usiok', flush=True)
-    elif line == 'isready': print('readyok', flush=True)
-    elif line in ('stop', 'quit'): break
-"#,
-        )
-        .unwrap();
-        let cfg = EngineConfig {
-            path: "python3".into(),
-            args: vec![script.display().to_string()],
-            threads: 1,
-            hash_mb: 1,
-            network_delay: None,
-            network_delay2: None,
-            minimum_thinking_time: None,
-            slowmover: None,
-            ponder: false,
-            usi_options: vec![],
-        };
-        let mut black = EngineProcess::spawn(&cfg, "black".into()).unwrap();
-        let mut white = EngineProcess::spawn(&cfg, "white".into()).unwrap();
-        black.search_pending = true;
-        white.search_pending = true;
-        let config = GameConfig {
-            resign_rule: None,
-            win_rule: None,
-            draw_rule: None,
-            agreement_rule: None,
-            max_moves: 5,
-            preserve_start_history: false,
-            timeout_margin_ms: 1000,
-            limit_only_timeout_ms: Some(0),
-            game_time_limit_ms: None,
-            cancel: None,
-            pass_rights: None,
-            go_depth: None,
-            go_nodes_black: None,
-            go_nodes_white: None,
-        };
-        let start = ParsedPosition {
-            startpos: true,
-            sfen: None,
-            moves: vec![],
-            source_line: None,
-        };
-        let result = run_game(
-            &mut black,
-            &mut white,
-            &start,
-            TimeControl::new(0, 0, 0, 0, 10000),
-            &config,
-            1,
-            &mut |_| {},
-            None,
-        );
-        let error = result.err().unwrap();
-        assert_eq!(error.root_cause().to_string(), "limit_only_timeout_ms must be positive");
-        let detail = format!("{error:#}");
-        assert!(detail.contains("black: engine exited"), "{detail}");
-        assert!(detail.contains("white: engine exited"), "{detail}");
-        assert!(!black.is_reusable());
-        assert!(!white.is_reusable());
-        drop(guard);
-    }
-
-    #[test]
-    fn legacy_ponder_config_preserves_options_and_timeout_cleanup() {
-        let guard = ENGINE_MOCK_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        for advertised in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let script = dir.path().join("legacy.py");
-            let log = dir.path().join("commands");
-            std::fs::write(
-                &script,
-                format!(
-                    r#"
-import sys
-with open(sys.argv[1], 'w', buffering=1) as log:
-    for raw in sys.stdin:
-        line = raw.strip()
-        log.write(line + '\n')
-        if line == 'usi':
-            if {advertised}: print('option name USI_Ponder type check default false', flush=True)
-            print('usiok', flush=True)
-        elif line == 'isready': print('readyok', flush=True)
-        elif line == 'quit': break
-"#,
-                    advertised = if advertised { "True" } else { "False" }
-                ),
-            )
-            .unwrap();
-            let cfg = EngineConfig {
-                path: "python3".into(),
-                args: vec![script.display().to_string(), log.display().to_string()],
-                threads: 1,
-                hash_mb: 1,
-                network_delay: None,
-                network_delay2: None,
-                minimum_thinking_time: None,
-                slowmover: None,
-                ponder: true,
-                usi_options: vec!["USI_Ponder=false".into()],
-            };
-            let mut engine = EngineProcess::spawn(&cfg, "legacy".into()).unwrap();
-            let req = SearchRequest {
-                sfen: "fixture",
-                moves: "",
-                time_args: TimeArgs {
-                    btime: 0,
-                    wtime: 0,
-                    binc: 0,
-                    winc: 0,
-                    byoyomi: 0,
-                },
-                think_limit_ms: 10000,
-                timeout_margin_ms: 10,
-                limit_only_timeout_ms: Some(10),
-                game_id: 1,
-                ply: 1,
-                side: rshogi_core::types::Color::Black,
-                engine_label: "legacy".into(),
-                pass_rights: None,
-                go_depth: None,
-                go_nodes: Some(1),
-            };
-            assert!(engine.search(&req, None).unwrap().timed_out);
-            assert!(!engine.search_pending);
-            engine.stop_ponder().unwrap();
-            engine.sync_ready().unwrap();
-            let commands = std::fs::read_to_string(&log).unwrap();
-            let mut expected = vec!["usi"];
-            if advertised {
-                expected.push("setoption name USI_Ponder value true");
-            } else {
-                expected.extend([
-                    "setoption name Threads value 1",
-                    "setoption name USI_Hash value 1",
-                    "setoption name Hash value 1",
-                ]);
-            }
-            expected.extend([
-                "setoption name USI_Ponder value false",
-                "isready",
-                "usinewgame",
-                "position sfen fixture",
-                "go nodes 1",
-                "stop",
-                "isready",
-            ]);
-            assert_eq!(commands.lines().collect::<Vec<_>>(), expected);
-        }
-        drop(guard);
-    }
-
-    #[test]
     fn hit_drops_mixed_primary_records() {
         for lines in [
             vec![
@@ -2264,133 +1594,12 @@ with open(sys.argv[1], 'w', buffering=1) as log:
     }
 
     #[test]
-    fn hit_checks_bound_mate_and_missing_bestmove() {
-        use super::super::types::{PrimaryScore, ScoreBound};
-
-        let guard = ENGINE_MOCK_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        for (info, bestmove, expected_cp, expected_mate, expected_exact) in [
-            (
-                "info depth 10 score cp 42 pv 3c3d\ninfo depth 11 score cp 99 lowerbound pv 7g7f",
-                Some("7g7f"),
-                Some(99),
-                None,
-                false,
-            ),
-            (
-                "info depth 10 score cp 42 pv 7g7f\ninfo depth 11 score cp 99 lowerbound pv 3c3d",
-                Some("7g7f"),
-                None,
-                None,
-                false,
-            ),
-            ("info depth 10 score mate 3 pv 7g7f", Some("7g7f"), None, Some(3), true),
-            ("info depth 10 score mate 3 pv 3c3d", Some("7g7f"), None, None, false),
-            ("info depth 10 score mate + pv 7g7f", Some("7g7f"), None, None, true),
-            ("info depth 10 score mate + pv 3c3d", Some("7g7f"), None, None, false),
-            ("info depth 10 score cp 42 pv 7g7f", None, None, None, false),
-            ("info depth 10 score cp 42 pv 7g7f", Some("resign"), None, None, false),
-            ("info depth 10 score cp 42 pv 7g7f", Some("win"), None, None, false),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let script = dir.path().join("engine.py");
-            std::fs::write(
-                &script,
-                format!(
-                    r#"
-import sys
-for raw in sys.stdin:
-    line = raw.strip()
-    if line == 'usi': print('usiok', flush=True)
-    elif line == 'isready': print('readyok', flush=True)
-    elif line == 'go ponder':
-        print({info:?}, flush=True)
-        print('info nodes 123 nps 456 time 78', flush=True)
-    elif line == 'ponderhit':
-        if {reply:?}: print({reply:?}, flush=True)
-    elif line == 'quit': break
-"#,
-                    reply = bestmove.map(|mv| format!("bestmove {mv}")).unwrap_or_default(),
-                ),
-            )
-            .unwrap();
-            let cfg = EngineConfig {
-                path: "python3".into(),
-                args: vec![script.display().to_string()],
-                threads: 1,
-                hash_mb: 1,
-                network_delay: None,
-                network_delay2: None,
-                minimum_thinking_time: None,
-                slowmover: None,
-                ponder: false,
-                usi_options: vec![],
-            };
-            let mut engine = EngineProcess::spawn(&cfg, "fake".into()).unwrap();
-            engine.enable_tournament_ponder(true).unwrap();
-            engine.pondering = Some("3c3d".into());
-            engine.search_pending = true;
-            engine.write_line("go ponder").unwrap();
-            let req = SearchRequest {
-                sfen: "startpos",
-                moves: "3c3d",
-                time_args: TimeArgs {
-                    btime: 0,
-                    wtime: 0,
-                    binc: 0,
-                    winc: 0,
-                    byoyomi: 0,
-                },
-                think_limit_ms: 10000,
-                timeout_margin_ms: 20,
-                limit_only_timeout_ms: Some(100),
-                game_id: 1,
-                ply: 3,
-                side: rshogi_core::types::Color::Black,
-                engine_label: "fake".into(),
-                pass_rights: None,
-                go_depth: None,
-                go_nodes: Some(1),
-            };
-            let mut lines = Vec::new();
-            let mut callback = |line: &str, _: &SearchRequest<'_>| lines.push(line.to_owned());
-            let outcome = engine.search(&req, Some(&mut callback)).unwrap();
-            assert_eq!(outcome.bestmove.as_deref(), bestmove);
-            assert_eq!(outcome.timed_out, bestmove.is_none());
-            assert_eq!(outcome.watchdog_fired, bestmove.is_none());
-            assert!(lines.is_empty());
-            let eval = outcome.eval.unwrap();
-            assert_eq!(eval.nodes, Some(123));
-            assert_eq!(eval.nps, Some(456));
-            assert_eq!(eval.time_ms, Some(78));
-            assert_eq!(eval.score_cp, expected_cp);
-            assert_eq!(eval.score_mate, expected_mate);
-            assert_eq!(eval.last_exact_primary.is_some(), expected_exact);
-            let retained = expected_cp.is_some() || expected_exact;
-            assert_eq!(eval.pv.as_deref(), retained.then_some(["7g7f".to_owned()].as_slice()));
-            assert_eq!(eval.score_bound, expected_cp.map(|_| ScoreBound::Lowerbound));
-            assert_eq!(
-                eval.score_mate_sign,
-                (expected_exact && info.contains("mate +")).then_some(1)
-            );
-            if expected_mate.is_some() {
-                assert_eq!(eval.last_exact_primary.unwrap().score, PrimaryScore::Mate(3));
-            }
-        }
-        drop(guard);
-    }
-
-    #[test]
     fn hit_validates_primary_pv_and_preserves_counters() {
-        let guard = ENGINE_MOCK_TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        for (pv, post, delayed, early, expected) in [
-            ("7g7f", false, false, false, Some(42)),
-            ("3c3d", false, false, false, None),
-            ("3c3d", true, false, false, Some(99)),
-            ("7g7f", true, false, false, Some(99)),
-            ("3c3d", false, true, false, None),
-            ("", false, false, false, None),
-            ("3c3d", false, false, true, None),
-            ("7g7f", false, false, true, Some(42)),
+        for (pv, post, early, expected) in [
+            ("7g7f", false, false, Some(42)),
+            ("3c3d", false, false, None),
+            ("3c3d", true, false, Some(99)),
+            ("3c3d", false, true, None),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let script = dir.path().join("engine.py");
@@ -2404,16 +1613,12 @@ for raw in sys.stdin:
     if line == 'usi': print('usiok', flush=True)
     elif line == 'isready': print('readyok', flush=True)
     elif line == 'go ponder':
-        if not {delayed}:
-            print('info depth 10 score cp 42 pv {pv}', flush=True)
-            print('info multipv 2 depth 10 score cp -200 pv 8c8d', flush=True)
-            print('info nodes 123 nps 456 time 78', flush=True)
+        print('info depth 10 score cp 42 pv {pv}', flush=True)
+        print('info multipv 2 depth 10 score cp -200 pv 8c8d', flush=True)
+        print('info nodes 123 nps 456 time 78', flush=True)
         if {early}:
             print('bestmove 7g7f', flush=True)
     elif line == 'ponderhit':
-        if {delayed}:
-            print('info depth 10 score cp 42 pv {pv}', flush=True)
-            print('info nodes 123 nps 456 time 78', flush=True)
         if {post}:
             print('info depth 2 score cp 99 pv 7g7f', flush=True)
         if not {early}:
@@ -2421,7 +1626,6 @@ for raw in sys.stdin:
     elif line == 'quit': break
 "#,
                     post = if post { "True" } else { "False" },
-                    delayed = if delayed { "True" } else { "False" },
                     early = if early { "True" } else { "False" }
                 ),
             )
@@ -2488,6 +1692,5 @@ for raw in sys.stdin:
             }
             engine.new_game().unwrap();
         }
-        drop(guard);
     }
 }

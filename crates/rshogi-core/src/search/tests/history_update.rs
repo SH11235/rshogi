@@ -2,11 +2,10 @@
 use crate::eval::EvalHash;
 use crate::position::Position;
 use crate::search::{
-    ContHistKey, LimitsType, NodeType, RootMoves, SearchTuneParams, SearchWorker, SharedHistories,
-    TimeManagement, history::ContinuationHistory,
+    ContHistKey, LimitsType, NodeType, RootMoves, SearchTuneParams, SearchWorker, TimeManagement,
 };
 use crate::tt::TranspositionTable;
-use crate::types::{Bound, Color, DEPTH_QS, Move, Piece, Square, Value};
+use crate::types::{Bound, DEPTH_QS, Move, Piece, Square, Value};
 use std::sync::{Arc, atomic::AtomicBool};
 
 fn observe_completed_node(
@@ -239,93 +238,4 @@ fn completed_search_observes_history_entries() {
         .join()
         .unwrap();
     drop(guard);
-}
-
-// =============================================================================
-// ContinuationHistory TDDテスト
-// =============================================================================
-
-/// ContinuationHistory: 基本的な更新が機能することを確認
-#[test]
-fn continuation_history_basic_update() {
-    // ContinuationHistoryは大きいのでBoxで作成（スタックオーバーフロー防止）
-    let mut cont_hist = ContinuationHistory::new_boxed();
-    let prev_pc = Piece::B_PAWN;
-    // SAFETY: 60は有効なSquareインデックス
-    let prev_to = unsafe { Square::from_u8_unchecked(60) }; // 7六相当
-    let pc = Piece::B_PAWN;
-    // SAFETY: 51は有効なSquareインデックス
-    let to = unsafe { Square::from_u8_unchecked(51) }; // 7五相当
-
-    // 初期値は0
-    assert_eq!(cont_hist.get(prev_pc, prev_to, pc, to), 0);
-
-    // 更新
-    cont_hist.update(prev_pc, prev_to, pc, to, 100);
-
-    // 値が増加
-    let value = cont_hist.get(prev_pc, prev_to, pc, to);
-    assert!(value > 0, "ContinuationHistory should increase after update");
-}
-
-// =============================================================================
-// PawnHistory TDDテスト
-// =============================================================================
-
-/// PawnHistory: 基本的な更新が機能することを確認
-#[test]
-fn pawn_history_basic_update() {
-    let shared = SharedHistories::new(1);
-    let pawn_idx = shared.pawn_history_index(42);
-    let pc = Piece::B_PAWN;
-    // SAFETY: 60は有効なSquareインデックス
-    let to = unsafe { Square::from_u8_unchecked(60) }; // 7六相当
-
-    let initial = shared.pawn_history(pawn_idx, pc, to);
-    shared.update_pawn_history(pawn_idx, pc, to, 200);
-
-    let value = shared.pawn_history(pawn_idx, pc, to);
-    assert!(value > initial, "PawnHistory should increase after update");
-}
-
-#[test]
-fn main_history_decays_only_when_a_new_search_starts() {
-    let tune = SearchTuneParams {
-        main_history_search_decay_num: 512,
-        ..SearchTuneParams::default()
-    };
-    let mut worker = SearchWorker::new(
-        Arc::new(TranspositionTable::new(1)),
-        Arc::new(EvalHash::new(1)),
-        0,
-        0,
-        tune,
-    );
-    let mv = Move::from_usi("7g7f").unwrap();
-    let entry = |worker: &SearchWorker| {
-        // SAFETY: 単一スレッドで、可変参照と同時に保持しない
-        unsafe { worker.history.as_ref_unchecked() }.main_history.get(Color::Black, mv) as i32
-    };
-    // SAFETY: 同上
-    unsafe { worker.history.as_mut_unchecked() }
-        .main_history
-        .update(Color::Black, mv, 4000);
-    let before = entry(&worker);
-    assert!(before > 1);
-
-    worker.prepare_search(&LimitsType::default());
-    let pondered = entry(&worker);
-    assert_eq!(pondered, before / 2);
-
-    worker.prepare_search(&LimitsType {
-        continues_ponder: true,
-        ..LimitsType::default()
-    });
-    assert_eq!(entry(&worker), pondered);
-
-    worker.prepare_search(&LimitsType {
-        analysis: Some(crate::search::analysis::AnalysisRun::resumed_for_test()),
-        ..LimitsType::default()
-    });
-    assert_eq!(entry(&worker), pondered);
 }

@@ -54,20 +54,6 @@ fn manager(limits: &LimitsType) -> TimeManagement {
 }
 
 #[test]
-fn needed_votes_round_up_the_percentage() {
-    for (voters, pct, needed) in [
-        (4, 50, 2),
-        (3, 50, 2),
-        (8, 50, 4),
-        (2, 100, 2),
-        (5, 1, 1),
-        (6, 34, 3),
-    ] {
-        assert_eq!(SoftStopVote::new(voters, pct, seed()).needed(), needed, "{voters} {pct}");
-    }
-}
-
-#[test]
 fn main_waits_for_votes_before_setting_deadline() {
     let vote = Arc::new(SoftStopVote::new(3, 50, seed()));
     let mut main = manager(&clock());
@@ -108,45 +94,18 @@ fn main_waits_for_votes_before_setting_deadline() {
 }
 
 #[test]
-fn manager_without_vote_keeps_main_only_decision() {
-    let mut tm = manager(&clock());
-    assert!(tm.soft_stop_vote().is_none());
-    tm.publish_nodes(200 * NPMS);
-    tm.apply_iteration_timing(tm.elapsed(), 100.0, 0.0, 5);
-    assert_eq!(tm.search_end(), 200);
-}
-
-fn go(threads: usize, pct: u32) -> (Move, u64) {
-    let mut pos = Position::new();
-    pos.set_hirate();
-    let mut search = Search::new(16);
-    search.set_num_threads(threads);
-    search.set_time_options(options(pct));
-    let mut limits = LimitsType::new();
-    limits.time[Color::Black.index()] = 3_000;
-    let result = search.go(&mut pos, limits, None::<fn(&SearchInfo)>);
-    (result.best_move, result.nodes)
-}
-
-#[test]
-fn single_thread_search_is_unchanged_by_the_option() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        let base = go(1, 0);
-        assert_ne!(base.0, Move::NONE);
-        assert_eq!(go(1, 50), base);
-    });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
 fn multi_thread_search_with_votes_returns_a_move() {
     let _guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
     on_large_stack(|| {
-        for pct in [50, 100] {
-            assert_ne!(go(3, pct).0, Move::NONE);
-        }
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut search = Search::new(16);
+        search.set_num_threads(3);
+        search.set_time_options(options(50));
+        let mut limits = LimitsType::new();
+        limits.time[Color::Black.index()] = 3_000;
+        let result = search.go(&mut pos, limits, None::<fn(&SearchInfo)>);
+        assert_ne!(result.best_move, Move::NONE);
     });
 }

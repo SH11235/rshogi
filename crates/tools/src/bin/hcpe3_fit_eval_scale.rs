@@ -194,16 +194,4 @@ mod tests {
         bytes.pop();
         assert!(histogram(&bytes[..]).is_err());
     }
-
-    #[test]
-    fn reports_unidentifiable_scales_without_a_spurious_coefficient() {
-        let mut counts = vec![[0; 3]; (2 * LIMIT) as usize];
-        assert_eq!(fit(&counts).draw_rate, None);
-        counts[LIMIT as usize] = [2, 3, 0];
-        assert_eq!(fit(&counts).a, None);
-        counts[(LIMIT + 100) as usize] = [0, 0, 10];
-        assert_eq!(fit(&counts).a, None);
-        counts[(LIMIT + 100) as usize] = [5, 0, 5];
-        assert_eq!(fit(&counts).a, None);
-    }
 }

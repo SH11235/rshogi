@@ -52,7 +52,8 @@ fn brute_force_after_check(pos: &mut Position, plies: u8, restrict_one_ply: bool
     distances & (u8::MAX << longest_minimum)
 }
 
-fn compare_derived_positions(paths: u64) -> Result<()> {
+#[test]
+fn short_probe_matches_full_legal_move_search() -> Result<()> {
     KING_STEP_EVASIONS.set(0);
     ONE_PLY_WITH_LAZY_PINS.set(0);
     let stop = AtomicBool::new(false);
@@ -128,7 +129,7 @@ fn compare_derived_positions(paths: u64) -> Result<()> {
         let mut root = Position::new();
         root.set_sfen(sfen)?;
         compare(&mut root);
-        for path in 0..paths {
+        for path in 0..8 {
             let mut pos = root.clone();
             let mut seed = root.key().wrapping_add(path + 1);
             for ply in 1..=6 {
@@ -169,15 +170,4 @@ fn compare_derived_positions(paths: u64) -> Result<()> {
         ONE_PLY_WITH_LAZY_PINS.get()
     );
     Ok(())
-}
-
-#[test]
-fn short_probe_matches_full_legal_move_search() -> Result<()> {
-    compare_derived_positions(8)
-}
-
-#[test]
-#[ignore = "各根から64経路の派生局面を照合する"]
-fn short_probe_matches_full_legal_move_search_large() -> Result<()> {
-    compare_derived_positions(64)
 }

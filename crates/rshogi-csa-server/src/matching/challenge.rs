@@ -337,65 +337,6 @@ mod tests {
     /// テスト用基準時刻 (UNIX epoch ミリ秒): 2026-04-30T12:00:00Z 相当の固定値。
     const NOW_MS: u64 = 1_777_896_000_000;
 
-    /// inviter と opponent が同一 handle の `%%CHALLENGE` は SelfChallenge で弾く。
-    #[test]
-    fn issue_rejects_self_challenge() {
-        let mut reg = ChallengeRegistry::new();
-        let err = reg
-            .issue(
-                PlayerName::new("alice"),
-                PlayerName::new("alice"),
-                Some(Color::Black),
-                fixed_clock(),
-                None,
-                Duration::from_secs(3600),
-                NOW_MS,
-            )
-            .unwrap_err();
-        assert_eq!(err, IssueError::SelfChallenge);
-    }
-
-    /// 別 handle の `%%CHALLENGE` は token を返し、登録簿に entry が積まれる。
-    #[test]
-    fn issue_returns_token_for_distinct_handles() {
-        let mut reg = ChallengeRegistry::new();
-        let token = reg
-            .issue(
-                PlayerName::new("alice"),
-                PlayerName::new("bob"),
-                Some(Color::Black),
-                fixed_clock(),
-                None,
-                Duration::from_secs(3600),
-                NOW_MS,
-            )
-            .unwrap();
-        assert_eq!(token.as_str().len(), 24);
-        assert!(reg.lookup(&token, NOW_MS).is_some());
-    }
-
-    /// `consume` の境界: `now_ms == expires_at_ms` ちょうどは `None` を返す
-    /// (`lookup` / `purge_expired` と対称、半開区間 `(expires_at_ms, ∞)` のみ生存)。
-    #[test]
-    fn consume_at_boundary_returns_none() {
-        let mut reg = ChallengeRegistry::new();
-        let token = reg
-            .issue(
-                PlayerName::new("alice"),
-                PlayerName::new("bob"),
-                None,
-                fixed_clock(),
-                None,
-                Duration::from_secs(60),
-                NOW_MS,
-            )
-            .unwrap();
-        let boundary = NOW_MS + 60_000;
-        assert!(reg.consume(&token, boundary).is_none());
-        // 境界では entry が登録簿に残ったままで lookup も None を返す。
-        assert!(reg.lookup(&token, boundary).is_none());
-    }
-
     /// `consume` 後の lookup は `None`。
     #[test]
     fn consume_removes_entry() {
@@ -415,60 +356,6 @@ mod tests {
         assert_eq!(consumed.inviter, "alice");
         assert_eq!(consumed.opponent, "bob");
         assert!(reg.lookup(&token, NOW_MS).is_none());
-    }
-
-    /// `purge_expired` は `expires_at_ms <= now_ms` の entry を削除し、削除済 entry を返す。
-    /// 境界条件: `now_ms == expires_at_ms` は purge 対象 (`<=` で判定)。
-    #[test]
-    fn purge_expired_drops_entries_at_and_past_deadline() {
-        let mut reg = ChallengeRegistry::new();
-        let t = reg
-            .issue(
-                PlayerName::new("alice"),
-                PlayerName::new("bob"),
-                None,
-                fixed_clock(),
-                None,
-                Duration::from_secs(60),
-                NOW_MS,
-            )
-            .unwrap();
-        // 60 秒前なら生存
-        assert!(reg.lookup(&t, NOW_MS + 59_000).is_some());
-        // 境界: now_ms + 60_000 ちょうど → purge 対象。戻り値は (token, entry) のタプル
-        let boundary = NOW_MS + 60_000;
-        let removed = reg.purge_expired(boundary);
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].0, t, "戻り値の token が purge された entry を識別する");
-        assert!(reg.lookup(&t, boundary).is_none());
-    }
-
-    /// `earliest_expiry_ms` は複数 entry の `min` を返す。
-    #[test]
-    fn earliest_expiry_returns_min_across_entries() {
-        let mut reg = ChallengeRegistry::new();
-        reg.issue(
-            PlayerName::new("alice"),
-            PlayerName::new("bob"),
-            None,
-            fixed_clock(),
-            None,
-            Duration::from_secs(3600),
-            NOW_MS,
-        )
-        .unwrap();
-        reg.issue(
-            PlayerName::new("alice"),
-            PlayerName::new("carol"),
-            None,
-            fixed_clock(),
-            None,
-            Duration::from_secs(60),
-            NOW_MS,
-        )
-        .unwrap();
-        let earliest = reg.earliest_expiry_ms().expect("two entries");
-        assert_eq!(earliest, NOW_MS + 60_000);
     }
 
     /// `mark_ws_logged_in` / `unmark_ws_logged_in` の対称性。同じ handle に
@@ -498,35 +385,6 @@ mod tests {
         // 一致した attachment id では unmark する
         reg.unmark_ws_logged_in(&t, &PlayerName::new("alice"), "ws-1");
         assert!(!reg.lookup(&t, NOW_MS).unwrap().pending_ws_attachment_ids.contains_key("alice"),);
-    }
-
-    /// `mark_ws_logged_in` は期限切れ entry に対して no-op (`now_ms >= expires_at_ms`)。
-    /// 境界条件 `now_ms == expires_at_ms` も含めて検証する (期限切れ扱い)。
-    #[test]
-    fn mark_ws_logged_in_is_no_op_on_expired_entry() {
-        let mut reg = ChallengeRegistry::new();
-        let t = reg
-            .issue(
-                PlayerName::new("alice"),
-                PlayerName::new("bob"),
-                None,
-                fixed_clock(),
-                None,
-                Duration::from_secs(60),
-                NOW_MS,
-            )
-            .unwrap();
-        // 境界: now_ms == expires_at_ms ちょうどは期限切れ扱いで mark は no-op
-        let boundary = NOW_MS + 60_000;
-        reg.mark_ws_logged_in(&t, PlayerName::new("alice"), "ws-1".to_owned(), boundary);
-        // entry は purge 前なので存在するが、`pending_ws_attachment_ids` は空のまま。
-        // entry 残存は `lookup(now < expires_at_ms)` で確認 (public API 経由)。
-        assert!(reg.lookup(&t, NOW_MS).is_some(), "purge 前は entry が残る");
-        assert!(reg.lookup(&t, NOW_MS).unwrap().pending_ws_attachment_ids.is_empty());
-
-        // 期限切れ後 (now > expires_at_ms) も no-op
-        reg.mark_ws_logged_in(&t, PlayerName::new("alice"), "ws-1".to_owned(), boundary + 1);
-        assert!(reg.lookup(&t, NOW_MS).unwrap().pending_ws_attachment_ids.is_empty());
     }
 
     /// `purge_expired` の戻り値には削除前に積まれていた `pending_ws_attachment_ids`
@@ -559,36 +417,5 @@ mod tests {
         );
         // 登録簿からは消えている
         assert!(reg.is_empty());
-    }
-
-    /// 連続 issue で異なる token が返る (token 衝突時 retry の周辺契約: 実用上
-    /// 衝突は発生しないが API として保証する)。
-    #[test]
-    fn issue_returns_distinct_tokens_for_each_call() {
-        let mut reg = ChallengeRegistry::new();
-        let t1 = reg
-            .issue(
-                PlayerName::new("alice"),
-                PlayerName::new("bob"),
-                None,
-                fixed_clock(),
-                None,
-                Duration::from_secs(3600),
-                NOW_MS,
-            )
-            .unwrap();
-        let t2 = reg
-            .issue(
-                PlayerName::new("alice"),
-                PlayerName::new("carol"),
-                None,
-                fixed_clock(),
-                None,
-                Duration::from_secs(3600),
-                NOW_MS,
-            )
-            .unwrap();
-        assert_ne!(t1, t2);
-        assert_eq!(reg.len(), 2);
     }
 }

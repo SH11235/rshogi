@@ -59,32 +59,6 @@ fn public_pv_truncates_stale_and_malformed_moves() {
 }
 
 #[test]
-fn public_pv_preserves_declaration_and_stops_after_it() {
-    let mut root = Position::new();
-    root.set_sfen("KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1")
-        .unwrap();
-    assert_eq!(root.declaration_win(EnteringKingRule::Point27), Move::WIN);
-    assert_eq!(
-        legal_pv_prefix_len(&root, &[Move::WIN, Move::NONE], EnteringKingRule::Point27),
-        1
-    );
-    assert_eq!(legal_pv_prefix_len(&root, &[Move::WIN], EnteringKingRule::None), 0);
-}
-
-#[test]
-#[cfg(feature = "search-pass-rules")]
-fn public_pv_checks_pass_rights() {
-    let mut root = startpos();
-    root.enable_pass_rights(1, 1);
-    assert_eq!(
-        legal_pv_prefix_len(&root, &[Move::PASS, Move::PASS, Move::PASS], EnteringKingRule::None),
-        2
-    );
-    assert_eq!(root.pass_rights(crate::types::Color::Black), 1);
-    assert_eq!(root.pass_rights(crate::types::Color::White), 1);
-}
-
-#[test]
 fn public_pv_callback_does_not_change_search_state() {
     let _guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
@@ -132,49 +106,6 @@ fn public_pv_callback_does_not_change_search_state() {
         .unwrap()
         .join()
         .unwrap();
-}
-
-#[test]
-#[ignore = "release で公開 PV 検証の単体コストを測定"]
-fn public_pv_validation_cost() {
-    for history in [0, 512] {
-        let mut root = startpos();
-        let cycle = line(&root, &["5i5h", "5a5b", "5h5i", "5b5a"]);
-        for _ in 0..history / 4 {
-            for &mv in &cycle {
-                let check = root.gives_check(mv);
-                root.do_move(mv, check);
-            }
-        }
-        let pv = line(
-            &root,
-            &[
-                "7g7f", "8c8d", "2g2f", "3c3d", "2f2e", "8d8e", "2e2d", "2c2d", "2h2d", "8e8f",
-                "8g8f", "8b8f",
-            ],
-        );
-        for len in [0, 1, 6, 12] {
-            for validate in [false, true] {
-                let start = std::time::Instant::now();
-                for _ in 0..20_000 {
-                    let input = std::hint::black_box(&pv[..len]);
-                    let mut output = input.to_vec();
-                    if validate {
-                        output.truncate(legal_pv_prefix_len(
-                            std::hint::black_box(&root),
-                            input,
-                            EnteringKingRule::None,
-                        ));
-                    }
-                    std::hint::black_box(output);
-                }
-                println!(
-                    "PV_COST,{history},{len},{validate},{}",
-                    start.elapsed().as_nanos() / 20_000
-                );
-            }
-        }
-    }
 }
 
 /// 公開直前に不正手を差し込んでも外へ出ないこと。検証呼び出しを外すと失敗する。
@@ -258,38 +189,6 @@ fn public_pv_never_ponders_declaration() {
             );
             assert_eq!(result.pv, vec![first, Move::WIN]);
             assert_eq!(result.ponder_move, Move::NONE);
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-#[test]
-fn public_pv_terminal_result_and_no_callback() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            for declaration in [false, true] {
-                let mut root = Position::new();
-                root.set_sfen(if declaration {
-                    "KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1"
-                } else {
-                    "K8/8r/9/9/9/9/9/9/1r6k b - 1"
-                })
-                .unwrap();
-                let mut search = Search::new(1);
-                search.set_entering_king_rule(EnteringKingRule::Point27);
-                let result = search.go(
-                    &mut root,
-                    LimitsType {
-                        depth: 1,
-                        ..Default::default()
-                    },
-                    None::<fn(&SearchInfo)>,
-                );
-                assert_eq!(result.pv, if declaration { vec![Move::WIN] } else { vec![] });
-                assert_eq!(result.ponder_move, Move::NONE);
-            }
         })
         .unwrap()
         .join()

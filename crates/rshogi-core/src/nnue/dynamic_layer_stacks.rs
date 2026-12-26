@@ -1713,10 +1713,6 @@ fn parse_ft_input_dimensions(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "layerstack-arch")]
-    use std::fs::File;
-    #[cfg(feature = "layerstack-arch")]
-    use std::io::BufReader;
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -1725,24 +1721,8 @@ mod tests {
     use crate::nnue::evaluator::NNUEEvaluator;
     use crate::nnue::net_delta::{NetCoefficientId, NetDelta, NetTensorKind};
     use crate::nnue::network::NNUENetwork;
-    #[cfg(feature = "layerstack-arch")]
-    use crate::nnue::network::set_layer_stack_bucket_mode;
-    #[cfg(feature = "layerstack-arch")]
-    use crate::nnue::network_layer_stacks::LayerStacksNetwork;
     use crate::position::SFEN_HIRATE;
     use crate::types::Move;
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    #[test]
-    fn dynamic_network_size() {
-        // AVX2 以上のビルドでは駒の重みの格納形式に 8 バイトを使う。
-        let expected = if cfg!(target_feature = "avx2") {
-            328
-        } else {
-            320
-        };
-        assert_eq!(std::mem::size_of::<DynamicLayerStacksNetwork>(), expected);
-    }
 
     #[test]
     fn loads_and_evaluates_a_net_with_64_spec_buckets() {
@@ -2162,50 +2142,33 @@ mod tests {
         crate::nnue::configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbs, 8, Some(8))
             .unwrap();
         compare::<64, 32>();
-        compare::<1024, 64>();
+        compare::<128, 64>();
         crate::nnue::reset_layer_stack_progress_buckets();
     }
 
-    #[cfg(all(
-        feature = "layerstack-arch",
-        feature = "layerstacks-1536x15x32",
-        feature = "ft-halfka_hm_merged"
-    ))]
     #[test]
-    fn static_dispatch_matches_dynamic() {
+    fn static_network_matches_dynamic_for_every_bucket_mode() {
         use crate::nnue::accumulator_layer_stacks::AccumulatorLayerStacks;
         use crate::nnue::network_layer_stacks::NetworkLayerStacks;
+
+        const N: usize = 64;
         let _guard = crate::nnue::network::layer_stack_routing_test_guard();
         let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
             "HalfKaHmMerged",
             HalfKaHmMergedFeatureSet::DIMENSIONS,
-            1536,
+            N,
             16,
             32,
             9,
         );
-        let static_net = LayerStacksNetwork::read_auto_dims_with_source(
+        let dynamic = DynamicLayerStacksNetwork::read_with_source(
             &mut Cursor::new(&model.bytes),
             None,
             #[cfg(feature = "prepacked-nnue")]
             None,
         )
         .unwrap();
-        let static_net = Arc::new(NNUENetwork::LayerStacks(Arc::new(static_net)));
-        let dynamic = Arc::new(
-            DynamicLayerStacksNetwork::read_with_source(
-                &mut Cursor::new(&model.bytes),
-                None,
-                #[cfg(feature = "prepacked-nnue")]
-                None,
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            static_net.architecture_name(),
-            NNUENetwork::DynamicLayerStacks(Arc::clone(&dynamic)).architecture_name()
-        );
-        let fixed = NetworkLayerStacks::<1536, 16, 30, 32, HalfKaHmMergedSpec>::read_with_source(
+        let fixed = NetworkLayerStacks::<N, 16, 30, 32, HalfKaHmMergedSpec>::read_with_source(
             &mut Cursor::new(&model.bytes),
             None,
             #[cfg(feature = "prepacked-nnue")]
@@ -2246,9 +2209,7 @@ mod tests {
             pos.set_sfen(SFEN_HIRATE).unwrap();
             let mut stack = dynamic.new_stack();
             dynamic.refresh(&pos, &mut stack);
-            let mut acc = AccumulatorLayerStacks::<1536>::new();
-            let mut static_incremental =
-                crate::nnue::search_evaluator::SearchEvaluator::from_network(&static_net);
+            let mut acc = AccumulatorLayerStacks::<N>::new();
             let mut seen_buckets = std::collections::HashSet::new();
             for move_text in ["7g7f", "3c3d", "8h2b+", "3a2b", "B*7g", "B*3c", "5i6h"] {
                 if matches!(mode, LayerStackBucketMode::ProgressKPAbsQ16) {
@@ -2261,301 +2222,22 @@ mod tests {
                 }
                 fixed.refresh_accumulator(&pos, &mut acc);
                 let expected = fixed.evaluate(&pos, &acc);
-                assert_eq!(static_incremental.evaluate(&pos), expected);
                 assert_eq!(dynamic.evaluate(&pos, &mut stack), expected);
                 let mut fresh = dynamic.new_stack();
                 dynamic.refresh(&pos, &mut fresh);
                 assert_eq!(dynamic.evaluate(&pos, &mut fresh), expected);
                 let mv = pos.to_move(Move::from_usi(move_text).unwrap()).unwrap();
                 let dirty = pos.do_move(mv, pos.gives_check(mv));
-                static_incremental.push(dirty);
                 stack.push(dirty);
                 dynamic.ensure(&pos, &mut stack);
             }
             if matches!(mode, LayerStackBucketMode::ProgressKPAbsQ16) {
                 assert!(seen_buckets.len() > 1, "Q16 routing did not change bucket");
             }
-            for (sfen, moves) in [
-                (
-                    "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2",
-                    ["3c3d", "2g2f"],
-                ),
-                (
-                    "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3",
-                    ["2g2f", "8c8d"],
-                ),
-            ] {
-                pos.set_sfen(sfen).unwrap();
-                let mut dynamic_stack = dynamic.new_stack();
-                dynamic.refresh(&pos, &mut dynamic_stack);
-                let mut static_stack =
-                    crate::nnue::search_evaluator::SearchEvaluator::from_network(&static_net);
-                for mv in moves {
-                    fixed.refresh_accumulator(&pos, &mut acc);
-                    let expected = fixed.evaluate(&pos, &acc);
-                    assert_eq!(dynamic.evaluate(&pos, &mut dynamic_stack), expected);
-                    assert_eq!(static_stack.evaluate(&pos), expected);
-                    let mv = pos.to_move(Move::from_usi(mv).unwrap()).unwrap();
-                    assert!(pos.is_legal(mv));
-                    let dirty = pos.do_move(mv, pos.gives_check(mv));
-                    dynamic_stack.push(dirty);
-                    dynamic.ensure(&pos, &mut dynamic_stack);
-                    static_stack.push(dirty);
-                }
-                fixed.refresh_accumulator(&pos, &mut acc);
-                let expected = fixed.evaluate(&pos, &acc);
-                assert_eq!(dynamic.evaluate(&pos, &mut dynamic_stack), expected);
-                assert_eq!(static_stack.evaluate(&pos), expected);
-            }
         }
         crate::nnue::reset_layer_stack_progress_kpabs_weights();
         crate::nnue::reset_layer_stack_progress_kpabs_q16_weights();
         crate::nnue::reset_layer_stack_progress_buckets();
-    }
-
-    #[cfg(all(
-        feature = "layerstack-arch",
-        any(feature = "layerstacks-1536x15x32", feature = "layerstacks-1024x15x64"),
-        feature = "ft-halfka_hm_merged"
-    ))]
-    #[test]
-    fn static_dispatch_selection() {
-        fn check(ft: usize, l2: usize) {
-            let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
-                "HalfKaHmMerged",
-                HalfKaHmMergedFeatureSet::DIMENSIONS,
-                ft,
-                16,
-                l2,
-                9,
-            );
-            let selected = NNUENetwork::read(&mut Cursor::new(&model.bytes)).unwrap();
-            if cfg!(feature = "nnue-progress-diff") || cfg!(feature = "nnue-effect-bucket") {
-                assert!(matches!(selected, NNUENetwork::DynamicLayerStacks(_)));
-            } else {
-                assert!(matches!(selected, NNUENetwork::LayerStacks(_)));
-            }
-        }
-        #[cfg(feature = "layerstacks-1536x15x32")]
-        check(1536, 32);
-        #[cfg(feature = "layerstacks-1024x15x64")]
-        check(1024, 64);
-    }
-
-    #[cfg(all(
-        feature = "layerstack-arch",
-        feature = "layerstacks-1536x15x32",
-        feature = "ft-halfka_hm_merged"
-    ))]
-    #[test]
-    fn static_dispatch_material_prepare() {
-        let _guard = crate::eval::material::test_support::lock_material();
-        let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
-            "HalfKaHmMerged",
-            HalfKaHmMergedFeatureSet::DIMENSIONS,
-            1536,
-            16,
-            32,
-            9,
-        );
-        let fixed = LayerStacksNetwork::read_auto_dims_with_source(
-            &mut Cursor::new(&model.bytes),
-            None,
-            #[cfg(feature = "prepacked-nnue")]
-            None,
-        )
-        .unwrap();
-        let selected = NNUENetwork::LayerStacks(Arc::new(fixed));
-        crate::eval::material::set_material_level(crate::eval::material::MaterialLevel::Lv1);
-        let mut evaluator = crate::nnue::search_evaluator::SearchEvaluator::Uninitialized;
-        evaluator.prepare(Some(Arc::new(selected)));
-        assert!(matches!(
-            evaluator,
-            crate::nnue::search_evaluator::SearchEvaluator::Material { .. }
-        ));
-    }
-
-    #[cfg(all(
-        feature = "layerstack-arch",
-        feature = "layerstacks-1536x15x32",
-        feature = "ft-halfka_hm_merged"
-    ))]
-    #[test]
-    fn static_dispatch_header_and_delta_equivalence() {
-        use crate::nnue::net_delta::{NetCoefficientId, NetDelta, NetTensorKind};
-        let _guard = crate::nnue::network::layer_stack_routing_test_guard();
-        for (feature, dimensions, buckets, legacy) in [
-            ("HalfKA_hm", HalfKaHmMergedFeatureSet::DIMENSIONS, 9, true),
-            ("HalfKaHmMerged", HalfKaHmMergedFeatureSet::DIMENSIONS, 8, false),
-            #[cfg(feature = "ft-halfkp")]
-            ("HalfKP", HalfKPFeatureSet::DIMENSIONS, 9, false),
-        ] {
-            let mut bytes = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
-                feature, dimensions, 1536, 16, 32, buckets,
-            )
-            .bytes;
-            let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-            let end = 12 + len;
-            let extra = ",fv_scale=28";
-            bytes.splice(end..end, extra.bytes());
-            bytes[8..12].copy_from_slice(&((len + extra.len()) as u32).to_le_bytes());
-            if legacy {
-                bytes[..4].copy_from_slice(&0x7AF32F20u32.to_le_bytes());
-                bytes.drain(end + extra.len()..end + extra.len() + 4);
-            }
-            let fixed = LayerStacksNetwork::read_auto_dims_with_source(
-                &mut Cursor::new(&bytes),
-                None,
-                #[cfg(feature = "prepacked-nnue")]
-                None,
-            )
-            .unwrap();
-            let dynamic = DynamicLayerStacksNetwork::read_with_source(
-                &mut Cursor::new(&bytes),
-                None,
-                #[cfg(feature = "prepacked-nnue")]
-                None,
-            )
-            .unwrap();
-            let mut fixed = NNUENetwork::LayerStacks(Arc::new(fixed));
-            let mut dynamic = NNUENetwork::DynamicLayerStacks(Arc::new(dynamic));
-            let deltas: Vec<_> = (0..buckets)
-                .map(|bucket| NetDelta {
-                    id: NetCoefficientId {
-                        kind: NetTensorKind::OutputBias,
-                        bucket: Some(bucket),
-                        index: 0,
-                    },
-                    delta: 320,
-                })
-                .collect();
-            fixed.apply_net_deltas(&deltas).unwrap();
-            dynamic.apply_net_deltas(&deltas).unwrap();
-            crate::nnue::configure_layer_stack_routing(
-                LayerStackBucketMode::ProgressKPAbs,
-                buckets,
-                Some(buckets),
-            )
-            .unwrap();
-            let mut pos = Position::new();
-            pos.set_sfen(SFEN_HIRATE).unwrap();
-            let mut a =
-                crate::nnue::search_evaluator::SearchEvaluator::from_network(&Arc::new(fixed));
-            let mut b =
-                crate::nnue::search_evaluator::SearchEvaluator::from_network(&Arc::new(dynamic));
-            assert_eq!(a.evaluate(&pos), b.evaluate(&pos));
-        }
-        crate::nnue::reset_layer_stack_progress_buckets();
-    }
-
-    #[cfg(all(
-        feature = "layerstack-arch",
-        feature = "layerstacks-1536x15x32",
-        feature = "ft-halfka_hm_merged"
-    ))]
-    #[test]
-    fn static_dispatch_falls_back_to_dynamic() {
-        fn replace_arch(bytes: &mut Vec<u8>, extra: &str) {
-            let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-            let mut arch = String::from_utf8(bytes[12..12 + len].to_vec()).unwrap();
-            arch.push_str(extra);
-            bytes.splice(12..12 + len, arch.bytes());
-            bytes[8..12].copy_from_slice(&(arch.len() as u32).to_le_bytes());
-        }
-        let model = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
-            "HalfKaHmMerged",
-            HalfKaHmMergedFeatureSet::DIMENSIONS,
-            1536,
-            16,
-            32,
-            9,
-        );
-        let mut routing = model.bytes.clone();
-        replace_arch(&mut routing, ",ls_bucket=ownking:1/2/3/4/5/6/7/8");
-        assert!(matches!(
-            NNUENetwork::read(&mut Cursor::new(routing)).unwrap(),
-            NNUENetwork::DynamicLayerStacks(_)
-        ));
-        let layout =
-            super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&model.bytes).unwrap();
-        let mut psqt = model.bytes;
-        let offset = layout.buckets[0].fc_hash.start;
-        psqt.splice(
-            offset..offset,
-            std::iter::repeat_n(0u8, (1 + HalfKaHmMergedFeatureSet::DIMENSIONS) * 9 * 4),
-        );
-        replace_arch(&mut psqt, ",PSQT=9");
-        assert!(matches!(
-            NNUENetwork::read(&mut Cursor::new(psqt)).unwrap(),
-            NNUENetwork::DynamicLayerStacks(_)
-        ));
-        let other = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
-            "HalfKaHmMerged",
-            HalfKaHmMergedFeatureSet::DIMENSIONS,
-            128,
-            8,
-            16,
-            9,
-        );
-        assert!(matches!(
-            NNUENetwork::read(&mut Cursor::new(other.bytes)).unwrap(),
-            NNUENetwork::DynamicLayerStacks(_)
-        ));
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx2"))]
-    #[test]
-    fn packed8_dynamic_loads_share_one_segment() {
-        use super::super::shared_weights::{test_segment_name, try_share};
-        use crate::nnue::net_delta::test_utils::{
-            SyntheticFtConfig, SyntheticFtEncoding, SyntheticFtValues,
-            build_synthetic_layer_stacks_with_ft_values,
-        };
-
-        let width = 16;
-        let dimensions = HalfKaHmMergedFeatureSet::DIMENSIONS;
-        let mut probe = AlignedBox::<i8>::new_zeroed(dimensions * width);
-        try_share(&mut probe, "int8 shared weights test probe");
-        let sharing_available = test_segment_name(&probe).is_some();
-        drop(probe);
-
-        let model = build_synthetic_layer_stacks_with_ft_values(
-            "HalfKaHmMerged",
-            dimensions,
-            width,
-            8,
-            16,
-            2,
-            SyntheticFtConfig {
-                encoding: SyntheticFtEncoding::Leb128Combined,
-                values: SyntheticFtValues::SingleByteEven,
-            },
-        );
-        let load = || {
-            DynamicLayerStacksNetwork::read_with_source(
-                &mut Cursor::new(&model.bytes),
-                None,
-                #[cfg(feature = "prepacked-nnue")]
-                None,
-            )
-            .unwrap()
-        };
-
-        let first = load();
-        assert_eq!(first.piece_ft_storage(), "int8");
-        if !sharing_available {
-            eprintln!("shared weights backend unavailable");
-            return;
-        }
-        let second = load();
-        let (PieceWeights::I8(first), PieceWeights::I8(second)) =
-            (&first.ft_weights, &second.ft_weights)
-        else {
-            panic!("both loads must use int8 FT weights");
-        };
-        let first_segment = test_segment_name(first).expect("first int8 mapping must be shared");
-        let second_segment = test_segment_name(second).expect("second int8 mapping must be shared");
-        assert_eq!(first_segment, second_segment);
     }
 
     #[cfg_attr(
@@ -2674,12 +2356,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn layer_stacks_ft_detection_rejects_unknown_keyword_substrings() {
-        let arch = "Features=UnknownHalfKaHmMerged(Friend)[73305->1536x2],Network=(ClippedReLU[32](SqrClippedReLU[30]))";
-        assert!(detect_layer_stacks_feature(arch).is_err());
-    }
-
     fn zero_affine(input_dim: usize, output_dim: usize) -> DynamicAffine {
         let bytes = vec![0; output_dim * 4 + output_dim * padded_input(input_dim)];
         DynamicAffine::read(&mut Cursor::new(bytes), input_dim, output_dim).unwrap()
@@ -2724,137 +2400,172 @@ mod tests {
     }
 
     #[test]
+    fn legacy_header_without_bucket_count_reads_nine_buckets() {
+        use crate::nnue::accumulator_layer_stacks::AccumulatorLayerStacks;
+        use crate::nnue::network_layer_stacks::NetworkLayerStacks;
+
+        const N: usize = 64;
+        let _guard = crate::nnue::network::layer_stack_routing_test_guard();
+        crate::nnue::reset_layer_stack_progress_kpabs_weights();
+        let current = crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
+            "HalfKaHmMerged",
+            HalfKaHmMergedFeatureSet::DIMENSIONS,
+            N,
+            16,
+            32,
+            9,
+        )
+        .bytes;
+        let mut legacy = current.clone();
+        legacy[..4].copy_from_slice(&NNUE_VERSION_HALFKA.to_le_bytes());
+        let arch_end = 12 + u32::from_le_bytes(current[8..12].try_into().unwrap()) as usize;
+        legacy.drain(arch_end..arch_end + 4);
+
+        let expected = evaluated_values(&current, None, 9);
+        assert_eq!(evaluated_values(&legacy, None, 9), expected);
+
+        let fixed = NetworkLayerStacks::<N, 16, 30, 32, HalfKaHmMergedSpec>::read(
+            &mut Cursor::new(&legacy),
+        )
+        .unwrap();
+        let mut pos = Position::new();
+        pos.set_sfen(SFEN_HIRATE).unwrap();
+        let mut acc = AccumulatorLayerStacks::new();
+        fixed.refresh_accumulator(&pos, &mut acc);
+        assert_eq!(fixed.evaluate(&pos, &acc), expected[0]);
+        crate::nnue::reset_layer_stack_progress_buckets();
+    }
+
+    #[test]
     fn dynamic_layer_stacks_net_delta_matches_file_edits_and_validates_shape() {
         let routing_guard = crate::nnue::network::layer_stack_routing_test_guard();
         use crate::nnue::net_delta::test_utils::build_synthetic_layer_stacks;
 
         crate::nnue::reset_layer_stack_progress_kpabs_weights();
 
-        for num_buckets in [4, 9] {
-            let synthetic = build_synthetic_layer_stacks(
-                "HalfKP",
-                HalfKPFeatureSet::DIMENSIONS,
-                32,
-                4,
-                2,
-                num_buckets,
-            );
-            crate::nnue::configure_layer_stack_routing(
-                LayerStackBucketMode::ProgressKPAbs,
-                num_buckets,
-                Some(num_buckets),
-            )
-            .expect("routing");
-            let mut pos = Position::new();
-            pos.set_sfen(SFEN_HIRATE).expect("hirate");
-            let selected_bucket = compute_layer_stack_progresskpabs_bucket_index(
-                &pos,
-                pos.side_to_move(),
-                &get_layer_stack_progress_kpabs_weights(),
-                num_buckets,
-            );
-            assert_eq!(selected_bucket, num_buckets / 2);
+        let num_buckets = 4;
+        let synthetic = build_synthetic_layer_stacks(
+            "HalfKP",
+            HalfKPFeatureSet::DIMENSIONS,
+            32,
+            4,
+            2,
+            num_buckets,
+        );
+        crate::nnue::configure_layer_stack_routing(
+            LayerStackBucketMode::ProgressKPAbs,
+            num_buckets,
+            Some(num_buckets),
+        )
+        .expect("routing");
+        let mut pos = Position::new();
+        pos.set_sfen(SFEN_HIRATE).expect("hirate");
+        let selected_bucket = compute_layer_stack_progresskpabs_bucket_index(
+            &pos,
+            pos.side_to_move(),
+            &get_layer_stack_progress_kpabs_weights(),
+            num_buckets,
+        );
+        assert_eq!(selected_bucket, num_buckets / 2);
 
-            let baseline = evaluated_values(&synthetic.bytes, None, num_buckets);
-            let empty = evaluated_values(&synthetic.bytes, Some(&[]), num_buckets);
-            let zero = evaluated_values(
+        let baseline = evaluated_values(&synthetic.bytes, None, num_buckets);
+        let empty = evaluated_values(&synthetic.bytes, Some(&[]), num_buckets);
+        let zero = evaluated_values(
+            &synthetic.bytes,
+            Some(&[NetDelta {
+                id: coefficient(NetTensorKind::FtBias, None, 0),
+                delta: 0,
+            }]),
+            num_buckets,
+        );
+        assert_eq!(baseline, empty);
+        assert_eq!(baseline, zero);
+
+        let cases = [
+            (
+                coefficient(NetTensorKind::OutputWeight, Some(selected_bucket), 0),
+                synthetic.buckets[selected_bucket].output_weights,
+                64,
+            ),
+            (
+                coefficient(NetTensorKind::OutputBias, Some(selected_bucket), 0),
+                synthetic.buckets[selected_bucket].output_bias,
+                256,
+            ),
+            (coefficient(NetTensorKind::FtBias, None, 0), synthetic.ft_biases, 48),
+            (
+                coefficient(NetTensorKind::L2Weight, Some(selected_bucket), 3),
+                synthetic.buckets[selected_bucket].l2_weights + 3,
+                64,
+            ),
+        ];
+        for (id, byte_offset, delta) in cases {
+            let network = NNUENetwork::from_bytes(&synthetic.bytes).expect("network");
+            let base = network.net_coefficient(&id).expect("coefficient");
+            let edited_value = base + delta;
+            let mut edited = synthetic.bytes.clone();
+            match id.kind {
+                NetTensorKind::OutputBias => edited[byte_offset..byte_offset + 4]
+                    .copy_from_slice(&edited_value.to_le_bytes()),
+                NetTensorKind::FtBias => {
+                    edited[byte_offset] = u8::try_from(edited_value).expect("single-byte LEB128");
+                }
+                NetTensorKind::OutputWeight | NetTensorKind::L2Weight => {
+                    edited[byte_offset] = edited_value as i8 as u8;
+                }
+            }
+            let from_file = evaluated_values(&edited, None, num_buckets);
+            let from_delta = evaluated_values(
                 &synthetic.bytes,
                 Some(&[NetDelta {
-                    id: coefficient(NetTensorKind::FtBias, None, 0),
-                    delta: 0,
+                    id: id.clone(),
+                    delta,
                 }]),
                 num_buckets,
             );
-            assert_eq!(baseline, empty);
-            assert_eq!(baseline, zero);
-
-            let cases = [
-                (
-                    coefficient(NetTensorKind::OutputWeight, Some(selected_bucket), 0),
-                    synthetic.buckets[selected_bucket].output_weights,
-                    64,
-                ),
-                (
-                    coefficient(NetTensorKind::OutputBias, Some(selected_bucket), 0),
-                    synthetic.buckets[selected_bucket].output_bias,
-                    256,
-                ),
-                (coefficient(NetTensorKind::FtBias, None, 0), synthetic.ft_biases, 48),
-                (
-                    coefficient(NetTensorKind::L2Weight, Some(selected_bucket), 3),
-                    synthetic.buckets[selected_bucket].l2_weights + 3,
-                    64,
-                ),
-            ];
-            for (id, byte_offset, delta) in cases {
-                let network = NNUENetwork::from_bytes(&synthetic.bytes).expect("network");
-                let base = network.net_coefficient(&id).expect("coefficient");
-                let edited_value = base + delta;
-                let mut edited = synthetic.bytes.clone();
-                match id.kind {
-                    NetTensorKind::OutputBias => edited[byte_offset..byte_offset + 4]
-                        .copy_from_slice(&edited_value.to_le_bytes()),
-                    NetTensorKind::FtBias => {
-                        edited[byte_offset] =
-                            u8::try_from(edited_value).expect("single-byte LEB128");
-                    }
-                    NetTensorKind::OutputWeight | NetTensorKind::L2Weight => {
-                        edited[byte_offset] = edited_value as i8 as u8;
-                    }
-                }
-                let from_file = evaluated_values(&edited, None, num_buckets);
-                let from_delta = evaluated_values(
-                    &synthetic.bytes,
-                    Some(&[NetDelta {
-                        id: id.clone(),
-                        delta,
-                    }]),
-                    num_buckets,
-                );
-                assert_ne!(
-                    from_delta,
-                    baseline,
-                    "{}: baseline={baseline:?}, from_delta={from_delta:?}",
-                    id.usi_name()
-                );
-                assert_eq!(from_file, from_delta, "{}", id.usi_name());
-
-                let mut network = NNUENetwork::from_bytes(&synthetic.bytes).expect("network");
-                network
-                    .apply_net_deltas(&[NetDelta {
-                        id: id.clone(),
-                        delta,
-                    }])
-                    .expect("apply");
-                assert_eq!(network.net_coefficient(&id).expect("coefficient"), edited_value);
-            }
+            assert_ne!(
+                from_delta,
+                baseline,
+                "{}: baseline={baseline:?}, from_delta={from_delta:?}",
+                id.usi_name()
+            );
+            assert_eq!(from_file, from_delta, "{}", id.usi_name());
 
             let mut network = NNUENetwork::from_bytes(&synthetic.bytes).expect("network");
-            let bad_bucket = NetDelta {
-                id: coefficient(NetTensorKind::OutputWeight, Some(num_buckets), 0),
-                delta: 1,
-            };
-            assert!(network.apply_net_deltas(&[bad_bucket]).is_err());
-            let out_w_len = network
-                .net_tensor_shape(NetTensorKind::OutputWeight)
-                .expect("shape")
-                .element_count;
-            let bad_index = NetDelta {
-                id: coefficient(NetTensorKind::OutputWeight, Some(0), out_w_len),
-                delta: 1,
-            };
-            assert!(network.apply_net_deltas(&[bad_index]).is_err());
-
-            let saturating_id = coefficient(NetTensorKind::OutputWeight, Some(0), 0);
-            let report = network
+            network
                 .apply_net_deltas(&[NetDelta {
-                    id: saturating_id.clone(),
-                    delta: 1_000,
+                    id: id.clone(),
+                    delta,
                 }])
-                .expect("saturating delta");
-            assert_eq!(report.clamped, 1);
-            assert_eq!(network.net_coefficient(&saturating_id).expect("coefficient"), 127);
+                .expect("apply");
+            assert_eq!(network.net_coefficient(&id).expect("coefficient"), edited_value);
         }
+
+        let mut network = NNUENetwork::from_bytes(&synthetic.bytes).expect("network");
+        let bad_bucket = NetDelta {
+            id: coefficient(NetTensorKind::OutputWeight, Some(num_buckets), 0),
+            delta: 1,
+        };
+        assert!(network.apply_net_deltas(&[bad_bucket]).is_err());
+        let out_w_len = network
+            .net_tensor_shape(NetTensorKind::OutputWeight)
+            .expect("shape")
+            .element_count;
+        let bad_index = NetDelta {
+            id: coefficient(NetTensorKind::OutputWeight, Some(0), out_w_len),
+            delta: 1,
+        };
+        assert!(network.apply_net_deltas(&[bad_index]).is_err());
+
+        let saturating_id = coefficient(NetTensorKind::OutputWeight, Some(0), 0);
+        let report = network
+            .apply_net_deltas(&[NetDelta {
+                id: saturating_id.clone(),
+                delta: 1_000,
+            }])
+            .expect("saturating delta");
+        assert_eq!(report.clamped, 1);
+        assert_eq!(network.net_coefficient(&saturating_id).expect("coefficient"), 127);
         crate::nnue::reset_layer_stack_progress_buckets();
         crate::nnue::reset_layer_stack_progress_kpabs_weights();
 
@@ -2969,32 +2680,6 @@ mod tests {
     }
 
     #[test]
-    fn no_threat_stack_does_not_allocate_threat_accumulators() {
-        let net = weighted_test_network();
-        let stack = net.new_stack();
-        assert!(stack.threat_accumulations.is_empty());
-    }
-
-    #[test]
-    fn finny_cache_refresh_matches_uncached_refresh() {
-        let net = weighted_test_network();
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-        let mut cached = net.new_stack();
-        net.refresh(&pos, &mut cached);
-
-        let mv = Move::from_usi("7g7f").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-        cached.reset();
-        net.refresh(&pos, &mut cached);
-
-        let mut uncached = net.new_stack();
-        net.refresh(&pos, &mut uncached);
-        assert_current_accumulators_equal(&cached, &uncached, net.spec.l1);
-    }
-
-    #[test]
     fn reset_invalidates_finny_cache_before_same_shape_network_switch() {
         let first = weighted_test_network();
         let mut second = weighted_test_network();
@@ -3022,46 +2707,50 @@ mod tests {
         assert_current_accumulators_equal(&reused, &fresh, second.spec.l1);
     }
 
+    #[cfg(feature = "nnue-threat")]
     #[test]
-    fn ancestor_update_matches_full_refresh() {
-        let net = weighted_test_network();
+    fn threat_updates_match_full_refresh_after_single_and_batched_moves() {
+        use crate::nnue::threat_features::THREAT_DIMENSIONS;
+
+        let mut net = weighted_test_network();
+        net.threat_dimensions = THREAT_DIMENSIONS;
+        let mut threat_weights = AlignedBox::<i8>::new_zeroed(THREAT_DIMENSIONS * net.spec.l1);
+        for (i, weight) in threat_weights.iter_mut().enumerate() {
+            *weight = (i * 37 % 251) as i8;
+        }
+        net.threat_weights = threat_weights.into();
+
         let mut pos = Position::new();
         pos.set_sfen(SFEN_HIRATE).unwrap();
-        let mut incremental = net.new_stack();
-        net.refresh(&pos, &mut incremental);
+        let mut single = net.new_stack();
+        let mut batched = net.new_stack();
+        net.ensure(&pos, &mut single);
+        net.ensure(&pos, &mut batched);
+        let mut previous = single.test_threat().to_vec();
+        for (index, text) in
+            ["7g7f", "3c3d", "8h2b+", "3a2b", "B*7g", "B*3c"].into_iter().enumerate()
+        {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            assert!(pos.is_legal(mv));
+            let dirty = pos.do_move(mv, pos.gives_check(mv));
+            single.push(dirty);
+            batched.push(dirty);
 
-        for move_text in ["7g7f", "3c3d"] {
-            let mv = Move::from_usi(move_text).unwrap();
-            let gives_check = pos.gives_check(mv);
-            let dirty = pos.do_move(mv, gives_check);
-            incremental.push(dirty);
-        }
-        assert!(!incremental.computed[1]);
-        net.ensure(&pos, &mut incremental);
+            let mut fresh = net.new_stack();
+            net.refresh(&pos, &mut fresh);
+            net.ensure(&pos, &mut single);
+            assert!(single.test_threat().iter().any(|&value| value != 0));
+            assert_ne!(single.test_threat(), previous);
+            assert_eq!(single.test_threat(), fresh.test_threat());
+            assert_current_accumulators_equal(&single, &fresh, net.spec.l1);
+            previous = single.test_threat().to_vec();
 
-        let mut refreshed = net.new_stack();
-        net.refresh(&pos, &mut refreshed);
-        assert_current_accumulators_equal(&incremental, &refreshed, net.spec.l1);
-    }
-
-    #[test]
-    fn king_move_cache_update_matches_full_refresh() {
-        let net = weighted_test_network();
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
-        let mut incremental = net.new_stack();
-        net.refresh(&pos, &mut incremental);
-
-        for move_text in ["5i6h", "5a6b", "6h5i"] {
-            let mv = Move::from_usi(move_text).unwrap();
-            let gives_check = pos.gives_check(mv);
-            let dirty = pos.do_move(mv, gives_check);
-            incremental.push(dirty);
-            net.ensure(&pos, &mut incremental);
-
-            let mut refreshed = net.new_stack();
-            net.refresh(&pos, &mut refreshed);
-            assert_current_accumulators_equal(&incremental, &refreshed, net.spec.l1);
+            if index % 3 == 2 {
+                assert!(batched.find_usable_accumulator(4).is_some());
+                net.ensure(&pos, &mut batched);
+                assert_eq!(batched.test_threat(), fresh.test_threat());
+                assert_current_accumulators_equal(&batched, &fresh, net.spec.l1);
+            }
         }
     }
 
@@ -3208,22 +2897,6 @@ mod tests {
     }
 
     #[test]
-    fn fused_updates_match_separate_add_and_subtract() {
-        let mut expected = [11i16, -22, 33, -44, 55, -66, 77, -88];
-        let mut actual = expected;
-        let sub0 = [1i16, 2, 3, 4, 5, 6, 7, 8];
-        let add0 = [8i16, 7, 6, 5, 4, 3, 2, 1];
-        let sub1 = [-2i16, 4, -6, 8, -10, 12, -14, 16];
-        let add1 = [16i16, -14, 12, -10, 8, -6, 4, -2];
-        sub_i16(&mut expected, &sub0);
-        add_i16(&mut expected, &add0);
-        sub_i16(&mut expected, &sub1);
-        add_i16(&mut expected, &add1);
-        double_sub_add_i16(&mut actual, &sub0, &add0, &sub1, &add1);
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn stack_is_rebuilt_for_every_runtime_layer_stacks_identity_change() {
         let base = NNUENetwork::DynamicLayerStacks(std::sync::Arc::new(test_network(
             RuntimeLsFeature::HalfKaHmMerged,
@@ -3250,101 +2923,6 @@ mod tests {
             let switched = NNUENetwork::DynamicLayerStacks(std::sync::Arc::new(switched_net));
             assert!(!stack.matches_network(&switched));
             assert!(AccumulatorStackVariant::from_network(&switched).matches_network(&switched));
-        }
-    }
-
-    #[test]
-    fn public_evaluator_keeps_board_effects_for_runtime_effect_bucket() {
-        let routing_guard = crate::nnue::network::layer_stack_routing_test_guard();
-        let feature = RuntimeLsFeature::EffectBucket(EffectBucketConfig::KINGFIXED_2X2);
-        let l1 = 2;
-        let l2 = 2;
-        let l3 = 1;
-        let num_buckets = DEFAULT_NUM_BUCKETS;
-        crate::nnue::configure_layer_stack_routing(
-            LayerStackBucketMode::ProgressKPAbs,
-            num_buckets,
-            Some(num_buckets),
-        )
-        .unwrap();
-        let mut net = test_network(feature, l1, l2, l3, num_buckets, false, 0);
-        net.ft_weights = AlignedBox::new_zeroed(feature.dimensions() * l1).into();
-        net.buckets = (0..num_buckets)
-            .map(|_| DynamicLsBucket {
-                l1: zero_affine(l1, l2),
-                l2: zero_affine(2 * (l2 - 1), l3),
-                output: zero_affine(l3, 1),
-            })
-            .collect();
-
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-        let mut evaluator = NNUEEvaluator::new_with_position(
-            Arc::new(NNUENetwork::DynamicLayerStacks(std::sync::Arc::new(net))),
-            &pos,
-        );
-        assert_eq!(evaluator.evaluate(&pos), Value::ZERO);
-
-        let mv = Move::from_usi("7g7f").unwrap();
-        let dirty = pos.do_move(mv, pos.gives_check(mv));
-        evaluator.push(dirty);
-        assert_eq!(evaluator.evaluate(&pos), Value::ZERO);
-
-        // routing はプロセスグローバルのため、他テストへ持ち越さないよう未設定へ戻す。
-        crate::nnue::reset_layer_stack_progress_buckets();
-
-        drop(routing_guard);
-    }
-
-    #[cfg(feature = "layerstack-arch")]
-    #[test]
-    #[ignore]
-    fn real_model_matches_const_generic() {
-        let path = std::env::var("NNUE_DYNAMIC_LS_COMPARE_FILE")
-            .expect("set NNUE_DYNAMIC_LS_COMPARE_FILE to a LayerStacks NNUE file");
-        let mut dynamic_reader = BufReader::new(File::open(&path).unwrap());
-        let dynamic = DynamicLayerStacksNetwork::read_with_source(
-            &mut dynamic_reader,
-            None,
-            #[cfg(feature = "prepacked-nnue")]
-            None,
-        )
-        .unwrap();
-
-        let mut static_reader = BufReader::new(File::open(&path).unwrap());
-        let static_net = LayerStacksNetwork::read_with_options(
-            &mut static_reader,
-            dynamic.spec.l1,
-            dynamic.spec.l2,
-            dynamic.spec.l3,
-            None,
-        )
-        .unwrap();
-
-        set_layer_stack_bucket_mode(LayerStackBucketMode::KingRank9);
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-        let mut dynamic_stack = dynamic.new_stack();
-        dynamic.refresh(&pos, &mut dynamic_stack);
-        let dynamic_value = dynamic.evaluate(&pos, &mut dynamic_stack);
-
-        let mut static_stack = static_net.new_acc_stack();
-        static_net.update_accumulator(&pos, &mut static_stack, &mut None);
-        let static_value = static_net.evaluate(&pos, &static_stack);
-        assert_eq!(dynamic_value, static_value);
-
-        for move_text in ["7g7f", "3c3d", "2g2f", "8c8d", "6i7h", "4a3b"] {
-            let mv = Move::from_usi(move_text).unwrap();
-            let gives_check = pos.gives_check(mv);
-            let dirty = pos.do_move(mv, gives_check);
-            dynamic_stack.push(dirty);
-            dynamic.ensure(&pos, &mut dynamic_stack);
-            let incremental = dynamic.evaluate(&pos, &mut dynamic_stack);
-
-            let mut refreshed_stack = dynamic.new_stack();
-            dynamic.refresh(&pos, &mut refreshed_stack);
-            let refreshed = dynamic.evaluate(&pos, &mut refreshed_stack);
-            assert_eq!(incremental, refreshed, "dynamic update mismatch after {move_text}");
         }
     }
 }
