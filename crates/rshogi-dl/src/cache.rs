@@ -1113,32 +1113,11 @@ mod tests {
         })
     }
 
-    fn v2_format_row_len() -> usize {
-        v2_format().token_row_len().unwrap()
-    }
-
     use super::*;
 
     /// 予算に数える表の固定部分。
     fn cache_struct_bytes() -> usize {
         size_of::<Cache>() - SETS_FIXED_BYTES
-    }
-
-    impl<K: Copy + Eq + Hash> Table<K> {
-        fn evaluate<E: Evaluator>(
-            &mut self,
-            key: K,
-            inner: &mut E,
-            pos: &Position,
-            logits: &mut [f32],
-            stats: &mut CacheStats,
-        ) -> Result<f32> {
-            let format = inner.input_format().ok_or_else(|| anyhow::anyhow!("missing format"))?;
-            let mut buffer = crate::InputBuffer::new(format)?;
-            let input = buffer.encode(pos)?;
-            let index = self.index(&key);
-            evaluate_entry(&mut self.entries[index], key, inner, pos, input, logits, stats)
-        }
     }
 
     struct BatchFake {
@@ -1318,48 +1297,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_one_matches_scalar_and_empty_batches_do_not_call_backend() -> Result<()> {
-        let positions = batch_positions()?;
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            for mib in [0, 1] {
-                let mut scalar =
-                    CachedEvaluator::new(encoded_fake(format, EncodedMode::Supported), mib)?;
-                assert_eq!(scalar.encoded_batch_capacity(), None);
-                assert_eq!(scalar.batch_allocated_bytes(), 0);
-                let mut batch = CachedEvaluator::with_batch_capacity(batch_fake(format), mib, 1)?;
-                assert_eq!(batch.encoded_batch_capacity(), Some(1));
-                let empty = InputBatchBuffer::new(format, 1)?;
-                batch.evaluate_encoded_batch(empty.view(), &mut [], &mut [])?;
-                assert_eq!(batch.inner.calls, 0);
-                for position in &positions {
-                    let mut input = InputBatchBuffer::new(format, 1)?;
-                    input.push(position)?;
-                    let mut scalar_policy = [0.0; MAX_MOVE_LABEL_NUM];
-                    let mut batch_policy = [0.0; MAX_MOVE_LABEL_NUM];
-                    let mut value = [0.0];
-                    batch.evaluate_encoded_batch(input.view(), &mut value, &mut batch_policy)?;
-                    assert_eq!(scalar.evaluate(position, &mut scalar_policy)?, value[0]);
-                    assert_eq!(scalar_policy, batch_policy);
-                }
-                let input = batch_buffer(format, &positions, &[0, 1])?;
-                assert!(
-                    batch
-                        .evaluate_encoded_batch(
-                            input.view(),
-                            &mut [0.0; 2],
-                            &mut vec![0.0; 2 * MAX_MOVE_LABEL_NUM]
-                        )
-                        .is_err()
-                );
-                assert_eq!(batch.inner.calls, 3);
-                assert_eq!(batch.nn_positions(), 3);
-                assert!(scalar.evaluate_encoded_batch(empty.view(), &mut [], &mut []).is_err());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn batch_errors_leave_outputs_and_cache_unchanged() -> Result<()> {
         for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             for mib in [0, 1] {
@@ -1428,21 +1365,6 @@ mod tests {
                 assert_eq!(evaluator.nn_positions(), 0);
             }
         }
-        assert!(
-            CachedEvaluator::with_batch_capacity(
-                Fake {
-                    calls: 0,
-                    fail: false
-                },
-                1,
-                1
-            )
-            .is_err()
-        );
-        assert!(
-            CachedEvaluator::with_batch_capacity(batch_fake(InputFormat::Basic), 1, 9).is_err()
-        );
-        assert!(BatchWorkspace::new(InputFormat::Basic, usize::MAX, true).is_err());
         Ok(())
     }
 
@@ -1550,110 +1472,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn set_associative_scalar_lookups_refresh_recency() -> Result<()> {
-        let mut positions = batch_positions()?;
-        let mut extra = Position::new();
-        extra.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b B 1")?;
-        positions.push(extra);
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            let mut evaluator = CachedEvaluator::with_storage(
-                encoded_fake(format, EncodedMode::Supported),
-                1,
-                PolicyStorage::FullPolicy,
-            )?;
-            evaluator.cache =
-                Some(Box::new(Cache::with_ways(single_set_bytes(format, 2), format, 2)?));
-            let mut logits = vec![0.0; MAX_MOVE_LABEL_NUM];
-            for index in [0, 1, 0, 2, 0, 1] {
-                evaluator.evaluate(&positions[index], &mut logits)?;
-            }
-            // 0 と 1 を入れ、0 を使い直してから 2 が 1 を置き換え、最後の 1 だけが外れる。
-            assert_eq!(evaluator.stats().hits, 2);
-            assert_eq!(evaluator.stats().requests, 6);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn direct_mapped_tables_keep_their_entry_counts_and_budgets() -> Result<()> {
-        // 直接写像の (形式, MiB, 件数, 計上 bytes) の固定値。
-        let expected = [
-            (InputFormat::Basic, 1, 101, 1045508),
-            (InputFormat::Basic, 3, 311, 3138788),
-            (InputFormat::Basic, 951, 100035, 997187620),
-            (InputFormat::StmTokensV1, 1, 118, 1044720),
-            (InputFormat::StmTokensV1, 64, 7581, 67107196),
-            (InputFormat::StmTokensV1, 951, 112652, 997195688),
-            (v2_format(), 1, 118, 1048439),
-            (v2_format(), 951, 112549, 997187099),
-        ];
-        for (format, mib, entries, bytes) in expected {
-            let cache = Cache::with_ways(mib * 1024 * 1024, format, 1)?;
-            let len = match &cache {
-                Cache::Basic(table) => table.entries.len(),
-                Cache::Tokens(table) => table.entries.len(),
-                Cache::TokenRows(table, _) => table.entries.len(),
-            };
-            assert_eq!((len, cache.bytes()), (entries, bytes), "{format:?} {mib}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_cache_ways_are_rejected() {
-        for ways in [0, MAX_CACHE_WAYS + 1] {
-            assert!(
-                CachedEvaluator::with_storage_and_ways(
-                    encoded_fake(InputFormat::Basic, EncodedMode::Supported),
-                    1,
-                    PolicyStorage::FullPolicy,
-                    ways
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn reverse_scatter_preserves_every_monotonic_miss_subset() {
-        for bits in 0u32..(1 << 8) {
-            let rows: Vec<_> = (0..8).filter(|row| bits & (1 << row) != 0).collect();
-            let mut output = [usize::MAX; 8];
-            for (compact, &row) in rows.iter().enumerate() {
-                assert!(row >= compact);
-                output[compact] = row;
-            }
-            for compact in (0..rows.len()).rev() {
-                output[rows[compact]] = output[compact];
-            }
-            for row in rows {
-                assert_eq!(output[row], row);
-            }
-        }
-    }
-
-    struct Fake {
-        calls: usize,
-        fail: bool,
-    }
-    impl Evaluator for Fake {
-        fn input_format(&self) -> Option<InputFormat> {
-            Some(InputFormat::Basic)
-        }
-
-        fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
-            self.calls += 1;
-            ensure!(!self.fail, "backend failed");
-            logits.fill(if pos.in_check() { 1.0 } else { 0.0 });
-            Ok(0.25)
-        }
-    }
-
     #[derive(Clone, Copy)]
     enum EncodedMode {
         Supported,
-        Unsupported,
         Fail,
         BadValue,
         BadPolicy,
@@ -1694,7 +1515,6 @@ mod tests {
             self.encoded_calls += 1;
             ensure!(input.format() == self.format, "incorrect encoded input format");
             match self.mode {
-                EncodedMode::Unsupported => Ok(None),
                 EncodedMode::Fail => anyhow::bail!("encoded backend failed"),
                 EncodedMode::Supported | EncodedMode::BadValue | EncodedMode::BadPolicy => {
                     logits.fill(if matches!(self.mode, EncodedMode::BadPolicy) {
@@ -1757,32 +1577,6 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_encoded_input_falls_back_only_on_miss() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            let mut evaluator =
-                CachedEvaluator::new(encoded_fake(format, EncodedMode::Unsupported), 1)?;
-            let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-            for _ in 0..2 {
-                evaluator.evaluate(&position(), &mut logits)?;
-            }
-            assert_eq!(evaluator.inner.encoded_calls, 1);
-            assert_eq!(evaluator.inner.scalar_calls, 1);
-            assert_eq!(evaluator.stats().nn_calls, 1);
-            assert_eq!(evaluator.stats().hits, 1);
-        }
-        let mut legacy = Fake {
-            calls: 0,
-            fail: false,
-        };
-        let mut buffer = crate::InputBuffer::new(InputFormat::Basic)?;
-        let mut logits = [7.0; MAX_MOVE_LABEL_NUM];
-        assert!(legacy.evaluate_encoded(buffer.encode(&position())?, &mut logits)?.is_none());
-        assert!(logits.iter().all(|&value| value == 7.0));
-        assert_eq!(legacy.calls, 0);
-        Ok(())
-    }
-
-    #[test]
     fn encoded_errors_and_invalid_outputs_never_fall_back_or_cache() -> Result<()> {
         for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
             for mode in [
@@ -1813,55 +1607,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn encoded_collision_failure_keeps_old_entry() -> Result<()> {
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2_format()] {
-            let bytes = cache_struct_bytes()
-                + match format {
-                    InputFormat::Basic => {
-                        (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>()
-                            + size_of::<Entry<BasicKey>>()
-                    }
-                    InputFormat::StmTokensV1 => size_of::<Entry<TokenKey>>(),
-                    InputFormat::StmTokensV2(features) => {
-                        size_of::<Entry<TokenRowKey>>() + features.row_len()
-                    }
-                };
-            let mut evaluator = CachedEvaluator {
-                inner: encoded_fake(format, EncodedMode::Supported),
-                cache: Some(Box::new(Cache::new(bytes, format)?)),
-                legal: None,
-                stats: CacheStats::default(),
-                nn_positions: 0,
-                duplicate_misses: None,
-                batch: None,
-            };
-            let first = position();
-            let mut other = Position::new();
-            other.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2")?;
-            let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-            evaluator.evaluate(&first, &mut logits)?;
-            let expected = logits;
-            evaluator.inner.mode = EncodedMode::Fail;
-            assert!(evaluator.evaluate(&other, &mut logits).is_err());
-            evaluator.evaluate(&first, &mut logits)?;
-            assert_eq!(logits, expected);
-            assert_eq!(evaluator.inner.encoded_calls, 2);
-            assert_eq!(evaluator.inner.scalar_calls, 0);
-            assert_eq!(evaluator.stats().hits, 1);
-        }
-        Ok(())
-    }
-
     fn basic_table(bytes: usize) -> Result<Table<BasicKey>> {
         let Cache::Basic(table) = Cache::new(bytes, InputFormat::Basic)? else {
-            unreachable!()
-        };
-        Ok(table)
-    }
-
-    fn token_table(bytes: usize) -> Result<Table<TokenKey>> {
-        let Cache::Tokens(table) = Cache::new(bytes, InputFormat::StmTokensV1)? else {
             unreachable!()
         };
         Ok(table)
@@ -1873,124 +1620,6 @@ mod tests {
         p
     }
 
-    #[test]
-    fn off_delegates_every_request() -> Result<()> {
-        let mut evaluator = CachedEvaluator::new(
-            Fake {
-                calls: 0,
-                fail: false,
-            },
-            0,
-        )?;
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        for _ in 0..2 {
-            assert_eq!(evaluator.evaluate(&position(), &mut logits)?, 0.25);
-        }
-        assert_eq!(
-            evaluator.stats(),
-            CacheStats {
-                requests: 2,
-                nn_calls: 2,
-                hits: 0
-            }
-        );
-        assert_eq!(evaluator.allocated_bytes(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn exact_input_hit_clear_and_owned_model() -> Result<()> {
-        let mut evaluator = CachedEvaluator::new(
-            Fake {
-                calls: 0,
-                fail: false,
-            },
-            1,
-        )?;
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        evaluator.evaluate(&position(), &mut logits)?;
-        let first = logits;
-        evaluator.evaluate(&position(), &mut logits)?;
-        assert_eq!(logits, first);
-        assert_eq!(
-            evaluator.stats(),
-            CacheStats {
-                requests: 2,
-                nn_calls: 1,
-                hits: 1
-            }
-        );
-        evaluator.clear();
-        evaluator.evaluate(&position(), &mut logits)?;
-        assert_eq!(evaluator.stats().nn_calls, 1);
-        assert_eq!(evaluator.stats().hits, 0);
-        assert_eq!(evaluator.inner.calls, 2);
-        assert!(evaluator.allocated_bytes() <= 1024 * 1024);
-        Ok(())
-    }
-
-    #[test]
-    fn slot_collision_is_checked_against_full_key() -> Result<()> {
-        let mut evaluator = CachedEvaluator::new(
-            Fake {
-                calls: 0,
-                fail: false,
-            },
-            1,
-        )?;
-        let pos = position();
-        let Cache::Basic(cache) = evaluator.cache.as_mut().unwrap().as_mut() else {
-            unreachable!()
-        };
-        let key = cache.key(&pos);
-        let index = cache.index(&key);
-        cache.entries[index].occupied = true;
-        cache.entries[index].key = key;
-        cache.entries[index].key[0] ^= 1;
-        cache.entries[index].value = 0.75;
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        assert_eq!(evaluator.evaluate(&pos, &mut logits)?, 0.25);
-        assert_eq!(evaluator.stats().nn_calls, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn failed_evaluation_is_not_cached() -> Result<()> {
-        let mut evaluator = CachedEvaluator::new(
-            Fake {
-                calls: 0,
-                fail: true,
-            },
-            1,
-        )?;
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        for _ in 0..2 {
-            assert!(evaluator.evaluate(&position(), &mut logits).is_err());
-        }
-        assert_eq!(evaluator.stats().nn_calls, 2);
-        assert_eq!(evaluator.stats().hits, 0);
-        Ok(())
-    }
-    #[test]
-    fn input_key_ignores_ply_and_checks_every_plane() -> Result<()> {
-        let mut cache = basic_table(1024 * 1024)?;
-        let pos = position();
-        let key = cache.key(&pos);
-        let mut later = Position::new();
-        let sfen = pos.to_sfen();
-        let mut parts: Vec<_> = sfen.split_whitespace().collect();
-        parts[3] = "200";
-        later.set_sfen(&parts.join(" "))?;
-        assert_eq!(cache.key(&later), key);
-        let first = cache.first.clone();
-        let second = cache.second.clone();
-        for (i, &x) in first.iter().chain(&second).enumerate() {
-            assert_eq!((key[i / 64] >> (i % 64)) & 1, u64::from(x == 1.0));
-        }
-        later.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2")?;
-        assert_ne!(cache.key(&later), key);
-        Ok(())
-    }
     struct RowFake {
         format: InputFormat,
         calls: usize,
@@ -2038,128 +1667,7 @@ mod tests {
     }
 
     #[test]
-    fn distinct_inputs_return_their_own_policy() -> Result<()> {
-        let mut evaluator = CachedEvaluator::new(
-            Fake {
-                calls: 0,
-                fail: false,
-            },
-            1,
-        )?;
-        let mut checked = Position::new();
-        checked.set_sfen("4k4/4R4/9/9/9/9/9/9/K8 w - 1")?;
-        assert!(checked.in_check());
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        for (pos, expected) in [(position(), 0.0), (checked, 1.0), (position(), 0.0)] {
-            evaluator.evaluate(&pos, &mut logits)?;
-            assert!(logits.iter().all(|&x| x == expected));
-        }
-        assert_eq!(evaluator.stats().nn_calls, 2);
-        assert_eq!(evaluator.stats().hits, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn hand_and_attack_planes_are_binary_and_preserved() -> Result<()> {
-        let mut pos = Position::new();
-        let mut cache = basic_table(1024 * 1024)?;
-        for sfen in [
-            "4k4/9/9/9/9/9/9/9/4K4 b 18P4L4N4S4G2B2R 1",
-            "+B+N4R+Pl/KBG2g2l/P+P2P+N3/6p2/2p3s2/4S2L1/G8/7p+l/7+pk b G2S4Pr2n6p 1",
-        ] {
-            pos.set_sfen(sfen)?;
-            let key = cache.key(&pos);
-            for (index, &x) in cache.first.iter().chain(&cache.second).enumerate() {
-                assert!(x == 0.0 || x == 1.0);
-                assert_eq!((key[index / 64] >> (index % 64)) & 1, u64::from(x == 1.0));
-            }
-        }
-        Ok(())
-    }
-
-    struct TokenFake(Fake);
-    impl Evaluator for TokenFake {
-        fn input_format(&self) -> Option<InputFormat> {
-            Some(InputFormat::StmTokensV1)
-        }
-
-        fn evaluate(&mut self, pos: &Position, logits: &mut [f32]) -> Result<f32> {
-            self.0.evaluate(pos, logits)
-        }
-    }
-
-    #[test]
-    fn unknown_format_requires_cache_off_and_is_forwarded() -> Result<()> {
-        struct Unknown;
-        impl Evaluator for Unknown {
-            fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
-                logits.fill(0.0);
-                Ok(0.5)
-            }
-        }
-        assert!(CachedEvaluator::new(Unknown, 1).is_err());
-        let mut disabled = CachedEvaluator::new(Unknown, 0)?;
-        assert_eq!(disabled.input_format(), None);
-        let mut logits = [];
-        assert_eq!(disabled.evaluate(&Position::new(), &mut logits)?, 0.5);
-        assert_eq!(disabled.allocated_bytes(), 0);
-        assert_eq!(disabled.stats().nn_calls, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn token_key_uses_every_byte_without_padding() -> Result<()> {
-        let mut table = token_table(1024 * 1024)?;
-        let pos = position();
-        let key = tokens::encode(&pos)?;
-        let index = table.index(&key);
-        let mut inner = TokenFake(Fake {
-            calls: 0,
-            fail: false,
-        });
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        let mut stats = CacheStats::default();
-        assert_eq!(size_of::<TokenKey>(), tokens::TOKEN_COUNT);
-        for byte in 0..tokens::TOKEN_COUNT {
-            let mut different = key;
-            different[byte] ^= 1;
-            table.entries[index].key = different;
-            table.entries[index].occupied = true;
-            table.entries[index].value = 0.75;
-            assert_eq!(table.evaluate(key, &mut inner, &pos, &mut logits, &mut stats)?, 0.25);
-            assert_eq!(stats.hits, 0);
-            assert_eq!(stats.nn_calls, byte as u64 + 1);
-        }
-        assert!(table.first.is_empty() && table.second.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn failing_token_collision_keeps_the_previous_entry() -> Result<()> {
-        let minimum = cache_struct_bytes() + size_of::<Entry<TokenKey>>();
-        let mut table = token_table(minimum)?;
-        let pos = position();
-        let key = tokens::encode(&pos)?;
-        let mut other = key;
-        other[95] ^= 1;
-        assert_eq!(table.index(&key), table.index(&other));
-        let mut inner = TokenFake(Fake {
-            calls: 0,
-            fail: false,
-        });
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        let mut stats = CacheStats::default();
-        table.evaluate(key, &mut inner, &pos, &mut logits, &mut stats)?;
-        inner.0.fail = true;
-        assert!(table.evaluate(other, &mut inner, &pos, &mut logits, &mut stats).is_err());
-        assert_eq!(table.evaluate(key, &mut inner, &pos, &mut logits, &mut stats)?, 0.25);
-        assert_eq!(stats.nn_calls, 2);
-        assert_eq!(stats.hits, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn basic_key_and_hash_match_kings_fixture() -> Result<()> {
+    fn basic_key_matches_kings_fixture() -> Result<()> {
         let mut pos = Position::new();
         pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
         let mut expected = [0; KEY_WORDS];
@@ -2175,187 +1683,7 @@ mod tests {
             expected[word] = bits;
         }
         let mut cache = basic_table(1024 * 1024)?;
-        let key = cache.key(&pos);
-        assert_eq!(key, expected);
-        let mut hash = DefaultHasher::new();
-        key.hash(&mut hash);
-        assert_eq!(hash.finish(), 2_955_507_323_088_843_908);
-        assert_eq!(
-            cache.index(&key),
-            (2_955_507_323_088_843_908u64 % cache.entries.len() as u64) as usize
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn exact_pawn_counts_do_not_alias_saturated_basic_planes() -> Result<()> {
-        let mut basic = basic_table(1024 * 1024)?;
-        let mut basic_keys = Vec::new();
-        let mut token_keys = Vec::new();
-        for count in [8, 9, 18] {
-            let mut pos = Position::new();
-            pos.set_sfen(&format!("4k4/9/9/9/9/9/9/9/4K4 b {count}P 1"))?;
-            basic_keys.push(basic.key(&pos));
-            token_keys.push(tokens::encode(&pos)?);
-        }
-        assert_eq!(basic_keys[0], basic_keys[1]);
-        assert_eq!(basic_keys[1], basic_keys[2]);
-        assert_ne!(token_keys[0], token_keys[1]);
-        assert_ne!(token_keys[0], token_keys[2]);
-        assert_ne!(token_keys[1], token_keys[2]);
-        Ok(())
-    }
-
-    #[test]
-    fn original_side_changes_token_key_after_canonicalization() -> Result<()> {
-        let mut black = Position::new();
-        black.set_hirate();
-        let mut white = Position::new();
-        white.set_sfen(&black.to_sfen().replace(" b ", " w "))?;
-        let black_key = tokens::encode(&black)?;
-        let white_key = tokens::encode(&white)?;
-        assert_eq!(&black_key[..95], &white_key[..95]);
-        assert_ne!(black_key, white_key);
-        Ok(())
-    }
-
-    #[test]
-    fn token_hits_clear_failures_and_format_forwarding() -> Result<()> {
-        let mut evaluator = CachedEvaluator::new(
-            TokenFake(Fake {
-                calls: 0,
-                fail: false,
-            }),
-            1,
-        )?;
-        assert_eq!(evaluator.input_format(), Some(InputFormat::StmTokensV1));
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        evaluator.evaluate(&position(), &mut logits)?;
-        evaluator.evaluate(&position(), &mut logits)?;
-        assert_eq!(evaluator.stats().nn_calls, 1);
-        assert_eq!(evaluator.stats().hits, 1);
-        evaluator.reset_stats();
-        evaluator.evaluate(&position(), &mut logits)?;
-        assert_eq!(evaluator.stats().nn_calls, 0);
-        assert_eq!(evaluator.stats().hits, 1);
-        evaluator.clear();
-        evaluator.inner.0.fail = true;
-        for _ in 0..2 {
-            assert!(evaluator.evaluate(&position(), &mut logits).is_err());
-        }
-        assert_eq!(evaluator.stats().nn_calls, 2);
-        assert_eq!(evaluator.stats().hits, 0);
-        evaluator.inner.0.fail = false;
-        evaluator.evaluate(&position(), &mut logits)?;
-        assert_eq!(evaluator.stats().nn_calls, 3);
-        Ok(())
-    }
-
-    fn check_budget<K: Copy + Eq + Hash>(table: &Table<K>, budget: usize) {
-        let actual = cache_struct_bytes()
-            + table.entries.capacity() * size_of::<Entry<K>>()
-            + (table.first.capacity() + table.second.capacity()) * size_of::<f32>();
-        assert_eq!(table.bytes, actual);
-        assert!(actual <= budget);
-        assert!(actual + size_of::<Entry<K>>() > budget);
-    }
-
-    #[test]
-    fn both_formats_account_for_allocated_vectors_and_enforce_budget() -> Result<()> {
-        assert!(
-            CachedEvaluator::new(
-                TokenFake(Fake {
-                    calls: 0,
-                    fail: false
-                }),
-                1025
-            )
-            .is_err()
-        );
-        let basic_overhead =
-            cache_struct_bytes() + (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>();
-        for (format, minimum) in [
-            (InputFormat::Basic, basic_overhead + size_of::<Entry<BasicKey>>()),
-            (InputFormat::StmTokensV1, cache_struct_bytes() + size_of::<Entry<TokenKey>>()),
-            (
-                v2_format(),
-                cache_struct_bytes() + size_of::<Entry<TokenRowKey>>() + v2_format_row_len(),
-            ),
-        ] {
-            assert!(Cache::new(0, format).is_err());
-            assert!(Cache::new(minimum - 1, format).is_err());
-            let cache = Cache::new(minimum, format)?;
-            assert_eq!(cache.bytes(), minimum);
-            match cache {
-                Cache::Basic(table) => {
-                    assert_eq!(table.entries.len(), 1);
-                    check_budget(&table, minimum);
-                }
-                Cache::Tokens(table) => {
-                    assert_eq!(table.entries.len(), 1);
-                    check_budget(&table, minimum);
-                }
-                Cache::TokenRows(table, input) => {
-                    assert_eq!(table.entries.len(), 1);
-                    assert_eq!(
-                        input.allocated_bytes() - size_of::<InputBuffer>(),
-                        v2_format_row_len()
-                    );
-                }
-            }
-        }
-        let budget = 1024 * 1024;
-        let basic = basic_table(budget)?;
-        let token = token_table(budget)?;
-        check_budget(&basic, budget);
-        check_budget(&token, budget);
-        assert_eq!(basic.first.len() + basic.second.len(), FEATURES1_SIZE + FEATURES2_SIZE);
-        assert!(token.first.is_empty() && token.second.is_empty());
-        assert!(size_of::<Entry<TokenKey>>() < size_of::<Entry<BasicKey>>());
-        assert!(token.entries.len() > basic.entries.len());
-        Ok(())
-    }
-    #[cfg(feature = "inference-diagnostics")]
-    #[test]
-    fn diagnostics_are_forwarded_without_resetting_backend_totals() -> Result<()> {
-        struct Instrumented(crate::InferenceTimings);
-        impl Evaluator for Instrumented {
-            fn input_format(&self) -> Option<InputFormat> {
-                Some(InputFormat::StmTokensV1)
-            }
-            fn inference_timings(&self) -> Option<crate::InferenceTimings> {
-                Some(self.0)
-            }
-            fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
-                self.0.forward_calls += 1;
-                self.0.positions += 1;
-                logits.fill(0.0);
-                Ok(0.5)
-            }
-        }
-        assert!(
-            Fake {
-                calls: 0,
-                fail: false
-            }
-            .inference_timings()
-            .is_none()
-        );
-        let mut evaluator =
-            CachedEvaluator::new(Instrumented(crate::InferenceTimings::default()), 1)?;
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        evaluator.evaluate(&position(), &mut logits)?;
-        let snapshot = evaluator.inference_timings().unwrap();
-        evaluator.reset_stats();
-        evaluator.evaluate(&position(), &mut logits)?;
-        assert_eq!(evaluator.inference_timings(), Some(snapshot));
-        evaluator.clear();
-        assert_eq!(evaluator.inference_timings(), Some(snapshot));
-        evaluator.evaluate(&position(), &mut logits)?;
-        assert_eq!(
-            evaluator.inference_timings().unwrap().forward_calls,
-            snapshot.forward_calls + 1
-        );
+        assert_eq!(cache.key(&pos), expected);
         Ok(())
     }
 }

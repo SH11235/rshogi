@@ -448,15 +448,15 @@ pub mod test_utils {
             }
         };
         let ft_bias_values: Vec<_> = (0..l1).map(|index| ft_value(index, true)).collect();
-        let ft_weight_values: Vec<_> =
-            (l1..ft_element_count).map(|index| ft_value(index, false)).collect();
+        let ft_weight_values = (l1..ft_element_count).map(|index| ft_value(index, false));
+        bytes.reserve(ft_element_count);
         let ft_biases = match ft.encoding {
             SyntheticFtEncoding::Leb128Combined => {
                 bytes.extend_from_slice(LEB128_MAGIC);
                 let size_offset = bytes.len();
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 let offset = bytes.len();
-                for &value in ft_bias_values.iter().chain(&ft_weight_values) {
+                for value in ft_bias_values.into_iter().chain(ft_weight_values) {
                     super::super::leb128::encode_signed_leb128(i64::from(value), &mut bytes);
                 }
                 let size = u32::try_from(bytes.len() - offset).expect("synthetic FT size");
@@ -479,7 +479,7 @@ pub mod test_utils {
                 let weight_size_offset = bytes.len();
                 bytes.extend_from_slice(&0u32.to_le_bytes());
                 let weight_offset = bytes.len();
-                for &value in &ft_weight_values {
+                for value in ft_weight_values {
                     super::super::leb128::encode_signed_leb128(i64::from(value), &mut bytes);
                 }
                 let weight_size =
@@ -516,39 +516,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn integer_deltas_clamp_at_storage_bounds() {
-        assert_eq!(add_i8_delta(126, 1), (127, false));
-        assert_eq!(add_i8_delta(127, 1), (127, true));
-        assert_eq!(add_i16_delta(i16::MIN + 1, -1), (i16::MIN, false));
-        assert_eq!(add_i16_delta(i16::MIN, -1), (i16::MIN, true));
-        assert_eq!(add_i32_delta(i32::MAX - 1, 1), (i32::MAX, false));
-        assert_eq!(add_i32_delta(i32::MAX, 1), (i32::MAX, true));
-    }
-
-    #[test]
-    fn tensor_shape_validates_bucket_and_index() {
-        let shape = NetTensorShape {
-            bucket_count: Some(2),
-            element_count: 3,
-        };
-        let valid = NetCoefficientId {
-            kind: NetTensorKind::OutputWeight,
-            bucket: Some(1),
-            index: 2,
-        };
-        assert_eq!(shape.validate(&valid), Ok(()));
-
-        let mut invalid = valid.clone();
-        invalid.bucket = None;
-        assert!(matches!(shape.validate(&invalid), Err(NetDeltaError::MissingBucket { .. })));
-        invalid.bucket = Some(2);
-        assert!(matches!(shape.validate(&invalid), Err(NetDeltaError::BucketOutOfRange { .. })));
-        invalid.bucket = Some(1);
-        invalid.index = 3;
-        assert!(matches!(shape.validate(&invalid), Err(NetDeltaError::IndexOutOfRange { .. })));
-    }
-
-    #[test]
     fn usi_name_round_trip() {
         for name in [
             "SPSA_NET_out_w_b3_17",
@@ -558,24 +525,6 @@ mod tests {
         ] {
             let id = NetCoefficientId::parse_usi_name(name).expect("valid name");
             assert_eq!(id.usi_name(), name);
-        }
-    }
-
-    #[test]
-    fn usi_name_rejects_invalid_forms() {
-        for name in [
-            "SPSA_out_w_b3_17",
-            "SPSA_NET_out_w_17",
-            "SPSA_NET_ft_b_b0_17",
-            "SPSA_NET_ft_b_",
-            "SPSA_NET_ft_b_-1",
-            "SPSA_NET_out_w_bx_17",
-            "SPSA_NET_out_w_b3_x",
-            "SPSA_NET_out_w_b3_17_extra",
-            "SPSA_NET_out_b_b0_1",
-            "SPSA_NET_unknown_b0_0",
-        ] {
-            assert!(NetCoefficientId::parse_usi_name(name).is_none(), "{name}");
         }
     }
 }

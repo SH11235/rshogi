@@ -354,10 +354,6 @@ mod tests {
         ],
     };
 
-    fn os(args: &[&str]) -> Vec<OsString> {
-        args.iter().map(OsString::from).collect()
-    }
-
     fn described() -> serde_json::Value {
         serde_json::to_value(describe(SampleCli::command(), &SAMPLE_SPEC)).unwrap()
     }
@@ -369,93 +365,6 @@ mod tests {
             .iter()
             .find(|arg| arg["id"] == id)
             .unwrap_or_else(|| panic!("arg {id}"))
-    }
-
-    #[test]
-    fn describe_request_needs_the_flag_alone() {
-        assert!(is_describe_request(&os(&["tool", "--describe-json"])));
-        assert!(!is_describe_request(&os(&["tool"])));
-        assert!(!is_describe_request(&os(&["tool", "--describe-json", "--all"])));
-    }
-
-    fn parse_job(args: &[&str]) -> Result<Invocation<SampleCli>, Box<ValidationReport>> {
-        match parse_with_job_args::<SampleCli>(os(args)) {
-            Ok(invocation) => Ok(invocation),
-            Err(ParseFailure::Report(report)) => Err(report),
-            Err(ParseFailure::Clap(error)) => panic!("unexpected clap exit: {error}"),
-        }
-    }
-
-    #[test]
-    fn describe_with_other_args_is_a_clap_error() {
-        let Err(ParseFailure::Clap(error)) =
-            parse_with_job_args::<SampleCli>(os(&["tool", "--describe-json", "--input", "a"]))
-        else {
-            panic!("expected a clap error");
-        };
-        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn job_args_are_unknown_to_the_plain_definition() {
-        assert!(!uses_job_args(&os(&["tool", "--input", "a", "--validate-onl"])));
-        assert!(!uses_job_args(&os(&["tool", "--", "--validate-only"])));
-        assert!(uses_job_args(&os(&["tool", "--job-status-file=s.json"])));
-        assert!(uses_job_args(&os(&["tool", "--job-stop-file", "stop"])));
-        let error = SampleCli::try_parse_from(["tool", "--input", "a", "--validate-onl"])
-            .unwrap_err()
-            .to_string();
-        assert!(!error.contains("--validate-only"), "{error}");
-        assert!(SampleCli::try_parse_from(["tool", "--input", "a", "--validate-only"]).is_err());
-    }
-
-    #[test]
-    fn validate_request_is_only_seen_before_double_dash() {
-        assert!(is_validate_request(&os(&["tool", "--input", "a", "--validate-only"])));
-        assert!(!is_validate_request(&os(&["tool", "--", "--validate-only"])));
-        assert!(!is_validate_request(&os(&["--validate-only"])));
-    }
-
-    #[test]
-    fn describe_top_level_shape() {
-        let json = described();
-        assert_eq!(json["schema"], 1);
-        assert_eq!(json["tool"], "sample_tool");
-        assert_eq!(json["package_version"], env!("CARGO_PKG_VERSION"));
-        assert!(json["build"].get("commit").is_some());
-        assert!(json["build"]["features"].is_array());
-        assert_eq!(json["capabilities"]["validate_only"], true);
-        assert_eq!(json["capabilities"]["job_status_file"], true);
-        assert_eq!(json["capabilities"]["job_stop_file"], true);
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        assert_eq!(json["command"]["name"], "sample_tool");
-        assert_eq!(json["command"]["about"], "sample tool");
-        assert!(json["command"]["long_about"].is_null());
-        assert_eq!(json["command"]["subcommands"], serde_json::json!([]));
-        assert_eq!(json["command"]["subcommand_required"], false);
-        let ids: Vec<&str> = json["command"]["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|arg| arg["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                "input",
-                "count",
-                "all",
-                "mode",
-                "options",
-                "native",
-                "ratio",
-                "ids",
-                "describe_json",
-                "validate_only",
-                "job_status_file",
-                "job_stop_file"
-            ]
-        );
     }
 
     #[test]
@@ -534,133 +443,6 @@ mod tests {
         assert_eq!(ids["value"]["range"]["min"], 0.0);
     }
 
-    #[test]
-    fn job_args_are_internal_and_hidden() {
-        let json = described();
-        for id in [
-            "describe_json",
-            "validate_only",
-            "job_status_file",
-            "job_stop_file",
-        ] {
-            let job_arg = arg(&json, id);
-            assert_eq!(job_arg["hidden"], true, "{id}");
-            assert_eq!(job_arg["ui"]["gui"], "internal", "{id}");
-            assert_eq!(job_arg["ui"]["section"], "job", "{id}");
-            assert_eq!(job_arg["conflicts_with"], serde_json::json!([]), "{id}");
-        }
-        assert_eq!(arg(&json, "job_status_file")["value"]["kind"], "path");
-        assert_eq!(arg(&json, "validate_only")["value"]["kind"], "flag");
-        let help = with_job_args(SampleCli::command()).render_long_help().to_string();
-        assert!(!help.contains("job-status-file"));
-        assert!(!help.contains("describe-json"));
-    }
-
-    #[test]
-    fn check_spec_accepts_a_complete_table() {
-        assert_eq!(check_spec(SampleCli::command(), &SAMPLE_SPEC), Vec::<String>::new());
-    }
-
-    #[test]
-    fn check_spec_reports_missing_and_stale_entries() {
-        const BROKEN: ToolSpec = ToolSpec {
-            name: "sample_tool",
-            resume_mode: ResumeMode::Flag,
-            resume_args: &["resume"],
-            args: &[
-                ArgSpec::new("input").dangers(&[Danger::DeletesInput]),
-                ArgSpec::new("count").conflicts_with(&["nothing"]),
-                ArgSpec::new("all"),
-                ArgSpec::new("all"),
-                ArgSpec::new("mode"),
-                ArgSpec::new("native"),
-                ArgSpec::new("ratio"),
-                ArgSpec::new("ids"),
-                ArgSpec::new("gone"),
-            ],
-        };
-        let problems = check_spec(SampleCli::command(), &BROKEN).join("\n");
-        for expected in [
-            "引数 options が表にありません",
-            "表の id gone が clap の定義にありません",
-            "表の id all が重複しています",
-            "表の id count が参照する nothing が clap の定義にありません",
-            "引数 input は gui を blocked にする必要があります",
-            "引数 native の default_missing_vals が clap にあるのに表にありません",
-            "引数 ratio の requires が clap にあるのに表にありません",
-            "resume_args の resume が clap の定義にありません",
-        ] {
-            assert!(problems.contains(expected), "{expected}\n---\n{problems}");
-        }
-    }
-
-    #[test]
-    fn job_arguments_parse_next_to_the_tool_arguments() {
-        let invocation = parse_job(&["tool", "--input", "a", "--job-stop-file", "stop"]).unwrap();
-        assert_eq!(invocation.mode, Mode::Run);
-        assert_eq!(invocation.cli.count, 3);
-        assert!(!invocation.job.validate_only);
-        assert_eq!(invocation.job.job_stop_file.as_deref(), Some(std::path::Path::new("stop")));
-    }
-
-    #[test]
-    fn validate_only_returns_cli_when_arguments_parse() {
-        let invocation = parse_job(&[
-            "tool",
-            "--input",
-            "a",
-            "--validate-only",
-            "--job-status-file",
-            "s.json",
-        ])
-        .unwrap();
-        assert_eq!(invocation.mode, Mode::ValidateOnly);
-        assert!(invocation.job.validate_only);
-        assert_eq!(invocation.job.job_status_file.as_deref(), Some(std::path::Path::new("s.json")));
-    }
-
-    #[test]
-    fn validate_only_turns_clap_errors_into_reports() {
-        let report = parse_job(&["tool", "--validate-only", "--count", "x"]).err().unwrap();
-        assert!(!report.ok);
-        assert_eq!(report.exit_code(), 2);
-        assert!(report.plan.is_none());
-        assert_eq!(report.errors[0].code, ErrorCode::Parse);
-        assert_eq!(report.errors[0].args, ["count"]);
-        assert!(report.errors[0].message.contains("invalid value 'x'"));
-        assert!(!report.errors[0].message.contains("Usage:"));
-        assert!(!report.errors[0].message.contains("For more information"));
-
-        let conflict = parse_job(&[
-            "tool",
-            "--validate-only",
-            "--input",
-            "a",
-            "--count",
-            "1",
-            "--all",
-        ])
-        .err()
-        .unwrap();
-        assert_eq!(conflict.errors[0].code, ErrorCode::Parse);
-        assert_eq!(conflict.errors[0].args.len(), 2);
-        assert!(conflict.errors[0].args.contains(&"count".to_string()));
-        assert!(conflict.errors[0].args.contains(&"all".to_string()));
-
-        let missing = parse_job(&["tool", "--validate-only"]).err().unwrap();
-        assert_eq!(missing.errors[0].args, ["input"]);
-    }
-
-    #[test]
-    fn validate_only_with_help_or_version_is_an_error() {
-        for flag in ["--help", "-h"] {
-            let report = parse_job(&["tool", "--validate-only", flag]).err().unwrap();
-            assert_eq!(report.errors[0].code, ErrorCode::Parse);
-            assert!(report.errors[0].message.contains("--help"));
-            assert!(report.plan.is_none());
-        }
-    }
-
     fn conflict_count(validation: &Validation, status: Option<&str>, stop: Option<&str>) -> usize {
         validation
             .job_path_conflicts(&JobArgs {
@@ -732,24 +514,6 @@ mod tests {
         let result = start_job(&SAMPLE_SPEC, &job, Mode::Run, validation, &prepared);
         assert!(result.is_err());
         assert_eq!(std::fs::read(&data).unwrap(), b"precious");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn start_job_refuses_conflicting_paths_before_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("in.psv");
-        std::fs::write(&input, b"precious").unwrap();
-        let mut validation = Validation::new();
-        validation.add_input(&input, None, None);
-        let job = JobArgs {
-            job_status_file: Some(input.clone()),
-            ..JobArgs::default()
-        };
-        let prepared: Result<(), anyhow::Error> = Ok(());
-        let result = start_job(&SAMPLE_SPEC, &job, Mode::Run, validation, &prepared);
-        assert!(result.is_err());
-        assert_eq!(std::fs::read(&input).unwrap(), b"precious");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

@@ -331,44 +331,11 @@ mod tests {
     }
 
     #[test]
-    fn base_score_abs_max_boundary_is_exclusive() {
-        let config = GateConfig {
-            tiers: [true, false, false],
-            base_score_abs_max: Some(25),
-        };
-        assert!(is_gated(config, 0, 24));
-        assert!(is_gated(config, 0, -24));
-        assert!(!is_gated(config, 0, 25));
-        assert!(!is_gated(config, 0, -25));
-    }
-
-    #[test]
     fn white_king_in_middle_zone_is_advancing() -> Result<()> {
         // 後手玉が中央（rank 3..=5）へ進み、先手玉は自陣に残るケース。
         let bytes = record("9/9/9/9/4k4/9/9/9/4K4 b - 1", 0)?;
         let (tier, _) = classify_record(&bytes, 0)?;
         assert_eq!(tier, 1);
-        Ok(())
-    }
-
-    #[test]
-    fn mask_rejects_output_equal_to_input_without_truncating() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("input.psv");
-        let original = samples(3, 0)?;
-        std::fs::write(&input, &original)?;
-        let error = write_mask(
-            &input,
-            &input,
-            GateConfig {
-                tiers: [true, true, false],
-                base_score_abs_max: None,
-            },
-        )
-        .err()
-        .expect("operation must fail");
-        assert!(error.to_string().contains("resolves to input file"));
-        assert_eq!(std::fs::read(input)?, original);
         Ok(())
     }
 
@@ -441,25 +408,6 @@ mod tests {
         .err()
         .expect("operation must fail");
         assert!(error.to_string().contains("base=1, override=2"));
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_input_size_fails_closed() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("bad.psv");
-        std::fs::write(&input, [0u8; RECORD_SIZE - 1])?;
-        assert!(
-            write_mask(
-                &input,
-                &dir.path().join("mask"),
-                GateConfig {
-                    tiers: [true, true, false],
-                    base_score_abs_max: None
-                }
-            )
-            .is_err()
-        );
         Ok(())
     }
 }

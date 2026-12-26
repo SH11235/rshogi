@@ -13,11 +13,7 @@ fn main() {
         let line = line.unwrap();
         if line == "usi" {
             println!("id name mock");
-            if config.starts_with("true") {
-                println!("option name MultiPV type spin default 1 min 1 max 800");
-            } else {
-                println!("option name USI_Hash type spin default 256 min 1 max 1024");
-            }
+            println!("option name MultiPV type spin default 1 min 1 max 800");
             println!("usiok");
         } else if line == "isready" {
             println!("readyok");
@@ -39,7 +35,7 @@ fn main() {
             };
             let fields: Vec<_> = row.split('\t').collect();
             let lines: Vec<_> = fields[2].split('|').collect();
-            if let Some(mv) = searchmove.filter(|_| config.ends_with("true")) {
+            if let Some(mv) = searchmove.filter(|_| config == "true") {
                 if let Some(info) = lines.iter().find(|info| format!("{info} ").contains(&format!(" pv {mv} "))) {
                     emit(info, 1);
                     println!("bestmove {mv}");

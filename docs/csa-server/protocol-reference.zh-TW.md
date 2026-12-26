@@ -115,10 +115,9 @@ TCP 的 `%%CHAT` 包含附帶 handle 名稱的傳送行與末尾的 CR 在內，
 超過時會向傳送者回傳 `##[CHAT] TOO_LONG`、`##[CHAT] END`，不會截斷訊息內容，也不會傳送。
 傳送者與其他觀戰者的連線皆會維持。此上限僅套用於 TCP frontend。
 
-`%%HELP` 依循 `advertise == accept` 原則實作，`%%HELP` 的單行摘要會與
-本表列出的指令始終保持一致（`info.rs::help_lines` 的清單與
-`command.rs::parse_x1` 的 `match` 分支透過 `info.rs::tests::help_lines_cover_currently_wired_commands`
-相互綁定）。此外，由於僅 TCP frontend 會回應 `%%HELP`，在 Workers 中請勿將
+`%%HELP` 依循 `advertise == accept` 原則實作，`%%HELP` 的單行摘要須與
+本表列出的指令保持一致（新增指令時，請同時更新 `info.rs::help_lines` 的清單與
+`command.rs::parse_x1` 的 `match` 分支）。此外，由於僅 TCP frontend 會回應 `%%HELP`，在 Workers 中請勿將
 `info::help_lines` 的 advertise list 直接視為 wire 契約。
 
 ## 6. 伺服器回應 framing

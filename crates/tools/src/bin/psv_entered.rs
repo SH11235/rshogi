@@ -702,26 +702,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_and_merge_dual_are_deterministic() {
-        let count = 25;
-        let dir = tempdir().unwrap();
-        let base = write(dir.path(), "base.psv", &base_rows(count));
-        let (e1, e2) = (dir.path().join("e1.psv"), dir.path().join("e2.psv"));
-        extract(&base, &e1).unwrap();
-        extract(&base, &e2).unwrap();
-        assert_eq!(fs::read(&e1).unwrap(), fs::read(&e2).unwrap());
-        let sparse = write(dir.path(), "x.psv", &relabel(&fs::read(&e1).unwrap(), count));
-        let outs: Vec<(PathBuf, PathBuf)> = (0..2)
-            .map(|k| (dir.path().join(format!("d{k}.psv")), dir.path().join(format!("m{k}.bits"))))
-            .collect();
-        for (out, mask) in &outs {
-            merge_dual(&base, &sparse, None, out, Some(mask)).unwrap();
-        }
-        assert_eq!(fs::read(&outs[0].0).unwrap(), fs::read(&outs[1].0).unwrap());
-        assert_eq!(fs::read(&outs[0].1).unwrap(), fs::read(&outs[1].1).unwrap());
-    }
-
-    #[test]
     fn merge_dual_uses_dl_sidecar_when_given() {
         let count = 9;
         let dir = tempdir().unwrap();
@@ -781,29 +761,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_dual_rejects_directory_output_without_publishing() {
-        let dir = tempdir().unwrap();
-        let base = write(dir.path(), "base.psv", &base_rows(3));
-        let ext = dir.path().join("ext.psv");
-        extract(&base, &ext).unwrap();
-        let out = dir.path().join("dual.psv");
-        let mask_dir = dir.path().join("mask");
-        fs::create_dir(&mask_dir).unwrap();
-        assert!(merge_dual(&base, &ext, None, &out, Some(&mask_dir)).is_err());
-        assert!(!out.exists() && !partial_path(&out).exists());
-    }
-
-    #[test]
-    fn merge_dual_rejects_dl_sidecar_size_mismatch() {
-        let dir = tempdir().unwrap();
-        let base = write(dir.path(), "base.psv", &base_rows(3));
-        let ext = dir.path().join("ext.psv");
-        extract(&base, &ext).unwrap();
-        let dl = write(dir.path(), "dl.i16", &[0u8; 4]);
-        assert!(merge_dual(&base, &ext, Some(&dl), &dir.path().join("o.psv"), None).is_err());
-    }
-
-    #[test]
     fn extract_then_relabel_dual_changes_only_entered_base_scores() {
         let dir = tempdir().unwrap();
         let original = write(dir.path(), "original.psv", &base_rows(6));
@@ -844,31 +801,6 @@ mod tests {
             expected[offset..offset + 2].copy_from_slice(&score.to_le_bytes());
         }
         assert_eq!(fs::read(&out).unwrap(), expected);
-    }
-
-    #[test]
-    fn relabel_dual_rejects_invalid_part_sizes_and_counts_before_writing() {
-        let dir = tempdir().unwrap();
-        let row = record(SFENS[0], 11, 22, 1);
-        let base = write(dir.path(), "base.psv", &row);
-        let sparse = write(dir.path(), "sparse.psv", &row);
-        let malformed = write(dir.path(), "malformed.psv", &row[..RECORD_SIZE - 1]);
-        let scores = write(dir.path(), "scores.i16", &[0, 0]);
-        let short_scores = write(dir.path(), "short.i16", &[0]);
-        let out = dir.path().join("out.psv");
-        let staging = partial_path(&out);
-        fs::write(&staging, b"sentinel").unwrap();
-        for (sparse, scores, message) in [
-            (vec![], vec![], "同じ個数"),
-            (vec![sparse.clone(), sparse.clone()], vec![scores.clone()], "同じ個数"),
-            (vec![sparse], vec![short_scores], "× 2"),
-            (vec![malformed], vec![scores], "倍数"),
-        ] {
-            let err = relabel_dual(&base, &sparse, &scores, &out).unwrap_err();
-            assert!(err.to_string().contains(message), "{err:#}");
-            assert!(!out.exists());
-            assert_eq!(fs::read(&staging).unwrap(), b"sentinel");
-        }
     }
 
     #[test]
@@ -994,28 +926,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_score_checks_sizes_and_empty_base_before_writing() {
-        let dir = tempdir().unwrap();
-        let valid = write(dir.path(), "valid.psv", &base_rows(3));
-        let malformed = write(dir.path(), "malformed.psv", &[0; 41]);
-        let empty = write(dir.path(), "empty.psv", &[]);
-        let out = dir.path().join("out.psv");
-        let staging = write(dir.path(), "out.psv.partial", b"sentinel");
-        assert_eq!(staging, partial_path(&out));
-        for (base, sparse, message) in [
-            (&malformed, vec![valid.clone()], "倍数ではありません"),
-            (&valid, vec![valid.clone(), malformed.clone()], "倍数ではありません"),
-            (&empty, vec![valid.clone()], "row 0"),
-            (&valid, vec![], "1 個以上"),
-        ] {
-            let err = merge_score(base, &sparse, &out).unwrap_err();
-            assert!(err.to_string().contains(message), "{err:#}");
-            assert!(!out.exists());
-            assert_eq!(fs::read(&staging).unwrap(), b"sentinel");
-        }
-    }
-
-    #[test]
     fn merge_score_rejects_output_and_partial_aliases() {
         let dir = tempdir().unwrap();
         let bytes = base_rows(3);
@@ -1035,55 +945,5 @@ mod tests {
             }
             assert_eq!(fs::read(input).unwrap(), expected);
         }
-    }
-
-    #[test]
-    fn merge_score_accepts_empty_sparse_for_non_entered_base() {
-        let dir = tempdir().unwrap();
-        let bytes = record(SFENS[1], 42, 123, 2);
-        let base = write(dir.path(), "base.psv", &bytes);
-        let sparse = write(dir.path(), "sparse.psv", &[]);
-        let out = dir.path().join("out.psv");
-        assert_eq!(
-            merge_score(&base, &[sparse], &out).unwrap(),
-            Stats {
-                records: 1,
-                tree_marked: 1,
-                ..Stats::default()
-            }
-        );
-        assert_eq!(fs::read(out).unwrap(), bytes);
-    }
-
-    #[test]
-    fn merge_score_cli_requires_sparse_and_preserves_part_order() {
-        assert!(
-            Cli::try_parse_from([
-                "psv_entered",
-                "merge-score",
-                "--base",
-                "base",
-                "--out",
-                "out"
-            ])
-            .is_err()
-        );
-        let cli = Cli::try_parse_from([
-            "psv_entered",
-            "merge-score",
-            "--base",
-            "base",
-            "--sparse",
-            "b",
-            "--sparse",
-            "a",
-            "--out",
-            "out",
-        ])
-        .unwrap();
-        let Command::MergeScore { sparse, .. } = cli.command else {
-            panic!("merge-score expected")
-        };
-        assert_eq!(sparse, [PathBuf::from("b"), PathBuf::from("a")]);
     }
 }

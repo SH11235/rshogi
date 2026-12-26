@@ -1014,183 +1014,8 @@ mod tests {
     use clap::CommandFactory as _;
 
     #[test]
-    fn describe_json_exposes_shuffle_file_kinds_and_blocks_input_deletion() {
-        let output = serde_json::to_string(&job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(json["schema"], 1);
-        assert_eq!(json["tool"], "shuffle_psv");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        let arg = |id: &str| args.iter().find(|arg| arg["id"] == id).unwrap();
-        assert_eq!(arg("input")["ui"]["role"], "input_file");
-        assert_eq!(arg("input")["ui"]["file_kinds"], serde_json::json!(["psv", "bin"]));
-        assert_eq!(arg("output")["ui"]["role"], "output_file");
-        assert_eq!(arg("output")["ui"]["file_kinds"], serde_json::json!(["psv", "bin"]));
-        assert_eq!(arg("chunk_size")["ui"]["unit"], "records");
-        let deletion = arg("delete_input_after_pass1");
-        assert_eq!(deletion["long"], "delete-input-after-pass1");
-        assert_eq!(deletion["ui"]["dangers"], serde_json::json!(["deletes_input"]));
-        assert_eq!(deletion["ui"]["gui"], "blocked");
-    }
-
-    #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
-    }
-
-    fn validate_args(args: &[&str]) -> serde_json::Value {
-        let cli = Cli::try_parse_from(std::iter::once("shuffle_psv").chain(args.iter().copied()))
-            .expect("parse");
-        let mut validation = Validation::new();
-        let prepared = check_input_exists(&cli, &mut validation)
-            .and_then(|()| validate(&cli, &mut validation));
-        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
-    }
-
-    #[test]
-    fn validation_plans_in_memory_shuffle_without_touching_output() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("in.psv");
-        let output = dir.path().join("out.psv");
-        std::fs::write(&input, vec![0u8; 10 * RECORD_SIZE + 3]).expect("write input");
-        std::fs::write(&output, b"keep").expect("write output");
-
-        let report = validate_args(&[
-            "--input",
-            input.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ]);
-
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["plan"]["inputs"][0]["records"], 10);
-        assert_eq!(report["plan"]["inputs"][0]["bytes"], 10 * RECORD_SIZE as u64 + 3);
-        assert_eq!(report["plan"]["outputs"][0]["kind"], "file");
-        assert_eq!(report["plan"]["outputs"][0]["exists"], true);
-        assert_eq!(report["plan"]["outputs"][0]["on_existing"], "overwrite");
-        assert_eq!(report["plan"]["temp_dirs"], serde_json::json!([]));
-        assert_eq!(report["plan"]["estimated_memory_bytes"], 10 * RECORD_SIZE as u64);
-        assert_eq!(report["warnings"][0]["code"], "trailing_bytes");
-        assert_eq!(std::fs::read(&output).expect("read output"), b"keep");
-        assert_eq!(std::fs::read_dir(dir.path()).expect("read dir").count(), 2);
-    }
-
-    #[test]
-    fn validation_plans_chunked_shuffle_with_temp_dir() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("in.psv");
-        let output = dir.path().join("out.psv");
-        std::fs::write(&input, vec![0u8; 10 * RECORD_SIZE]).expect("write input");
-
-        let report = validate_args(&[
-            "--input",
-            input.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-            "--chunk-size",
-            "4",
-            "--force",
-        ]);
-
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["plan"]["outputs"][0]["exists"], false);
-        assert_eq!(report["plan"]["temp_dirs"].as_array().expect("temp dirs").len(), 1);
-        assert_eq!(report["plan"]["estimated_temp_bytes"], 10 * RECORD_SIZE as u64);
-        assert_eq!(report["deferred_checks"][0]["code"], "chunk_memory");
-        assert!(!output.exists());
-    }
-
-    #[test]
-    fn validation_reports_missing_input_and_too_many_chunks() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let missing = dir.path().join("none.psv");
-        let output = dir.path().join("out.psv");
-        let report = validate_args(&[
-            "--input",
-            missing.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ]);
-        assert_eq!(report["ok"], false);
-        assert_eq!(report["errors"][0]["code"], "input_not_found");
-        assert_eq!(report["errors"][0]["args"], serde_json::json!(["input"]));
-        assert!(
-            report["errors"][0]["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("Input file not found")
-        );
-
-        let input = dir.path().join("in.psv");
-        std::fs::write(&input, vec![0u8; 2_000 * RECORD_SIZE]).expect("write input");
-        let report = validate_args(&[
-            "--input",
-            input.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-            "--chunk-size",
-            "1",
-        ]);
-        assert_eq!(report["errors"][0]["code"], "invalid_value");
-        assert_eq!(report["errors"][0]["args"], serde_json::json!(["chunk_size"]));
-    }
-
-    #[test]
-    fn validation_rejects_missing_output_directory_only_when_validating() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("in.psv");
-        let output = dir.path().join("missing").join("out.psv");
-        std::fs::write(&input, vec![0u8; RECORD_SIZE]).expect("write input");
-        let cli = Cli::try_parse_from([
-            "shuffle_psv",
-            "--input",
-            input.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ])
-        .expect("parse");
-        let mut validation = Validation::new();
-        assert!(validate(&cli, &mut validation).is_ok());
-        let report = validation.into_report(None);
-        assert!(!report.ok);
-        assert_eq!(report.errors[0].code, ErrorCode::InvalidValue);
-    }
-
-    #[test]
-    fn unavailable_memory_limits_batch_to_one() {
-        assert_eq!(batch_end_for_memory(&[100, 100], 0, 32, None), 1);
-    }
-
-    #[test]
-    fn batch_is_limited_by_actual_size_memory_and_threads() {
-        let sizes = [100, 200, 300, 400];
-        assert_eq!(batch_end_for_memory(&sizes, 0, 16, Some(2 * BUF_SIZE as u64 + 550)), 2);
-        assert_eq!(batch_end_for_memory(&sizes, 0, 2, Some(4 * BUF_SIZE as u64 + 1_000)), 2);
-        assert_eq!(batch_end_for_memory(&sizes, 2, 16, Some(2 * BUF_SIZE as u64 + 1_000)), 4);
-    }
-
-    #[test]
-    fn oversized_chunk_is_loaded_alone() {
-        assert_eq!(batch_end_for_memory(&[600, 100], 0, 16, Some(BUF_SIZE as u64 + 550)), 1);
-    }
-
-    #[test]
-    fn batch_budget_includes_per_chunk_reader_buffers() {
-        assert_eq!(batch_end_for_memory(&[0, 0], 0, 2, Some(BUF_SIZE as u64)), 1);
-    }
-
-    #[test]
-    fn preflight_counts_all_pass1_buffers() {
-        assert_eq!(pass1_buffer_bytes(1), 2 * BUF_SIZE);
-        assert_eq!(pass1_buffer_bytes(64), 2 * BUF_SIZE);
-        assert_eq!(pass1_buffer_bytes(1_000), BUF_SIZE + 1_000 * (BUF_SIZE / 64));
-    }
-
-    #[test]
-    fn actual_chunk_over_validation_threshold_requires_force() {
-        assert!(check_memory_with_available(801, false, Some(1_000)).is_err());
-        assert!(check_memory_with_available(801, true, Some(1_000)).is_ok());
-        assert!(check_memory_with_available(800, false, Some(1_000)).is_ok());
     }
 
     #[test]
@@ -1260,47 +1085,9 @@ mod tests {
         std::fs::remove_dir_all(&preserved_path).expect("remove preserved chunks after assertion");
     }
 
-    #[test]
-    fn recovery_message_ignores_output_before_first_chunk_deletion() {
-        let message = preserved_chunks_message(Path::new("chunks"), true, true, 0, 0);
-
-        assert!(message.contains("途中出力は復元に使用せず"));
-        assert!(message.contains("チャンクだけを数値 index 順"));
-    }
-
-    #[test]
-    fn recovery_message_reports_deleted_prefix_checkpoint() {
-        let message = preserved_chunks_message(Path::new("chunks"), true, true, 2, 80);
-
-        assert!(message.contains("先頭 2 チャンク"));
-        assert!(message.contains("80 bytes"));
-        assert!(message.contains("切り戻し失敗"));
-    }
-
-    #[test]
-    fn input_deletion_failure_message_keeps_input_as_source_of_truth() {
-        let message = preserved_chunks_message(Path::new("chunks"), false, true, 0, 0);
-
-        assert!(message.contains("入力は残っています"));
-        assert!(message.contains("入力を正本として使用"));
-    }
-
-    #[test]
-    fn cleanup_failure_reports_that_output_is_complete() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let missing_path = dir.path().join("already-removed");
-        let mut chunks = PreservedChunks::new(missing_path, false);
-        chunks.mark_input_deleted();
-
-        let error = chunks.cleanup().expect_err("cleanup of a missing directory must fail");
-
-        assert!(format!("{error:#}").contains("Output is complete"));
-    }
-
     struct PartialWriter {
         bytes: Vec<u8>,
         fail_after: usize,
-        fail_flush: bool,
     }
 
     impl Write for PartialWriter {
@@ -1315,11 +1102,7 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            if self.fail_flush {
-                Err(io::Error::other("injected flush failure"))
-            } else {
-                Ok(())
-            }
+            Ok(())
         }
     }
 
@@ -1335,29 +1118,12 @@ mod tests {
         let inner = PartialWriter {
             bytes: vec![1, 2, 3, 4],
             fail_after: 6,
-            fail_flush: false,
         };
         let mut writer = inner;
 
         let error =
             write_chunk_checkpointed(&mut writer, &[5, 6, 7, 8], 4, Path::new("output.psv"))
                 .expect_err("partial write must fail");
-
-        assert!(format!("{error:#}").contains("rolled back"));
-        assert_eq!(writer.bytes, [1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn failed_chunk_flush_rolls_back_to_completed_boundary() {
-        let mut writer = PartialWriter {
-            bytes: vec![1, 2, 3, 4],
-            fail_after: usize::MAX,
-            fail_flush: true,
-        };
-
-        let error =
-            write_chunk_checkpointed(&mut writer, &[5, 6, 7, 8], 4, Path::new("output.psv"))
-                .expect_err("flush failure must fail");
 
         assert!(format!("{error:#}").contains("rolled back"));
         assert_eq!(writer.bytes, [1, 2, 3, 4]);

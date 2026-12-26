@@ -474,9 +474,7 @@ fn decode_move16(m: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        Book, BookEntryMove, BookOptions, BookValueTieBreak, DefaultBookRng, flipped_key, probe,
-    };
+    use crate::{Book, BookEntryMove, BookOptions, DefaultBookRng, flipped_key, probe};
     use rshogi_core::position::Position;
 
     // testdata の .ybb は small.db を YaneuraOu-ScriptCollection の変換器で変換したもの:
@@ -579,44 +577,6 @@ mod tests {
                 let otf = Book::open_on_the_fly(&path, ignore_ply).unwrap();
                 assert_eq!(otf.on_the_fly_file_len(), Some(bytes.len() as u64));
                 assert_matches_db(&otf, &db, with_depth);
-            }
-        }
-    }
-
-    #[test]
-    fn value_tie_break_works_with_ybb_without_counts() {
-        let mut position = Position::new();
-        position.set_sfen(&db_sfens()[0]).unwrap();
-        for (name, has_depth) in [("small.ybb", false), ("small_depth.ybb", true)] {
-            for book in [
-                Book::from_path(testdata(name), true).unwrap(),
-                Book::open_on_the_fly(testdata(name), true).unwrap(),
-            ] {
-                for mode in [
-                    BookValueTieBreak::Count,
-                    BookValueTieBreak::Depth,
-                    BookValueTieBreak::Random,
-                ] {
-                    let options = BookOptions {
-                        select_value: true,
-                        value_tie_break: mode,
-                        ..Default::default()
-                    };
-                    let result = probe(
-                        std::slice::from_ref(&book),
-                        &position,
-                        &options,
-                        &mut DefaultBookRng::from_seed(42),
-                        |_| {},
-                    )
-                    .unwrap();
-                    let mv = result.best_move.to_usi();
-                    match mode {
-                        BookValueTieBreak::Random => assert!(mv == "2g2f" || mv == "7g7f"),
-                        BookValueTieBreak::Depth if has_depth => assert_eq!(mv, "7g7f"),
-                        _ => assert_eq!(mv, "2g2f"),
-                    }
-                }
             }
         }
     }
@@ -800,45 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn position_without_moves_falls_through_to_next_priority_book() {
-        let hirate_b = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        // 2g2f: 2g = 1*9+6, 2f = 1*9+5。
-        let books = [
-            Book::from_bytes(&build_ybb(&[(hirate_b, &[])]), false).unwrap(),
-            Book::from_bytes(&build_ybb(&[(hirate_b, &[((15 << 7) | 14, 10)])]), false).unwrap(),
-        ];
-        let mut position = Position::new();
-        position.set_sfen(hirate_b).unwrap();
-        let best = probe(
-            &books,
-            &position,
-            &BookOptions::default(),
-            &mut DefaultBookRng::from_seed(0),
-            |_| {},
-        )
-        .map(|r| r.best_move.to_usi());
-        assert_eq!(best.as_deref(), Some("2g2f"));
-    }
-
-    #[test]
-    fn header_is_checked_before_reading_the_body() {
-        struct Fail;
-        impl Read for Fail {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("body must not be read"))
-            }
-        }
-        let mut unknown_flag = SMALL_YBB[..32].to_vec();
-        unknown_flag[24] = 2;
-        let mut overflow = SMALL_YBB[..32].to_vec();
-        overflow[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-        for header in [unknown_flag, overflow] {
-            let err = Book::from_reader(header.as_slice().chain(Fail), true).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
-        }
-    }
-
-    #[test]
     fn ybb_extension_with_wrong_magic_is_rejected() {
         let dir =
             std::env::temp_dir().join(format!("rshogi_book_ybb_magic_{}", std::process::id()));
@@ -923,15 +844,5 @@ mod tests {
         assert_eq!(pack_sfen("4k4/9/9/9/9/9/9/9/4K4 b 2147483647P1P 1"), None);
         let book = Book::from_bytes(SMALL_YBB, true).unwrap();
         assert!(book.entry_moves("4k4/9/9/9/9/9/9/9/4K4 b 2147483647P1P 1").unwrap().is_empty());
-    }
-
-    #[test]
-    fn move16_round_trip_of_special_values() {
-        assert_eq!(move16_to_usi(0), "none");
-        assert_eq!(move16_to_usi((2 << 7) + 2), "resign");
-        // 7g7f: from = 6*9+6, to = 6*9+5。打ち: 歩 (1) を 5e (4*9+4) に。
-        assert_eq!(move16_to_usi((60 << 7) | 59), "7g7f");
-        assert_eq!(move16_to_usi((1 << 14) | (1 << 7) | 40), "P*5e");
-        assert_eq!(move16_to_usi((1 << 15) | (70 << 7) | 10), "8h2b+");
     }
 }

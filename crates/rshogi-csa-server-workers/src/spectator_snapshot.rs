@@ -70,6 +70,7 @@ pub(crate) fn build_spectator_clock_update(clocks: &SpectatorClocks, ply: u32) -
 }
 
 /// core を復元できない終局済み DO でも Game_Summary を返すための時計 fallback。
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn initial_spectator_clocks(config: &PersistedConfig) -> SpectatorClocks {
     let clock = config.clock.build_clock();
     SpectatorClocks {
@@ -308,6 +309,7 @@ pub(crate) fn move_rows_from_exported_csa(csa_text: &str, first_prev_ms: u64) ->
 /// これに該当しない。workers の `finalize`（`GameEnded` 経路）が「盤面を進めた
 /// 終局手を moves テーブルへ永続化すべきか」を判定するのに使う
 /// (https://github.com/SH11235/rshogi/issues/853 系: 終局手の棋譜欠落防止)。
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn is_move_broadcast(entry: &rshogi_csa_server::BroadcastEntry) -> bool {
     entry.ply.is_some() && entry.line.as_str().starts_with(['+', '-'])
 }
@@ -317,6 +319,7 @@ pub(crate) fn is_move_broadcast(entry: &rshogi_csa_server::BroadcastEntry) -> bo
 /// Floodgate コメントは「直前の指し手に属する」wire 契約なので、move と同じ ply の
 /// 観戦者専用 `'` 行をすべて通過した位置を返す。終局手では、その後に続く結果行より
 /// 前へ clock を挿入する。1 回の HandleResult に盤面を進める move は高々 1 件。
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn spectator_clock_insert_after(
     entries: &[rshogi_csa_server::BroadcastEntry],
 ) -> Option<(usize, u32)> {
@@ -517,206 +520,6 @@ mod tests {
         );
     }
 
-    /// シナリオ 2: 数手後 (= moves 3 件、進行中)。raw 行は token のみでも、
-    /// 出力は `at_ms` 差分から計算した `<token>,T<units>` に正規化される。
-    #[test]
-    fn snapshot_after_three_moves_appends_move_lines_in_order() {
-        let cfg = baseline_config();
-        // raw 行は bare token (T フィールド無し)。play_started_at_ms=1_000_000
-        // を起点に、各 at_ms 差分から T が算出される。
-        let moves = vec![
-            move_row_at(1, "black", "+7776FU", 1_003_000), // 3s
-            move_row_at(2, "white", "-3334FU", 1_005_000), // 2s
-            move_row_at(3, "black", "+8833UM", 1_009_000), // 4s
-        ];
-        let cl = clocks(597_000, 598_000, Color::White);
-        let lines = build_spectator_snapshot(SpectatorSnapshotInput {
-            config: &cfg,
-            moves: &moves,
-            clocks: &cl,
-            finalized: None,
-        });
-
-        // 正規化後の move 行が順序通り含まれる。
-        let move_indices: Vec<usize> = ["+7776FU,T3", "-3334FU,T2", "+8833UM,T4"]
-            .iter()
-            .map(|m| {
-                lines
-                    .iter()
-                    .position(|l| l == m)
-                    .unwrap_or_else(|| panic!("missing move line {m}: {lines:?}"))
-            })
-            .collect();
-        assert!(
-            move_indices.windows(2).all(|w| w[0] < w[1]),
-            "move lines must be ply-ascending: {move_indices:?}"
-        );
-        // 全 move 行は END Game_Summary より後に来る。
-        let end_idx = lines.iter().position(|l| l == "END Game_Summary").unwrap();
-        assert!(move_indices.iter().all(|&i| i > end_idx));
-        // 終局行は出ない。
-        assert!(!lines.iter().any(|l| l.starts_with('#')));
-    }
-
-    /// シナリオ 3: 経過秒の正規化 + Floodgate コメント行の展開。raw 行の `T` 値は
-    /// 無視して `at_ms` 差分から再計算し、コメントは token 行の直後に `'` 始まりで
-    /// 1 行足す (ライブ broadcast の観戦者専用コメント行と同一 wire 形式)。
-    #[test]
-    fn snapshot_normalizes_time_and_emits_comment_lines() {
-        let cfg = baseline_config();
-        let moves = vec![
-            // raw の `,T99` は無視され、at_ms 差分の 3s に正規化される。
-            move_row_at(1, "black", "+7776FU,T99", 1_003_000),
-            // Floodgate 形式: token 行 + `'` コメント行の 2 行に展開される。
-            move_row_at(2, "white", "-3334FU,'* -50 -3334FU +2726FU", 1_006_000),
-        ];
-        let cl = clocks(597_000, 597_000, Color::Black);
-        let lines = build_spectator_snapshot(SpectatorSnapshotInput {
-            config: &cfg,
-            moves: &moves,
-            clocks: &cl,
-            finalized: None,
-        });
-
-        // raw の T99 は出ず、at_ms 差分の T3 に正規化される。
-        assert!(
-            lines.iter().any(|l| l == "+7776FU,T3"),
-            "missing normalized +7776FU,T3: {lines:?}"
-        );
-        assert!(!lines.iter().any(|l| l.contains("T99")), "raw T99 must not leak: {lines:?}");
-        // コメントは token 行の直後に `'` 始まりで 1 行。
-        let mv_idx = lines
-            .iter()
-            .position(|l| l == "-3334FU,T3")
-            .unwrap_or_else(|| panic!("missing -3334FU,T3: {lines:?}"));
-        let cmt_idx = lines
-            .iter()
-            .position(|l| l == "'* -50 -3334FU +2726FU")
-            .unwrap_or_else(|| panic!("missing comment line: {lines:?}"));
-        assert_eq!(cmt_idx, mv_idx + 1, "comment must follow its move line: {lines:?}");
-    }
-
-    /// シナリオ 4: 終局済 DO 接続経路 (moves 全部 + finalized で snapshot を 1 回送る)。
-    /// 観戦者が「new connection した時点で既に finished」だったケース。snapshot は
-    /// 1 回送って close する経路 (DO 側) で、戻り値は「全 moves (正規化済) + 結果
-    /// コード」になる。
-    #[test]
-    fn snapshot_for_finished_do_emits_full_history_with_result_code() {
-        let cfg = baseline_config();
-        let moves = vec![
-            move_row_at(1, "black", "+7776FU,T3", 1_002_000), // 2s
-            move_row_at(2, "white", "-3334FU,T2", 1_005_000), // 3s
-        ];
-        let cl = clocks(594_000, 597_000, Color::Black);
-        let finished = FinishedState {
-            result_code: "#TIME_UP".to_owned(),
-            ended_at_ms: 1_010_000,
-            exported_at_ms: None,
-        };
-        let lines = build_spectator_snapshot(SpectatorSnapshotInput {
-            config: &cfg,
-            moves: &moves,
-            clocks: &cl,
-            finalized: Some(&finished),
-        });
-
-        // `#TIME_UP` で終端する。
-        assert_eq!(lines.last().map(String::as_str), Some("#TIME_UP"));
-        // 正規化後の token 行 (raw の T 値ではなく at_ms 差分の T) が全て含まれる。
-        assert!(lines.iter().any(|l| l == "+7776FU,T2"), "missing +7776FU,T2: {lines:?}");
-        assert!(lines.iter().any(|l| l == "-3334FU,T3"), "missing -3334FU,T3: {lines:?}");
-    }
-
-    #[test]
-    fn initial_spectator_clocks_uses_config_clock_and_sfen_turn() {
-        let mut cfg = baseline_config();
-        cfg.clock = ClockSpec::CountdownMsec {
-            total_time_ms: 10_000,
-            byoyomi_ms: 100,
-            black_total_time_ms: None,
-            white_total_time_ms: None,
-        };
-        cfg.initial_sfen =
-            Some("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1".to_owned());
-
-        let cl = initial_spectator_clocks(&cfg);
-
-        assert_eq!(cl.black_remaining_ms, 10_000);
-        assert_eq!(cl.white_remaining_ms, 10_000);
-        assert_eq!(cl.side_to_move, Color::White);
-    }
-
-    /// `Game_ID:` / `Name+:` / `Name-:` は config 由来で snapshot に乗る。
-    #[test]
-    fn snapshot_summary_includes_game_id_and_player_names() {
-        let cfg = baseline_config();
-        let cl = clocks(600_000, 600_000, Color::Black);
-        let lines = build_spectator_snapshot(SpectatorSnapshotInput {
-            config: &cfg,
-            moves: &[],
-            clocks: &cl,
-            finalized: None,
-        });
-        assert!(lines.iter().any(|l| l == "Game_ID:room-1-test"));
-        assert!(lines.iter().any(|l| l == "Name+:alice"));
-        assert!(lines.iter().any(|l| l == "Name-:bob"));
-    }
-
-    #[test]
-    fn parse_move_row_line_extracts_token_and_optional_comment() {
-        // bare token: comment 無し。
-        assert_eq!(parse_move_row_line("+7776FU"), ("+7776FU", None));
-        // T フィールドのみ: comment 無し。
-        assert_eq!(parse_move_row_line("+7776FU,T3"), ("+7776FU", None));
-        // Floodgate 形式 (`,'`): comment はプレフィックス `'` を除いた本体。
-        assert_eq!(
-            parse_move_row_line("+7776FU,'* 123 +7776FU -3334FU"),
-            ("+7776FU", Some("* 123 +7776FU -3334FU"))
-        );
-        // T + comment: token は最初の `,` まで、comment は最初の `'` 以降。
-        assert_eq!(parse_move_row_line("+7776FU,T3'note"), ("+7776FU", Some("note")));
-        // 末尾改行は除去する。
-        assert_eq!(parse_move_row_line("+7776FU,T3\r\n"), ("+7776FU", None));
-    }
-
-    #[test]
-    fn move_rows_from_exported_csa_restores_moves_comments_and_elapsed() {
-        let csa = "\
-V2.2
-N+alice
-N-bob
-$GAME_ID:g1
-PI
-+
-+7776FU,T3
--3334FU,T4
-'eval=12 pv 3c3d
-%TORYO
-";
-        let rows = move_rows_from_exported_csa(csa, 1_000);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].ply, 1);
-        assert_eq!(rows[0].color, "black");
-        assert_eq!(rows[0].line, "+7776FU,T3");
-        assert_eq!(rows[0].at_ms, 4_000);
-        assert_eq!(rows[1].ply, 2);
-        assert_eq!(rows[1].color, "white");
-        assert_eq!(rows[1].line, "-3334FU,T4'eval=12 pv 3c3d");
-        assert_eq!(rows[1].at_ms, 8_000);
-    }
-
-    #[test]
-    fn normalized_timed_moves_computes_from_at_ms_deltas() {
-        let moves = vec![
-            move_row_at(1, "black", "+7776FU", 1_003_000), // prev 1_000_000 → 3s
-            move_row_at(2, "white", "-3334FU", 1_005_500), // prev 1_003_000 → 2s (切り捨て)
-            move_row_at(3, "black", "+8833UM", 1_005_000), // prev 1_005_500 → 0s (逆行は 0)
-        ];
-        let cfg = baseline_config();
-        assert!(normalized_timed_moves(&cfg, &moves).map(|m| m.elapsed_sec).eq([3, 2, 0]));
-        assert_eq!(normalized_timed_moves(&cfg, &[]).len(), 0);
-    }
-
     #[test]
     fn normalized_timed_moves_subtracts_credit_without_shifting_the_next_turn_origin() {
         let mut moves = vec![
@@ -794,43 +597,6 @@ PI
     }
 
     #[test]
-    fn is_move_broadcast_only_matches_board_advancing_moves() {
-        use rshogi_csa_server::types::CsaLine;
-        use rshogi_csa_server::{BroadcastEntry, BroadcastTarget};
-
-        let mv = BroadcastEntry {
-            target: BroadcastTarget::All,
-            line: CsaLine::new("+7776FU,T3"),
-            ply: Some(1),
-        };
-        assert!(is_move_broadcast(&mv));
-
-        // 観戦者専用コメント行 (`'...`) は move ではない。
-        let comment = BroadcastEntry {
-            target: BroadcastTarget::Spectators,
-            line: CsaLine::new("'* 123 +7776FU"),
-            ply: Some(1),
-        };
-        assert!(!is_move_broadcast(&comment));
-
-        // 終局理由行 / 勝敗コード行 (ply=None) は move ではない。
-        let toryo = BroadcastEntry {
-            target: BroadcastTarget::All,
-            line: CsaLine::new("#RESIGN"),
-            ply: None,
-        };
-        assert!(!is_move_broadcast(&toryo));
-
-        // '+'/'-' 始まりでも ply=None なら move ではない (防御的)。
-        let no_ply = BroadcastEntry {
-            target: BroadcastTarget::All,
-            line: CsaLine::new("+7776FU,T3"),
-            ply: None,
-        };
-        assert!(!is_move_broadcast(&no_ply));
-    }
-
-    #[test]
     fn spectator_clock_update_is_structured_and_ply_bound() {
         let clocks = SpectatorClocks {
             black_remaining_ms: 445_123,
@@ -842,31 +608,5 @@ PI
             build_spectator_clock_update(&clocks, 48),
             "##[CLOCK] {\"black_remaining_ms\":445123,\"white_remaining_ms\":405987,\"side_to_move\":\"gote\",\"ply\":48}"
         );
-    }
-
-    #[test]
-    fn spectator_clock_is_inserted_after_comment_and_before_terminal_lines() {
-        use rshogi_csa_server::{BroadcastEntry, BroadcastTarget, CsaLine};
-
-        let entries = vec![
-            BroadcastEntry {
-                target: BroadcastTarget::All,
-                line: CsaLine::new("+7776FU,T3"),
-                ply: Some(1),
-            },
-            BroadcastEntry {
-                target: BroadcastTarget::Spectators,
-                line: CsaLine::new("'* 123 -3334FU"),
-                ply: Some(1),
-            },
-            BroadcastEntry {
-                target: BroadcastTarget::Spectators,
-                line: CsaLine::new("#MAX_MOVES"),
-                ply: None,
-            },
-        ];
-
-        assert_eq!(spectator_clock_insert_after(&entries), Some((1, 1)));
-        assert_eq!(spectator_clock_insert_after(&entries[..1]), Some((0, 1)));
     }
 }

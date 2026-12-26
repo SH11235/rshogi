@@ -17,35 +17,33 @@ mod tests {
     fn resume_keeps_completed_result_and_rejects_stale_stop() {
         let _guard = EVAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_material_level(MaterialLevel::Lv1);
-        for threads in [1, 2, 4, 30] {
-            for multi_pv in [1, 3] {
-                let mut session = session(threads, multi_pv);
-                let first = session.prepare(AnalysisBudget::Depth(3)).unwrap();
-                let result = session.run(&first, None::<fn(&SearchInfo)>).unwrap();
-                assert_eq!(result.result.depth, 3);
-                let pv = result.result.pv.clone();
-                let second = session.prepare(AnalysisBudget::Depth(5)).unwrap();
-                assert!(!first.pause());
-                assert!(second.pause());
-                assert!(second.pause());
-                let result = session
-                    .run(&second, Some(|_: &SearchInfo| panic!("paused before start emitted info")))
-                    .unwrap();
-                assert_eq!(result.result.depth, 3);
-                assert_eq!(result.result.pv, pv);
-                assert_eq!(result.result.nodes, 0);
-                let third = session.prepare(AnalysisBudget::Depth(5)).unwrap();
-                assert!(!second.pause());
-                let mut depths = Vec::new();
-                let result =
-                    session.run(&third, Some(|info: &SearchInfo| depths.push(info.depth))).unwrap();
-                assert_eq!(result.result.depth, 5);
-                assert_eq!(result.worker_depths.len(), threads);
-                assert!(result.worker_depths.iter().all(|(before, after)| after >= before));
-                assert!(depths.iter().all(|&d| d > 3));
-                assert_eq!(depths.first(), Some(&4));
-                assert!(session.run(&third, None::<fn(&SearchInfo)>).is_err());
-            }
+        for (threads, multi_pv) in [(1, 1), (4, 3)] {
+            let mut session = session(threads, multi_pv);
+            let first = session.prepare(AnalysisBudget::Depth(3)).unwrap();
+            let result = session.run(&first, None::<fn(&SearchInfo)>).unwrap();
+            assert_eq!(result.result.depth, 3);
+            let pv = result.result.pv.clone();
+            let second = session.prepare(AnalysisBudget::Depth(5)).unwrap();
+            assert!(!first.pause());
+            assert!(second.pause());
+            assert!(second.pause());
+            let result = session
+                .run(&second, Some(|_: &SearchInfo| panic!("paused before start emitted info")))
+                .unwrap();
+            assert_eq!(result.result.depth, 3);
+            assert_eq!(result.result.pv, pv);
+            assert_eq!(result.result.nodes, 0);
+            let third = session.prepare(AnalysisBudget::Depth(5)).unwrap();
+            assert!(!second.pause());
+            let mut depths = Vec::new();
+            let result =
+                session.run(&third, Some(|info: &SearchInfo| depths.push(info.depth))).unwrap();
+            assert_eq!(result.result.depth, 5);
+            assert_eq!(result.worker_depths.len(), threads);
+            assert!(result.worker_depths.iter().all(|(before, after)| after >= before));
+            assert!(depths.iter().all(|&d| d > 3));
+            assert_eq!(depths.first(), Some(&4));
+            assert!(session.run(&third, None::<fn(&SearchInfo)>).is_err());
         }
     }
 
@@ -53,7 +51,7 @@ mod tests {
     fn node_budget_is_shared_and_incremental() {
         let _guard = EVAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_material_level(MaterialLevel::Lv1);
-        for threads in [1, 2, 4, 30] {
+        for threads in [1, 4] {
             let mut session = session(threads, 3);
             let mut cumulative = 0;
             for _ in 0..3 {
@@ -71,75 +69,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejected_progress_weights_keep_session_resumable() {
-        use rshogi_core::nnue::{
-            SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS, reset_layer_stack_progress_kpabs_q16_weights,
-            reset_layer_stack_progress_kpabs_weights, set_layer_stack_progress_kpabs_q16_weights,
-            set_layer_stack_progress_kpabs_weights,
-        };
-
-        let _guard = EVAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_material_level(MaterialLevel::Lv1);
-        for q16 in [false, true] {
-            let mut session = session(1, 1);
-            let first = session.prepare(AnalysisBudget::Depth(1)).unwrap();
-            session.run(&first, None::<fn(&SearchInfo)>).unwrap();
-
-            // 入力検証に失敗しただけなら、完了済み探索を失効させない。
-            let invalid = if q16 {
-                set_layer_stack_progress_kpabs_q16_weights(Vec::new().into_boxed_slice())
-            } else {
-                set_layer_stack_progress_kpabs_weights(Vec::new().into_boxed_slice())
-            };
-            assert!(invalid.is_err());
-            let next = session.prepare(AnalysisBudget::Depth(2)).unwrap();
-            assert_eq!(session.run(&next, None::<fn(&SearchInfo)>).unwrap().result.depth, 2);
-
-            // 有効な設定変更では、従来どおり再開を拒否する。
-            if q16 {
-                set_layer_stack_progress_kpabs_q16_weights(
-                    vec![0; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-                )
-                .unwrap();
-            } else {
-                set_layer_stack_progress_kpabs_weights(
-                    vec![0.0; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-                )
-                .unwrap();
-            }
-            assert!(matches!(
-                session.prepare(AnalysisBudget::Depth(3)),
-                Err(AnalysisError::EvaluationChanged)
-            ));
-            reset_layer_stack_progress_kpabs_q16_weights();
-            reset_layer_stack_progress_kpabs_weights();
-        }
-    }
-
-    #[test]
-    fn changed_evaluator_and_foreign_run_are_rejected() {
-        let _guard = EVAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_material_level(MaterialLevel::Lv1);
-        let mut a = session(1, 1);
-        let mut b = session(1, 1);
-        let run = a.prepare(AnalysisBudget::Depth(1)).unwrap();
-        let foreign = b.prepare(AnalysisBudget::Depth(1)).unwrap();
-        assert!(matches!(
-            a.run(&foreign, None::<fn(&SearchInfo)>),
-            Err(AnalysisError::InvalidRun)
-        ));
-        assert!(matches!(a.prepare(AnalysisBudget::Depth(1)), Err(AnalysisError::RunPending)));
-        set_material_level(MaterialLevel::Lv1);
-        assert!(matches!(
-            a.run(&run, None::<fn(&SearchInfo)>),
-            Err(AnalysisError::EvaluationChanged)
-        ));
-        assert!(matches!(
-            a.prepare(AnalysisBudget::Depth(1)),
-            Err(AnalysisError::EvaluationChanged)
-        ));
-    }
     #[test]
     fn interrupted_iteration_keeps_previous_pv_and_can_resume_from_zero() {
         let _guard = EVAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());

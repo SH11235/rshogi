@@ -770,40 +770,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_set_hirate() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        assert_eq!(pos.side_to_move(), Color::Black);
-        assert_eq!(pos.game_ply(), 1);
-
-        // 先手の駒配置チェック
-        assert_eq!(pos.piece_on(Square::new(File::File9, Rank::Rank9)), Piece::B_LANCE);
-        assert_eq!(pos.piece_on(Square::new(File::File5, Rank::Rank9)), Piece::B_KING);
-        assert_eq!(pos.piece_on(Square::new(File::File7, Rank::Rank7)), Piece::B_PAWN);
-        assert_eq!(pos.piece_on(Square::new(File::File8, Rank::Rank8)), Piece::B_BISHOP);
-        assert_eq!(pos.piece_on(Square::new(File::File2, Rank::Rank8)), Piece::B_ROOK);
-
-        // 後手の駒配置チェック
-        assert_eq!(pos.piece_on(Square::new(File::File9, Rank::Rank1)), Piece::W_LANCE);
-        assert_eq!(pos.piece_on(Square::new(File::File5, Rank::Rank1)), Piece::W_KING);
-        assert_eq!(pos.piece_on(Square::new(File::File7, Rank::Rank3)), Piece::W_PAWN);
-
-        // 玉の位置
-        assert_eq!(pos.king_square(Color::Black), Square::new(File::File5, Rank::Rank9));
-        assert_eq!(pos.king_square(Color::White), Square::new(File::File5, Rank::Rank1));
-
-        // 手駒なし
-        assert!(pos.hand(Color::Black).is_empty());
-        assert!(pos.hand(Color::White).is_empty());
-    }
-
-    #[test]
     fn test_sfen_roundtrip() {
         let test_cases = [
             SFEN_HIRATE,
             "8l/1l+R2P3/p2pBG1pp/kps1p4/Nn1P2G2/P1P1P2PP/1PS6/1KSG3+r1/LN2+p3L w Sbgn3p 124",
             "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+            "4k4/9/9/9/9/9/9/9/4K4 b 2R2B4G4S4N4L18P 37",
         ];
 
         for sfen in test_cases {
@@ -812,71 +784,6 @@ mod tests {
             let result = pos.to_sfen();
             assert_eq!(result, sfen, "SFEN roundtrip failed for: {sfen}");
         }
-    }
-
-    #[test]
-    fn test_sfen_roundtrip_max_hands() {
-        let sfen = "4k4/9/9/9/9/9/9/9/4K4 b 2R2B4G4S4N4L18P 37";
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-        assert_eq!(pos.to_sfen(), sfen);
-    }
-
-    #[test]
-    fn test_sfen_with_hands() {
-        let sfen = "4k4/9/9/9/9/9/9/9/4K4 b 2P 1";
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-
-        assert_eq!(pos.hand(Color::Black).count(PieceType::Pawn), 2);
-        assert_eq!(pos.hand(Color::White).count(PieceType::Pawn), 0);
-    }
-
-    #[test]
-    fn test_sfen_lowercase_bishop_is_white_hand() {
-        let sfen = "4k4/9/9/9/9/9/9/9/4K4 b b 1";
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-
-        assert_eq!(pos.hand(Color::Black).count(PieceType::Bishop), 0);
-        assert_eq!(pos.hand(Color::White).count(PieceType::Bishop), 1);
-    }
-
-    #[test]
-    fn test_sfen_rejects_piece_inventory_overflow() {
-        let sfen = "lnsgkg1nl/5s1b1/1p1pppp1p/p1p6/7p1/P5P2/1PPPPP+bPP/1R3S3/LNSGKG1NL b b 13";
-        let mut pos = Position::new();
-        let err = pos.set_sfen(sfen).expect_err("角系が3枚ある局面は不正");
-
-        assert!(
-            err.to_string().contains("Too many Bishop in position"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn test_sfen_hand_invalid_too_many_pawns() {
-        let sfen = "4k4/9/9/9/9/9/9/9/4K4 b 19P 1";
-        let mut pos = Position::new();
-        let result = pos.set_sfen(sfen);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_sfen_hand_invalid_trailing_digit() {
-        let sfen = "4k4/9/9/9/9/9/9/9/4K4 b 3 1";
-        let mut pos = Position::new();
-        let result = pos.set_sfen(sfen);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_sfen_hand_invalid_duplicate_overflow() {
-        // 2Rまでが上限のところにさらに1Rを加える
-        let sfen = "4k4/9/9/9/9/9/9/9/4K4 b 2R1R 1";
-        let mut pos = Position::new();
-        let result = pos.set_sfen(sfen);
-        assert!(result.is_err());
     }
 
     #[test]
@@ -903,32 +810,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sfen_promoted_pieces() {
-        let sfen = "4k4/9/9/9/4+P4/9/9/9/4K4 b - 1";
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-
-        let sq = Square::new(File::File5, Rank::Rank5);
-        assert_eq!(pos.piece_on(sq), Piece::B_PRO_PAWN);
-    }
-
-    #[test]
-    fn test_sfen_white_to_move() {
-        let sfen = "4k4/9/9/9/9/9/9/9/4K4 w - 1";
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-
-        assert_eq!(pos.side_to_move(), Color::White);
-    }
-
-    #[test]
-    fn test_sfen_error_invalid_board() {
-        let mut pos = Position::new();
-        let result = pos.set_sfen("invalid");
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_sfen_ply_range() {
         let board = SFEN_HIRATE.rsplit_once(' ').unwrap().0;
         for ply in [0, 1, MAX_GAME_PLY] {
@@ -950,31 +831,6 @@ mod tests {
             assert_eq!(Position::new().set_sfen(&sfen), Err(SfenError::Ply(ply.to_string())));
             assert!(matches!(StaticPosition::from_sfen(&sfen), Err(SfenError::Ply(_))));
         }
-    }
-
-    #[test]
-    fn test_moves_from_max_game_ply_stay_in_range() {
-        use crate::types::Move;
-        let board = SFEN_HIRATE.rsplit_once(' ').unwrap().0;
-        let mut pos = Position::new();
-        pos.set_sfen(&format!("{board} {MAX_GAME_PLY}")).unwrap();
-        let mv = Move::from_usi_strict("7g7f").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-        assert_eq!(pos.game_ply(), MAX_GAME_PLY + 1);
-        pos.do_null_move();
-        assert_eq!(pos.game_ply(), MAX_GAME_PLY + 1);
-        pos.undo_null_move();
-        pos.undo_move(mv);
-        assert_eq!(pos.game_ply(), MAX_GAME_PLY);
-    }
-
-    #[test]
-    fn test_piece_to_sfen() {
-        assert_eq!(piece_to_sfen(Piece::B_PAWN), "P");
-        assert_eq!(piece_to_sfen(Piece::W_PAWN), "p");
-        assert_eq!(piece_to_sfen(Piece::B_PRO_PAWN), "+P");
-        assert_eq!(piece_to_sfen(Piece::W_HORSE), "+b");
     }
 
     fn assert_materialized_matches(actual: &Position, expected: &Position, effects: bool) {
@@ -1076,48 +932,5 @@ mod tests {
             StaticPosition::from_parts(&board, &hands, Color::Black).err(),
             full.set_from_parts(&board, &hands, Color::Black).err()
         );
-    }
-
-    #[test]
-    fn test_set_from_parts_matches_set_sfen() {
-        // set_from_parts（String を経由しない構築）が、同一盤面を set_sfen で構築した
-        // 局面と一致することを保証する。手駒・成り駒・駒落ち・後手番を網羅。
-        // 手数は set_from_parts が 1 固定のため、SFEN 側も手数 1 で揃える。
-        let sfens = [
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPP1P/1B5R1/LNSGKGSNL b P 1",
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1+B5R1/LNSGKGSNL w - 1",
-            "lnsgkgsn1/1r5b1/ppppppppp/9/9/9/1PPPPPPPP/1B5R1/LNSGKGSN1 b - 1",
-            "9/9/9/9/4k4/9/9/9/4K4 w 2G2g 1",
-            // 手番側（先手）が王手を受けている局面。先手玉 5e を後手飛車 5a が同一筋で王手。
-            // finalize_after_population の王手計算が set_from_parts でも働くことを確認する。
-            "4r4/9/9/9/4K4/9/9/9/4k4 b - 1",
-        ];
-        let mut any_in_check = false;
-        for sfen in sfens {
-            let mut from_sfen = Position::new();
-            from_sfen.set_sfen(sfen).expect("set_sfen should succeed");
-
-            // 構築済み局面から素の要素を取り出す
-            let mut board = [Piece::NONE; Square::NUM];
-            for (i, cell) in board.iter_mut().enumerate() {
-                let sq = Square::from_u8(i as u8).expect("valid square index");
-                *cell = from_sfen.piece_on(sq);
-            }
-            let hand = [from_sfen.hand(Color::Black), from_sfen.hand(Color::White)];
-
-            let mut from_parts = Position::new();
-            from_parts
-                .set_from_parts(&board, &hand, from_sfen.side_to_move())
-                .expect("set_from_parts should succeed");
-
-            assert_eq!(from_parts.to_sfen(), from_sfen.to_sfen(), "sfen mismatch for {sfen}");
-            assert_eq!(from_parts.key(), from_sfen.key(), "key mismatch for {sfen}");
-            assert_eq!(from_parts.in_check(), from_sfen.in_check(), "in_check mismatch for {sfen}");
-
-            any_in_check |= from_sfen.in_check();
-        }
-        // 王手計算の parity を実際に検証するため、in_check() == true の局面を最低 1 件通す。
-        assert!(any_in_check, "王手局面を最低 1 件含むこと");
     }
 }

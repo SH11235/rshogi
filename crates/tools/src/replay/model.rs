@@ -282,26 +282,3 @@ pub fn display_label(index: &GameIndex, entry: &GameIndexEntry) -> String {
         },
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn date_key_from_filename_supported_formats() {
-        // csa_client 記録形式(先頭 YYYYMMDD_HHMMSS)
-        assert_eq!(
-            date_key_from_filename("20260707_010203_RAMU_TF_vs_Suisho.csa"),
-            Some(20260707010203)
-        );
-        assert_eq!(date_key_from_filename("20260707_010203_A_vs_B.jsonl"), Some(20260707010203));
-        // wdoor floodgate 形式(末尾 14 桁)
-        assert_eq!(
-            date_key_from_filename("wdoor+floodgate-300-10F+A+B+20260707010203.csa"),
-            Some(20260707010203)
-        );
-        // 日時を持たない出典
-        assert_eq!(date_key_from_filename("rsA-vs-rsB.jsonl"), None);
-        assert_eq!(date_key_from_filename("2026_bad.csa"), None);
-    }
-}

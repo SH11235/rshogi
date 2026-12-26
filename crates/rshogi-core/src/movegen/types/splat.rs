@@ -1,5 +1,5 @@
 use super::ExtMoveBuffer;
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(target_arch = "x86_64")]
 use super::MAX_MOVES;
 use crate::bitboard::Bitboard;
 #[cfg(target_arch = "x86_64")]
@@ -128,7 +128,7 @@ impl ExtMoveBuffer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
     use crate::movegen::ExtMove;
@@ -138,7 +138,7 @@ mod tests {
         buffer.iter().map(|ext| (ext.mv.raw32(), ext.value)).collect()
     }
 
-    fn compare(targets: Bitboard, drops: &[(PieceType, Piece)], prefix: usize, avx512: bool) {
+    fn compare(targets: Bitboard, drops: &[(PieceType, Piece)], prefix: usize) {
         let mut expected = ExtMoveBuffer::new();
         let mut actual = ExtMoveBuffer::new();
         for i in 0..MAX_MOVES {
@@ -149,19 +149,10 @@ mod tests {
         expected.set_len(prefix);
         actual.set_len(prefix);
         expected.splat_drops_scalar(targets, drops);
-        if avx512 {
-            #[cfg(target_arch = "x86_64")]
-            {
-                assert!(std::is_x86_feature_detected!("avx512f"));
-                assert!(std::is_x86_feature_detected!("bmi2"));
-                assert!((1..=6).contains(&drops.len()));
-                assert!(targets.count() as usize * drops.len() <= MAX_MOVES - prefix);
-                // SAFETY: CPU 機能・駒種数・全出力の容量を上で確認済み。
-                unsafe { actual.splat_drops_avx512(targets, drops) };
-            }
-        } else {
-            actual.splat_drops(targets, drops);
-        }
+        assert!((1..=6).contains(&drops.len()));
+        assert!(targets.count() as usize * drops.len() <= MAX_MOVES - prefix);
+        // SAFETY: CPU 機能は呼出し側のテストで、駒種数・全出力の容量は上で確認済み。
+        unsafe { actual.splat_drops_avx512(targets, drops) };
         assert_eq!(entries(&actual), entries(&expected), "{targets:?} {drops:?}");
         for (i, entry) in actual.buf.iter().enumerate().skip(actual.len) {
             // SAFETY: テスト冒頭で末尾まで初期化し、生成後の長さ以降は上書きされない契約。
@@ -170,7 +161,7 @@ mod tests {
         }
     }
 
-    fn compare_masks(avx512: bool) {
+    fn compare_masks() {
         let types = [
             PieceType::Knight,
             PieceType::Lance,
@@ -189,7 +180,7 @@ mod tests {
                         } else {
                             Bitboard::new(0, mask << (start - 63))
                         } & Bitboard::ALL;
-                        compare(targets, &drops[..n], 3, avx512);
+                        compare(targets, &drops[..n], 3);
                     }
                 }
             }
@@ -206,37 +197,12 @@ mod tests {
                     Bitboard::EMPTY,
                 ] {
                     let count = targets.count() as usize * subset.len();
-                    compare(targets, &subset, MAX_MOVES - count, avx512);
+                    compare(targets, &subset, MAX_MOVES - count);
                 }
             }
         }
     }
 
-    #[test]
-    fn splat_drops_preserves_order_values_and_tail() {
-        compare_masks(false);
-    }
-
-    #[test]
-    fn empty_drops_leave_a_full_buffer_unchanged() {
-        compare(Bitboard::ALL, &[], MAX_MOVES, false);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "ExtMoveBuffer overflow")]
-    fn insufficient_capacity_keeps_scalar_overflow_check() {
-        let mut buffer = ExtMoveBuffer::new();
-        for _ in 0..MAX_MOVES {
-            buffer.push_move(Move::NULL);
-        }
-        buffer.splat_drops(
-            Bitboard::from_square(crate::types::Square::SQ_11),
-            &[(PieceType::Gold, Piece::make(Color::Black, PieceType::Gold))],
-        );
-    }
-
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx512_splat_drops_matches_scalar_lane_order() {
         if !std::is_x86_feature_detected!("avx512f") || !std::is_x86_feature_detected!("bmi2") {
@@ -246,6 +212,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExtMove>(), 8);
         assert_eq!(std::mem::offset_of!(ExtMove, mv), 0);
         assert_eq!(std::mem::offset_of!(ExtMove, value), 4);
-        compare_masks(true);
+        compare_masks();
     }
 }

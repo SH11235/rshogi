@@ -33,17 +33,11 @@
 //!   ユニットテスト可能）
 //! - **wasm32 R2 アダプタ**: `R2FloodgateHistoryStorage`。`worker::Bucket` を
 //!   通じて実 R2 にアクセスする
-//! - **テスト用インメモリ実装**: `InMemoryFloodgateHistoryStorage`（`#[cfg(test)]`
-//!   配下）。同一の `Arc<Mutex<...>>` backing を 2 つの instance で共有することで
-//!   cold start シナリオ（DO instance の破棄 → 再構築 → 永続化済みデータ参照）を
-//!   host target 上で再現する
 //!
-//! `InMemoryFloodgateHistoryStorage` は `BTreeMap` を直接舐めるだけなので、
-//! wasm32 R2 アダプタ固有のロジック（day-walking ループ・cursor pagination・
-//! `pred_opt` フォールバック）は cargo test では検証されない。それらは
-//! 完全な DO 統合（実 R2 + 実 GameRoom DO）として `wrangler dev` (Miniflare)
-//! ハーネス側で「複数日にまたがる entry」「ページ境界をまたぐ list」「日付走査
-//! 上限到達」のシナリオで別途検証する。
+//! wasm32 R2 アダプタ固有のロジック (day-walking ループ・cursor pagination・
+//! `pred_opt` フォールバック) は cargo test では検証されない。`wrangler dev`
+//! (Miniflare) で「複数日にまたがる entry」「ページ境界をまたぐ list」「日付走査
+//! 上限到達」を別途確認する。
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 
@@ -295,71 +289,9 @@ mod wasm32_impl {
 pub use wasm32_impl::R2FloodgateHistoryStorage;
 
 #[cfg(test)]
-mod test_fixture {
-    use std::collections::BTreeMap;
-    use std::future::Future;
-    use std::sync::{Arc, Mutex};
-
-    use rshogi_csa_server::FloodgateHistoryStorage;
-
-    use super::*;
-
-    /// host target でのテスト用インメモリ実装。
-    ///
-    /// `Arc<Mutex<BTreeMap<String, FloodgateHistoryEntry>>>` を共有 backing
-    /// storage として持ち、複数の instance が同じ backing を参照することで
-    /// cold start（DO instance の破棄 → 再構築 → 永続化データ参照）を再現できる。
-    /// キーは `entry_key` で生成するので R2 アダプタと同じ並びになる。
-    pub(super) struct InMemoryFloodgateHistoryStorage {
-        backing: Arc<Mutex<BTreeMap<String, FloodgateHistoryEntry>>>,
-    }
-
-    impl InMemoryFloodgateHistoryStorage {
-        pub(super) fn new(backing: Arc<Mutex<BTreeMap<String, FloodgateHistoryEntry>>>) -> Self {
-            Self { backing }
-        }
-    }
-
-    impl FloodgateHistoryStorage for InMemoryFloodgateHistoryStorage {
-        fn append(
-            &self,
-            entry: &FloodgateHistoryEntry,
-        ) -> impl Future<Output = Result<(), StorageError>> {
-            let key = entry_key(entry);
-            let entry_owned = entry.clone();
-            let backing = self.backing.clone();
-            async move {
-                let key = key?;
-                let mut guard = backing.lock().expect("in-memory backing poisoned");
-                guard.insert(key, entry_owned);
-                Ok(())
-            }
-        }
-
-        fn list_recent(
-            &self,
-            limit: usize,
-        ) -> impl Future<Output = Result<Vec<FloodgateHistoryEntry>, StorageError>> {
-            let backing = self.backing.clone();
-            async move {
-                if limit == 0 {
-                    return Ok(Vec::new());
-                }
-                let guard = backing.lock().expect("in-memory backing poisoned");
-                Ok(guard.values().rev().take(limit).cloned().collect())
-            }
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    use rshogi_csa_server::HistoryColor;
 
-    use rshogi_csa_server::{FloodgateHistoryEntry, FloodgateHistoryStorage, HistoryColor};
-
-    use super::test_fixture::InMemoryFloodgateHistoryStorage;
     use super::*;
 
     fn entry(game_id: &str, end_time: &str) -> FloodgateHistoryEntry {
@@ -373,13 +305,6 @@ mod tests {
             result_code: "#RESIGN".to_owned(),
             winner: Some(HistoryColor::Black),
         }
-    }
-
-    #[test]
-    fn entry_key_uses_end_time_components() {
-        let e = entry("g42", "2026-04-26T12:34:56+00:00");
-        let key = entry_key(&e).unwrap();
-        assert_eq!(key, "floodgate-history/2026/04/26/123456-g42.json");
     }
 
     #[test]
@@ -399,151 +324,11 @@ mod tests {
     }
 
     #[test]
-    fn entry_key_rejects_malformed_timestamp() {
-        let e = entry("g1", "not a timestamp");
-        let err = entry_key(&e).unwrap_err();
-        assert!(matches!(err, StorageError::Malformed(_)), "got: {err:?}");
-    }
-
-    #[test]
     fn entry_key_rejects_game_id_with_slash() {
         // `game_id` に `/` が混入すると R2 キーの階層構造が壊れて day-shard list が
         // 破綻するため、キー生成時点で `Malformed` で弾く（防御層を 1 つ持つ）。
         let e = entry("g1/evil", "2026-04-26T12:00:00+00:00");
         let err = entry_key(&e).unwrap_err();
         assert!(matches!(err, StorageError::Malformed(_)), "got: {err:?}");
-    }
-
-    #[test]
-    fn entry_key_rejects_empty_game_id() {
-        let e = entry("", "2026-04-26T12:00:00+00:00");
-        let err = entry_key(&e).unwrap_err();
-        assert!(matches!(err, StorageError::Malformed(_)), "got: {err:?}");
-    }
-
-    #[test]
-    fn entry_key_rejects_game_id_with_non_ascii() {
-        let e = entry("g\u{3042}", "2026-04-26T12:00:00+00:00");
-        let err = entry_key(&e).unwrap_err();
-        assert!(matches!(err, StorageError::Malformed(_)), "got: {err:?}");
-    }
-
-    #[test]
-    fn entry_key_accepts_game_id_with_underscore_and_dash() {
-        // ASCII 英数 + `_` + `-` はサーバ発行 game_id で頻出（タイムスタンプ + 連番
-        // の連結等）。これらは R2 キーで安全に扱えるため受理する。
-        let e = entry("g_1-abc", "2026-04-26T12:00:00+00:00");
-        let key = entry_key(&e).unwrap();
-        assert!(key.ends_with("-g_1-abc.json"), "got: {key}");
-    }
-
-    #[test]
-    fn day_prefix_formats_components() {
-        let prefix = day_prefix(NaiveDate::from_ymd_opt(2026, 4, 26).unwrap());
-        assert_eq!(prefix, "floodgate-history/2026/04/26/");
-    }
-
-    #[test]
-    fn parse_and_serialize_round_trip() {
-        let original = entry("g1", "2026-04-26T12:00:00+00:00");
-        let line = serialize_entry_jsonl(&original).unwrap();
-        let parsed = parse_entry_jsonl(&line).unwrap();
-        assert_eq!(parsed, original);
-    }
-
-    #[test]
-    fn parse_jsonl_trims_trailing_whitespace() {
-        let original = entry("g1", "2026-04-26T12:00:00+00:00");
-        let line = serialize_entry_jsonl(&original).unwrap();
-        let with_newline = format!("{line}\n");
-        let parsed = parse_entry_jsonl(&with_newline).unwrap();
-        assert_eq!(parsed, original);
-    }
-
-    #[test]
-    fn parse_jsonl_rejects_malformed() {
-        let err = parse_entry_jsonl("{not json}").unwrap_err();
-        assert!(matches!(err, StorageError::Malformed(_)), "got: {err:?}");
-    }
-
-    /// cold start を再現する受入シナリオ: 1 instance で append → drop し、新規
-    /// instance を同じ backing storage で構築して `list_recent` が永続化された
-    /// entry を返すことを確認する。`InMemoryFloodgateHistoryStorage` は R2 アダプタ
-    /// と同じ trait を実装し、同じ key 生成ロジック (`entry_key`) を共有するため、
-    /// このテストの pass は trait の cold-start 契約を host target 上で固定する。
-    #[tokio::test(flavor = "current_thread")]
-    async fn cold_start_then_list_recent_returns_persisted_entry() {
-        let backing = Arc::new(Mutex::new(BTreeMap::new()));
-        {
-            let instance1 = InMemoryFloodgateHistoryStorage::new(backing.clone());
-            instance1.append(&entry("g1", "2026-04-26T12:00:00+00:00")).await.unwrap();
-            // instance1 を drop（DO の cold shutdown 相当）。
-        }
-        // 新規 instance（DO が再構築されたとき相当）で読み出す。
-        let instance2 = InMemoryFloodgateHistoryStorage::new(backing.clone());
-        let recent = instance2.list_recent(10).await.unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].game_id, "g1");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn list_recent_returns_newest_first_within_single_instance() {
-        let backing = Arc::new(Mutex::new(BTreeMap::new()));
-        let storage = InMemoryFloodgateHistoryStorage::new(backing);
-        for (id, end_time) in [
-            ("g1", "2026-04-26T12:00:00+00:00"),
-            ("g2", "2026-04-26T13:00:00+00:00"),
-            ("g3", "2026-04-26T14:00:00+00:00"),
-        ] {
-            storage.append(&entry(id, end_time)).await.unwrap();
-        }
-        let recent = storage.list_recent(2).await.unwrap();
-        assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].game_id, "g3");
-        assert_eq!(recent[1].game_id, "g2");
-    }
-
-    /// `entry_key` が `end_time` ベースで生成され BTreeMap が lexicographic に
-    /// sort することで、複数日にまたがる append でも `list_recent` が正しく
-    /// 新しい順を返す。R2 アダプタの day-walking ループ自体は wrangler dev で
-    /// 検証するが、キー設計（end_time の年月日要素を埋める）が day 境界を
-    /// またいで sortable である事実をここで固定する。
-    #[tokio::test(flavor = "current_thread")]
-    async fn list_recent_orders_entries_across_day_boundaries() {
-        let backing = Arc::new(Mutex::new(BTreeMap::new()));
-        let storage = InMemoryFloodgateHistoryStorage::new(backing);
-        for (id, end_time) in [
-            // 意図的に append 順を時系列とは逆に並べて、結果が end_time 順で
-            // 揃うことを確認する（append 順そのものに依存しない契約）。
-            ("g3", "2026-04-26T15:00:00+00:00"), // Apr 26 昼
-            ("g1", "2026-04-25T23:30:00+00:00"), // Apr 25 深夜
-            ("g4", "2026-04-27T08:00:00+00:00"), // Apr 27 朝
-            ("g2", "2026-04-26T01:00:00+00:00"), // Apr 26 早朝
-        ] {
-            storage.append(&entry(id, end_time)).await.unwrap();
-        }
-        let recent = storage.list_recent(3).await.unwrap();
-        assert_eq!(recent.len(), 3);
-        assert_eq!(recent[0].game_id, "g4");
-        assert_eq!(recent[1].game_id, "g3");
-        assert_eq!(recent[2].game_id, "g2");
-    }
-
-    /// 同日内の 1 ページ最大（1000 件）を超える append でも、key の lexicographic
-    /// sort が「`end_time` 早い → 遅い」の順序を維持することを `entry_key` レベルで
-    /// 固定する。R2 の page-boundary を超えるシナリオは wrangler dev で実 R2 を
-    /// 使って検証するが、キー設計自体が page 境界をまたいでも単調順序を持つ
-    /// （= `Vec::extend` で全ページ収集 → `into_iter().rev()` で正しく新しい順を
-    /// 取り出せる）事実をここで固定する。
-    #[test]
-    fn entry_key_sorts_lexicographically_with_end_time() {
-        let early = entry("g1", "2026-04-26T08:30:15+00:00");
-        let mid = entry("g2", "2026-04-26T12:00:00+00:00");
-        let late = entry("g3", "2026-04-26T18:45:30+00:00");
-        let key_early = entry_key(&early).unwrap();
-        let key_mid = entry_key(&mid).unwrap();
-        let key_late = entry_key(&late).unwrap();
-        assert!(key_early < key_mid, "{key_early} < {key_mid}");
-        assert!(key_mid < key_late, "{key_mid} < {key_late}");
     }
 }

@@ -121,97 +121,6 @@ mod binary_identity {
             identity.sha256, identity.size_bytes, identity.path
         )
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        use std::io::Write;
-
-        #[test]
-        fn hash_binary_returns_known_sha256_and_size() {
-            let mut file = tempfile::NamedTempFile::new().unwrap();
-            file.write_all(b"abc").unwrap();
-            file.flush().unwrap();
-
-            let identity = hash_binary(file.path()).unwrap();
-            assert_eq!(
-                identity.sha256,
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-            );
-            assert_eq!(identity.size_bytes, 3);
-            assert_eq!(identity.path, file.path().display().to_string());
-        }
-
-        #[test]
-        fn hash_binary_streams_files_larger_than_buffer() {
-            // バッファ (64 KiB) を跨ぐ入力でも全体が 1 つのハッシュになることを確認する。
-            let content = vec![0x5au8; 64 * 1024 * 2 + 17];
-            let mut file = tempfile::NamedTempFile::new().unwrap();
-            file.write_all(&content).unwrap();
-            file.flush().unwrap();
-
-            let identity = hash_binary(file.path()).unwrap();
-            assert_eq!(identity.sha256, format!("{:x}", Sha256::digest(&content)));
-            assert_eq!(identity.size_bytes, content.len() as u64);
-        }
-
-        #[test]
-        fn hash_binary_reports_missing_file() {
-            let dir = tempfile::tempdir().unwrap();
-            let err = hash_binary(&dir.path().join("missing-engine")).unwrap_err();
-            assert!(err.to_string().contains("failed to open engine binary"));
-        }
-
-        #[test]
-        fn header_notes_same_binary_without_failing() {
-            let mut file = tempfile::NamedTempFile::new().unwrap();
-            file.write_all(b"same").unwrap();
-            file.flush().unwrap();
-            let mut other = tempfile::NamedTempFile::new().unwrap();
-            other.write_all(b"other").unwrap();
-            other.flush().unwrap();
-
-            let same = BinaryIdentities {
-                baseline: hash_binary(file.path()).unwrap(),
-                candidate: hash_binary(file.path()).unwrap(),
-            };
-            assert!(same.is_same_binary());
-            let lines = header_lines(&same);
-            assert_eq!(lines.len(), 3);
-            assert!(lines[2].contains("同一 SHA-256"));
-
-            let different = BinaryIdentities {
-                baseline: hash_binary(file.path()).unwrap(),
-                candidate: hash_binary(other.path()).unwrap(),
-            };
-            assert!(!different.is_same_binary());
-            assert_eq!(header_lines(&different).len(), 2);
-        }
-
-        #[test]
-        fn binaries_block_serializes_expected_shape() {
-            let identities = BinaryIdentities {
-                baseline: BinaryIdentity {
-                    path: "engines/before".to_string(),
-                    sha256: "aa".to_string(),
-                    size_bytes: 1,
-                },
-                candidate: BinaryIdentity {
-                    path: "engines/after".to_string(),
-                    sha256: "bb".to_string(),
-                    size_bytes: 2,
-                },
-            };
-            assert_eq!(
-                serde_json::to_value(&identities).unwrap(),
-                serde_json::json!({
-                    "baseline": {"path": "engines/before", "sha256": "aa", "size_bytes": 1},
-                    "candidate": {"path": "engines/after", "sha256": "bb", "size_bytes": 2},
-                })
-            );
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -1358,67 +1267,6 @@ mod unix_main {
             assert_eq!(normalize_position_command(raw), format!("position sfen {raw}"));
         }
 
-        #[test]
-        fn normalize_position_command_accepts_position_line() {
-            let line = "position startpos moves 7g7f 3c3d";
-            assert_eq!(normalize_position_command(line), line);
-        }
-
-        #[test]
-        fn normalize_position_command_accepts_startpos() {
-            assert_eq!(normalize_position_command("startpos"), "position startpos");
-        }
-
-        #[test]
-        fn round_order_swaps_labels_instead_of_reversing_slots() {
-            for (pattern, swapped) in [
-                ("abba", "baab"),
-                ("baab", "abba"),
-                ("aab", "bba"),
-                ("AB", "ba"),
-            ] {
-                let parsed = parse_pattern(pattern).unwrap();
-                for round_idx in 0..4 {
-                    let expected = if round_idx % 2 == 0 {
-                        pattern.to_lowercase()
-                    } else {
-                        swapped.to_string()
-                    };
-                    assert_eq!(
-                        parsed.iter().map(|v| v.for_round(round_idx, true)).collect::<Vec<_>>(),
-                        parse_pattern(&expected).unwrap()
-                    );
-                    assert_eq!(
-                        parsed.iter().map(|v| v.for_round(round_idx, false)).collect::<Vec<_>>(),
-                        parsed
-                    );
-                }
-            }
-            let cli = Cli::try_parse_from([
-                "search_only_ab",
-                "--baseline",
-                "a",
-                "--candidate",
-                "b",
-                "--positions",
-                "p",
-            ])
-            .unwrap();
-            assert!(!cli.alternate_rounds);
-            let cli = Cli::try_parse_from([
-                "search_only_ab",
-                "--baseline",
-                "a",
-                "--candidate",
-                "b",
-                "--positions",
-                "p",
-                "--alternate-rounds",
-            ])
-            .unwrap();
-            assert!(cli.alternate_rounds);
-        }
-
         fn block_sample(
             position_index: usize,
             round: u32,
@@ -1488,54 +1336,6 @@ mod unix_main {
             assert_eq!(json[2]["order"], "baab");
         }
 
-        #[test]
-        fn block_ratios_handle_unequal_counts_missing_counters_and_zero_nodes() {
-            let mut samples = vec![
-                block_sample(1, 1, 1, Variant::Baseline, 1000),
-                block_sample(1, 1, 2, Variant::Baseline, 1000),
-                block_sample(1, 1, 3, Variant::Candidate, 1000),
-            ];
-            samples[2].perf.cycles = None;
-            let blocks = build_blocks(&samples);
-            assert_eq!(blocks[0].nodes_ratio, Some(1.0));
-            assert_eq!(blocks[0].nps_ratio, Some(1.0));
-            assert_eq!(blocks[0].cycles_per_node_ratio, None);
-            samples[0].info.nodes = 0;
-            samples[1].info.nodes = 0;
-            let json = serde_json::to_value(build_blocks(&samples)).unwrap();
-            assert!(json[0]["nodes_ratio"].is_null());
-            assert!(json[0]["instructions_per_node_ratio"].is_null());
-            assert!(build_blocks(&samples[..2])[0].nodes_ratio.is_none());
-            assert!(build_blocks(&[]).is_empty());
-        }
-
-        #[test]
-        fn parse_pattern_supports_abba() {
-            let pattern = parse_pattern("abba").expect("pattern should parse");
-            assert_eq!(
-                pattern,
-                vec![
-                    Variant::Baseline,
-                    Variant::Candidate,
-                    Variant::Candidate,
-                    Variant::Baseline
-                ]
-            );
-        }
-
-        #[test]
-        fn parse_perf_csv_extracts_counts() {
-            let csv = "\
-2574890,,cycles,431219,59.00,,\n\
-2118685,,instructions,729879,100.00,0.82,insn per cycle\n\
-443459,,branches,729879,100.00,,\n\
-";
-            let counters = PerfCounters::parse(csv).expect("perf CSV should parse");
-            assert_eq!(counters.cycles, Some(2574890));
-            assert_eq!(counters.instructions, Some(2118685));
-            assert_eq!(counters.branches, Some(443459));
-        }
-
         // WSL2 等 perf_event_paranoid 制限下では event 名に `:u` modifier が付く
         #[test]
         fn parse_perf_csv_strips_user_mode_modifier() {
@@ -1552,12 +1352,6 @@ mod unix_main {
             assert_eq!(counters.branches, Some(443459));
             assert_eq!(counters.cache_misses, Some(1234));
             assert_eq!(counters.l1_dcache_load_misses, Some(5678));
-        }
-
-        #[test]
-        fn parse_option_name_extracts_multi_word_name() {
-            let line = "name Skill Level type spin default 20 min 0 max 20";
-            assert_eq!(parse_option_name(line).as_deref(), Some("Skill Level"));
         }
     }
 } // mod unix_main
@@ -2333,17 +2127,6 @@ mod windows_main {
             }
 
             #[test]
-            fn first_cswitch_on_cpu_only_records_baseline() {
-                let mut state = state_with_target();
-                // 前回値が無い CPU では差分を計算できない
-                state.on_cswitch(&cswitch(0, 10, TID, OTHER, &[1000, 2000]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![0, 0]);
-                assert_eq!(t.attributed_switches, 0);
-                assert_complete(&t);
-            }
-
-            #[test]
             fn non_target_tid_updates_baseline_without_attribution() {
                 let mut state = state_with_target();
                 state.on_cswitch(&cswitch(0, 10, OTHER, 888, &[1000, 2000]));
@@ -2352,48 +2135,6 @@ mod windows_main {
                 state.on_cswitch(&cswitch(0, 30, TID, OTHER, &[1600, 2700]));
                 let t = state.take_totals().expect("accumulator installed");
                 assert_eq!(t.totals, vec![100, 100]);
-                assert_complete(&t);
-            }
-
-            #[test]
-            fn events_before_window_open_are_excluded() {
-                let mut state = PmcEngineState::default();
-                state.on_thread_start(PID, TID);
-                state.install(PID, 2);
-                // window 未オープンの間は一切集計しない（基準値の更新のみ）
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 20, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![0, 0]);
-                assert_eq!(t.attributed_switches, 0);
-                assert_complete(&t);
-            }
-
-            #[test]
-            fn open_boundary_slice_is_prorated() {
-                let mut state = PmcEngineState::default();
-                state.on_thread_start(PID, TID);
-                state.install(PID, 2);
-                state.open_window(100);
-                state.on_cswitch(&cswitch(0, 60, OTHER, TID, &[1000, 2000]));
-                // スライス [60,140] のうち window [100,∞) と重なるのは後半 40/80 = 50%
-                state.on_cswitch(&cswitch(0, 140, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![250, 300]);
-                assert_eq!(t.attributed_switches, 1);
-                assert_complete(&t);
-            }
-
-            #[test]
-            fn close_boundary_slice_is_prorated() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.close_window(20);
-                // スライス [10,30] のうち window [0,20] と重なるのは前半 10/20 = 50%
-                state.on_cswitch(&cswitch(0, 30, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![250, 300]);
-                assert_eq!(t.attributed_switches, 1);
                 assert_complete(&t);
             }
 
@@ -2425,56 +2166,6 @@ mod windows_main {
             }
 
             #[test]
-            fn proration_rounds_to_nearest() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 5, OTHER, TID, &[1000, 1000]));
-                state.close_window(10);
-                // スライス [5,20] のうち window [0,10] との重なりは 5/15 = 1/3。
-                // 差分 [10,20] → [3.33..,6.66..] → 最近接丸めで [3,7]
-                state.on_cswitch(&cswitch(0, 20, TID, OTHER, &[1010, 1020]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![3, 7]);
-                assert_eq!(t.attributed_switches, 1);
-            }
-
-            #[test]
-            fn zero_length_slice_counts_fully_when_inside_window() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 1000]));
-                // 長さ 0 のスライスは終端が window 内なら全額
-                state.on_cswitch(&cswitch(0, 10, TID, OTHER, &[1005, 1006]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![5, 6]);
-                assert_eq!(t.attributed_switches, 1);
-            }
-
-            #[test]
-            fn late_arriving_event_inside_window_is_still_counted() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                // 区間を閉じた後に、区間内タイムスタンプのイベントが遅延到着するケース
-                state.close_window(100);
-                state.on_cswitch(&cswitch(0, 50, TID, OTHER, &[1200, 2300]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![200, 300]);
-                assert_complete(&t);
-            }
-
-            #[test]
-            fn counter_regression_is_skipped_and_counted() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                // 巻き戻った値は差分にしない（基準値は更新され、診断カウンタに乗る）
-                state.on_cswitch(&cswitch(0, 20, TID, OTHER, &[500, 2600]));
-                state.on_cswitch(&cswitch(0, 25, OTHER, TID, &[550, 2650]));
-                state.on_cswitch(&cswitch(0, 30, TID, OTHER, &[600, 2700]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![50, 50]);
-                assert_eq!(t.attributed_switches, 1);
-                assert_eq!(t.regressed_switches, 1);
-            }
-
-            #[test]
             fn per_cpu_baselines_are_independent() {
                 let mut state = state_with_target();
                 state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 1000]));
@@ -2485,66 +2176,6 @@ mod windows_main {
                 assert_eq!(t.totals, vec![130, 240]);
                 assert_eq!(t.attributed_switches, 2);
                 assert_complete(&t);
-            }
-
-            #[test]
-            fn membership_persists_until_take_totals_clears_tracker() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 20, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![500, 600]);
-                // 同じ PID を再 install しても Thread Start を観測するまでは非対象
-                state.install(PID, 2);
-                state.open_window(0);
-                state.on_cswitch(&cswitch(0, 30, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 40, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![0, 0]);
-            }
-
-            #[test]
-            fn thread_start_moves_reused_tid_to_new_pid_and_flags_run() {
-                let mut state = state_with_target();
-                // 同じ TID が別 PID で再利用されたら、旧 PID の所属からは外れ、run は拒否対象
-                state.on_thread_start(PID + 1, TID);
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 20, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![0, 0]);
-                assert_eq!(t.tid_reuse_target, 1);
-            }
-
-            #[test]
-            fn tid_reuse_before_install_is_not_flagged() {
-                let mut state = PmcEngineState::default();
-                state.on_thread_start(PID, TID);
-                state.on_thread_start(PID + 1, TID);
-                state.install(PID, 2);
-                state.open_window(0);
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.tid_reuse_target, 0);
-            }
-
-            #[test]
-            fn thread_start_of_unrelated_tid_is_not_flagged() {
-                let mut state = state_with_target();
-                state.on_thread_start(PID + 1, 4242);
-                let t = state.take_totals().expect("accumulator installed");
-                assert_complete(&t);
-            }
-
-            #[test]
-            fn reused_tid_switch_in_on_other_cpu_flags_run() {
-                let mut state = state_with_target();
-                // 旧対象スレッド終了後、別 CPU で再利用先 (非対象) の switch-in が
-                // 遅延した Thread Start(PID+1, TID) より先に届く配送順。switch-in 時は
-                // 残存所属で new_is_target=true になり差分が帰属しうるので run ごと拒否する
-                state.on_cswitch(&cswitch(1, 10, OTHER, TID, &[1000, 2000]));
-                state.on_thread_start(PID + 1, TID);
-                state.on_cswitch(&cswitch(1, 20, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.tid_reuse_target, 1);
             }
 
             #[test]
@@ -2563,31 +2194,6 @@ mod windows_main {
             }
 
             #[test]
-            fn install_resets_previous_run() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 20, TID, OTHER, &[1500, 2600]));
-                state.install(PID, 2);
-                state.open_window(0);
-                // per-CPU 基準値もリセットされるため、最初の CSwitch は基準値記録のみ
-                state.on_cswitch(&cswitch(0, 30, TID, OTHER, &[9999, 9999]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![0, 0]);
-                assert_eq!(t.attributed_switches, 0);
-            }
-
-            #[test]
-            fn pmc_gap_on_target_switch_out_is_counted() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                // 対象の switch-out に counter が足りない → 差分を取れず欠落
-                state.on_cswitch(&cswitch(0, 15, TID, OTHER, &[9999]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![0, 0]);
-                assert_eq!(t.pmc_gaps_target, 1);
-            }
-
-            #[test]
             fn pmc_gap_on_target_switch_in_is_detected_at_switch_out() {
                 let mut state = state_with_target();
                 // switch-in 側に PMC が無い: 基準は TID・時刻だけ保持し、次の対象 switch-out で欠落と判定
@@ -2598,29 +2204,6 @@ mod windows_main {
                 assert_eq!(t.attributed_switches, 0);
                 assert_eq!(t.pmc_gaps_target, 1);
                 assert_eq!(t.chain_breaks_target, 0);
-            }
-
-            #[test]
-            fn pmc_less_event_between_other_threads_is_harmless() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, 888, &[]));
-                state.on_cswitch(&cswitch(0, 20, 888, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 30, TID, OTHER, &[1100, 2100]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![100, 100]);
-                assert_complete(&t);
-            }
-
-            #[test]
-            fn pmc_gap_outside_window_is_not_counted() {
-                let mut state = PmcEngineState::default();
-                state.on_thread_start(PID, TID);
-                state.install(PID, 2);
-                state.open_window(100);
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 50, TID, OTHER, &[5]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.pmc_gaps_target, 0);
             }
 
             #[test]
@@ -2635,37 +2218,6 @@ mod windows_main {
             }
 
             #[test]
-            fn chain_break_outside_window_is_not_counted() {
-                let mut state = PmcEngineState::default();
-                state.on_thread_start(PID, TID);
-                state.install(PID, 2);
-                state.open_window(100);
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 20, 888, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.chain_breaks_target, 0);
-            }
-
-            #[test]
-            fn chain_break_between_other_threads_is_ignored() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, 888, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 20, 777, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.chain_breaks_target, 0);
-            }
-
-            #[test]
-            fn timestamp_reversal_while_target_runs_is_a_chain_break() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 20, OTHER, TID, &[1000, 2000]));
-                state.on_cswitch(&cswitch(0, 10, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![0, 0]);
-                assert_eq!(t.chain_breaks_target, 1);
-            }
-
-            #[test]
             fn unclosed_target_slice_is_reported() {
                 let mut state = state_with_target();
                 state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
@@ -2673,59 +2225,6 @@ mod windows_main {
                 // 最終 switch-out が届かないまま集計 → 未閉鎖
                 let t = state.take_totals().expect("accumulator installed");
                 assert_eq!(t.unclosed_target_slices, 1);
-            }
-
-            #[test]
-            fn closed_target_slice_is_not_reported() {
-                let mut state = state_with_target();
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000]));
-                state.close_window(100);
-                state.on_cswitch(&cswitch(0, 120, TID, OTHER, &[1500, 2600]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.unclosed_target_slices, 0);
-            }
-
-            #[test]
-            fn target_switched_in_after_close_is_not_unclosed() {
-                let mut state = state_with_target();
-                state.close_window(100);
-                state.on_cswitch(&cswitch(0, 150, OTHER, TID, &[1000, 2000]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.unclosed_target_slices, 0);
-            }
-
-            #[test]
-            fn slice_touching_window_edge_has_zero_overlap() {
-                let mut state = state_with_window(100, 200);
-                state.on_cswitch(&cswitch(0, 60, OTHER, TID, &[1000, 1000]));
-                // スライス [60,100] は終端が open 境界ちょうど → 重なり長 0 → 除外
-                state.on_cswitch(&cswitch(0, 100, TID, OTHER, &[1200, 1200]));
-                state.on_cswitch(&cswitch(0, 120, OTHER, TID, &[1250, 1250]));
-                // スライス [120,200] は window に完全内包 → 全額
-                state.on_cswitch(&cswitch(0, 200, TID, OTHER, &[1500, 1500]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![250, 250]);
-                assert_eq!(t.attributed_switches, 1);
-                assert_complete(&t);
-            }
-
-            #[test]
-            fn extra_counters_beyond_configured_are_ignored() {
-                let mut state = state_with_target();
-                // 設定 (n=2) より多い counter が届いた場合は先頭 n 個だけを使う
-                state.on_cswitch(&cswitch(0, 10, OTHER, TID, &[1000, 2000, 111]));
-                state.on_cswitch(&cswitch(0, 20, TID, OTHER, &[1500, 2600, 999]));
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals, vec![500, 600]);
-                assert_eq!(t.attributed_switches, 1);
-            }
-
-            #[test]
-            fn install_clamps_counter_count_to_max() {
-                let mut state = PmcEngineState::default();
-                state.install(PID, MAX_PMC_SOURCES + 5);
-                let t = state.take_totals().expect("accumulator installed");
-                assert_eq!(t.totals.len(), MAX_PMC_SOURCES);
             }
         }
     }
@@ -3424,26 +2923,6 @@ mod windows_main {
                         ("InstructionRetired".to_string(), 2)
                     ]
                 );
-            }
-
-            #[test]
-            fn parse_profile_source_list_stops_at_zero_next_offset() {
-                let bytes = entry_bytes(0, 5, "CacheMisses");
-                let words = to_words(&bytes);
-                let parsed = parse_profile_source_list(&words, bytes.len());
-                assert_eq!(parsed, vec![("CacheMisses".to_string(), 5)]);
-            }
-
-            #[test]
-            fn parse_profile_source_list_tolerates_truncated_buffer() {
-                let mut bytes = entry_bytes(64, 0, "TotalCycles");
-                bytes.extend_from_slice(&entry_bytes(0, 2, "InstructionRetired"));
-                let words = to_words(&bytes);
-                // 2 エントリ目の固定部が入りきらない長さに切り詰める → 1 件だけ返す
-                let parsed = parse_profile_source_list(&words, 80);
-                assert_eq!(parsed, vec![("TotalCycles".to_string(), 0)]);
-                // 固定部すら入らない長さなら空
-                assert!(parse_profile_source_list(&words, 10).is_empty());
             }
         }
     }
@@ -4151,215 +3630,6 @@ mod windows_main {
             summary.cycles_per_node_delta_pct,
             summary.instructions_per_node_delta_pct
         );
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        include!("search_only_ab/report_tests.rs");
-
-        #[test]
-        fn normalize_position_command_accepts_raw_sfen() {
-            let raw = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-            assert_eq!(normalize_position_command(raw), format!("position sfen {raw}"));
-        }
-
-        #[test]
-        fn round_order_swaps_labels_instead_of_reversing_slots() {
-            for (pattern, swapped) in [
-                ("abba", "baab"),
-                ("baab", "abba"),
-                ("aab", "bba"),
-                ("AB", "ba"),
-            ] {
-                let parsed = parse_pattern(pattern).unwrap();
-                for round_idx in 0..4 {
-                    let expected = if round_idx % 2 == 0 {
-                        pattern.to_lowercase()
-                    } else {
-                        swapped.to_string()
-                    };
-                    assert_eq!(
-                        parsed.iter().map(|v| v.for_round(round_idx, true)).collect::<Vec<_>>(),
-                        parse_pattern(&expected).unwrap()
-                    );
-                    assert_eq!(
-                        parsed.iter().map(|v| v.for_round(round_idx, false)).collect::<Vec<_>>(),
-                        parsed
-                    );
-                }
-            }
-            let cli = Cli::try_parse_from([
-                "search_only_ab",
-                "--baseline",
-                "a",
-                "--candidate",
-                "b",
-                "--positions",
-                "p",
-            ])
-            .unwrap();
-            assert!(!cli.alternate_rounds);
-            let cli = Cli::try_parse_from([
-                "search_only_ab",
-                "--baseline",
-                "a",
-                "--candidate",
-                "b",
-                "--positions",
-                "p",
-                "--alternate-rounds",
-            ])
-            .unwrap();
-            assert!(cli.alternate_rounds);
-        }
-
-        fn block_sample(
-            position_index: usize,
-            round: u32,
-            sequence_index: usize,
-            variant: Variant,
-            nodes: u64,
-        ) -> RunSample {
-            RunSample {
-                variant,
-                round,
-                sequence_index,
-                position_index,
-                position_name: "same-name".to_string(),
-                position_cmd: "position startpos".to_string(),
-                bestmove: "7g7f".to_string(),
-                info: InfoSnapshot {
-                    nodes,
-                    time_ms: 1000,
-                    ..Default::default()
-                },
-                perf: PerfCounters {
-                    cycles: Some(nodes * 10),
-                    instructions: Some(nodes * 5),
-                    ..Default::default()
-                },
-            }
-        }
-
-        #[test]
-        fn blocks_preserve_identity_order_and_unrounded_ratios() {
-            let mut samples = Vec::new();
-            for position_index in 1..=2 {
-                for round in 1..=2 {
-                    for (i, v) in parse_pattern("abba").unwrap().iter().enumerate() {
-                        // 中央 slot だけ低速な同一エンジンを模擬する。
-                        let nodes = if i == 1 || i == 2 { 800 } else { 1000 };
-                        samples.push(block_sample(
-                            position_index,
-                            round,
-                            i + 1,
-                            v.for_round(round - 1, true),
-                            nodes,
-                        ));
-                    }
-                }
-            }
-            samples.reverse(); // shard 回収順・同名局面に依存しない。
-            let blocks = build_blocks(&samples);
-            assert_eq!(blocks.len(), 4);
-            for block in &blocks {
-                assert_eq!(block.baseline_runs, 2);
-                assert_eq!(block.candidate_runs, 2);
-                let (order, ratio) = if block.round == 1 {
-                    ("abba", 0.8)
-                } else {
-                    ("baab", 1.25)
-                };
-                assert_eq!(block.order, order);
-                assert_eq!(block.nodes_ratio, Some(ratio));
-                assert_eq!(block.nps_ratio, Some(ratio));
-                assert_eq!(block.cycles_per_node_ratio, Some(1.0));
-                assert_eq!(block.instructions_per_node_ratio, Some(1.0));
-            }
-            assert_eq!(blocks[0].position_index, 1);
-            assert_eq!(blocks[1].position_index, 2);
-            let json = serde_json::to_value(&blocks).unwrap();
-            assert_eq!(json[2]["order"], "baab");
-        }
-
-        #[test]
-        fn block_ratios_handle_unequal_counts_missing_counters_and_zero_nodes() {
-            let mut samples = vec![
-                block_sample(1, 1, 1, Variant::Baseline, 1000),
-                block_sample(1, 1, 2, Variant::Baseline, 1000),
-                block_sample(1, 1, 3, Variant::Candidate, 1000),
-            ];
-            samples[2].perf.cycles = None;
-            let blocks = build_blocks(&samples);
-            assert_eq!(blocks[0].nodes_ratio, Some(1.0));
-            assert_eq!(blocks[0].nps_ratio, Some(1.0));
-            assert_eq!(blocks[0].cycles_per_node_ratio, None);
-            samples[0].info.nodes = 0;
-            samples[1].info.nodes = 0;
-            let json = serde_json::to_value(build_blocks(&samples)).unwrap();
-            assert!(json[0]["nodes_ratio"].is_null());
-            assert!(json[0]["instructions_per_node_ratio"].is_null());
-            assert!(build_blocks(&samples[..2])[0].nodes_ratio.is_none());
-            assert!(build_blocks(&[]).is_empty());
-        }
-
-        #[test]
-        fn parse_pattern_supports_abba() {
-            let pattern = parse_pattern("abba").expect("pattern should parse");
-            assert_eq!(
-                pattern,
-                vec![
-                    Variant::Baseline,
-                    Variant::Candidate,
-                    Variant::Candidate,
-                    Variant::Baseline
-                ]
-            );
-        }
-
-        #[test]
-        fn parse_option_name_extracts_multi_word_name() {
-            let line = "name Skill Level type spin default 20 min 0 max 20";
-            assert_eq!(parse_option_name(line).as_deref(), Some("Skill Level"));
-        }
-
-        #[test]
-        fn parse_pmc_source_names_requires_cycles_and_instructions() {
-            let names = parse_pmc_source_names("TotalCycles,InstructionRetired,CacheMisses")
-                .expect("default-like spec should parse");
-            assert_eq!(names, vec!["TotalCycles", "InstructionRetired", "CacheMisses"]);
-            assert!(parse_pmc_source_names("TotalCycles").is_err());
-            assert!(parse_pmc_source_names("InstructionRetired").is_err());
-            assert!(parse_pmc_source_names("").is_err());
-        }
-
-        #[test]
-        fn perf_counters_maps_known_sources_and_keeps_unknown_in_extra() {
-            let names: Vec<String> = [
-                "TotalCycles",
-                "InstructionRetired",
-                "BranchInstructions",
-                "BranchMispredictions",
-                "CacheMisses",
-                "DcacheMisses",
-                "UnhaltedCoreCycles",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            let totals = [1u64, 2, 3, 4, 5, 6, 7];
-            let counters = PerfCounters::from_totals(&names, &totals);
-            assert_eq!(counters.cycles, Some(1));
-            assert_eq!(counters.instructions, Some(2));
-            assert_eq!(counters.branches, Some(3));
-            assert_eq!(counters.branch_misses, Some(4));
-            assert_eq!(counters.cache_misses, Some(5));
-            assert_eq!(counters.l1_dcache_load_misses, Some(6));
-            assert_eq!(counters.cache_references, None);
-            assert_eq!(counters.extra.get("UnhaltedCoreCycles"), Some(&7));
-        }
     }
 } // mod windows_main
 

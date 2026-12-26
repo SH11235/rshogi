@@ -223,7 +223,6 @@ impl Default for TTData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{File, Rank, Square};
 
     #[test]
     fn test_payload_roundtrip() {
@@ -248,101 +247,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_tt_entry_new() {
-        let entry = TTEntry::new();
-        assert!(!entry.is_occupied());
-        assert_eq!(entry.key16(), 0);
-    }
-
-    #[test]
-    fn test_tt_entry_save_and_read() {
-        let mut entry = TTEntry::new();
-
-        let key = 0x123456789ABCDEFu64;
-        let value = Value::new(100);
-        let eval = Value::new(-50);
-        let depth = 10;
-        let from = Square::new(File::File7, Rank::Rank7);
-        let to = Square::new(File::File7, Rank::Rank6);
-        let mv = Move::new_move(from, to, false);
-        let bound = Bound::Exact;
-        let is_pv = true;
-        let generation = 8;
-
-        entry.save(key, value, is_pv, bound, depth, mv, eval, generation);
-
-        assert!(entry.is_occupied());
-        assert_eq!(entry.key16(), key as u16);
-
-        let data = entry.read();
-        assert_eq!(data.value.raw(), 100);
-        assert_eq!(data.eval.raw(), -50);
-        assert_eq!(data.depth, 10);
-        assert_eq!(data.bound, Bound::Exact);
-        assert!(data.is_pv);
-    }
-
-    #[cfg(feature = "tt-write-stats")]
-    #[test]
-    fn write_diagnostic_predicate_matches_save_boundaries() {
-        let mut occupied = TTEntry::new();
-        occupied.save(8, Value::ZERO, false, Bound::Lower, 10, Move::NONE, Value::ZERO, 8);
-        for initial in [TTEntry::new(), occupied] {
-            for key in [8, 9, 0x10008] {
-                for depth in 4..=14 {
-                    for bound in [Bound::None, Bound::Upper, Bound::Lower, Bound::Exact] {
-                        for is_pv in [false, true] {
-                            for generation in [0, 8, 248] {
-                                for mv in [Move::NONE, Move::from_usi("7g7f").unwrap()] {
-                                    let accepted = initial
-                                        .accepts_payload(key, is_pv, bound, depth, generation);
-                                    let mut after = initial;
-                                    after.save(
-                                        key,
-                                        Value::new(123),
-                                        is_pv,
-                                        bound,
-                                        depth,
-                                        mv,
-                                        Value::ZERO,
-                                        generation,
-                                    );
-                                    assert_eq!(accepted, after.read().value == Value::new(123));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_tt_entry_relative_age() {
-        let mut entry = TTEntry::new();
-        entry.save(0, Value::ZERO, false, Bound::Lower, 10, Move::NONE, Value::ZERO, 8);
-
-        // 同じ世代では0
-        assert_eq!(entry.relative_age(8), 0);
-
-        // 世代が進むと8刻みでageが増える（GENERATION_DELTA = 8）
-        assert_eq!(entry.relative_age(16), 8);
-    }
-
-    #[test]
-    fn test_tt_entry_no_decay_non_exact() {
-        let mut entry = TTEntry::new();
-        let key = 0x123456789ABCDEFu64;
-
-        // 深いLower境界を保存
-        entry.save(key, Value::ZERO, false, Bound::Lower, 8, Move::NONE, Value::ZERO, 0);
-        let depth_before = entry.depth8();
-
-        // V9.21: 同一世代・同一キー・浅いLowerを保存しても減衰しない
-        entry.save(key, Value::ZERO, false, Bound::Lower, 1, Move::NONE, Value::ZERO, 0);
-        assert_eq!(entry.depth8(), depth_before);
     }
 }

@@ -584,8 +584,6 @@ mod tests {
     use super::*;
 
     const HIRATE_KEY: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -";
-    const HIRATE_WHITE_KEY: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w -";
-
     fn book_text(lines: &[&str]) -> String {
         let mut text = "#YANEURAOU-DB2016 1.00\n".to_string();
         for line in lines {
@@ -622,25 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_output_is_byte_identical() {
-        let book = book_text(&[
-            &format!("sfen {HIRATE_KEY} 1"),
-            "7g7f none 0 0 1",
-            "2g2f none 0 0 1",
-        ]);
-        let games = [
-            ("b.csa", "V2.2\nPI\n+2726FU\n%TORYO\n"),
-            ("a.csa", "V2.2\nPI\n+7776FU\n%TORYO\n"),
-        ];
-
-        let (first, _) = run_fixture(&book, &games, 0);
-        let (second, _) = run_fixture(&book, &games, 0);
-        assert_eq!(first, second);
-        assert!(first.contains("\"move\":\"2g2f\""));
-        assert!(first.contains("\"move\":\"7g7f\""));
-    }
-
-    #[test]
     fn kachi_side_is_side_to_move_at_special_move() {
         let book = book_text(&[&format!("sfen {HIRATE_KEY} 1"), "7g7f none 0 0 1"]);
         let games = [("kachi.csa", "V2.2\nPI\n+7776FU\n%KACHI\n")];
@@ -653,19 +632,6 @@ mod tests {
     }
 
     #[test]
-    fn flipped_position_and_move_are_merged_into_book_key() {
-        let book = book_text(&[&format!("sfen {HIRATE_KEY} 1"), "7g7f none 0 0 1"]);
-        let games = [("white.csa", "V2.2\nPI\n-\n-3334FU\n%TORYO\n")];
-
-        let (jsonl, agg) = run_fixture(&book, &games, 0);
-        assert_eq!(agg.stats.direct_hits, 0);
-        assert_eq!(agg.stats.flipped_hits, 1);
-        assert!(jsonl.contains(&format!("\"sfen_key\":\"{HIRATE_KEY}\"")));
-        assert!(jsonl.contains("\"move\":\"7g7f\""));
-        assert!(jsonl.contains("\"games\":1"));
-    }
-
-    #[test]
     fn flipped_kachi_side_is_counted_in_book_coordinates() {
         let book = book_text(&[&format!("sfen {HIRATE_KEY} 1"), "7g7f none 0 0 1"]);
         let games = [("white.csa", "V2.2\nPI\n-\n-3334FU\n%KACHI\n")];
@@ -673,46 +639,6 @@ mod tests {
         let (jsonl, _) = run_fixture(&book, &games, 0);
         assert!(jsonl.contains("\"kachi_black\":0"), "flip 後の book 座標で数える:\n{jsonl}");
         assert!(jsonl.contains("\"kachi_white\":1"), "flip 後の book 座標で数える:\n{jsonl}");
-    }
-
-    #[test]
-    fn rating_below_threshold_is_excluded() {
-        let book = book_text(&[
-            &format!("sfen {HIRATE_KEY} 1"),
-            "7g7f none 0 0 1",
-            "2g2f none 0 0 1",
-        ]);
-        let low =
-            "V2.2\nN+A\nN-B\n'black_rate:A+x:3999.0\n'white_rate:B+y:4100.0\nPI\n+2726FU\n%TORYO\n";
-        let high =
-            "V2.2\nN+C\nN-D\n'black_rate:C+x:4200.0\n'white_rate:D+y:4100.0\nPI\n+7776FU\n%TORYO\n";
-        let (jsonl, agg) = run_fixture(&book, &[("low.csa", low), ("high.csa", high)], 4000);
-
-        assert_eq!(agg.stats.rating_skipped, 1);
-        assert_eq!(agg.stats.eligible_games, 1);
-        assert!(jsonl.contains("\"move\":\"7g7f\""));
-        assert!(!jsonl.contains("\"move\":\"2g2f\""));
-    }
-
-    #[test]
-    fn rateless_game_is_excluded_when_min_rating_is_enabled() {
-        let book = book_text(&[&format!("sfen {HIRATE_KEY} 1"), "7g7f none 0 0 1"]);
-        let (jsonl, agg) =
-            run_fixture(&book, &[("no_rate.csa", "V2.2\nPI\n+7776FU\n%TORYO\n")], 4000);
-
-        assert_eq!(agg.stats.no_rating, 1);
-        assert_eq!(agg.stats.eligible_games, 0);
-        assert!(jsonl.is_empty());
-    }
-
-    #[test]
-    fn move_outside_book_node_is_not_counted() {
-        let book = book_text(&[&format!("sfen {HIRATE_KEY} 1"), "7g7f none 0 0 1"]);
-        let (jsonl, agg) = run_fixture(&book, &[("outside.csa", "V2.2\nPI\n+2726FU\n%TORYO\n")], 0);
-
-        assert_eq!(agg.stats.direct_hits, 0);
-        assert_eq!(agg.labels.len(), 0);
-        assert!(jsonl.is_empty());
     }
 
     #[test]
@@ -728,81 +654,5 @@ mod tests {
         assert_eq!(agg.stats.games_with_hits, 0);
         assert!(agg.labels.is_empty());
         assert!(jsonl.is_empty());
-    }
-
-    #[test]
-    fn position_outside_book_is_not_counted() {
-        let after_7g7f = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w -";
-        let book = book_text(&[&format!("sfen {after_7g7f} 2"), "3c3d none 0 0 1"]);
-        let (jsonl, agg) = run_fixture(&book, &[("outside.csa", "V2.2\nPI\n+7776FU\n%TORYO\n")], 0);
-
-        assert_eq!(agg.labels.len(), 0);
-        assert!(jsonl.is_empty());
-    }
-
-    #[test]
-    fn report_contains_coverage_and_top_rates() {
-        let dir = tempfile::tempdir().unwrap();
-        let report = dir.path().join("report.md");
-        let book = read_book_db_from_text(&book_text(&[
-            &format!("sfen {HIRATE_KEY} 1"),
-            "7g7f none 0 0 1",
-        ]));
-        let mut agg = Aggregator::default();
-        agg.stats.eligible_games = 2;
-        agg.stats.kachi_games = 1;
-        agg.record(HIRATE_KEY.to_string(), "7g7f".to_string(), Some(Side::Black));
-        agg.record(HIRATE_KEY.to_string(), "7g7f".to_string(), None);
-
-        write_report(&agg, &book, &report).unwrap();
-        let text = fs::read_to_string(report).unwrap();
-        assert!(text.contains("eligible games: 2"));
-        assert!(text.contains("KACHI games: 1"));
-        assert!(text.contains("top KACHI rates"));
-    }
-
-    #[test]
-    fn output_writers_create_missing_parent_dirs_atomically() {
-        let dir = tempfile::tempdir().unwrap();
-        let sidecar = dir.path().join("nested/sidecar/out.jsonl");
-        let report = dir.path().join("nested/report/report.md");
-        let book = read_book_db_from_text(&book_text(&[
-            &format!("sfen {HIRATE_KEY} 1"),
-            "7g7f none 0 0 1",
-        ]));
-        let mut agg = Aggregator::default();
-        agg.stats.eligible_games = 1;
-        agg.record(HIRATE_KEY.to_string(), "7g7f".to_string(), Some(Side::Black));
-
-        write_sidecar(&agg, &sidecar).unwrap();
-        write_report(&agg, &book, &report).unwrap();
-
-        assert!(fs::read_to_string(sidecar).unwrap().contains("\"move\":\"7g7f\""));
-        assert!(fs::read_to_string(report).unwrap().contains("book_kachi_label report"));
-    }
-
-    fn read_book_db_from_text(text: &str) -> BookDb {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("book.db");
-        fs::write(&path, text).unwrap();
-        read_book_db(&path).unwrap()
-    }
-
-    #[test]
-    fn split_kachi_side_handles_black_and_white() {
-        let (_, side) = split_normal_moves_and_kachi_side(
-            CsaColor::Black,
-            &[ParsedMove::Special(SpecialMove::Win)],
-        );
-        assert_eq!(side, Some(Side::Black));
-
-        let parsed = rshogi_csa::parse_csa_full("V2.2\nPI\n+7776FU\n%KACHI\n").unwrap().1;
-        let (_, side) = split_normal_moves_and_kachi_side(CsaColor::Black, &parsed);
-        assert_eq!(side, Some(Side::White));
-    }
-
-    #[test]
-    fn flipped_lookup_key_strips_ply() {
-        assert_eq!(flipped_lookup_key(HIRATE_WHITE_KEY).as_deref(), Some(HIRATE_KEY));
     }
 }

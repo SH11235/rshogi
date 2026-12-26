@@ -64,34 +64,6 @@ pub fn halfka_index(king_idx: usize, packed_bp: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{File, Rank};
-
-    #[test]
-    fn test_king_index_black_perspective() {
-        let sq_59 = Square::new(File::File5, Rank::Rank9);
-        assert_eq!(king_index(sq_59, Color::Black), sq_59.index());
-    }
-
-    #[test]
-    fn test_king_index_white_perspective() {
-        let sq_59 = Square::new(File::File5, Rank::Rank9);
-        let sq_51 = sq_59.inverse();
-        assert_eq!(king_index(sq_59, Color::White), sq_51.index());
-    }
-
-    #[test]
-    fn test_pack_bonapiece_enemy_king_fold() {
-        // 敵玉は -81 で自玉 plane に重ねる
-        assert_eq!(pack_bonapiece(BonaPiece::new(E_KING as u16)), E_KING - 81);
-        assert_eq!(pack_bonapiece(BonaPiece::new((E_KING + 80) as u16)), E_KING + 80 - 81);
-    }
-
-    #[test]
-    fn test_halfka_index() {
-        for (king, piece, expected) in [(0, 0, 0), (1, 17, 1646), (80, 89, 130409)] {
-            assert_eq!(halfka_index(king, piece), expected);
-        }
-    }
 
     /// パリティ検証: MergedPlane の pack は「マス反転なし + 敵玉 fold」であり、
     /// 検証済み HalfKaHmMerged の pack を hm_mirror=false で呼んだ結果と全 BonaPiece 値

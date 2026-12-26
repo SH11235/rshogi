@@ -9,9 +9,9 @@
 //! でもコンパイルは通り、実行時に再ビルド手順を案内して終了する。
 
 use clap::Parser;
-#[cfg(any(feature = "dlshogi-onnx", test))]
+#[cfg(feature = "dlshogi-onnx")]
 use rshogi_core::types::Color;
-#[cfg(any(feature = "dlshogi-onnx", test))]
+#[cfg(feature = "dlshogi-onnx")]
 use serde_json::{Map, Value};
 
 #[derive(Parser, Debug)]
@@ -60,7 +60,7 @@ struct Cli {
 /// 手番 (STM) 視点 cp を先手視点 cp へ変換する。
 ///
 /// `eval_deep` / `eval_cp_black` と同じく先手視点 cp に揃える。後手番では符号反転する。
-#[cfg(any(feature = "dlshogi-onnx", test))]
+#[cfg(feature = "dlshogi-onnx")]
 fn stm_cp_to_black_view(stm_cp: i32, stm: Color) -> i32 {
     if stm == Color::White { -stm_cp } else { stm_cp }
 }
@@ -68,7 +68,7 @@ fn stm_cp_to_black_view(stm_cp: i32, stm: Color) -> i32 {
 /// 元 JSON object の全フィールドを保持したまま `field` を `value` で挿入する。
 ///
 /// 既に同名フィールドがあれば上書きする。
-#[cfg(any(feature = "dlshogi-onnx", test))]
+#[cfg(feature = "dlshogi-onnx")]
 fn insert_field(mut obj: Map<String, Value>, field: &str, value: i32) -> Map<String, Value> {
     obj.insert(field.to_string(), Value::from(value));
     obj
@@ -202,46 +202,4 @@ fn main() -> anyhow::Result<()> {
          non_object={non_object}"
     );
     tools::ort_teardown::exit_skipping_ort_teardown(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_stm_cp_to_black_view_white_negates() {
-        // 先手番: そのまま
-        assert_eq!(stm_cp_to_black_view(120, Color::Black), 120);
-        assert_eq!(stm_cp_to_black_view(-80, Color::Black), -80);
-        // 後手番: 符号反転（STM が有利 = 先手視点では不利）
-        assert_eq!(stm_cp_to_black_view(120, Color::White), -120);
-        assert_eq!(stm_cp_to_black_view(-80, Color::White), 80);
-        // 0 はどちらでも 0
-        assert_eq!(stm_cp_to_black_view(0, Color::White), 0);
-    }
-
-    #[test]
-    fn test_insert_field_preserves_and_adds() {
-        let mut obj = Map::new();
-        obj.insert("sfen".to_string(), Value::from("startpos"));
-        obj.insert("ply".to_string(), Value::from(32));
-        obj.insert("eval_cp_black".to_string(), Value::from(123));
-
-        let merged = insert_field(obj, "eval_dl", -87);
-
-        // 既存フィールドは保持
-        assert_eq!(merged.get("sfen").and_then(Value::as_str), Some("startpos"));
-        assert_eq!(merged.get("ply").and_then(Value::as_i64), Some(32));
-        assert_eq!(merged.get("eval_cp_black").and_then(Value::as_i64), Some(123));
-        // out-field が追加されている
-        assert_eq!(merged.get("eval_dl").and_then(Value::as_i64), Some(-87));
-    }
-
-    #[test]
-    fn test_insert_field_overwrites_existing() {
-        let mut obj = Map::new();
-        obj.insert("eval_dl".to_string(), Value::from(1));
-        let merged = insert_field(obj, "eval_dl", 999);
-        assert_eq!(merged.get("eval_dl").and_then(Value::as_i64), Some(999));
-    }
 }

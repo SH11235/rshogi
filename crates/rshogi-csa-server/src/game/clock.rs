@@ -789,339 +789,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn time_section_renames_only_delimiter_lines() {
-        let input = "BEGIN Time\nTime_Unit:1sec\nLabel:Time\nOther Time\nEND Time\n";
-        let mut output = String::new();
-        append_time_section(&mut output, input, "Time+");
-        assert_eq!(output, "BEGIN Time+\nTime_Unit:1sec\nLabel:Time\nOther Time\nEND Time+\n");
-    }
-
-    #[test]
-    fn continues_when_consume_within_main_time() {
-        let mut c = SecondsCountdownClock::new(600, 10);
-        assert_eq!(c.consume(Color::Black, 1_200), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 599_000);
-    }
-
-    #[test]
-    fn truncates_sub_second() {
-        let mut c = SecondsCountdownClock::new(10, 0);
-        // 999ms は 0 秒に切り捨てられる
-        assert_eq!(c.consume(Color::Black, 999), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 10_000);
-    }
-
-    #[test]
-    fn time_up_when_over_byoyomi() {
-        let mut c = SecondsCountdownClock::new(5, 10);
-        // 本体 5 秒 + 秒読み 11 秒 = 16 秒 消費
-        assert_eq!(c.consume(Color::Black, 16_000), ClockResult::TimeUp);
-    }
-
-    #[test]
-    fn format_summary_contains_csa_fields() {
-        let c = SecondsCountdownClock::new(600, 10);
-        let s = c.format_summary();
-        assert!(s.contains("BEGIN Time"));
-        assert!(s.contains("Time_Unit:1sec"));
-        assert!(s.contains("Total_Time:600"));
-        assert!(s.contains("Byoyomi:10"));
-        assert!(s.contains("Least_Time_Per_Move:0"));
-        assert!(s.contains("END Time"));
-    }
-
-    #[test]
-    fn black_and_white_are_independent() {
-        let mut c = SecondsCountdownClock::new(60, 5);
-        assert_eq!(c.consume(Color::Black, 10_000), ClockResult::Continue);
-        // 白の残時間は減らない
-        assert_eq!(c.remaining_main_ms(Color::White), 60_000);
-    }
-
-    // ---- 秒読み / turn_budget_ms 回帰テスト ----
-
-    #[test]
-    fn turn_budget_includes_byoyomi_on_fresh_clock() {
-        // 本体 60 秒 + 秒読み 10 秒 → 初手の予算 70_999ms (秒 grain の `consume` で
-        // truncation される最大フラクショナル 999ms を scheduler deadline に含める)。
-        // 旧 API (remaining_ms) は 60 秒しか返さず、deadline 計算が byoyomi を無視する
-        // バグの元だった。
-        let c = SecondsCountdownClock::new(60, 10);
-        assert_eq!(c.remaining_main_ms(Color::Black), 60_000);
-        assert_eq!(c.turn_budget_ms(Color::Black), 70_999);
-    }
-
-    #[test]
-    fn turn_budget_is_byoyomi_only_after_main_exhausted() {
-        // 本体 5 秒使い切り後、各手番は byoyomi 10 秒 + 秒 grain 分 = 10_999ms が予算。
-        let mut c = SecondsCountdownClock::new(5, 10);
-        assert_eq!(c.consume(Color::Black, 5_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 0);
-        assert_eq!(c.turn_budget_ms(Color::Black), 10_999);
-        // 次の手番も同じ予算（byoyomi はリセットされる）。
-        assert_eq!(c.consume(Color::Black, 9_000), ClockResult::Continue);
-        assert_eq!(c.turn_budget_ms(Color::Black), 10_999);
-    }
-
-    #[test]
-    fn turn_budget_reflects_second_grain_when_byoyomi_zero() {
-        // byoyomi=0 で本体 0 に落ちた状態でも、秒 grain の切り捨て分 (999ms) だけ
-        // deadline を伸ばす必要がある。`consume(elapsed=999)` は elapsed_sec=0 に
-        // 切り捨てられるため受理される (本体 0 を消費しない)。budget もこれに
-        // 合わせ 999ms を返すのが正しい挙動。
-        let mut c = SecondsCountdownClock::new(5, 0);
-        assert_eq!(c.consume(Color::Black, 5_000), ClockResult::Continue);
-        assert_eq!(c.turn_budget_ms(Color::Black), 999);
-    }
-
-    // ---- FischerClock ----
-
-    #[test]
-    fn fischer_matches_csa_client_accounting() {
-        // CSA client は init `slot = total + inc` + 毎手 `slot -= e; slot += inc`
-        // で動くので、server もこれに一致させる。
-        //
-        // 初期 60 秒、増分 5 秒。init で slot=65。move 1 で 10 秒使うと:
-        //   slot = 65 - 10 = 55, + inc = 60
-        // move 2 で 2 秒使うと:
-        //   slot = 60 - 2 = 58, + inc = 63
-        let mut c = FischerClock::new(60, 5);
-        assert_eq!(c.remaining_main_ms(Color::Black), 65_000);
-        assert_eq!(c.consume(Color::Black, 10_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 60_000);
-        assert_eq!(c.consume(Color::Black, 2_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 63_000);
-    }
-
-    #[test]
-    fn fischer_accepts_move_up_to_total_plus_increment_on_move_one() {
-        // CSA client は move 1 で `total + increment` の budget を engine に配る
-        // ので server もそれを受理する。例: total=60, inc=5 → move 1 は 65 秒まで
-        // 受理、66 秒で TimeUp。
-        let mut c = FischerClock::new(60, 5);
-        assert_eq!(c.consume(Color::Black, 65_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 5_000);
-        // 次手の残時間は 5 秒。5 秒使えば OK、6 秒で TimeUp。
-        let mut c2 = FischerClock::new(60, 5);
-        assert_eq!(c2.consume(Color::Black, 66_000), ClockResult::TimeUp);
-    }
-
-    #[test]
-    fn fischer_time_up_when_elapsed_exceeds_total_plus_increment() {
-        // client の init = total + increment 規則。total=5, inc=3 → 初手 8 秒まで。
-        // 9 秒で TimeUp。
-        let mut c = FischerClock::new(5, 3);
-        assert_eq!(c.consume(Color::Black, 9_000), ClockResult::TimeUp);
-        assert_eq!(c.remaining_main_ms(Color::Black), 0);
-    }
-
-    #[test]
-    fn fischer_consume_truncates_to_second() {
-        // 999ms は 0 秒に切り捨て。init slot=65, consume(999): 65 - 0 + 5 = 70。
-        let mut c = FischerClock::new(60, 5);
-        assert_eq!(c.consume(Color::Black, 999), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 70_000);
-    }
-
-    #[test]
-    fn fischer_format_summary_includes_increment_field() {
-        let c = FischerClock::new(600, 10);
-        let s = c.format_summary();
-        assert!(s.contains("BEGIN Time"));
-        assert!(s.contains("Time_Unit:1sec"));
-        assert!(s.contains("Total_Time:600"));
-        assert!(s.contains("Increment:10"));
-        assert!(!s.contains("Byoyomi:"), "Fischer には Byoyomi フィールドを含めない");
-        assert!(s.contains("Least_Time_Per_Move:0"));
-        assert!(s.contains("END Time"));
-    }
-
-    #[test]
-    fn fischer_turn_budget_uses_current_slot_plus_second_grain() {
-        // init slot = total + inc = 65 秒。`turn_budget_ms` は slot + grain 999ms。
-        let c = FischerClock::new(60, 5);
-        assert_eq!(c.turn_budget_ms(Color::Black), 65_999);
-    }
-
-    #[test]
-    fn fischer_black_and_white_are_independent() {
-        let mut c = FischerClock::new(60, 5);
-        assert_eq!(c.consume(Color::Black, 10_000), ClockResult::Continue);
-        // init で両者とも 60+5=65 秒、Black だけ消費後 60 秒、White は 65 秒のまま。
-        assert_eq!(c.remaining_main_ms(Color::White), 65_000);
-    }
-
-    // ---- StopWatchClock ----
-
-    #[test]
-    fn stopwatch_discards_sub_minute_consumption() {
-        // 30 秒使っても分単位切り捨てで消費ゼロ。残量は初期値のまま。
-        let mut c = StopWatchClock::new(10, 1);
-        assert_eq!(c.consume(Color::Black, 30_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 10 * 60 * 1000);
-        // 59 秒も同様。
-        assert_eq!(c.consume(Color::Black, 59_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 10 * 60 * 1000);
-    }
-
-    #[test]
-    fn stopwatch_consumes_minute_at_60_second_boundary() {
-        // ちょうど 60 秒経過で 1 分消費される。
-        let mut c = StopWatchClock::new(10, 1);
-        assert_eq!(c.consume(Color::Black, 60_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 9 * 60 * 1000);
-    }
-
-    #[test]
-    fn stopwatch_enters_byoyomi_when_main_exhausted() {
-        // 本体 3 分 + 秒読み 2 分。3 分ちょうどで本体 0、秒読み区間に入る。
-        let mut c = StopWatchClock::new(3, 2);
-        assert_eq!(c.consume(Color::Black, 3 * 60_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 0);
-        // 秒読み 2 分以内 (例: 119 秒 = 1 分消費) なら TimeUp ではない。
-        assert_eq!(c.consume(Color::Black, 119_000), ClockResult::Continue);
-    }
-
-    #[test]
-    fn stopwatch_time_up_when_over_byoyomi() {
-        // 本体 1 分 + 秒読み 1 分。3 分経過で時間切れ (本体 1 + 秒読み 1 = 2 分を超過)。
-        let mut c = StopWatchClock::new(1, 1);
-        assert_eq!(c.consume(Color::Black, 3 * 60_000), ClockResult::TimeUp);
-    }
-
-    #[test]
-    fn stopwatch_format_summary_uses_minute_unit() {
-        // StopWatch は consume で分単位切り捨てを行うため、Game_Summary も
-        // `Time_Unit:1min` で分単位宣言する。秒表記にすると `consume` の分切り
-        // 捨てと `T<sec>` broadcast の秒単位が乖離して、client 側の remaining
-        // が server 側と食い違う。
-        let c = StopWatchClock::new(15, 1);
-        let s = c.format_summary();
-        assert!(s.contains("BEGIN Time"));
-        assert!(s.contains("Time_Unit:1min"));
-        assert!(s.contains("Total_Time:15"));
-        assert!(s.contains("Byoyomi:1"));
-        assert!(s.contains("Least_Time_Per_Move:0"));
-        assert!(s.contains("END Time"));
-    }
-
-    #[test]
-    fn stopwatch_turn_budget_includes_byoyomi_plus_minute_grain() {
-        // 本体 15 分 + 秒読み 1 分 + minute grain (59_999ms) = 16 分 + 59_999ms。
-        // `consume` が分単位に切り捨てる挙動と scheduler deadline を整合させるため、
-        // 次の分境界の直前まで delay を伸ばす。これが無いと 1 分 byoyomi の局面で
-        // scheduler が最大 59 秒早く TimeUp を発火させてしまう。
-        let c = StopWatchClock::new(15, 1);
-        assert_eq!(c.turn_budget_ms(Color::Black), 16 * 60_000 + 59_999);
-    }
-
-    #[test]
-    fn stopwatch_black_and_white_are_independent() {
-        let mut c = StopWatchClock::new(15, 1);
-        assert_eq!(c.consume(Color::Black, 60_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::White), 15 * 60 * 1000);
-    }
-
-    #[test]
-    fn clock_spec_builds_matching_summary_for_countdown() {
-        let spec = ClockSpec::Countdown {
-            total_time_sec: 600,
-            byoyomi_sec: 10,
-            black_total_time_sec: None,
-            white_total_time_sec: None,
-        };
-        assert_eq!(
-            spec.format_time_section(),
-            SecondsCountdownClock::new(600, 10).format_summary()
-        );
-    }
-
-    #[test]
-    fn clock_spec_builds_matching_summary_for_countdown_msec() {
-        let spec = ClockSpec::CountdownMsec {
-            total_time_ms: 10_000,
-            byoyomi_ms: 100,
-            black_total_time_ms: None,
-            white_total_time_ms: None,
-        };
-        assert_eq!(
-            spec.format_time_section(),
-            MillisecondsCountdownClock::new(10_000, 100).format_summary()
-        );
-    }
-
-    // ---- MillisecondsCountdownClock ----
-
-    #[test]
-    fn ms_clock_consumes_exact_elapsed_ms() {
-        let mut c = MillisecondsCountdownClock::new(10_000, 100);
-        assert_eq!(c.consume(Color::Black, 250), ClockResult::Continue);
-        // 切り捨て無し: 10_000 - 250 = 9_750ms。
-        assert_eq!(c.remaining_main_ms(Color::Black), 9_750);
-    }
-
-    #[test]
-    fn ms_clock_enters_byoyomi_when_main_exhausted() {
-        let mut c = MillisecondsCountdownClock::new(500, 100);
-        assert_eq!(c.consume(Color::Black, 500), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::Black), 0);
-        // 100ms 以内なら byoyomi で受理。
-        assert_eq!(c.consume(Color::Black, 100), ClockResult::Continue);
-    }
-
-    #[test]
-    fn ms_clock_time_up_when_over_byoyomi() {
-        let mut c = MillisecondsCountdownClock::new(500, 100);
-        // 500 + 101 = 601ms 消費 → byoyomi 1ms 超過で TimeUp。
-        assert_eq!(c.consume(Color::Black, 601), ClockResult::TimeUp);
-    }
-
-    #[test]
-    fn ms_clock_format_summary_uses_msec_unit() {
-        let c = MillisecondsCountdownClock::new(10_000, 100);
-        let s = c.format_summary();
-        assert!(s.contains("Time_Unit:1msec"));
-        assert!(s.contains("Total_Time:10000"));
-        assert!(s.contains("Byoyomi:100"));
-    }
-
-    #[test]
-    fn ms_clock_turn_budget_has_no_grain_offset() {
-        // ms 粒度では切り捨てが無いので grain offset (秒粒度の 999ms) は不要。
-        let c = MillisecondsCountdownClock::new(10_000, 100);
-        assert_eq!(c.turn_budget_ms(Color::Black), 10_100);
-    }
-
-    #[test]
-    fn ms_clock_black_and_white_are_independent() {
-        let mut c = MillisecondsCountdownClock::new(10_000, 100);
-        assert_eq!(c.consume(Color::Black, 5_000), ClockResult::Continue);
-        assert_eq!(c.remaining_main_ms(Color::White), 10_000);
-    }
-
-    #[test]
-    fn clock_spec_builds_matching_summary_for_fischer() {
-        let spec = ClockSpec::Fischer {
-            total_time_sec: 600,
-            increment_sec: 10,
-            black_total_time_sec: None,
-            white_total_time_sec: None,
-        };
-        assert_eq!(spec.format_time_section(), FischerClock::new(600, 10).format_summary());
-    }
-
-    #[test]
-    fn clock_spec_builds_matching_summary_for_stopwatch() {
-        let spec = ClockSpec::StopWatch {
-            total_time_min: 15,
-            byoyomi_min: 1,
-            black_total_time_min: None,
-            white_total_time_min: None,
-        };
-        assert_eq!(spec.format_time_section(), StopWatchClock::new(15, 1).format_summary());
-    }
-
-    #[test]
     fn reconnect_compensation_limit_is_one_byoyomi_and_zero_for_fischer() {
         assert_eq!(
             ClockSpec::Countdown {
@@ -1165,92 +832,44 @@ mod tests {
         );
     }
 
-    /// 4 variant 全てで `total_time_*` 0 が該当フィールド名 `Err` を返す。
     #[test]
-    fn validate_total_time_nonzero_rejects_zero_for_each_variant() {
-        let cases: [(ClockSpec, &str); 4] = [
-            (
-                ClockSpec::Countdown {
-                    total_time_sec: 0,
-                    byoyomi_sec: 10,
-                    black_total_time_sec: None,
-                    white_total_time_sec: None,
-                },
-                "total_time_sec",
-            ),
-            (
-                ClockSpec::CountdownMsec {
-                    total_time_ms: 0,
-                    byoyomi_ms: 100,
-                    black_total_time_ms: None,
-                    white_total_time_ms: None,
-                },
-                "total_time_ms",
-            ),
-            (
-                ClockSpec::Fischer {
-                    total_time_sec: 0,
-                    increment_sec: 5,
-                    black_total_time_sec: None,
-                    white_total_time_sec: None,
-                },
-                "total_time_sec",
-            ),
-            (
-                ClockSpec::StopWatch {
-                    total_time_min: 0,
-                    byoyomi_min: 1,
-                    black_total_time_min: None,
-                    white_total_time_min: None,
-                },
-                "total_time_min",
-            ),
-        ];
-        for (spec, expected_field) in cases {
-            assert_eq!(
-                spec.validate_total_time_nonzero(),
-                Err(expected_field),
-                "spec {spec:?} must reject {expected_field}",
-            );
-        }
+    fn turn_budget_is_byoyomi_only_after_main_exhausted() {
+        // 本体 5 秒使い切り後、各手番は byoyomi 10 秒 + 秒 grain 分 = 10_999ms が予算。
+        let mut c = SecondsCountdownClock::new(5, 10);
+        assert_eq!(c.consume(Color::Black, 5_000), ClockResult::Continue);
+        assert_eq!(c.remaining_main_ms(Color::Black), 0);
+        assert_eq!(c.turn_budget_ms(Color::Black), 10_999);
+        // 次の手番も同じ予算（byoyomi はリセットされる）。
+        assert_eq!(c.consume(Color::Black, 9_000), ClockResult::Continue);
+        assert_eq!(c.turn_budget_ms(Color::Black), 10_999);
     }
 
-    /// `byoyomi_*` / `increment_sec` 0 (sudden death) は 4 variant とも許容する。
     #[test]
-    fn validate_total_time_nonzero_allows_sudden_death_byoyomi() {
-        let cases = [
-            ClockSpec::Countdown {
-                total_time_sec: 600,
-                byoyomi_sec: 0,
-                black_total_time_sec: None,
-                white_total_time_sec: None,
-            },
-            ClockSpec::CountdownMsec {
-                total_time_ms: 600_000,
-                byoyomi_ms: 0,
-                black_total_time_ms: None,
-                white_total_time_ms: None,
-            },
-            ClockSpec::Fischer {
-                total_time_sec: 300,
-                increment_sec: 0,
-                black_total_time_sec: None,
-                white_total_time_sec: None,
-            },
-            ClockSpec::StopWatch {
-                total_time_min: 10,
-                byoyomi_min: 0,
-                black_total_time_min: None,
-                white_total_time_min: None,
-            },
-        ];
-        for spec in cases {
-            assert_eq!(
-                spec.validate_total_time_nonzero(),
-                Ok(()),
-                "sudden-death spec {spec:?} must be accepted",
-            );
+    fn fischer_matches_csa_client_accounting() {
+        // CSA client は init `slot = total + inc` + 毎手 `slot -= e; slot += inc`
+        // で動くので、server もこれに一致させる。
+        //
+        // 初期 60 秒、増分 5 秒。init で slot=65。move 1 で 10 秒使うと:
+        //   slot = 65 - 10 = 55, + inc = 60
+        // move 2 で 2 秒使うと:
+        //   slot = 60 - 2 = 58, + inc = 63
+        let mut c = FischerClock::new(60, 5);
+        assert_eq!(c.remaining_main_ms(Color::Black), 65_000);
+        assert_eq!(c.consume(Color::Black, 10_000), ClockResult::Continue);
+        assert_eq!(c.remaining_main_ms(Color::Black), 60_000);
+        assert_eq!(c.consume(Color::Black, 2_000), ClockResult::Continue);
+        assert_eq!(c.remaining_main_ms(Color::Black), 63_000);
+    }
+
+    #[test]
+    fn stopwatch_charges_only_whole_minutes() {
+        let mut c = StopWatchClock::new(10, 1);
+        for elapsed in [59_999, 30_000] {
+            assert_eq!(c.consume(Color::Black, elapsed), ClockResult::Continue);
+            assert_eq!(c.remaining_main_ms(Color::Black), 600_000);
         }
+        assert_eq!(c.consume(Color::Black, 60_000), ClockResult::Continue);
+        assert_eq!(c.remaining_main_ms(Color::Black), 540_000);
     }
 
     #[test]

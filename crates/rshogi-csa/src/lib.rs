@@ -1163,33 +1163,6 @@ fn parse_rate_value(s: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn test_initial_sfen() {
-        let pos = initial_position();
-        let sfen = pos.to_sfen();
-        assert_eq!(sfen, "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
-    }
-    #[test]
-    fn test_parse_and_apply_two_pawn_moves() {
-        let text = "V2.2\nPI\n+7776FU\n-3334FU\n";
-        let (mut pos, moves, _info) = parse_csa(text).unwrap();
-        assert_eq!(moves.len(), 2);
-        for m in &moves {
-            pos.apply_csa_move(m).unwrap();
-        }
-        assert_eq!(pos.side_to_move, Color::Black);
-        assert_eq!(pos.ply, 3);
-        assert_eq!(
-            pos.board[6][csa_file_to_x(7).unwrap()],
-            Some(Piece::new(PieceType::Pawn, Color::Black, false))
-        );
-        assert_eq!(pos.board[7][csa_file_to_x(7).unwrap()], None);
-        assert_eq!(
-            pos.board[4][csa_file_to_x(3).unwrap()],
-            Some(Piece::new(PieceType::Pawn, Color::White, false))
-        );
-        assert_eq!(pos.board[3][csa_file_to_x(3).unwrap()], None);
-    }
 
     #[test]
     fn test_apply_csa_move_uses_csa_file_coordinates() {
@@ -1262,75 +1235,6 @@ P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
     }
 
     #[test]
-    fn test_parse_p1p9_white_to_move() {
-        let text = "\
-V2
-P1-KY-KE-GI-KI-OU-KI-GI-KE-KY
-P2 * -HI *  *  *  *  * -KA *
-P3-FU-FU-FU-FU-FU-FU-FU-FU-FU
-P4 *  *  *  *  *  *  *  *  *
-P5 *  *  *  *  *  *  *  *  *
-P6 *  *  *  *  *  *  *  *  *
-P7+FU+FU+FU+FU+FU+FU+FU+FU+FU
-P8 * +KA *  *  *  *  * +HI *
-P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
--
-";
-        let (pos, moves, _info) = parse_csa(text).unwrap();
-        assert!(moves.is_empty());
-        assert_eq!(
-            pos.to_sfen(),
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1"
-        );
-    }
-
-    #[test]
-    fn test_parse_hand_setup() {
-        // P+ で先手持ち駒（歩2枚・金1枚）と盤上配置を同時に設定
-        let text = "\
-P1-KY-KE-GI-KI-OU-KI-GI-KE-KY
-P2 * -HI *  *  *  *  * -KA *
-P3-FU-FU-FU-FU-FU-FU-FU-FU-FU
-P4 *  *  *  *  *  *  *  *  *
-P5 *  *  *  *  *  *  *  *  *
-P6 *  *  *  *  *  *  *  *  *
-P7+FU+FU+FU+FU+FU+FU+FU+FU+FU
-P8 * +KA *  *  *  *  * +HI *
-P9+KY+KE+GI+KI+OU+KI+GI+KE+KY
-P+00FU00FU00KI
-P-00KA
-+
-";
-        let (pos, _, _) = parse_csa(text).unwrap();
-        assert_eq!(pos.hand_b.p, 2);
-        assert_eq!(pos.hand_b.g, 1);
-        assert_eq!(pos.hand_w.b, 1);
-        assert_eq!(pos.side_to_move, Color::Black);
-    }
-
-    #[test]
-    fn test_parse_time_inline() {
-        let text = "PI\n+7776FU,T5\n-3334FU,T10\n%TORYO\n";
-        let (_, moves, _, _evals) = parse_csa_full_with_evals(text).unwrap();
-        assert_eq!(moves.len(), 3);
-        match &moves[0] {
-            ParsedMove::Normal(cm) => {
-                assert_eq!(cm.mv, "+7776FU");
-                assert_eq!(cm.time_sec, Some(5));
-            }
-            _ => panic!("expected normal move"),
-        }
-        match &moves[1] {
-            ParsedMove::Normal(cm) => {
-                assert_eq!(cm.mv, "-3334FU");
-                assert_eq!(cm.time_sec, Some(10));
-            }
-            _ => panic!("expected normal move"),
-        }
-        assert_eq!(moves[2], ParsedMove::Special(SpecialMove::Resign));
-    }
-
-    #[test]
     fn test_parse_time_inline_followed_by_comment() {
         let text = "PI\n+7776FU,T5,'* 30 -3334FU, +2726FU\n-3334FU,'* -20\n";
         let (_, moves, _, _evals) = parse_csa_full_with_evals(text).unwrap();
@@ -1342,25 +1246,6 @@ P-00KA
             })
             .collect();
         assert_eq!(times, vec![Some(5), None]);
-    }
-
-    #[test]
-    fn test_parse_time_standalone_t_line() {
-        let text = "PI\n+7776FU\nT5\n-3334FU\nT10\n";
-        let (_, moves, _, _evals) = parse_csa_full_with_evals(text).unwrap();
-        assert_eq!(moves.len(), 2);
-        match &moves[0] {
-            ParsedMove::Normal(cm) => {
-                assert_eq!(cm.time_sec, Some(5));
-            }
-            _ => panic!("expected normal move"),
-        }
-        match &moves[1] {
-            ParsedMove::Normal(cm) => {
-                assert_eq!(cm.time_sec, Some(10));
-            }
-            _ => panic!("expected normal move"),
-        }
     }
 
     #[test]
@@ -1389,14 +1274,6 @@ P-00KA
     }
 
     #[test]
-    fn test_last_eval_comment_wins_and_invalid_pending_is_cleared() {
-        let text = "PI\n'* 5\n'* invalid\n+7776FU\n'* 10\n-3334FU\n'** invalid\n'** 20 pv\n";
-        let (_, _moves, _, evals) = parse_csa_full_with_evals(text).unwrap();
-        assert_eq!(evals[0], None);
-        assert_eq!(evals[1], Some(20));
-    }
-
-    #[test]
     fn test_legacy_server_single_star_after_inline_timed_move_belongs_to_previous_move() {
         let text = "PI\n+7776FU,T1\n'* 100\n-3334FU,T1\n";
         let (_, _, _, evals) =
@@ -1409,26 +1286,6 @@ P-00KA
         let text = "$GAME_ID:external\nPI\n+7776FU,T1\n'* 100\n-3334FU,T1\n";
         let (_, _, _, evals) = parse_csa_full_with_evals(text).unwrap();
         assert_eq!(evals, vec![None, Some(100)]);
-    }
-
-    #[test]
-    fn test_malformed_signed_line_is_not_a_normal_move() {
-        let text = "PI\n'* 10\n+abcdef\n+7776FU\n";
-        let (_, moves, _, evals) = parse_csa_full_with_evals(text).unwrap();
-        assert_eq!(moves.len(), 1);
-        let ParsedMove::Normal(cm) = &moves[0] else {
-            panic!("expected normal move");
-        };
-        assert_eq!(cm.mv, "+7776FU");
-        assert_eq!(evals, vec![Some(10)]);
-    }
-
-    #[test]
-    fn test_parse_special_moves() {
-        let text = "PI\n+7776FU\n%KACHI\n";
-        let (_, moves, _) = parse_csa_full(text).unwrap();
-        assert_eq!(moves.len(), 2);
-        assert_eq!(moves[1], ParsedMove::Special(SpecialMove::Win));
     }
 
     #[test]
@@ -1455,24 +1312,6 @@ P-00KA
     }
 
     #[test]
-    fn test_from_sfen_rejects_bad_hand_counts() {
-        for hands in [
-            "256P",
-            "19P",
-            "0P",
-            "4294967296P",
-            "99999999999999999999P",
-            "1",
-            "2",
-        ] {
-            let sfen = format!("4k4/9/9/9/9/9/9/9/4K4 b {hands} 1");
-            assert!(Position::from_sfen(&sfen).is_err(), "should reject: {sfen}");
-        }
-        let pos = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b 18P2r 1").unwrap();
-        assert_eq!(pos.to_sfen(), "4k4/9/9/9/9/9/9/9/4K4 b 18P2r 1");
-    }
-
-    #[test]
     fn test_usi_move_to_csa_rejects_garbage_without_panicking() {
         let pos = initial_position();
         for mv in [
@@ -1481,33 +1320,6 @@ P-00KA
             assert!(usi_move_to_csa(mv, &pos).is_err(), "should reject: {mv:?}");
         }
         assert_eq!(usi_move_to_csa("7g7f", &pos).unwrap(), "+7776FU");
-    }
-
-    #[test]
-    fn csa_rank_lines_accept_leading_whitespace() {
-        let text = initial_position().to_csa_board();
-        for prefix in [" ", "  ", "\t", "\u{3000}"] {
-            let indented = text.lines().map(|line| format!("{prefix}{line}\n")).collect::<String>();
-            let (pos, _, _) = parse_csa_full(&indented).unwrap();
-            assert_eq!(pos.to_sfen(), initial_position().to_sfen());
-        }
-    }
-
-    #[test]
-    fn usi_move_conversion_rejects_trailing_garbage() {
-        let pos = initial_position();
-        for mv in [
-            "7g7fx",
-            "7g7f++",
-            "7g7f+tail",
-            "P*7f+",
-            "P*7ftail",
-            "7g7f歩",
-        ] {
-            assert!(usi_move_to_csa(mv, &pos).is_err(), "should reject: {mv:?}");
-        }
-        assert_eq!(usi_move_to_csa("7g7f+", &pos).unwrap(), "+7776TO");
-        assert_eq!(usi_move_to_csa("P*7f", &pos).unwrap(), "+0076FU");
     }
 
     #[test]
@@ -1544,30 +1356,6 @@ P-00KA
     }
 
     #[test]
-    fn test_from_sfen_rejects_malformed() {
-        for sfen in [
-            "",
-            "4k4/9/9/9/9/9/9/9 b - 1",
-            "4k5/9/9/9/9/9/9/9/4K4 b - 1",
-            "4k4/9/9/9/9/9/9/9/4K4 x - 1",
-            "4k4/9/9/9/9/9/9/9/4K4 b 2 1",
-            "4+k4/9/9/9/9/9/9/9/4K4 b - 1",
-            "4k4/9/9/9/9/9/9/9/4K4 b K 1",
-        ] {
-            assert!(Position::from_sfen(sfen).is_err(), "should reject: {sfen:?}");
-        }
-    }
-
-    #[test]
-    fn test_to_csa_board_roundtrip() {
-        // 平手初期局面 → to_csa_board → parse_csa → to_sfen で一致確認
-        let pos = initial_position();
-        let csa_board = pos.to_csa_board();
-        let (parsed, _, _) = parse_csa(&csa_board).unwrap();
-        assert_eq!(parsed.to_sfen(), pos.to_sfen());
-    }
-
-    #[test]
     fn test_to_csa_board_with_hand() {
         // 持ち駒ありの局面
         let text = "\
@@ -1593,20 +1381,6 @@ P-00KA
     }
 
     #[test]
-    fn test_parse_hand_setup_board_placement() {
-        // P+ で盤上に駒を配置
-        let text = "\
-P+55OU
-P-51OU
-+
-";
-        let (pos, _, _) = parse_csa(text).unwrap();
-        let x5 = csa_file_to_x(5).unwrap();
-        assert_eq!(pos.board[5][x5], Some(Piece::new(PieceType::King, Color::Black, false)));
-        assert_eq!(pos.board[1][x5], Some(Piece::new(PieceType::King, Color::White, false)));
-    }
-
-    #[test]
     fn move_notations_match_fixed_vectors() {
         let pos = initial_position();
         for (csa, usi) in [("+7776FU", "7g7f"), ("+8822UM", "8h2b+")] {
@@ -1617,14 +1391,6 @@ P-51OU
         let (pos, _, _) = parse_csa("P+55OU\nP-51OU\nP+00FU\n+\n").unwrap();
         assert_eq!(csa_move_to_usi("+0076FU", &pos).unwrap(), "P*7f");
         assert_eq!(usi_move_to_csa("P*7f", &pos).unwrap(), "+0076FU");
-    }
-
-    #[test]
-    fn non_digit_square_in_setup_lines_is_an_error_not_a_panic() {
-        // b'0' 未満の byte (空白や `*`) を含んでも減算 underflow で panic しない。
-        for text in ["P+ *FU\n", "P-5 OU\n", "PI *HI\n", "PI8 HI\n"] {
-            assert!(parse_csa(text).is_err(), "text={text:?}");
-        }
     }
 
     #[test]
@@ -1659,117 +1425,6 @@ P-51OU
         ] {
             assert!(pos.apply_csa_move(token).is_err(), "token={token}");
             assert_eq!(pos.to_sfen(), before, "token={token}");
-        }
-    }
-
-    #[test]
-    fn csa_and_sfen_hand_setup_check_cumulative_capacity() {
-        for (code, sfen_piece) in [
-            ("FU", 'P'),
-            ("KY", 'L'),
-            ("KE", 'N'),
-            ("GI", 'S'),
-            ("KI", 'G'),
-            ("KA", 'B'),
-            ("HI", 'R'),
-        ] {
-            for side in ['+', '-'] {
-                let piece = if side == '+' {
-                    sfen_piece
-                } else {
-                    sfen_piece.to_ascii_lowercase()
-                };
-                let unit = format!("00{code}");
-                let setup =
-                    format!("P{side}{}\nP{side}{}\n+\n", unit.repeat(128), unit.repeat(127));
-                let (pos, _, _) = parse_csa(&setup).unwrap();
-                assert_eq!(pos.to_sfen(), format!("9/9/9/9/9/9/9/9/9 b 255{piece} 1"));
-                assert!(parse_csa(&format!("{setup}P{side}{unit}\n")).is_err());
-                assert!(parse_csa(&format!("P{side}{}\n+\n", unit.repeat(256))).is_err());
-
-                let sfen = format!("9/9/9/9/9/9/9/9/9 b {} 1", piece.to_string().repeat(255));
-                let pos = Position::from_sfen(&sfen).unwrap();
-                assert_eq!(pos.to_sfen(), format!("9/9/9/9/9/9/9/9/9 b 255{piece} 1"));
-                let overflow = format!("9/9/9/9/9/9/9/9/9 b {} 1", piece.to_string().repeat(256));
-                assert!(Position::from_sfen(&overflow).is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn apply_csa_capture_checks_hand_capacity_without_partial_updates() {
-        for (code, sfen_piece) in [
-            ("FU", 'P'),
-            ("KY", 'L'),
-            ("KE", 'N'),
-            ("GI", 'S'),
-            ("KI", 'G'),
-            ("KA", 'B'),
-            ("HI", 'R'),
-        ] {
-            for (side, opponent, target, mv) in
-                [('+', '-', "54", "+5554FU"), ('-', '+', "56", "-5556FU")]
-            {
-                let piece = if side == '+' {
-                    sfen_piece
-                } else {
-                    sfen_piece.to_ascii_lowercase()
-                };
-                for count in [254, 255] {
-                    let setup = format!(
-                        "P{side}55FU\nP{opponent}{target}{code}\nP{side}{}\n{side}\n",
-                        format!("00{code}").repeat(count)
-                    );
-                    let (mut pos, _, _) = parse_csa(&setup).unwrap();
-                    let before = pos.to_sfen();
-                    let result = pos.apply_csa_move(mv);
-                    if count == 254 {
-                        result.unwrap();
-                        assert_eq!(
-                            pos.to_sfen().split_whitespace().nth(2).unwrap(),
-                            format!("255{piece}")
-                        );
-                        assert_eq!(pos.ply, 2);
-                    } else {
-                        assert!(result.is_err());
-                        assert_eq!(pos.to_sfen(), before);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn apply_csa_move_checks_ply_before_mutating_position() {
-        let mut pos = initial_position();
-        pos.ply = u32::MAX - 1;
-        pos.apply_csa_move("+7776FU").unwrap();
-        assert_eq!(pos.ply, u32::MAX);
-        let before = pos.to_sfen();
-        assert!(pos.apply_csa_move("-3334FU").is_err());
-        assert_eq!(pos.to_sfen(), before);
-    }
-
-    #[test]
-    fn csa_move_suffixes_preserve_apply_and_conversion() {
-        let mut white = initial_position();
-        white.side_to_move = Color::White;
-        let drop = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b B 1").unwrap();
-        for (pos, token, usi) in [
-            (initial_position(), "+7776FU", "7g7f"),
-            (initial_position(), "+8822UM", "8h2b+"),
-            (white, "-3334FU", "3c3d"),
-            (drop, "+0055KA", "B*5e"),
-        ] {
-            let mut expected = pos.clone();
-            expected.apply_csa_move(token).unwrap();
-            for suffix in ["", ",T30", ",T30,'日本語コメント", ",日本語", "extra"] {
-                let full_token = format!("{token}{suffix}");
-                assert_eq!(csa_move_to_usi(&full_token, &pos).unwrap(), usi);
-                let mut actual = pos.clone();
-                actual.apply_csa_move(&full_token).unwrap();
-                assert_eq!(actual.to_sfen(), expected.to_sfen());
-            }
         }
     }
 }

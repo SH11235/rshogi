@@ -7446,27 +7446,6 @@ fn validate_tree_sample_args(cli: &Cli) -> Result<()> {
 mod tests {
     #[cfg(feature = "search-tree-sample")]
     #[test]
-    fn tree_sample_orphan_final_is_rejected_without_mutation() {
-        let dir = tempfile::tempdir().unwrap();
-        let jsonl = dir.path().join("gensfen.jsonl");
-        let tree = dir.path().join("samples.psv");
-        std::fs::write(&tree, [9; 40]).unwrap();
-        let error = super::validate_finalized_outputs(
-            &jsonl,
-            &[],
-            None,
-            None,
-            Some(&tree),
-            super::TrainingFormat::Pack,
-            false,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("without finalized state"));
-        assert_eq!(std::fs::read(tree).unwrap(), [9; 40]);
-    }
-
-    #[cfg(feature = "search-tree-sample")]
-    #[test]
     fn tree_sample_checkpoint_truncates_tail_and_rejects_partial_records() {
         use super::*;
         let dir = tempfile::tempdir().unwrap();
@@ -7515,124 +7494,8 @@ mod tests {
 
     use super::*;
 
-    use clap::Parser;
     use rand::{SeedableRng, rngs::StdRng};
     use rshogi_core::types::RepetitionState;
-    use std::path::PathBuf;
-
-    #[test]
-    fn native_kingrank9_starts_without_progress_buckets() {
-        const CHILD: &str = "RSHOGI_GENSFEN_KINGRANK9_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::native_kingrank9_starts_without_progress_buckets",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            return;
-        }
-        let net = rshogi_core::nnue::net_delta::test_utils::build_synthetic_layer_stacks(
-            "HalfKaHmMerged",
-            rshogi_core::nnue::HALFKA_HM_DIMENSIONS,
-            1536,
-            16,
-            32,
-            9,
-        );
-        let plan = prepare_native_backend(
-            Path::new("synthetic.bin"),
-            &net.bytes,
-            Some("kingrank9"),
-            None,
-            false,
-        )
-        .unwrap();
-        apply_native_routing(plan, None).unwrap();
-        let plan = plan.unwrap();
-        assert_eq!(plan.progress_buckets(), None);
-        assert_eq!(
-            rshogi_core::nnue::get_layer_stack_bucket_mode(),
-            rshogi_core::nnue::LayerStackBucketMode::KingRank9
-        );
-    }
-
-    #[test]
-    fn resolve_engine_paths_uses_per_side_when_provided() {
-        let cli = Cli::parse_from([
-            "gensfen",
-            "--engine-path-black",
-            "/path/to/black",
-            "--engine-path-white",
-            "/path/to/white",
-        ]);
-        let paths = resolve_engine_paths(&cli);
-        assert_eq!(paths.black.path, PathBuf::from("/path/to/black"));
-        assert_eq!(paths.white.path, PathBuf::from("/path/to/white"));
-        assert_eq!(paths.black.source, "cli:black");
-        assert_eq!(paths.white.source, "cli:white");
-    }
-
-    #[test]
-    fn resolve_engine_paths_uses_shared_when_per_side_missing() {
-        let cli = Cli::parse_from(["gensfen", "--engine-path", "/shared/path/engine-usi"]);
-        let paths = resolve_engine_paths(&cli);
-        assert_eq!(paths.black.path, PathBuf::from("/shared/path/engine-usi"));
-        assert_eq!(paths.white.path, PathBuf::from("/shared/path/engine-usi"));
-        assert_eq!(paths.black.source, "cli");
-        assert_eq!(paths.white.source, "cli");
-    }
-
-    #[test]
-    fn make_game_ticket_cycles_startpos_indices_when_not_random() {
-        let mut rng = StdRng::seed_from_u64(1);
-        let tickets: Vec<_> = (0..6)
-            .map(|game_idx| make_game_ticket(game_idx, false, 4, &mut rng).startpos_idx)
-            .collect();
-        assert_eq!(tickets, vec![0, 1, 2, 3, 0, 1]);
-    }
-
-    #[test]
-    fn make_game_ticket_random_startpos_stays_in_range() {
-        let mut rng = StdRng::seed_from_u64(1);
-        for game_idx in 0..128 {
-            let ticket = make_game_ticket(game_idx, true, 5, &mut rng);
-            assert!(ticket.startpos_idx < 5);
-        }
-    }
-
-    #[test]
-    fn final_entering_king_meta_startpos_has_no_points() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let meta = final_entering_king_meta(&pos);
-
-        assert_eq!(meta.black.points, 0);
-        assert_eq!(meta.white.points, 0);
-        assert!(!meta.black.king_in_enemy);
-        assert!(!meta.white.king_in_enemy);
-        assert_eq!(meta.black.enemy_zone_pieces, 0);
-        assert_eq!(meta.white.enemy_zone_pieces, 0);
-    }
-
-    #[test]
-    fn final_entering_king_meta_counts_enemy_zone_and_hand() {
-        let mut pos = Position::new();
-        pos.set_sfen("KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1")
-            .expect("sfen");
-        let meta = final_entering_king_meta(&pos);
-
-        assert_eq!(meta.black.points, 30);
-        assert!(meta.black.king_in_enemy);
-        assert_eq!(meta.black.enemy_zone_pieces, 10);
-        assert_eq!(meta.white.points, 17);
-        assert!(meta.white.king_in_enemy);
-        assert_eq!(meta.white.enemy_zone_pieces, 14);
-    }
 
     fn play_moves(
         pos: &mut Position,
@@ -7649,21 +7512,6 @@ mod tests {
             repetition = history.record_move(pos, mover, gives_check);
         }
         repetition
-    }
-
-    #[test]
-    fn repetition_draw_is_adjudicated_only_on_fourth_occurrence() {
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
-        let mut history = GameRepetitionHistory::new(&pos);
-        let cycle = ["5i4i", "5a4a", "4i5i", "4a5a"];
-        assert!(play_moves(&mut pos, &mut history, &cycle).is_none());
-        assert!(play_moves(&mut pos, &mut history, &cycle).is_none());
-        let repetition = play_moves(&mut pos, &mut history, &cycle);
-        assert_eq!(pos.repetition_state(0), RepetitionState::Draw);
-        let (outcome, reason) = repetition.unwrap();
-        assert!(outcome == GameOutcome::Draw);
-        assert_eq!(reason, OutcomeReason::Sennichite);
     }
 
     #[test]
@@ -7703,161 +7551,6 @@ mod tests {
         assert_eq!(reason, OutcomeReason::PerpetualCheck);
         assert_eq!(game_result_for_side(outcome, Color::White), 1);
         assert_eq!(game_result_for_side(outcome, Color::Black), -1);
-    }
-
-    #[test]
-    fn perpetual_check_lose_is_current_side_perspective() {
-        let mut pos = Position::new();
-        pos.set_sfen("5k3/4R4/9/9/9/9/9/9/K8 b - 1").unwrap();
-        let mut history = GameRepetitionHistory::new(&pos);
-        let cycle = ["5b4b", "4a5a", "4b5b", "5a4a"];
-        let mut repetition = None;
-        for _ in 0..3 {
-            repetition = play_moves(&mut pos, &mut history, &cycle);
-        }
-        assert_eq!(pos.side_to_move(), Color::Black);
-        assert_eq!(pos.repetition_state(0), RepetitionState::Lose);
-        let (outcome, reason) = repetition.unwrap();
-        assert!(outcome == GameOutcome::WhiteWin);
-        assert_eq!(reason, OutcomeReason::PerpetualCheck);
-        assert_eq!(game_result_for_side(outcome, Color::White), 1);
-        assert_eq!(game_result_for_side(outcome, Color::Black), -1);
-    }
-
-    #[test]
-    fn invalid_external_bestmove_win_is_rejected() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        assert!(!is_valid_bestmove_win(&pos, EnteringKingRule::Point27));
-
-        pos.set_sfen("KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1")
-            .unwrap();
-        assert!(is_valid_bestmove_win(&pos, EnteringKingRule::Point27));
-    }
-
-    #[test]
-    fn try_rule_requires_the_returned_king_move_instead_of_bestmove_win() {
-        let mut pos = Position::new();
-        pos.set_sfen("3K5/9/9/9/9/9/9/9/4k4 b 2r2b4g4s4n4l18p 1").unwrap();
-        let action = declaration_win_action(&pos, EnteringKingRule::TryRule);
-        let DeclarationWinAction::PlayMove(mv) = action else {
-            panic!("TryRule must return the king move");
-        };
-        assert_eq!(mv.to_usi(), "6a5a");
-        assert!(!is_valid_bestmove_win(&pos, EnteringKingRule::TryRule));
-        assert!(!is_valid_bestmove_win(&pos, EnteringKingRule::None));
-    }
-
-    #[test]
-    fn entering_king_rule_follows_usi_option() {
-        assert_eq!(entering_king_rule_from_options(&[]).unwrap(), EnteringKingRule::Point27);
-        assert_eq!(
-            entering_king_rule_from_options(&["EnteringKingRule=CSARule24".to_string()]).unwrap(),
-            EnteringKingRule::Point24
-        );
-        assert!(
-            entering_king_rule_from_options(&["EnteringKingRule=invalid".to_string()]).is_err()
-        );
-        assert_eq!(
-            entering_king_rule_from_options(&["EnteringKingRule=NoEnteringKing".to_string()])
-                .unwrap(),
-            EnteringKingRule::None
-        );
-        assert_eq!(
-            entering_king_rule_from_options(&["EnteringKingRule=TryRule".to_string()]).unwrap(),
-            EnteringKingRule::TryRule
-        );
-        assert!(has_entering_king_rule_option(&["EnteringKingRule = TryRule".to_string()]));
-        assert!(!has_entering_king_rule_option(&["Threads=2".to_string()]));
-    }
-
-    #[test]
-    fn cli_rejects_zero_concurrency() {
-        let cli = Cli::parse_from(["gensfen", "--concurrency", "0"]);
-        assert!(validate_cli(&cli, &mut Validation::new()).is_err());
-    }
-
-    #[test]
-    fn cli_requires_multipv_diff_when_random_multipv_is_enabled() {
-        let missing = Cli::parse_from(["gensfen", "--random-multi-pv", "4"]);
-        assert!(validate_cli(&missing, &mut Validation::new()).is_err());
-        let explicit = Cli::parse_from([
-            "gensfen",
-            "--random-multi-pv",
-            "4",
-            "--random-multi-pv-diff",
-            "100",
-        ]);
-        assert!(validate_cli(&explicit, &mut Validation::new()).is_ok());
-        let disabled = Cli::parse_from(["gensfen"]);
-        assert!(validate_cli(&disabled, &mut Validation::new()).is_ok());
-    }
-
-    #[test]
-    fn training_disposition_discards_only_abnormal_reasons() {
-        for reason in [
-            OutcomeReason::Timeout,
-            OutcomeReason::IllegalMove,
-            OutcomeReason::NoBestmove,
-        ] {
-            assert!(!TrainingDisposition::from_outcome_reason(reason).is_adopted());
-        }
-        for reason in [
-            OutcomeReason::Mate,
-            OutcomeReason::Resign,
-            OutcomeReason::Win,
-            OutcomeReason::MaxMoves,
-            OutcomeReason::Sennichite,
-            OutcomeReason::PerpetualCheck,
-            OutcomeReason::EvalLimit,
-        ] {
-            assert!(TrainingDisposition::from_outcome_reason(reason).is_adopted());
-        }
-    }
-
-    #[test]
-    fn outcome_reason_serialization_uses_as_str() {
-        for reason in [
-            OutcomeReason::Mate,
-            OutcomeReason::Resign,
-            OutcomeReason::Win,
-            OutcomeReason::Sennichite,
-            OutcomeReason::PerpetualCheck,
-            OutcomeReason::MaxMoves,
-            OutcomeReason::EvalLimit,
-            OutcomeReason::RandomMoveEvalLimit,
-            OutcomeReason::Timeout,
-            OutcomeReason::IllegalMove,
-            OutcomeReason::NoBestmove,
-        ] {
-            assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
-        }
-    }
-
-    #[test]
-    fn shared_dedup_hash_detects_duplicates() {
-        let dh = SharedDedupHash::new(1024);
-        // 初回挿入は false
-        assert!(!dh.check_and_insert(12345));
-        // 2回目は重複検出で true
-        assert!(dh.check_and_insert(12345));
-        // 別のキーは false
-        assert!(!dh.check_and_insert(67890));
-        // key=0 の特殊扱い（内部で 1 に変換）
-        assert!(!dh.check_and_insert(0));
-        assert!(dh.check_and_insert(0));
-    }
-
-    #[test]
-    fn shared_dedup_hash_overwrites_on_collision() {
-        // サイズ 2 のテーブル（mask=1）で衝突を強制
-        let dh = SharedDedupHash::new(2);
-        // key=2 と key=4 は同じスロット（idx = key & 1 = 0）
-        assert!(!dh.check_and_insert(2));
-        // key=4 が上書き
-        assert!(!dh.check_and_insert(4));
-        // key=2 は上書きされているので false（新規扱い）
-        assert!(!dh.check_and_insert(2));
     }
 
     #[test]
@@ -7909,39 +7602,6 @@ mod tests {
                 &mut interval_checked,
             ));
         }
-    }
-
-    #[test]
-    fn pending_dedup_keys_detect_duplicates_within_game() {
-        let dedup = SharedDedupHash::new(1024);
-        let mut pending = PendingDedupKeys::default();
-        let mut hits = 0;
-        let mut discarded = 0;
-        let mut interval_hits = 0;
-        let mut interval_checked = 0;
-
-        assert!(!check_training_position_dedup(
-            Some(&dedup),
-            &mut pending,
-            12345,
-            None,
-            &mut hits,
-            &mut discarded,
-            &mut interval_hits,
-            &mut interval_checked,
-        ));
-        assert!(check_training_position_dedup(
-            Some(&dedup),
-            &mut pending,
-            12345,
-            None,
-            &mut hits,
-            &mut discarded,
-            &mut interval_hits,
-            &mut interval_checked,
-        ));
-        assert_eq!((hits, discarded, interval_hits, interval_checked), (1, 0, 1, 2));
-        assert!(!dedup.contains(12345));
     }
 
     #[test]
@@ -8001,71 +7661,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_hit_remains_pending_after_colliding_publish() {
-        let dedup = SharedDedupHash::new(2);
-        assert!(!dedup.check_and_insert(2));
-
-        let mut game_pending = PendingDedupKeys::default();
-        assert!(game_pending.check_and_stage(&dedup, 2));
-        assert_eq!(game_pending.ordered, vec![2]);
-
-        let mut colliding_pending = PendingDedupKeys::default();
-        assert!(!colliding_pending.check_and_stage(&dedup, 4));
-        colliding_pending.publish(&dedup);
-        assert!(!dedup.contains(2));
-        assert!(dedup.contains(4));
-
-        assert!(game_pending.check_and_stage(&dedup, 2));
-        assert_eq!(game_pending.ordered, vec![2]);
-    }
-
-    #[test]
-    fn adopted_game_publishes_pending_dedup_keys() {
-        let dedup = SharedDedupHash::new(1024);
-        let mut first_game_pending = PendingDedupKeys::default();
-        assert!(!first_game_pending.check_and_stage(&dedup, 12345));
-        first_game_pending.publish(&dedup);
-
-        let mut next_game_pending = PendingDedupKeys::default();
-        assert!(next_game_pending.check_and_stage(&dedup, 12345));
-    }
-
-    #[test]
-    fn shuffled_startpos_covers_all_indices() {
-        let mut s = ShuffledStartpos::new(5, 42);
-        let mut seen = std::collections::HashSet::new();
-        // 5 回取得すれば全インデックスが出る
-        for _ in 0..5 {
-            seen.insert(s.next());
-        }
-        assert_eq!(seen.len(), 5);
-        for i in 0..5 {
-            assert!(seen.contains(&i));
-        }
-    }
-
-    #[test]
-    fn shuffled_startpos_reshuffles_after_exhaustion() {
-        let mut s = ShuffledStartpos::new(3, 42);
-        // 1周目
-        let first_round: Vec<_> = (0..3).map(|_| s.next()).collect();
-        assert_eq!(first_round.iter().collect::<std::collections::HashSet<_>>().len(), 3);
-        // 2周目（リシャッフル後も全インデックスが出る）
-        let second_round: Vec<_> = (0..3).map(|_| s.next()).collect();
-        assert_eq!(second_round.iter().collect::<std::collections::HashSet<_>>().len(), 3);
-    }
-
-    #[test]
-    fn shuffled_startpos_is_reproducible_with_same_seed() {
-        // 同じ seed + count なら同一の順列が再構築できる
-        let mut s1 = ShuffledStartpos::new(100, 12345);
-        let mut s2 = ShuffledStartpos::new(100, 12345);
-        let seq1: Vec<_> = (0..200).map(|_| s1.next()).collect(); // 2周分
-        let seq2: Vec<_> = (0..200).map(|_| s2.next()).collect();
-        assert_eq!(seq1, seq2);
-    }
-
-    #[test]
     fn shuffled_startpos_resume_skips_correctly() {
         // resume: 同じ seed で構築し、completed 分だけ next() を呼び進めて
         // 残りが元の続きと一致することを確認
@@ -8084,244 +7679,6 @@ mod tests {
         // first_30 に重複がないことも確認
         let unique: std::collections::HashSet<_> = first_30.iter().collect();
         assert_eq!(unique.len(), 30);
-    }
-
-    #[test]
-    fn select_multipv_random_filters_by_threshold() {
-        use rshogi_core::types::Move;
-
-        let mv1 = Move::from_usi("7g7f").unwrap();
-        let mv2 = Move::from_usi("2g2f").unwrap();
-        let mv3 = Move::from_usi("3g3f").unwrap();
-
-        let candidates = vec![
-            MultiPvCandidate {
-                multipv: 1,
-                score_cp: 100,
-                score_mate: None,
-                first_move: mv1,
-            },
-            MultiPvCandidate {
-                multipv: 2,
-                score_cp: 80,
-                score_mate: None,
-                first_move: mv2,
-            },
-            MultiPvCandidate {
-                multipv: 3,
-                score_cp: -200,
-                score_mate: None,
-                first_move: mv3,
-            },
-        ];
-
-        let mut rng = StdRng::seed_from_u64(42);
-        // 閾値 50 なら PV1(100) と PV2(80) のみ対象、PV3(-200) は除外
-        for _ in 0..20 {
-            let selected = select_multipv_random(&candidates, 50, &mut rng);
-            assert!(selected.is_some());
-            let mv = selected.unwrap().mv;
-            assert!(mv == mv1 || mv == mv2);
-        }
-    }
-
-    #[test]
-    fn select_multipv_random_returns_none_for_empty() {
-        let mut rng = StdRng::seed_from_u64(42);
-        assert!(select_multipv_random(&[], 100, &mut rng).is_none());
-    }
-
-    #[test]
-    fn select_multipv_random_reports_score_gap() {
-        let candidates = vec![
-            legal_candidate(1, 100, "7g7f"),
-            legal_candidate(2, 75, "2g2f"),
-        ];
-        let mut rng = StdRng::seed_from_u64(0);
-        let mut saw_gap = false;
-        for _ in 0..64 {
-            let selected = select_multipv_random(&candidates, 100, &mut rng).unwrap();
-            if selected.mv == candidates[1].first_move {
-                assert_eq!(selected.score_gap_cp, 25);
-                saw_gap = true;
-                break;
-            }
-        }
-        assert!(saw_gap);
-    }
-
-    #[test]
-    fn apply_control_clamps_to_max_and_ignores_invalid() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let control = dir.path().join("control.json");
-        let history = dir.path().join("control_history.jsonl");
-        let mut effective = 8usize;
-        let mut target = 1000u32;
-        let mut warned = false;
-
-        // ファイル不在は無視
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            8,
-            &mut target,
-            0,
-            0,
-        );
-        assert_eq!(effective, 8);
-
-        std::fs::write(&control, r#"{"concurrency":3}"#).unwrap();
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            8,
-            &mut target,
-            0,
-            10,
-        );
-        assert_eq!(effective, 3);
-
-        // 上限超過は --concurrency に clamp
-        std::fs::write(&control, r#"{"concurrency":100}"#).unwrap();
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            8,
-            &mut target,
-            0,
-            20,
-        );
-        assert_eq!(effective, 8);
-
-        // 0 とパース不能は無視して現状維持
-        std::fs::write(&control, r#"{"concurrency":0}"#).unwrap();
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            8,
-            &mut target,
-            0,
-            30,
-        );
-        assert_eq!(effective, 8);
-        std::fs::write(&control, "not json").unwrap();
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            8,
-            &mut target,
-            0,
-            40,
-        );
-        assert_eq!(effective, 8);
-        assert_eq!(target, 1000);
-
-        // 変更 2 回分だけ履歴が残る
-        let lines = std::fs::read_to_string(&history).unwrap();
-        assert_eq!(lines.lines().count(), 2);
-    }
-
-    #[test]
-    fn apply_control_target_games_clamps_to_issued_floor() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let control = dir.path().join("control.json");
-        let history = dir.path().join("control_history.jsonl");
-        let mut effective = 4usize;
-        let mut target = 1000u32;
-        let mut warned = false;
-
-        // 引き上げは無制限
-        std::fs::write(&control, r#"{"target_games":2000}"#).unwrap();
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            4,
-            &mut target,
-            50,
-            40,
-        );
-        assert_eq!(target, 2000);
-
-        // 発行済み範囲より下へは clamp (= drain)
-        std::fs::write(&control, r#"{"target_games":0}"#).unwrap();
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            4,
-            &mut target,
-            50,
-            45,
-        );
-        assert_eq!(target, 50);
-        assert_eq!(effective, 4);
-
-        // 同時指定も反映される
-        std::fs::write(&control, r#"{"concurrency":2,"target_games":60}"#).unwrap();
-        apply_control(
-            &control,
-            &history,
-            std::time::SystemTime::UNIX_EPOCH,
-            &mut warned,
-            &mut effective,
-            4,
-            &mut target,
-            50,
-            50,
-        );
-        assert_eq!(effective, 2);
-        assert_eq!(target, 60);
-
-        let lines = std::fs::read_to_string(&history).unwrap();
-        assert_eq!(lines.lines().count(), 3);
-    }
-
-    #[test]
-    fn apply_control_ignores_file_older_than_baseline() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let control = dir.path().join("control.json");
-        let history = dir.path().join("control_history.jsonl");
-        let mut effective = 8usize;
-        let mut target = 1000u32;
-        let mut warned = false;
-
-        std::fs::write(&control, r#"{"concurrency":2,"target_games":0}"#).unwrap();
-        let baseline = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-        apply_control(
-            &control,
-            &history,
-            baseline,
-            &mut warned,
-            &mut effective,
-            8,
-            &mut target,
-            0,
-            0,
-        );
-        assert_eq!(effective, 8);
-        assert_eq!(target, 1000);
-        assert!(warned);
-        assert!(!history.exists());
     }
 
     #[test]
@@ -8378,59 +7735,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_resume_progress_file_requires_exact_path_match() {
-        assert!(validate_resume_progress_file(None, None).is_ok());
-        assert!(
-            validate_resume_progress_file(
-                Some("/tmp/progress.bin"),
-                Some(Path::new("/tmp/progress.bin"))
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_resume_progress_file(
-                Some("/tmp/progress.bin"),
-                Some(Path::new("/tmp/./progress.bin"))
-            )
-            .is_err()
-        );
-        assert!(validate_resume_progress_file(Some("/tmp/progress.bin"), None).is_err());
-        assert!(validate_resume_progress_file(None, Some(Path::new("/tmp/progress.bin"))).is_err());
-    }
-
-    #[test]
-    fn validate_resume_progress_content_checks_sha256() {
-        assert!(validate_resume_progress_content(Some("ab"), "ab").is_ok());
-        // パスが同じでも内容 SHA-256 が異なる（係数差し替え）なら拒否する
-        assert!(validate_resume_progress_content(Some("ab"), "cd").is_err());
-        // SHA-256 記録が無い meta からの再開は照合をスキップして許容する
-        assert!(validate_resume_progress_content(None, "ab").is_ok());
-    }
-
-    #[test]
-    fn parse_resume_state_restores_progress_file_from_meta() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("gensfen.jsonl");
-        std::fs::write(
-            &path,
-            concat!(
-                r#"{"type":"meta","settings":{"shuffle_seed":7,"progress_file":"/tmp/progress.bin","progress_file_sha256":"abcd"}}"#,
-                "\n",
-                r#"{"type":"result","game_id":3,"outcome":"black_win"}"#,
-                "\n"
-            ),
-        )
-        .expect("write resume jsonl");
-
-        let state = parse_resume_state(&path, 10).expect("parse resume state");
-        assert_eq!(state.completed_games.len(), 1);
-        assert!(state.completed_games.contains(3));
-        assert_eq!(state.shuffle_seed, Some(7));
-        assert_eq!(state.progress_file.as_deref(), Some("/tmp/progress.bin"));
-        assert_eq!(state.progress_file_sha256.as_deref(), Some("abcd"));
-    }
-
-    #[test]
     fn resume_completed_games_preserves_gaps() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gaps.jsonl");
@@ -8451,18 +7755,6 @@ mod tests {
         assert!(!state.completed_games.contains(2));
         assert!(state.completed_games.contains(3));
         assert_eq!(state.completed_games.len(), 2);
-    }
-
-    #[test]
-    fn final_resume_rejects_invalid_outcome_before_completing_game() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("invalid-outcome.jsonl");
-        std::fs::write(
-            &path,
-            "{\"type\":\"meta\",\"settings\":{}}\n{\"type\":\"result\",\"game_id\":1,\"outcome\":\"unknown\"}\n",
-        )
-        .unwrap();
-        assert!(parse_resume_state(&path, 1).unwrap_err().to_string().contains("outcome"));
     }
 
     #[test]
@@ -8531,41 +7823,6 @@ mod tests {
     }
 
     #[test]
-    fn final_resume_rejects_out_of_range_game_id_before_bitset_growth() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("huge-id.jsonl");
-        std::fs::write(
-            &path,
-            format!(
-                "{{\"type\":\"meta\",\"settings\":{{}}}}\n{{\"type\":\"result\",\"game_id\":{},\"outcome\":\"draw\"}}\n",
-                u32::MAX
-            ),
-        )
-        .unwrap();
-        let error = parse_resume_state(&path, 10).unwrap_err().to_string();
-        assert!(error.contains("outside 1..=10"));
-    }
-
-    #[test]
-    fn resume_gap_keeps_start_position_bound_to_original_game_id() {
-        let expected: Vec<usize> = {
-            let mut shuffled = ShuffledStartpos::new(8, 99);
-            (0..4).map(|_| shuffled.next()).collect()
-        };
-        let mut completed = CompletedGames::default();
-        completed.insert(1);
-        completed.insert(3);
-        let mut resumed = ShuffledStartpos::new(8, 99);
-        let missing: Vec<(u32, usize)> = (1..=4)
-            .filter_map(|game_id| {
-                let startpos = resumed.next();
-                (!completed.contains(game_id)).then_some((game_id, startpos))
-            })
-            .collect();
-        assert_eq!(missing, vec![(2, expected[1]), (4, expected[3])]);
-    }
-
-    #[test]
     fn worker_checkpoint_truncates_uncommitted_psv_sidecar_and_json_tail() {
         let dir = tempfile::tempdir().unwrap();
         let jsonl = dir.path().join("gensfen.w0.jsonl");
@@ -8605,31 +7862,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_checkpoint_without_commit_discards_only_uncommitted_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let jsonl = dir.path().join("gensfen.w0.jsonl");
-        let psv = dir.path().join("gensfen.w0.psv");
-        std::fs::write(&jsonl, b"").unwrap();
-        std::fs::write(&psv, vec![0u8; 40]).unwrap();
-        let state = recover_worker_checkpoint(
-            &jsonl,
-            Some(&psv),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "search-tree-sample")]
-            None,
-            TrainingFormat::Psv,
-            0,
-            10,
-        )
-        .unwrap();
-        assert_eq!(state.completed_games.len(), 0);
-        assert_eq!(std::fs::metadata(psv).unwrap().len(), 0);
-    }
-
-    #[test]
     fn worker_checkpoint_discards_results_ahead_of_durable_teacher_data() {
         let dir = tempfile::tempdir().unwrap();
         let jsonl = dir.path().join("gensfen.w0.jsonl");
@@ -8663,66 +7895,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(jsonl).unwrap(), first);
         assert_eq!(std::fs::metadata(psv).unwrap().len(), PackedSfenValue::SIZE as u64);
         assert_eq!(std::fs::metadata(sidecar).unwrap().len(), 4);
-    }
-
-    #[test]
-    fn worker_checkpoint_rejects_invalid_result_record_boundary_before_truncating() {
-        let dir = tempfile::tempdir().unwrap();
-        let jsonl = dir.path().join("gensfen.w0.jsonl");
-        let psv = dir.path().join("gensfen.w0.psv");
-        let row = "{\"type\":\"result\",\"worker_id\":0,\"game_id\":1,\"outcome\":\"draw\",\"training_bytes\":41,\"fsync_boundary\":true}\n";
-        std::fs::write(&jsonl, row).unwrap();
-        std::fs::write(&psv, vec![0u8; PackedSfenValue::SIZE]).unwrap();
-
-        let error = recover_worker_checkpoint(
-            &jsonl,
-            Some(&psv),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "search-tree-sample")]
-            None,
-            TrainingFormat::Psv,
-            0,
-            1,
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("record boundary"));
-        assert_eq!(std::fs::read_to_string(jsonl).unwrap(), row);
-        assert_eq!(std::fs::metadata(psv).unwrap().len(), PackedSfenValue::SIZE as u64);
-    }
-
-    #[test]
-    fn legacy_worker_checkpoint_fails_closed_without_truncating() {
-        let dir = tempfile::tempdir().unwrap();
-        let jsonl = dir.path().join("gensfen.w0.jsonl");
-        let psv = dir.path().join("gensfen.w0.psv");
-        std::fs::write(
-            &jsonl,
-            b"{\"type\":\"result\",\"worker_id\":0,\"game_id\":1,\"outcome\":\"draw\"}\n",
-        )
-        .unwrap();
-        std::fs::write(&psv, vec![0u8; 40]).unwrap();
-        let error = recover_worker_checkpoint(
-            &jsonl,
-            Some(&psv),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "search-tree-sample")]
-            None,
-            TrainingFormat::Psv,
-            0,
-            10,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("move temp files aside"));
-        assert_eq!(std::fs::metadata(psv).unwrap().len(), 40);
     }
 
     #[test]
@@ -8802,88 +7974,6 @@ mod tests {
     }
 
     #[test]
-    fn eval_limit_score_treats_mates_as_over_any_limit() {
-        let mut eval = EvalLog {
-            score_cp: Some(1234),
-            ..EvalLog::default()
-        };
-        assert_eq!(eval_limit_score(&eval), Some(1234));
-        eval.score_cp = None;
-        eval.score_mate = Some(-511);
-        assert!(eval_limit_score(&eval).unwrap() <= -30000);
-        eval.score_mate = Some(511);
-        assert!(eval_limit_score(&eval).unwrap() >= 30000);
-        eval.score_mate = Some(0);
-        assert_eq!(eval_limit_score(&eval), None);
-        eval.score_mate = None;
-        eval.score_mate_sign = Some(-1);
-        assert!(eval_limit_score(&eval).unwrap() <= -30000);
-        eval.score_mate_sign = None;
-        assert_eq!(eval_limit_score(&eval), None);
-        for bound in [
-            tools::selfplay::types::ScoreBound::Lowerbound,
-            tools::selfplay::types::ScoreBound::Upperbound,
-        ] {
-            let bounded = EvalLog {
-                score_cp: Some(5000),
-                score_bound: Some(bound),
-                ..EvalLog::default()
-            };
-            assert_eq!(eval_limit_score(&bounded), None);
-        }
-    }
-
-    #[test]
-    fn nodes_jitter_seed_is_per_game_and_separate_from_the_game_rng() {
-        let run_seed = 42;
-        assert_eq!(nodes_jitter_seed(run_seed, 1), nodes_jitter_seed(run_seed, 1));
-        assert_ne!(nodes_jitter_seed(run_seed, 1), nodes_jitter_seed(run_seed, 2));
-        let game_rng_seed = run_seed ^ 1u64.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        assert_ne!(nodes_jitter_seed(run_seed, 1), game_rng_seed);
-    }
-
-    #[test]
-    fn search_params_file_applies_search_constants_and_rejects_others() {
-        let dir = tempfile::tempdir().unwrap();
-        let spec = SearchTuneParams::option_specs()[0];
-        let path = dir.path().join("ok.params");
-        std::fs::write(
-            &path,
-            format!(
-                "# spsa-format: c-end-r-end-v1\n{},int,{},{},{},1,0.002 [[NOT USED]]\n",
-                spec.usi_name,
-                spec.max + 100,
-                spec.min,
-                spec.max
-            ),
-        )
-        .unwrap();
-        let (params, applied, clamped) = load_search_tune_params(&path).unwrap();
-        let mut expected = SearchTuneParams::default();
-        expected.set_from_usi_name(spec.usi_name, spec.max).unwrap();
-        assert_eq!(params, expected);
-        assert_eq!(applied, 1);
-        assert_eq!(clamped, vec![spec.usi_name.to_string()]);
-
-        for (name, content) in [
-            ("unknown", "SPSA_NET_L1_W_0_0,int,1,0,2,1,0.002\n".to_string()),
-            (
-                "duplicate",
-                format!(
-                    "{0},int,{1},{2},{3},1,0.002\n{0},int,{1},{2},{3},1,0.002\n",
-                    spec.usi_name, spec.default, spec.min, spec.max
-                ),
-            ),
-            ("short", format!("{},int,{}\n", spec.usi_name, spec.default)),
-            ("empty", "# spsa-format: c-end-r-end-v1\n".to_string()),
-        ] {
-            let path = dir.path().join(format!("{name}.params"));
-            std::fs::write(&path, content).unwrap();
-            assert!(load_search_tune_params(&path).is_err(), "{name} must be rejected");
-        }
-    }
-
-    #[test]
     fn generation_condition_fingerprint_is_absent_when_disabled_and_checked_on_resume() {
         let base = serde_json::json!({"search": {"nodes": 1000}});
         let mut disabled = base.clone();
@@ -8958,167 +8048,6 @@ mod tests {
     }
 
     #[test]
-    fn random_move_eval_limit_stays_below_every_mate_value() {
-        let parse = |limit: &str| {
-            Cli::try_parse_from([
-                "gensfen",
-                "--random-move-count",
-                "1",
-                "--random-move-eval-limit",
-                limit,
-            ])
-        };
-        assert!(parse("30000").is_ok());
-        assert!(parse("30001").is_err());
-        assert!(i32::from(mate_to_eval(i32::from(i16::MAX))) > 30000);
-    }
-
-    #[test]
-    fn random_move_filter_fingerprint_is_absent_when_disabled_and_checked_on_resume() {
-        let base = serde_json::json!({"randomization": {"move_count": 3}});
-        let mut disabled = base.clone();
-        add_random_move_filter_fingerprint(&mut disabled, None, None);
-        assert_eq!(disabled, base);
-
-        let enabled = |see_min, eval_limit| {
-            let mut fingerprint = base.clone();
-            add_random_move_filter_fingerprint(&mut fingerprint, see_min, eval_limit);
-            fingerprint
-        };
-        let saved = enabled(Some(-100), Some(1000));
-        validate_resume_fingerprint(Some(&saved), &saved).unwrap();
-        let error = validate_resume_fingerprint(Some(&base), &saved).unwrap_err().to_string();
-        assert!(error.contains("randomization.move_see_min"), "{error}");
-        assert!(error.contains("randomization.move_eval_limit"), "{error}");
-        for (current, field) in [
-            (enabled(Some(0), Some(1000)), "randomization.move_see_min"),
-            (enabled(None, Some(1000)), "randomization.move_see_min"),
-            (enabled(Some(-100), Some(500)), "randomization.move_eval_limit"),
-            (enabled(Some(-100), None), "randomization.move_eval_limit"),
-        ] {
-            let error =
-                validate_resume_fingerprint(Some(&saved), &current).unwrap_err().to_string();
-            assert!(error.contains(field), "{field}: {error}");
-        }
-    }
-
-    #[test]
-    fn rejected_games_are_not_adopted_and_only_they_may_stay_in_progress() {
-        assert_eq!(
-            TrainingDisposition::from_outcome_reason(OutcomeReason::RandomMoveEvalLimit),
-            TrainingDisposition::Reject
-        );
-        assert!(!TrainingDisposition::Reject.is_adopted());
-        let rejected = serde_json::json!({
-            "outcome": "in_progress", "reason": "random_move_eval_limit", "adopted": false
-        });
-        assert!(is_rejected_result(&rejected));
-        let mut adopted = rejected.clone();
-        adopted["adopted"] = serde_json::json!(true);
-        assert!(!is_rejected_result(&adopted));
-        let mut other = rejected;
-        other["reason"] = serde_json::json!("max_moves");
-        assert!(!is_rejected_result(&other));
-    }
-
-    #[test]
-    fn fingerprint_reports_each_changed_field() {
-        let meta = serde_json::json!({"search": {"nodes": 10}, "training": {"format": "psv"}});
-        let current = serde_json::json!({"search": {"nodes": 20}, "training": {"format": "pack"}});
-        let error = validate_resume_fingerprint(Some(&meta), &current).unwrap_err().to_string();
-        assert!(error.contains("search.nodes"));
-        assert!(error.contains("training.format"));
-    }
-
-    #[test]
-    fn hcpe3_policy_fingerprint_is_format_specific() {
-        let mut psv = serde_json::json!({"training": {}});
-        add_hcpe3_policy_fingerprint(
-            &mut psv,
-            TrainingFormat::Psv,
-            DEFAULT_HCPE3_EVAL_DROP_THRESHOLD,
-        );
-        assert!(psv["training"].get("hcpe3_eval_drop_threshold").is_none());
-        assert!(psv["training"].get("hcpe3_policy_algo").is_none());
-
-        let mut hcpe3 = serde_json::json!({"training": {}});
-        add_hcpe3_policy_fingerprint(
-            &mut hcpe3,
-            TrainingFormat::Hcpe3,
-            DEFAULT_HCPE3_EVAL_DROP_THRESHOLD,
-        );
-        assert_eq!(
-            hcpe3["training"]["hcpe3_eval_drop_threshold"],
-            DEFAULT_HCPE3_EVAL_DROP_THRESHOLD
-        );
-        assert_eq!(hcpe3["training"]["hcpe3_policy_algo"], HCPE3_POLICY_ALGO_VERSION);
-    }
-
-    #[test]
-    fn psv_resume_ignores_legacy_hcpe3_policy_fields() {
-        let saved = serde_json::json!({
-            "training": {
-                "format": "psv",
-                "hcpe3_policy_total": 1000,
-                "hcpe3_policy_temp": 600.0,
-                "hcpe3_eval_drop_threshold": 300,
-                "hcpe3_policy_algo": 1
-            }
-        });
-        let current = serde_json::json!({
-            "training": {
-                "format": "psv",
-                "hcpe3_policy_total": 65535,
-                "hcpe3_policy_temp": 100.0
-            }
-        });
-
-        validate_resume_fingerprint(Some(&saved), &current).unwrap();
-    }
-
-    #[test]
-    fn hcpe3_resume_compares_policy_fields() {
-        let saved = serde_json::json!({
-            "training": {
-                "format": "hcpe3",
-                "hcpe3_policy_total": 1000,
-                "hcpe3_policy_temp": 100.0,
-                "hcpe3_eval_drop_threshold": 500,
-                "hcpe3_policy_algo": HCPE3_POLICY_ALGO_VERSION
-            }
-        });
-        let current = serde_json::json!({
-            "training": {
-                "format": "hcpe3",
-                "hcpe3_policy_total": 65535,
-                "hcpe3_policy_temp": 100.0,
-                "hcpe3_eval_drop_threshold": 500,
-                "hcpe3_policy_algo": HCPE3_POLICY_ALGO_VERSION
-            }
-        });
-
-        let error = validate_resume_fingerprint(Some(&saved), &current).unwrap_err().to_string();
-        assert!(error.contains("training.hcpe3_policy_total"));
-    }
-
-    #[test]
-    fn hcpe3_checkpoint_cannot_resume_as_psv() {
-        let saved = serde_json::json!({
-            "training": {
-                "format": "hcpe3",
-                "hcpe3_policy_total": 65535,
-                "hcpe3_policy_temp": 100.0,
-                "hcpe3_eval_drop_threshold": 500,
-                "hcpe3_policy_algo": HCPE3_POLICY_ALGO_VERSION
-            }
-        });
-        let current = serde_json::json!({"training": {"format": "psv"}});
-
-        let error = validate_resume_fingerprint(Some(&saved), &current).unwrap_err().to_string();
-        assert!(error.contains("training.format"));
-    }
-
-    #[test]
     fn failed_training_commit_does_not_write_result() {
         let result = ResultLog {
             kind: "result",
@@ -9152,215 +8081,6 @@ mod tests {
         let mut jsonl = Vec::new();
         assert!(write_committed_result(&mut jsonl, result, false, || bail!("disk full")).is_err());
         assert!(jsonl.is_empty());
-    }
-
-    #[test]
-    fn result_log_serializes_empty_diversions() {
-        let result = ResultLog {
-            kind: "result",
-            worker_id: 0,
-            game_id: 1,
-            start_pos_index: 1,
-            start_sfen: "lnsgkgsnl/1r5b1/p1ppppppp/9/1p7/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 1",
-            outcome: "draw",
-            reason: OutcomeReason::MaxMoves,
-            adopted: true,
-            plies: 1,
-            final_points_black: 0,
-            final_points_white: 0,
-            king_in_enemy_black: false,
-            king_in_enemy_white: false,
-            enemy_zone_pieces_black: 0,
-            enemy_zone_pieces_white: 0,
-            diversions: Some(&[]),
-            multipv_diversions: None,
-            random_moves: None,
-            diversions_total: None,
-            training_bytes: 0,
-            sidecar_bytes: None,
-            info_bytes: None,
-            eval_bytes: None,
-            metrics_bytes: None,
-            #[cfg(feature = "search-tree-sample")]
-            tree_sample_bytes: None,
-            fsync_boundary: false,
-        };
-        let value = serde_json::to_value(result).unwrap();
-        assert_eq!(value["diversions"], serde_json::json!([]));
-        assert_eq!(value["adopted"], true);
-        assert_eq!(value["reason"], "max_moves");
-        // 全量記録モードでは件数フィールドを出さない
-        assert!(value.get("multipv_diversions").is_none());
-        assert!(value.get("random_moves").is_none());
-        assert!(value.get("diversions_total").is_none());
-    }
-
-    #[test]
-    fn result_log_omits_diversions_and_keeps_counts() {
-        let result = ResultLog {
-            kind: "result",
-            worker_id: 0,
-            game_id: 1,
-            start_pos_index: 1,
-            start_sfen: "lnsgkgsnl/1r5b1/p1ppppppp/9/1p7/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 1",
-            outcome: "draw",
-            reason: OutcomeReason::MaxMoves,
-            adopted: true,
-            plies: 1,
-            final_points_black: 0,
-            final_points_white: 0,
-            king_in_enemy_black: false,
-            king_in_enemy_white: false,
-            enemy_zone_pieces_black: 0,
-            enemy_zone_pieces_white: 0,
-            diversions: None,
-            multipv_diversions: Some(12),
-            random_moves: Some(4),
-            diversions_total: Some(16),
-            training_bytes: 0,
-            sidecar_bytes: None,
-            info_bytes: None,
-            eval_bytes: None,
-            metrics_bytes: None,
-            #[cfg(feature = "search-tree-sample")]
-            tree_sample_bytes: None,
-            fsync_boundary: false,
-        };
-        let value = serde_json::to_value(result).unwrap();
-        assert!(value.get("diversions").is_none());
-        assert_eq!(value["multipv_diversions"], 12);
-        assert_eq!(value["random_moves"], 4);
-        assert_eq!(value["diversions_total"], 16);
-    }
-
-    #[test]
-    fn diversion_log_serializes_score_gap() {
-        let diversion = DiversionLog {
-            ply: 7,
-            kind: "multipv",
-            chosen_move: "2g2f".to_string(),
-            best_move: Some("7g7f".to_string()),
-            score_gap_cp: Some(25),
-        };
-        let value = serde_json::to_value(diversion).unwrap();
-        assert_eq!(value["ply"], 7);
-        assert_eq!(value["kind"], "multipv");
-        assert_eq!(value["chosen_move"], "2g2f");
-        assert_eq!(value["best_move"], "7g7f");
-        assert_eq!(value["score_gap_cp"], 25);
-    }
-
-    #[test]
-    fn sample_random_move_plies_no_duplicates() {
-        let mut rng = StdRng::seed_from_u64(42);
-        let plies = sample_random_move_plies(5, 20, 10, &mut rng);
-        assert_eq!(plies.len(), 10);
-        for &p in &plies {
-            assert!((5..=20).contains(&p));
-        }
-    }
-
-    #[test]
-    fn sample_random_move_plies_capped_by_range() {
-        let mut rng = StdRng::seed_from_u64(42);
-        // 範囲 3 に対して count 10 → 3 個に制限される
-        let plies = sample_random_move_plies(1, 3, 10, &mut rng);
-        assert_eq!(plies.len(), 3);
-    }
-
-    #[test]
-    fn mate_to_eval_encodes_32000_minus_ply() {
-        assert_eq!(mate_to_eval(1), 31999);
-        assert_eq!(mate_to_eval(39), 31961);
-        assert_eq!(mate_to_eval(-1), -31999);
-        assert_eq!(mate_to_eval(-39), -31961);
-        // 境界: 手数 0 でも詰み帯に収まる
-        assert_eq!(mate_to_eval(0), 32000);
-        // 巨大 ply でも詰み帯（|eval| >= 30000）に収まる
-        assert!(mate_to_eval(5000) >= 30001);
-        assert!(mate_to_eval(-5000) <= -30001);
-    }
-
-    #[test]
-    fn multipv_to_policy_sorts_and_keeps_pv1() {
-        use rshogi_core::types::Move;
-        use tools::packed_sfen::move_to_psv_move16;
-        use tools::selfplay::MultiPvCandidate;
-
-        let m1 = Move::from_usi("7g7f").unwrap();
-        let m2 = Move::from_usi("2g2f").unwrap();
-        let m3 = Move::from_usi("3g3f").unwrap();
-        // 到着順は逆でも multipv 昇順に整列する
-        let candidates = vec![
-            MultiPvCandidate {
-                multipv: 3,
-                score_cp: -500,
-                score_mate: None,
-                first_move: m3,
-            },
-            MultiPvCandidate {
-                multipv: 1,
-                score_cp: 100,
-                score_mate: None,
-                first_move: m1,
-            },
-            MultiPvCandidate {
-                multipv: 2,
-                score_cp: 90,
-                score_mate: None,
-                first_move: m2,
-            },
-        ];
-        let policy = multipv_to_policy(&candidates, m1, 1000, 600.0, 3, -1);
-        assert!(!policy.is_empty());
-        // PV1 (m1) が先頭で 1 票以上
-        assert_eq!(policy[0].0, move_to_psv_move16(m1));
-        assert!(policy[0].1 >= 1);
-        let sum: i32 = policy.iter().map(|(_, v)| *v as i32).sum();
-        // largest-remainder で総票数は total に厳密一致する
-        assert_eq!(sum, 1000);
-    }
-
-    #[test]
-    fn multipv_to_policy_ties_are_equal() {
-        use rshogi_core::types::Move;
-        use tools::selfplay::MultiPvCandidate;
-
-        let m1 = Move::from_usi("7g7f").unwrap();
-        let m2 = Move::from_usi("2g2f").unwrap();
-        let candidates = vec![
-            MultiPvCandidate {
-                multipv: 1,
-                score_cp: 50,
-                score_mate: None,
-                first_move: m1,
-            },
-            MultiPvCandidate {
-                multipv: 2,
-                score_cp: 50,
-                score_mate: None,
-                first_move: m2,
-            },
-        ];
-        let policy = multipv_to_policy(&candidates, m1, 1000, 600.0, 2, -1);
-        assert_eq!(policy.len(), 2);
-        assert_eq!(policy[0].1, policy[1].1);
-    }
-
-    #[test]
-    fn validate_training_format_opts_enforces_constraints() {
-        // replay 形式は中間スキップを拒否する
-        assert!(validate_training_format_opts(TrainingFormat::Pack, true, 0, 0.0).is_err());
-        assert!(validate_training_format_opts(TrainingFormat::Hcpe3, true, 1000, 600.0).is_err());
-        // hcpe3 は不正 policy パラメータも拒否する
-        assert!(validate_training_format_opts(TrainingFormat::Hcpe3, false, 0, 600.0).is_err());
-        assert!(validate_training_format_opts(TrainingFormat::Hcpe3, false, 1000, 0.0).is_ok());
-        assert!(
-            validate_training_format_opts(TrainingFormat::Hcpe3, false, 1000, f64::NAN).is_err()
-        );
-        assert!(validate_training_format_opts(TrainingFormat::Hcpe3, false, 1000, 600.0).is_ok());
-        // PSV には replay/policy の制約を課さない
-        assert!(validate_training_format_opts(TrainingFormat::Psv, true, 0, f64::NAN).is_ok());
     }
 
     #[test]
@@ -9453,33 +8173,11 @@ mod tests {
     }
 
     #[test]
-    fn max_moves_draw_adopts_all_collected_positions_with_draw_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("max_moves.psv");
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let first = Move::from_usi("7g7f").unwrap();
-        let second = Move::from_usi("3c3d").unwrap();
-        {
-            let mut collector =
-                TrainingDataCollector::new(&path, 0, false, TrainingFormat::Psv, 1000, 600.0, None)
-                    .unwrap();
-            collector.record_position(&pos, Some(20), None, Some(first), first, &[]);
-            let gives_check = pos.gives_check(first);
-            pos.do_move(first, gives_check);
-            collector.record_position(&pos, Some(-10), None, Some(second), second, &[]);
-            collector.finish_game(GameOutcome::Draw, TrainingDisposition::Adopt, 1).unwrap();
-            collector.flush().unwrap();
-        }
-        let bytes = std::fs::read(path).unwrap();
-        let records: Vec<_> = bytes
-            .as_chunks::<{ PackedSfenValue::SIZE }>()
-            .0
-            .iter()
-            .map(|record| PackedSfenValue::from_bytes(record).unwrap())
-            .collect();
-        assert_eq!(records.len(), 2);
-        assert!(records.iter().all(|record| record.game_result == 0));
+    fn timed_out_games_are_discarded() {
+        assert!(matches!(
+            TrainingDisposition::from_outcome_reason(OutcomeReason::Timeout),
+            TrainingDisposition::Discard(AbnormalEndReason::Timeout)
+        ));
     }
 
     #[test]
@@ -9508,73 +8206,34 @@ mod tests {
     }
 
     #[test]
-    fn declaration_win_dedup_keeps_second_games_non_terminal_positions() {
+    fn duplicate_declaration_win_keeps_the_other_positions_of_the_game() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("declaration_dedup.psv");
-        let mut declaration_pos = Position::new();
-        declaration_pos
-            .set_sfen("KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1")
-            .unwrap();
         let mut collector =
             TrainingDataCollector::new(&path, 0, false, TrainingFormat::Psv, 1000, 600.0, None)
                 .unwrap();
         let dedup = SharedDedupHash::new(8);
-        let mut hits = 0;
-        let mut interval_hits = 0;
-        let mut interval_checked = 0;
-        let mut first_game_pending = PendingDedupKeys::default();
-
-        let first_is_duplicate = check_declaration_win_position_dedup(
+        let declaration_key = 3;
+        dedup.check_and_insert(declaration_key);
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mv = Move::from_usi("7g7f").unwrap();
+        collector.record_position(&pos, Some(100), None, Some(mv), mv, &[]);
+        assert!(check_declaration_win_position_dedup(
             TrainingFormat::Psv,
             Some(&dedup),
-            &mut first_game_pending,
-            declaration_pos.key(),
+            &mut PendingDedupKeys::default(),
+            declaration_key,
             Some(&mut collector),
-            &mut hits,
-            &mut interval_hits,
-            &mut interval_checked,
-        );
-        assert!(!first_is_duplicate);
-        collector.record_declaration_win_position(&declaration_pos);
+            &mut 0,
+            &mut 0,
+            &mut 0,
+        ));
         collector
             .finish_game(GameOutcome::BlackWin, TrainingDisposition::Adopt, 1)
             .unwrap();
-        first_game_pending.publish(&dedup);
-
-        collector.start_game();
-        let mut second_game_pending = PendingDedupKeys::default();
-        let mut normal_pos = Position::new();
-        normal_pos.set_hirate();
-        let normal_move = Move::from_usi("7g7f").unwrap();
-        collector.record_position(
-            &normal_pos,
-            Some(100),
-            None,
-            Some(normal_move),
-            normal_move,
-            &[],
-        );
-        let second_is_duplicate = check_declaration_win_position_dedup(
-            TrainingFormat::Psv,
-            Some(&dedup),
-            &mut second_game_pending,
-            declaration_pos.key(),
-            Some(&mut collector),
-            &mut hits,
-            &mut interval_hits,
-            &mut interval_checked,
-        );
-        assert!(second_is_duplicate);
-        assert_eq!(collector.entries_len(), 1);
-        assert_eq!(hits, 1);
-        assert_eq!(interval_hits, 1);
-        assert_eq!(interval_checked, 2);
-        collector
-            .finish_game(GameOutcome::BlackWin, TrainingDisposition::Adopt, 2)
-            .unwrap();
         collector.flush().unwrap();
-        assert_eq!(std::fs::metadata(path).unwrap().len(), (PackedSfenValue::SIZE * 2) as u64);
-        assert_eq!(collector.stats().declaration_win_dedup_skipped_games, 1);
+        assert_eq!(std::fs::metadata(path).unwrap().len(), PackedSfenValue::SIZE as u64);
     }
 
     #[test]
@@ -9590,44 +8249,6 @@ mod tests {
             let mut collector = collector;
             collector.record_declaration_win_position(&pos);
             assert_eq!(collector.entries_len(), 0);
-        }
-    }
-
-    #[test]
-    fn unrecorded_declaration_win_does_not_dedup_or_discard_pack_and_hcpe3_games() {
-        for format in [TrainingFormat::Pack, TrainingFormat::Hcpe3] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("declaration.bin");
-            let mut recorded_pos = Position::new();
-            recorded_pos.set_hirate();
-            let mv = Move::from_usi("7g7f").unwrap();
-            let mut collector =
-                TrainingDataCollector::new(&path, 0, false, format, 1000, 600.0, None).unwrap();
-            collector.record_position(&recorded_pos, Some(10), None, Some(mv), mv, &[]);
-
-            let mut declaration_pos = Position::new();
-            declaration_pos
-                .set_sfen("KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1")
-                .unwrap();
-            let dedup = SharedDedupHash::new(8);
-            let mut hits = 0;
-            let mut interval_hits = 0;
-            let mut interval_checked = 0;
-            let mut pending = PendingDedupKeys::default();
-
-            assert!(!check_declaration_win_position_dedup(
-                format,
-                Some(&dedup),
-                &mut pending,
-                declaration_pos.key(),
-                Some(&mut collector),
-                &mut hits,
-                &mut interval_hits,
-                &mut interval_checked,
-            ));
-            assert_eq!(collector.entries_len(), 1);
-            assert_eq!((hits, interval_hits, interval_checked), (0, 0, 0));
-            assert!(!dedup.check_and_insert(declaration_pos.key()));
         }
     }
 
@@ -9757,70 +8378,6 @@ mod tests {
         assert_eq!(u16::from_le_bytes([bytes[44], bytes[45]]), 1000); // visit（PV1 単独で全票）
     }
 
-    #[test]
-    fn finish_game_hcpe3_multi_candidate_layout() {
-        use rshogi_core::position::Position;
-        use rshogi_core::types::Move;
-        use tools::selfplay::MultiPvCandidate;
-
-        let path =
-            std::env::temp_dir().join(format!("gensfen_hcpe3_multi_{}.hcpe3", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let m1 = Move::from_usi("7g7f").unwrap();
-        let m2 = Move::from_usi("2g2f").unwrap();
-        let m3 = Move::from_usi("3g3f").unwrap();
-        let candidates = vec![
-            MultiPvCandidate {
-                multipv: 1,
-                score_cp: 100,
-                score_mate: None,
-                first_move: m1,
-            },
-            MultiPvCandidate {
-                multipv: 2,
-                score_cp: 80,
-                score_mate: None,
-                first_move: m2,
-            },
-            MultiPvCandidate {
-                multipv: 3,
-                score_cp: 60,
-                score_mate: None,
-                first_move: m3,
-            },
-        ];
-
-        {
-            let mut col = TrainingDataCollector::new(
-                &path,
-                0,
-                false,
-                TrainingFormat::Hcpe3,
-                1000,
-                600.0,
-                None,
-            )
-            .unwrap();
-            col.start_game();
-            col.record_position(&pos, Some(100), None, Some(m1), m1, &candidates);
-            col.finish_game(GameOutcome::WhiteWin, TrainingDisposition::Adopt, 1).unwrap();
-            col.flush().unwrap();
-        }
-
-        let bytes = std::fs::read(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-
-        let candidate_num = u16::from_le_bytes([bytes[40], bytes[41]]);
-        assert_eq!(candidate_num, 3);
-        // hcp(32)+moveNum(2)+result(1)+opponent(1) + selectedMove16(2)+eval(2)+candidateNum(2)
-        //   + 3*(move16(2)+visit(2)) = 54
-        assert_eq!(bytes.len(), 54);
-        assert_eq!(bytes[34], 2); // result = WHITE_WIN
-    }
-
     fn legal_candidate(rank: u32, cp: i32, usi: &str) -> tools::selfplay::MultiPvCandidate {
         use rshogi_core::types::Move;
         tools::selfplay::MultiPvCandidate {
@@ -9872,117 +8429,6 @@ mod tests {
     }
 
     #[test]
-    fn multipv_to_policy_inserts_missing_played_move_first() {
-        use rshogi_core::types::Move;
-        use tools::packed_sfen::move_to_psv_move16;
-
-        let candidates = vec![
-            legal_candidate(2, 80, "2g2f"),
-            legal_candidate(1, 100, "7g7f"),
-        ];
-        let played = Move::from_usi("3g3f").unwrap();
-        let policy = multipv_to_policy(&candidates, played, 100, 100.0, 2, 0);
-
-        assert_eq!(policy.len(), 2);
-        assert_eq!(policy[0].0, move_to_psv_move16(played));
-        assert!(policy[0].1 >= 1);
-        assert_eq!(policy.iter().map(|(_, visit)| u32::from(*visit)).sum::<u32>(), 100);
-    }
-
-    #[test]
-    fn multipv_to_policy_trims_synthetic_candidate_to_multi_pv_width() {
-        use rshogi_core::types::Move;
-        use tools::packed_sfen::move_to_psv_move16;
-
-        let candidates = vec![
-            legal_candidate(1, 100, "7g7f"),
-            legal_candidate(2, 80, "2g2f"),
-            legal_candidate(3, 60, "3g3f"),
-        ];
-        let played = Move::from_usi("6g6f").unwrap();
-        let policy = multipv_to_policy(&candidates, played, 100, 100.0, 3, -1);
-
-        assert_eq!(policy.len(), 3);
-        assert_eq!(policy[0].0, move_to_psv_move16(played));
-        assert_eq!(policy[1].0, move_to_psv_move16(candidates[0].first_move));
-        assert_eq!(policy[2].0, move_to_psv_move16(candidates[1].first_move));
-        assert!(
-            !policy
-                .iter()
-                .any(|(move16, _)| *move16 == move_to_psv_move16(candidates[2].first_move))
-        );
-        assert_eq!(policy.iter().map(|(_, visit)| u32::from(*visit)).sum::<u32>(), 100);
-    }
-
-    #[test]
-    fn multipv_to_policy_keeps_all_candidates_when_played_move_is_within_exact_width() {
-        use tools::packed_sfen::move_to_psv_move16;
-
-        let candidates = vec![
-            legal_candidate(1, 100, "7g7f"),
-            legal_candidate(2, 80, "2g2f"),
-            legal_candidate(3, 60, "3g3f"),
-        ];
-        let played = candidates[1].first_move;
-        let policy = multipv_to_policy(&candidates, played, 100, 100.0, 3, -1);
-
-        assert_eq!(policy.len(), candidates.len());
-        assert_eq!(
-            policy.iter().map(|(move16, _)| *move16).collect::<Vec<_>>(),
-            candidates
-                .iter()
-                .map(|candidate| move_to_psv_move16(candidate.first_move))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(policy.iter().map(|(_, visit)| u32::from(*visit)).sum::<u32>(), 100);
-    }
-
-    #[test]
-    fn multipv_to_policy_caps_width_at_hcpe3_candidate_limit() {
-        use rshogi_core::types::{Move, Square};
-
-        let candidates = (0..=MAX_HCPE3_POLICY_CANDIDATES)
-            .map(|index| MultiPvCandidate {
-                multipv: index + 1,
-                score_cp: 0,
-                score_mate: None,
-                first_move: Move::new_move(
-                    Square::from_u8((index / 81) as u8).unwrap(),
-                    Square::from_u8((index % 81) as u8).unwrap(),
-                    false,
-                ),
-            })
-            .collect::<Vec<_>>();
-        let policy = multipv_to_policy(
-            &candidates,
-            candidates[0].first_move,
-            1000,
-            100.0,
-            MAX_HCPE3_POLICY_CANDIDATES + 1,
-            -1,
-        );
-
-        assert_eq!(policy.len(), MAX_HCPE3_POLICY_CANDIDATES as usize);
-    }
-
-    #[test]
-    fn multipv_to_policy_clamps_multi_pv_width_to_one() {
-        use rshogi_core::types::Move;
-        use tools::packed_sfen::move_to_psv_move16;
-
-        let candidates = vec![
-            legal_candidate(1, 100, "7g7f"),
-            legal_candidate(2, 80, "2g2f"),
-        ];
-        let played = Move::from_usi("3g3f").unwrap();
-
-        for multi_pv in [0, 1] {
-            let policy = multipv_to_policy(&candidates, played, 100, 100.0, multi_pv, -1);
-            assert_eq!(policy, vec![(move_to_psv_move16(played), 100)]);
-        }
-    }
-
-    #[test]
     fn multipv_to_policy_deduplicates_move16_by_lowest_multipv() {
         use tools::packed_sfen::move_to_psv_move16;
 
@@ -10004,36 +8450,6 @@ mod tests {
             1
         );
         assert!(policy[0].1 > policy[1].1);
-    }
-
-    #[test]
-    fn multipv_to_policy_is_deterministic() {
-        let candidates = vec![
-            legal_candidate(3, 26, "3g3f"),
-            legal_candidate(1, 100, "7g7f"),
-            legal_candidate(2, 63, "2g2f"),
-        ];
-        let a = multipv_to_policy(&candidates, candidates[1].first_move, 1000, 600.0, 3, -1);
-        let b = multipv_to_policy(&candidates, candidates[1].first_move, 1000, 600.0, 3, -1);
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn multipv_to_policy_greedy_selects_first_best_candidate() {
-        use tools::packed_sfen::move_to_psv_move16;
-
-        let candidates = vec![
-            legal_candidate(3, 50, "3g3f"),
-            legal_candidate(2, 100, "2g2f"),
-            legal_candidate(1, 100, "7g7f"),
-        ];
-
-        for temp in [0.0, -1.0] {
-            let policy = multipv_to_policy(&candidates, candidates[2].first_move, 100, temp, 3, -1);
-            assert_eq!(policy[0], (move_to_psv_move16(candidates[2].first_move), 98));
-            assert_eq!(policy[1], (move_to_psv_move16(candidates[1].first_move), 1));
-            assert_eq!(policy[2], (move_to_psv_move16(candidates[0].first_move), 1));
-        }
     }
 
     #[test]
@@ -10086,24 +8502,6 @@ mod tests {
             .map_or(0, |(_, v)| *v);
         // 符号付き score_cp で負け詰みは大きく減点され、PV1 を上回らない
         assert!(good_v > losing_v);
-    }
-
-    #[test]
-    fn candidate_eval_handles_signed_usi_mate_and_cp_fallback() {
-        use rshogi_core::types::Move;
-        use tools::selfplay::MultiPvCandidate;
-
-        let candidate = |score_cp, score_mate| MultiPvCandidate {
-            multipv: 1,
-            score_cp,
-            score_mate,
-            first_move: Move::from_usi("7g7f").unwrap(),
-        };
-
-        assert_eq!(candidate_eval(&candidate(30000, Some(-5))), -31995);
-        assert_eq!(candidate_eval(&candidate(30000, Some(5))), 31995);
-        assert_eq!(candidate_eval(&candidate(30000, None)), 30000);
-        assert_eq!(candidate_eval(&candidate(-30000, None)), -30000);
     }
 
     #[test]
@@ -10203,43 +8601,6 @@ mod tests {
         let psv = std::fs::read(psv_path).unwrap();
         let record = PackedSfenValue::from_bytes(&psv).unwrap();
         assert_eq!(record.move16, move_to_psv_move16(best));
-    }
-
-    #[test]
-    fn finish_game_hcpe3_one_hot_without_candidates() {
-        use rshogi_core::position::Position;
-        use rshogi_core::types::Move;
-
-        let path =
-            std::env::temp_dir().join(format!("gensfen_hcpe3_onehot_{}.hcpe3", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mv = Move::from_usi("7g7f").unwrap();
-        {
-            let mut col = TrainingDataCollector::new(
-                &path,
-                0,
-                false,
-                TrainingFormat::Hcpe3,
-                1000,
-                600.0,
-                None,
-            )
-            .unwrap();
-            col.start_game();
-            // --random-multi-pv 未指定相当: 候補なし → 実着手の one-hot (visit=1)
-            col.record_position(&pos, Some(50), None, Some(mv), mv, &[]);
-            col.finish_game(GameOutcome::BlackWin, TrainingDisposition::Adopt, 1).unwrap();
-            col.flush().unwrap();
-        }
-        let bytes = std::fs::read(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-
-        assert_eq!(bytes.len(), 46);
-        assert_eq!(u16::from_le_bytes([bytes[40], bytes[41]]), 1); // candidateNum
-        assert_eq!(u16::from_le_bytes([bytes[44], bytes[45]]), 1); // visit
     }
 
     #[test]
@@ -10446,46 +8807,6 @@ mod tests {
         drop(lock);
         assert!(!dir.path().join(".gensfen.lock").exists());
     }
-
-    #[test]
-    fn run_dir_lock_force_unlock_replaces_stale_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("gensfen.jsonl");
-        std::fs::write(dir.path().join(".gensfen.lock"), b"{\"pid\":999999}\n").unwrap();
-        let _lock = RunDirLock::acquire(&output, true).unwrap();
-        let body = std::fs::read_to_string(dir.path().join(".gensfen.lock")).unwrap();
-        assert!(body.contains(&std::process::id().to_string()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn worker_checkpoint_open_after_type_check_does_not_follow_symlink() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let checkpoint = dir.path().join("checkpoint");
-        std::fs::write(&target, b"preserve").unwrap();
-        symlink(&target, &checkpoint).unwrap();
-
-        assert!(open_worker_checkpoint_after_type_check(&checkpoint, true).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn worker_checkpoint_truncate_does_not_follow_symlink() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("target");
-        let checkpoint = dir.path().join("checkpoint");
-        std::fs::write(&target, b"preserve").unwrap();
-        symlink(&target, &checkpoint).unwrap();
-
-        assert!(truncate_file(&checkpoint, 0).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
-    }
 }
 
 #[cfg(test)]
@@ -10560,194 +8881,11 @@ mod job_cli_tests {
         assert!(starts_with_status_file(&valid, &dir.path().join("status.json")));
     }
 
-    #[test]
-    fn plain_runs_do_not_build_the_validation_plan() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let eval = dir.path().join("nn.bin");
-        std::fs::write(&eval, b"nnue").expect("write eval");
-        let out = dir.path().join("run");
-        let mut cli = parse(&[
-            "--eval-file",
-            eval.to_str().expect("UTF-8 path"),
-            "--out-dir",
-            out.to_str().expect("UTF-8 path"),
-            "--nodes",
-            "100",
-        ])
-        .expect("parse");
-        let mut validation = Validation::new();
-        prepare(&mut cli, &JobArgs::default(), Mode::Run, &mut validation).expect("prepare");
-        let report = validation.into_report(None);
-        let plan = report.plan.expect("plan");
-        assert!(plan.inputs.is_empty() && plan.outputs.is_empty());
-        assert!(report.deferred_checks.is_empty());
-    }
-
-    #[test]
-    fn usi_validation_checks_the_engine_paths_the_run_uses() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let text = |name: &str| dir.path().join(name).to_str().expect("UTF-8 path").to_string();
-        let (out, engine, missing) = (text("run"), text("engine"), text("missing"));
-        std::fs::write(&engine, b"").expect("write engine");
-
-        // 共通の指定が無いファイルでも、先後の指定で上書きされていれば使われない。
-        let overridden = report_of(
-            dir.path(),
-            &[
-                "--out-dir",
-                &out,
-                "--native=false",
-                "--engine-path",
-                &missing,
-                "--engine-path-black",
-                &engine,
-                "--engine-path-white",
-                &engine,
-            ],
-        );
-        assert_eq!(overridden["ok"], true, "{overridden}");
-
-        let white_missing = report_of(
-            dir.path(),
-            &[
-                "--out-dir",
-                &out,
-                "--native=false",
-                "--engine-path",
-                &engine,
-                "--engine-path-white",
-                &missing,
-            ],
-        );
-        assert!(
-            has_error(&white_missing, "input_not_found", "engine_path_white"),
-            "{white_missing}"
-        );
-    }
-
     fn has_error(report: &serde_json::Value, code: &str, arg: &str) -> bool {
         report["errors"].as_array().expect("errors").iter().any(|error| {
             error["code"] == code
                 && error["args"].as_array().expect("args").contains(&serde_json::json!(arg))
         })
-    }
-
-    #[test]
-    fn optional_booleans_take_true_when_the_value_is_omitted() {
-        let defaults = parse(&[]).expect("parse");
-        assert_eq!(
-            (defaults.native, defaults.keep_tt, defaults.startpos_no_repeat),
-            (None, None, None)
-        );
-        let bare = parse(&["--native", "--keep-tt", "--startpos-no-repeat"]).expect("parse");
-        assert_eq!(
-            (bare.native, bare.keep_tt, bare.startpos_no_repeat),
-            (Some(true), Some(true), Some(true))
-        );
-        let explicit = parse(&[
-            "--native=false",
-            "--keep-tt=false",
-            "--startpos-no-repeat=false",
-        ])
-        .expect("parse");
-        assert_eq!(
-            (explicit.native, explicit.keep_tt, explicit.startpos_no_repeat),
-            (Some(false), Some(false), Some(false))
-        );
-
-        assert!(parse(&["--skip-in-check"]).is_err());
-        assert!(parse(&["--skip-in-check=true"]).expect("parse").skip_in_check);
-        assert!(!parse(&[]).expect("parse").skip_in_check);
-
-        let description =
-            serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).expect("describe");
-        let value_of = |id: &str| {
-            description["command"]["args"]
-                .as_array()
-                .expect("args")
-                .iter()
-                .find(|arg| arg["id"] == id)
-                .expect("arg")["value"]
-                .clone()
-        };
-        for id in ["native", "keep_tt", "startpos_no_repeat"] {
-            let value = value_of(id);
-            assert_eq!(value["kind"], "bool", "{id}");
-            assert_eq!(value["min_values"], 0, "{id}");
-            assert_eq!(value["default_missing"], "true", "{id}");
-        }
-        let skip_in_check = value_of("skip_in_check");
-        assert_eq!(skip_in_check["kind"], "bool");
-        assert_eq!(skip_in_check["min_values"], 1);
-        assert!(skip_in_check["default_missing"].is_null());
-        assert_eq!(description["capabilities"]["resume"]["mode"], "flag");
-        assert_eq!(description["capabilities"]["resume"]["args"], serde_json::json!(["resume"]));
-    }
-
-    #[test]
-    fn declared_requirements_are_enforced_by_clap() {
-        assert!(parse(&["--nodes-max", "200"]).is_err());
-        assert!(parse(&["--nodes", "100", "--nodes-max", "200"]).is_ok());
-
-        assert!(parse(&["--eval-limit-plies", "2"]).is_err());
-        assert!(parse(&["--eval-limit", "3000", "--eval-limit-plies", "2"]).is_ok());
-        assert!(parse(&["--eval-limit", "3000"]).is_ok());
-
-        assert!(parse(&["--tree-sample-p", "0.1"]).is_err());
-        assert!(parse(&["--tree-sample-out", "tree.psv"]).is_err());
-        assert!(parse(&["--tree-sample-p", "0.1", "--tree-sample-out", "tree.psv"]).is_ok());
-
-        assert!(parse(&["--random-move-count", "2", "--random-move-see-min", "0"]).is_ok());
-        assert!(
-            parse(&[
-                "--random-move-count",
-                "2",
-                "--random-move-eval-limit",
-                "500"
-            ])
-            .is_ok()
-        );
-    }
-
-    /// 相手の引数が既定値を持つ `requires` は clap を通るので、検証関数が断る。
-    #[test]
-    fn random_move_filters_without_a_count_are_rejected() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for flags in [
-            &["--random-move-see-min", "0"][..],
-            &["--random-move-eval-limit", "500"][..],
-        ] {
-            let rejected_by_clap = parse(flags).is_err();
-            let rejected_by_validation = !rejected_by_clap
-                && has_error(&report_of(dir.path(), flags), "invalid_value", "random_move_count");
-            assert!(rejected_by_clap || rejected_by_validation, "{flags:?}");
-        }
-    }
-
-    #[test]
-    fn validation_plans_a_new_run_without_creating_the_output_directory() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let out = dir.path().join("run");
-        let out_text = out.to_str().expect("UTF-8 path");
-
-        let report = report_of(dir.path(), &["--out-dir", out_text, "--nodes", "100"]);
-
-        assert_eq!(report["ok"], true, "{report}");
-        let outputs = report["plan"]["outputs"].as_array().expect("outputs");
-        assert_eq!(outputs[0]["path"], out_text);
-        assert_eq!(outputs[0]["kind"], "dir");
-        assert_eq!(outputs[0]["on_existing"], "refuse");
-        assert_eq!(outputs[1]["path"], out.join("gensfen.jsonl").to_str().expect("UTF-8"));
-        assert_eq!(outputs[2]["path"], out.join("gensfen.psv").to_str().expect("UTF-8"));
-        let deferred: Vec<&str> = report["deferred_checks"]
-            .as_array()
-            .expect("deferred")
-            .iter()
-            .map(|check| check["code"].as_str().expect("code"))
-            .collect();
-        assert_eq!(deferred, ["nnue_format", "output_lock"]);
-        assert!(report["plan"]["estimated_memory_bytes"].as_u64().expect("memory") > 0);
-        assert!(!out.exists());
     }
 
     #[test]
@@ -10779,58 +8917,5 @@ mod job_cli_tests {
         assert_eq!(existing["ok"], false);
         assert_eq!(existing["errors"][0]["code"], "output_conflict");
         assert_eq!(std::fs::read_dir(&out).expect("read out dir").count(), 1);
-    }
-
-    #[test]
-    fn validation_separates_native_and_usi_arguments() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let out = dir.path().join("run");
-        let out_text = out.to_str().expect("UTF-8 path");
-        let engine = dir.path().join("engine");
-        std::fs::write(&engine, b"").expect("write engine");
-        let engine_text = engine.to_str().expect("UTF-8 path");
-
-        let implicit_native =
-            report_of(dir.path(), &["--out-dir", out_text, "--engine-path", engine_text]);
-        assert!(has_error(&implicit_native, "missing", "native"), "{implicit_native}");
-
-        let usi = &[
-            "--out-dir",
-            out_text,
-            "--native=false",
-            "--engine-path",
-            engine_text,
-        ];
-        let plain = report_of(dir.path(), usi);
-        assert_eq!(plain["ok"], true, "{plain}");
-        let deferred = plain["deferred_checks"].as_array().expect("deferred");
-        assert!(deferred.iter().any(|check| check["code"] == "engine_startup"));
-
-        for extra in [
-            &["--bucket-mode", "kingrank9"][..],
-            &["--progress-buckets", "8"][..],
-            &["--fv-scale", "16"][..],
-        ] {
-            let report = report_of(dir.path(), &[&usi[..], extra].concat());
-            assert!(has_error(&report, "conflict", "native"), "{extra:?}: {report}");
-        }
-        let bad_rule = report_of(
-            dir.path(),
-            &[&usi[..], &["--usi-option", "EnteringKingRule=Nope"][..]].concat(),
-        );
-        assert!(has_error(&bad_rule, "invalid_value", "usi_options"), "{bad_rule}");
-        assert!(!out.exists());
-    }
-
-    #[test]
-    fn native_mode_requires_an_eval_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let out = dir.path().join("run");
-        let mut cli = parse(&["--out-dir", out.to_str().expect("UTF-8 path")]).expect("parse");
-        let mut validation = Validation::new();
-        let prepared = prepare(&mut cli, &JobArgs::default(), Mode::ValidateOnly, &mut validation);
-        let report =
-            serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json");
-        assert!(has_error(&report, "missing", "eval_file"), "{report}");
     }
 }

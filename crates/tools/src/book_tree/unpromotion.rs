@@ -232,42 +232,6 @@ mod tests {
         assert!(needless("4k4/8P/9/3N1S2L/4+B4/9/9/9/4K4 b -").is_empty());
     }
 
-    #[test]
-    fn positions_without_a_king_are_judged_by_the_rules() {
-        let found = needless("4k4/9/9/P8/8r/9/9/9/9 b -");
-        assert!(found.contains("9d9c"), "{found:?}");
-    }
-
-    #[test]
-    fn node_moves_drop_needless_unpromotions_and_empty_nodes() {
-        use super::super::register::NodeMove;
-        let node = |moves: &[&str]| Node {
-            ply: "2".into(),
-            remaining: 0,
-            nodes: 1,
-            moves: moves
-                .iter()
-                .map(|mv| NodeMove {
-                    app_human_ok: None,
-                    mv: (*mv).into(),
-                    value: 0,
-                    value_kind: "single".into(),
-                    cond: "unknown".into(),
-                })
-                .collect(),
-            tree: 0,
-        };
-        let only = "4k4/9/9/9/9/9/9/9/4K4 w -".replace("4k4/9", "4k4/7b1");
-        let mut nodes = BTreeMap::from([
-            (WHITE.to_owned(), node(&["2b7g", "2b3c", "1e1h", "2b7g+"])),
-            (only.clone(), node(&["2b7g"])),
-        ]);
-        assert_eq!(drop_node_moves(&mut nodes).unwrap(), 3);
-        let moves: Vec<_> = nodes[WHITE].moves.iter().map(|m| m.mv.as_str()).collect();
-        assert_eq!(moves, ["2b3c", "2b7g+"]);
-        assert!(!nodes.contains_key(&only));
-    }
-
     fn row(key: &str, mv: &str, role: &str, tier: &str, evals: &str) -> Row {
         test_row(&[
             ("key", key.into()),

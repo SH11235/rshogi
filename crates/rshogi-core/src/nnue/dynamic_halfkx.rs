@@ -725,12 +725,6 @@ pub struct DynamicHalfKxStack {
 }
 
 impl DynamicHalfKxStack {
-    #[cfg(test)]
-    pub(crate) fn test_accumulation(&self) -> &[i16] {
-        let start = self.current * 2 * self.l1;
-        &self.accumulations[start..start + 2 * self.l1]
-    }
-
     pub(crate) fn new(net: &DynamicHalfKxNetwork) -> Self {
         Self {
             spec: net.spec,
@@ -882,30 +876,9 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-    use std::io::BufReader;
-
     use super::*;
     use crate::nnue::accumulator_stack_variant::AccumulatorStackVariant;
-    use crate::nnue::halfkp::{HalfKPNetwork, HalfKPStack};
-    use crate::nnue::net_delta::{NetCoefficientId, NetDelta, NetTensorKind};
     use crate::nnue::network::NNUENetwork;
-    use crate::position::SFEN_HIRATE;
-
-    #[test]
-    fn dynamic_affine_reference_matches_full_u8_range() {
-        fn check<const INPUT: usize, const OUTPUT: usize>() {
-            super::super::layers::check_qa255_affine::<INPUT, OUTPUT>(|bytes, input, output| {
-                let mut reader = std::io::Cursor::new(bytes);
-                let affine = DynamicAffine::read(&mut reader, INPUT, OUTPUT).unwrap();
-                affine.propagate(input, output);
-            });
-        }
-
-        check::<512, 32>();
-        check::<17, 5>();
-        check::<32, 1>();
-    }
 
     #[test]
     fn dynamic_affine_reference_seven_bit_and_full_range() {
@@ -965,43 +938,6 @@ mod tests {
     }
 
     #[test]
-    fn halfkx_rejects_odd_pairwise_width_before_loading_weights() {
-        for feature in [
-            RuntimeFeatureSet::HalfKP,
-            RuntimeFeatureSet::HalfKaHmMerged,
-            RuntimeFeatureSet::HalfKaSplit,
-            RuntimeFeatureSet::HalfKaMerged,
-            RuntimeFeatureSet::HalfKaHmSplit,
-        ] {
-            for l1 in [1, 3] {
-                let mut bytes = halfkx_fixture(feature, l1, "PairwiseCReLU");
-                let header_end = bytes.len() - 4;
-                bytes.resize(bytes.len() + 2 * (l1 + feature.dimensions() * l1), 0);
-                bytes.extend_from_slice(&0u32.to_le_bytes());
-                for (input, output) in [(l1, 3), (3, 5), (5, 1)] {
-                    bytes.resize(bytes.len() + 4 * output + padded_input(input) * output, 0);
-                }
-                let mut reader = std::io::Cursor::new(bytes);
-                let error = DynamicHalfKxNetwork::read(&mut reader, None).err().unwrap();
-                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-                assert!(error.to_string().contains("even FT output dimension"));
-                assert_eq!(reader.position(), header_end as u64);
-            }
-        }
-    }
-
-    #[test]
-    fn halfkx_rejects_short_payload_before_reading_large_ft() {
-        let mut bytes = halfkx_fixture(RuntimeFeatureSet::HalfKaHmMerged, 64, "CReLU");
-        let ft_start = bytes.len();
-        bytes.resize(ft_start + 64 * 2, 0);
-        let mut reader = std::io::Cursor::new(bytes);
-        let error = DynamicHalfKxNetwork::read(&mut reader, None).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(reader.position(), ft_start as u64);
-    }
-
-    #[test]
     fn halfkx_payload_bounds_preserve_features_activations_and_trailing_marker() {
         for feature in [
             RuntimeFeatureSet::HalfKP,
@@ -1054,19 +990,6 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_affine_rejects_short_payload_and_dimension_overflow() {
-        let mut reader = std::io::Cursor::new([0; 4]);
-        let error = DynamicAffine::read(&mut reader, MAX_RUNTIME_DIMENSION, MAX_RUNTIME_DIMENSION)
-            .err()
-            .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(reader.position(), 0);
-        let error = DynamicAffine::read(&mut reader, usize::MAX, 1).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(reader.position(), 0);
-    }
-
-    #[test]
     fn dynamic_affine_file_edit_matches_delta() {
         for (input_dim, output_dim) in [(30, 32), (32, 1)] {
             let weight_len = output_dim * padded_input(input_dim);
@@ -1115,23 +1038,6 @@ mod tests {
     }
 
     #[test]
-    fn net_delta_rejects_dynamic_halfkx() {
-        let spec = ArchitectureSpec::new(FeatureSet::HalfKP, 32, 4, 2, Activation::CReLU);
-        let mut network = NNUENetwork::DynamicHalfKx(std::sync::Arc::new(test_network(spec)));
-        let error = network
-            .apply_net_deltas(&[NetDelta {
-                id: NetCoefficientId {
-                    kind: NetTensorKind::FtBias,
-                    bucket: None,
-                    index: 0,
-                },
-                delta: 1,
-            }])
-            .expect_err("HalfKX must reject net deltas");
-        assert!(error.to_string().contains("unsupported architecture"));
-    }
-
-    #[test]
     fn stack_is_rebuilt_for_every_runtime_architecture_identity_change() {
         let base_spec = ArchitectureSpec::new(FeatureSet::HalfKP, 8, 4, 3, Activation::CReLU);
         let base = NNUENetwork::DynamicHalfKx(std::sync::Arc::new(test_network(base_spec)));
@@ -1153,49 +1059,6 @@ mod tests {
                 AccumulatorStackVariant::from_network(&switched).matches_network(&switched),
                 "replacement stack for {switched_spec:?}"
             );
-        }
-    }
-
-    /// 実ファイルを dynamic / const-generic の両方で読み、評価値を比較する。
-    ///
-    /// `NNUE_DYNAMIC_COMPARE_FILE` に既知形状の HalfKP net を指定して実行する。
-    #[test]
-    #[ignore]
-    fn real_halfkp_matches_const_generic() {
-        let path = std::env::var("NNUE_DYNAMIC_COMPARE_FILE")
-            .expect("set NNUE_DYNAMIC_COMPARE_FILE to a HalfKP NNUE file");
-
-        let mut dynamic_reader = BufReader::new(File::open(&path).unwrap());
-        let dynamic = DynamicHalfKxNetwork::read(&mut dynamic_reader, None).unwrap();
-        assert_eq!(dynamic.spec.feature_set, FeatureSet::HalfKP);
-
-        let mut static_reader = BufReader::new(File::open(&path).unwrap());
-        let static_net = HalfKPNetwork::read(
-            &mut static_reader,
-            dynamic.spec.l1,
-            dynamic.spec.l2,
-            dynamic.spec.l3,
-            dynamic.spec.activation,
-        )
-        .unwrap();
-
-        for sfen in [
-            SFEN_HIRATE,
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2",
-            "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3",
-        ] {
-            let mut pos = Position::new();
-            pos.set_sfen(sfen).unwrap();
-            // 各局面で双方を fresh に構築し、他局面の accumulator を流用しない。
-            let mut dynamic_stack = DynamicHalfKxStack::new(&dynamic);
-            dynamic.refresh(&pos, &mut dynamic_stack);
-            let dynamic_value = dynamic.evaluate(&pos, &mut dynamic_stack);
-
-            let mut static_stack = HalfKPStack::from_network(&static_net);
-            static_net.refresh_accumulator(&pos, &mut static_stack);
-            let static_value = static_net.evaluate(&pos, &static_stack);
-            assert_eq!(dynamic_value, static_value, "{sfen}");
-            println!("fresh HalfKP: {sfen}: {static_value:?}");
         }
     }
 

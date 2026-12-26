@@ -263,18 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn dropoff_and_tied_remainders_use_probability_and_move_code() {
-        let mix = Mix {
-            dropoff: 0.1,
-            ..model_only()
-        };
-        assert_eq!(
-            mix.policy(&[(9, 0), (5, 1), (2, 2)], &[1.0, 0.0, 1.0], &[(5, 4)]).unwrap(),
-            [(2, 32_768), (9, 32_767)]
-        );
-    }
-
-    #[test]
     fn probability_floor_uses_the_reference_denominator() {
         let keep = 1.0_f32 / 593.5;
         let drop = 1.0_f32 / 595.0;

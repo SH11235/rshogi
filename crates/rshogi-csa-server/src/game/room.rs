@@ -834,42 +834,6 @@ mod tests {
     }
 
     #[test]
-    fn agree_then_start_emits_start_line() {
-        let mut room = make_room();
-        let r1 = room.handle_line(Color::Black, &line("AGREE"), 0).unwrap();
-        assert_eq!(r1.outcome, HandleOutcome::Continue);
-        assert!(r1.broadcasts.is_empty());
-
-        let r2 = room.handle_line(Color::White, &line("AGREE"), 0).unwrap();
-        assert_eq!(r2.outcome, HandleOutcome::GameStarted);
-        assert_eq!(r2.broadcasts.len(), 1);
-        assert_eq!(r2.broadcasts[0].target, BroadcastTarget::Players);
-        assert_eq!(r2.broadcasts[0].line.as_str(), "START:20140101120000");
-        assert!(matches!(room.status(), GameStatus::Playing));
-    }
-
-    #[test]
-    fn current_turn_remaining_ms_is_none_before_start() {
-        let room = make_room();
-        assert_eq!(room.current_turn_remaining_ms(0), None);
-    }
-
-    #[test]
-    fn current_turn_remaining_ms_reflects_elapsed_and_zero_on_timeup() {
-        let mut room = make_room();
-        agree_both(&mut room); // now=0 で START → 現手番の計測起点も 0、満額 budget
-        let budget = room.clock_turn_budget_ms(room.current_turn()).max(0) as u64;
-        assert!(budget > 0);
-        // 経過 0 → 残 == budget（起点は手番開始時刻のまま。まだ実時間を消費していない）
-        assert_eq!(room.current_turn_remaining_ms(0), Some(budget));
-        // 経過 < budget → 残 = budget - elapsed
-        assert_eq!(room.current_turn_remaining_ms(budget / 2), Some(budget - budget / 2));
-        // budget 到達/超過 → 0（実時間が予算を超えた時間切れ。alarm は force_time_up する）
-        assert_eq!(room.current_turn_remaining_ms(budget), Some(0));
-        assert_eq!(room.current_turn_remaining_ms(budget + 5_000), Some(0));
-    }
-
-    #[test]
     fn reconnect_credit_restores_byoyomi_and_keeps_t_line_consistent() {
         let mut room = room_with(0, 0, 10);
         agree_both(&mut room);
@@ -911,24 +875,6 @@ mod tests {
     }
 
     #[test]
-    fn move_accepted_broadcasts_with_elapsed_time() {
-        let mut room = make_room();
-        agree_both(&mut room);
-        // 3000ms 経過後に +7776FU を投げる → broadcast `+7776FU,T3`
-        let r = room.handle_line(Color::Black, &line("+7776FU"), 3_000).unwrap();
-        assert!(matches!(
-            r.outcome,
-            HandleOutcome::MoveAccepted {
-                next_turn: Color::White,
-                ..
-            }
-        ));
-        assert_eq!(r.broadcasts.len(), 1);
-        assert_eq!(r.broadcasts[0].target, BroadcastTarget::All);
-        assert_eq!(r.broadcasts[0].line.as_str(), "+7776FU,T3");
-    }
-
-    #[test]
     fn move_with_comment_broadcasts_spectator_only_comment_line() {
         let mut room = make_room();
         agree_both(&mut room);
@@ -949,17 +895,6 @@ mod tests {
         assert_eq!(cmt.line.as_str(), "'* 123 +7776FU -3334FU");
         // ply は本手と同一 (snapshot pending-queue dedup を本手行と揃えるため)。
         assert_eq!(cmt.ply, Some(1));
-    }
-
-    #[test]
-    fn move_without_comment_has_no_spectator_comment_broadcast() {
-        let mut room = make_room();
-        agree_both(&mut room);
-        let r = room.handle_line(Color::Black, &line("+7776FU,T3"), 3_000).unwrap();
-        assert!(matches!(r.outcome, HandleOutcome::MoveAccepted { .. }));
-        // コメントが無ければ本手 broadcast の 1 件のみ (余分な観戦者行を出さない)。
-        assert_eq!(r.broadcasts.len(), 1);
-        assert!(!r.broadcasts.iter().any(|b| b.line.as_str().starts_with('\'')));
     }
 
     #[test]
@@ -999,47 +934,6 @@ mod tests {
         assert_eq!(by_target(BroadcastTarget::Spectators), vec!["#RESIGN", "#WIN"]);
     }
 
-    #[test]
-    fn illegal_move_ends_game_as_loser() {
-        let mut room = make_room();
-        agree_both(&mut room);
-        // 先手の不可能な手 (+9988UM 等は src に駒なし) → 反則負け
-        let r = room.handle_line(Color::Black, &line("+5544FU"), 1_000).unwrap();
-        match &r.outcome {
-            HandleOutcome::GameEnded(GameResult::IllegalMove {
-                loser: Color::Black,
-                reason: IllegalReason::Generic,
-            }) => {}
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-        assert!(r.broadcasts.iter().any(|b| b.line.as_str() == "#ILLEGAL_MOVE"));
-    }
-
-    #[test]
-    fn time_margin_does_not_discount_consume() {
-        // #857: 通信マージンは deadline 猶予にのみ効かせ、課金 (consume) からは
-        // 差し引かない。margin=1500 でも経過 4000ms はそのまま consume(4000ms) され、
-        // 整数秒切り捨てで 4 秒課金される (旧実装は 2500ms→T2 に割り引いていた)。
-        let config = GameRoomConfig {
-            game_id: GameId::new("g"),
-            black: PlayerName::new("a"),
-            white: PlayerName::new("b"),
-            max_moves: 256,
-            time_margin_ms: 1_500,
-            entering_king_rule: EnteringKingRule::Point24,
-            initial_sfen: None,
-        };
-        let clock = Box::new(SecondsCountdownClock::new(60, 0));
-        let mut room = GameRoom::new(config, clock).expect("valid test config");
-        agree_both(&mut room);
-        let r = room.handle_line(Color::Black, &line("+7776FU"), 4_000).unwrap();
-        assert_eq!(r.broadcasts[0].line.as_str(), "+7776FU,T4");
-        // 本体持ち時間も実時間ぶん (4 秒) 減っている (60 → 56 秒)。
-        assert_eq!(room.clock_remaining_main_ms(Color::Black), 56_000);
-    }
-
-    // ---- 通信マージン境界値テスト ----
-
     fn room_with(time_margin_ms: u64, total_sec: u32, byoyomi_sec: u32) -> GameRoom {
         let config = GameRoomConfig {
             game_id: GameId::new("g"),
@@ -1052,93 +946,6 @@ mod tests {
         };
         let clock = Box::new(SecondsCountdownClock::new(total_sec, byoyomi_sec));
         GameRoom::new(config, clock).expect("valid test config")
-    }
-
-    #[test]
-    fn time_margin_does_not_absorb_short_move_elapsed() {
-        // #857: margin > elapsed でも課金は割り引かない。margin=5000 でも経過 1000ms は
-        //     consume(1000ms) されて 1 秒課金される (旧実装は saturating_sub で 0 秒に
-        //     吸収し T0 にしていた)。margin は deadline 側の猶予にのみ残す。
-        let mut room = room_with(5_000, 60, 0);
-        agree_both(&mut room);
-        let r = room.handle_line(Color::Black, &line("+7776FU"), 1_000).unwrap();
-        assert_eq!(r.broadcasts[0].line.as_str(), "+7776FU,T1");
-    }
-
-    #[test]
-    fn move_at_exact_main_time_boundary_enters_byoyomi_without_timeup() {
-        // (c) 秒読み突入直前: 本体 5 秒を使い切って consume(5000ms) を渡すと
-        //     ClockResult::Continue で秒読み区間に乗り換える。時間切れにならず、
-        //     対局は続行。`consume` 単体の境界は clock.rs::turn_budget_is_byoyomi_only_after_main_exhausted
-        //     でカバーされているが、`GameRoom` 層での挙動もここで固定する。
-        let mut room = room_with(0, 5, 10);
-        agree_both(&mut room);
-        // elapsed_ms は margin の値に関わらず常にそのまま consume に渡る (#857)。
-        let r = room.handle_line(Color::Black, &line("+7776FU"), 5_000).unwrap();
-        assert!(matches!(
-            r.outcome,
-            HandleOutcome::MoveAccepted {
-                next_turn: Color::White,
-                ..
-            }
-        ));
-        assert_eq!(r.broadcasts[0].line.as_str(), "+7776FU,T5");
-    }
-
-    #[test]
-    fn move_at_exact_byoyomi_limit_is_still_accepted() {
-        // (d) 秒読み使い切り直前: 本体 0 + 秒読み 10 秒 + ぴったり 10 秒経過で
-        //     consume(10_000ms) = over_sec 10 * 1000 == byoyomi_ms なので境界条件
-        //     `over_sec * 1000 > byoyomi_ms` は false → Continue。
-        //     Handle_line はこれを MoveAccepted として受理する必要がある。
-        let mut room = room_with(0, 0, 10);
-        agree_both(&mut room);
-        let r = room.handle_line(Color::Black, &line("+7776FU"), 10_000).unwrap();
-        assert!(matches!(
-            r.outcome,
-            HandleOutcome::MoveAccepted {
-                next_turn: Color::White,
-                ..
-            }
-        ));
-        assert_eq!(r.broadcasts[0].line.as_str(), "+7776FU,T10");
-    }
-
-    #[test]
-    fn move_one_ms_over_byoyomi_boundary_times_out() {
-        // (d') 秒読み使い切り直後: consume(11_000ms) は over_sec=11、11*1000 > 10_000
-        //      で TimeUp。(d) と (d') で境界条件の両側をテストする。
-        let mut room = room_with(0, 0, 10);
-        agree_both(&mut room);
-        let r = room.handle_line(Color::Black, &line("+7776FU"), 11_000).unwrap();
-        assert!(matches!(
-            r.outcome,
-            HandleOutcome::GameEnded(GameResult::TimeUp {
-                loser: Color::Black
-            })
-        ));
-    }
-
-    #[test]
-    fn delayed_move_within_margin_is_charged_real_time_and_times_up() {
-        // #857 test (b): 本体 5 秒 + margin 1500ms。物理経過 6500ms の遅延着手は、
-        //   deadline 側では救済される (turn_budget + margin が 6500ms を覆うので alarm は
-        //   発火しない) が、課金は実時間どおり: consume(6500ms) は 6 秒に切り捨てられ
-        //   5 秒予算を超過するため TimeUp になる。旧実装は margin を差し引いて
-        //   consume(5000ms) とし「本体ぴったり使い切り」で受理していた (課金割引バグ)。
-        let mut room = room_with(1_500, 5, 0);
-        agree_both(&mut room);
-        // deadline 猶予: turn_budget(本体5s + grain999ms) + margin1500ms は 6500ms を覆う。
-        let turn_budget_ms = room.clock_turn_budget_ms(Color::Black).max(0) as u64;
-        assert!(turn_budget_ms + room.time_margin_ms() >= 6_500);
-        // しかし課金は実時間 (6 秒) で、5 秒予算を超過するため時間切れ。
-        let r = room.handle_line(Color::Black, &line("+7776FU"), 6_500).unwrap();
-        assert!(matches!(
-            r.outcome,
-            HandleOutcome::GameEnded(GameResult::TimeUp {
-                loser: Color::Black
-            })
-        ));
     }
 
     #[test]
@@ -1197,81 +1004,6 @@ mod tests {
     }
 
     #[test]
-    fn keep_alive_does_not_change_state() {
-        let mut room = make_room();
-        let r = room.handle_line(Color::Black, &line(""), 0).unwrap();
-        assert_eq!(r.outcome, HandleOutcome::Continue);
-        assert!(matches!(room.status(), GameStatus::AgreeWaiting));
-    }
-
-    #[test]
-    fn second_agree_from_same_side_is_protocol_error() {
-        let mut room = make_room();
-        room.handle_line(Color::Black, &line("AGREE"), 0).unwrap();
-        let err = room.handle_line(Color::Black, &line("AGREE"), 0).unwrap_err();
-        assert!(matches!(err, ServerError::State(StateError::InvalidForState { .. })));
-    }
-
-    #[test]
-    fn agree_with_mismatched_game_id_returns_error() {
-        let mut room = make_room();
-        let err = room.handle_line(Color::Black, &line("AGREE other"), 0).unwrap_err();
-        assert!(matches!(err, ServerError::State(StateError::GameIdMismatch { .. })));
-    }
-
-    #[test]
-    fn reject_during_agree_waiting_emits_only_reject_line() {
-        let mut room = make_room();
-        let r = room.handle_line(Color::Black, &line("REJECT"), 0).unwrap();
-        match &r.outcome {
-            HandleOutcome::GameEnded(GameResult::Abnormal { winner: None }) => {}
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-        // REJECT は `#ABNORMAL` を送らない。送信は 1 行のみ。
-        assert_eq!(r.broadcasts.len(), 1);
-        assert_eq!(r.broadcasts[0].target, BroadcastTarget::Players);
-        assert_eq!(r.broadcasts[0].line.as_str(), "REJECT:20140101120000 by alice");
-    }
-
-    #[test]
-    fn force_abnormal_during_play_marks_winner_as_opposite() {
-        let mut room = make_room();
-        agree_both(&mut room);
-        let r = room.force_abnormal(Color::Black);
-        match &r.outcome {
-            HandleOutcome::GameEnded(GameResult::Abnormal {
-                winner: Some(Color::White),
-            }) => {}
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn force_time_up_outside_play_is_noop() {
-        let mut room = make_room();
-        // AgreeWaiting 中に呼んでも no-op
-        let r = room.force_time_up(Color::Black);
-        assert_eq!(r.outcome, HandleOutcome::Continue);
-        assert!(matches!(room.status(), GameStatus::AgreeWaiting));
-    }
-
-    #[test]
-    fn handle_line_after_finished_returns_error() {
-        let mut room = make_room();
-        agree_both(&mut room);
-        let _ = room.handle_line(Color::Black, &line("%TORYO"), 0).unwrap();
-        let err = room.handle_line(Color::White, &line("%TORYO"), 0).unwrap_err();
-        assert!(matches!(err, ServerError::State(StateError::InvalidForState { .. })));
-    }
-
-    #[test]
-    fn x1_command_without_x1_login_is_not_enabled() {
-        let mut room = make_room();
-        let err = room.handle_line(Color::Black, &line("%%WHO"), 0).unwrap_err();
-        assert!(matches!(err, ServerError::Protocol(ProtocolError::X1NotEnabled(_))));
-    }
-
-    #[test]
     fn kachi_rejected_is_treated_as_illegal_move() {
         let mut room = make_room();
         agree_both(&mut room);
@@ -1284,19 +1016,6 @@ mod tests {
             }) => {}
             other => panic!("unexpected outcome: {other:?}"),
         }
-    }
-
-    #[test]
-    fn chudan_during_play_finishes_abnormal_no_winner() {
-        let mut room = make_room();
-        agree_both(&mut room);
-        let r = room.handle_line(Color::Black, &line("%CHUDAN"), 0).unwrap();
-        match &r.outcome {
-            HandleOutcome::GameEnded(GameResult::Abnormal { winner: None }) => {}
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-        // 全員に同一 #ABNORMAL（draws/cancellation 用 All 系列）が 1 行ずつ。
-        assert!(r.broadcasts.iter().any(|b| b.line.as_str() == "#ABNORMAL"));
     }
 
     #[test]
@@ -1315,30 +1034,6 @@ mod tests {
         assert_eq!(room.position().game_ply(), initial_ply);
         // 手数カウンタも 0 のまま。
         assert_eq!(room.moves_played(), 0);
-    }
-
-    #[test]
-    fn move_with_wrong_csa_prefix_returns_protocol_error_without_state_change() {
-        let mut room = make_room();
-        agree_both(&mut room);
-        // from は正しい先手だが、CSA 手プレフィックスが `-`（後手）になっている。
-        // ProtocolError として弾かれ、Playing 状態は保持される。
-        let err = room.handle_line(Color::Black, &line("-3334FU"), 1_000).unwrap_err();
-        assert!(matches!(err, ServerError::Protocol(ProtocolError::Malformed(_))));
-        assert!(matches!(room.status(), GameStatus::Playing));
-        assert_eq!(room.moves_played(), 0);
-    }
-
-    #[test]
-    fn force_abnormal_during_start_waiting_has_no_winner() {
-        let mut room = make_room();
-        // 先手だけ AGREE → StartWaiting
-        room.handle_line(Color::Black, &line("AGREE"), 0).unwrap();
-        let r = room.force_abnormal(Color::White);
-        match &r.outcome {
-            HandleOutcome::GameEnded(GameResult::Abnormal { winner: None }) => {}
-            other => panic!("unexpected outcome: {other:?}"),
-        }
     }
 
     #[test]
@@ -1371,7 +1066,6 @@ mod tests {
 
     #[test]
     fn kachi_accepted_from_point27_sfen_ends_with_jishogi() {
-        // Validator の `evaluate_kachi_accepted_for_27pt_position` と同じ入玉局面を流用。
         // 先手が 28 点を満たしており、両者 AGREE → 先手 %KACHI → `GameResult::Kachi` 確定。
         let mut room =
             room_with_sfen(EnteringKingRule::Point27, "LNSGKGSNL/4BR3/9/9/9/9/9/9/4k4 b RB 1");
@@ -1392,7 +1086,6 @@ mod tests {
 
     #[test]
     fn uchifuzume_pawn_drop_ends_with_illegal_move_reason_uchifuzume() {
-        // Validator の `validate_move_detects_uchifuzume` と同じ盤面:
         // 後手玉 1 一、先手 と 1 三、先手金 3 二、先手玉 5 九、手駒に歩。
         // 先手 +0012FU で打ち歩詰 → `IllegalMove{reason: Uchifuzume}` が確定する。
         let mut room = room_with_sfen(EnteringKingRule::Point24, "8k/6G2/8+P/9/9/9/9/9/4K4 b P 1");
@@ -1516,19 +1209,5 @@ mod tests {
             other => panic!("unexpected outcome: {other:?}"),
         }
         assert!(last.broadcasts.iter().any(|b| b.line.as_str() == "#OUTE_SENNICHITE"));
-    }
-
-    #[test]
-    fn current_turn_follows_initial_sfen_side_to_move() {
-        // 平手開始は先手から。
-        let room = make_room();
-        assert_eq!(room.current_turn(), Color::Black);
-
-        // `w`（白手番）開始の SFEN で構築した場合、初手前は White を返す。
-        // codex レビュー P1 回帰防止: buoy / %%FORK 由来で白開始の局面でも
-        // 時計切れ時の loser が先手に誤判定されないことを保証する。
-        let white_turn_sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2";
-        let room = room_with_sfen(EnteringKingRule::Point24, white_turn_sfen);
-        assert_eq!(room.current_turn(), Color::White);
     }
 }

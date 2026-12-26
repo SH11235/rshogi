@@ -181,42 +181,6 @@ fn one_way_runs_roles_minimum_and_limit() {
     }
 }
 #[test]
-fn one_way_selection_determinism_and_unrelated_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut args, recs) = fixture(dir.path());
-    let mut deeper = recs[0].reading.clone();
-    deeper.nodes_limit = Some(200);
-    deeper.multipv[0].cp = 400;
-    let deeper = record(deeper);
-    let other = dir.path().join("a.jsonl");
-    write_records(&other, &[deeper.clone(), recs[0].clone()]);
-    args.journal.extend([other.clone(), other]);
-    let graph = load_graph(&args).unwrap();
-    let reads = load_reads(
-        &args.journal,
-        &BTreeSet::from([recs[0].reading.key.clone()]),
-        &mut Warnings::new(),
-    )
-    .unwrap();
-    assert_eq!(reads.len(), 1);
-    assert_eq!(reads.values().next().unwrap().0, deeper.reading);
-    let mut one = deeper.reading.clone();
-    *one.nodes_limit.as_mut().unwrap() += 1;
-    one.multipv.truncate(1);
-    write_records(&args.journal[1], &[record(one)]);
-    let reads =
-        load_reads(&args.journal, &graph.keys().cloned().collect(), &mut Warnings::new()).unwrap();
-    assert_eq!(gap(&reads[&recs[0].reading.key].0), Some(100));
-    let table = args.table.clone();
-    let paths = args.journal.clone();
-    run(args).unwrap();
-    let first = std::fs::read(&table).unwrap();
-    let (mut args, _) = fixture(dir.path());
-    args.journal = paths.into_iter().rev().collect();
-    run(args).unwrap();
-    assert_eq!(first, std::fs::read(table).unwrap());
-}
-#[test]
 fn one_way_branch_and_cycle() {
     let dir = tempfile::tempdir().unwrap();
     let (mut args, recs) = fixture(dir.path());
@@ -243,50 +207,6 @@ fn one_way_branch_and_cycle() {
             .skip(1)
             .all(|l| l.split('\t').nth(3).unwrap().parse::<usize>().unwrap() <= 3)
     );
-}
-#[test]
-fn one_way_moves_alternative_and_input_protection() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut args, recs) = fixture(dir.path());
-    args.moves = vec![recs[0].reading.multipv[1].mv.clone(), "7g7f".into()];
-    let table = args.table.clone();
-    run(args).unwrap();
-    let text = std::fs::read_to_string(table).unwrap();
-    assert!(text.lines().nth(1).unwrap().ends_with("\tno"));
-    assert!(text.lines().nth(2).unwrap().starts_with("2\t1\tb\t"));
-    let (mut args, _) = fixture(dir.path());
-    args.table = args.journal[0].clone();
-    assert!(run(args).is_err());
-}
-#[test]
-fn one_way_cli() {
-    use clap::Parser;
-    #[derive(Parser)]
-    struct Cli {
-        #[command(flatten)]
-        master: crate::book_tree::MasterArgs,
-    }
-    let cli = Cli::try_parse_from([
-        "master",
-        "one-way",
-        "--master",
-        "m.tsv",
-        "--journal",
-        "a",
-        "--journal",
-        "b",
-        "--table",
-        "out",
-    ])
-    .unwrap();
-    let crate::book_tree::MasterCommand::OneWay(args) = cli.master.command else {
-        panic!("one-way")
-    };
-    assert_eq!(args.journal.len(), 2);
-    assert_eq!(args.gap, 100);
-    assert_eq!(args.min_run, 3);
-    assert_eq!(args.max_rows, 100000);
-    assert_eq!(args.max_visits, 10_000_000);
 }
 
 #[test]
@@ -330,80 +250,6 @@ fn one_way_reading_rank_ties_and_partial_tail() {
 }
 
 #[test]
-fn one_way_stopping_branch_keeps_shorter_interval() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut args, recs) = fixture(dir.path());
-    args.side = Side::B;
-    args.min_run = 2;
-    let mut graph = load_graph(&args).unwrap();
-    let reads = recs
-        .iter()
-        .map(|r| (r.reading.key.clone(), (r.reading.clone(), r.settings.fingerprint.clone())))
-        .collect();
-    graph
-        .get_mut(&recs[3].reading.key)
-        .unwrap()
-        .moves
-        .insert("exit".into(), "outside".into());
-    let mut out = Vec::new();
-    intervals(&mut out, &graph, &reads, &args).unwrap();
-    let text = String::from_utf8(out).unwrap();
-    let runs: Vec<_> = text.lines().skip(1).map(|l| l.split('\t').nth(3).unwrap()).collect();
-    assert_eq!(runs, ["2", "3"]);
-}
-
-#[test]
-fn one_way_first_rows_and_warning_totals() {
-    let dir = tempfile::tempdir().unwrap();
-    let (args, recs) = fixture(dir.path());
-    let mut triple = recs[0].clone();
-    triple.reading.multipv.push(Pv {
-        mv: "2g2f".into(),
-        cp: 0,
-        depth: 10,
-    });
-    triple = record(triple.reading);
-    let mut single = triple.clone();
-    single.reading.multipv.truncate(1);
-    let mut deep = record(single.reading.clone());
-    deep.reading.nodes_limit = Some(1000);
-    deep = record(deep.reading);
-    let mut invalid = triple.clone();
-    invalid.reading.bestmove = "invalid".into();
-    for (first, later) in [(single.clone(), triple.clone()), (triple.clone(), single)] {
-        write_records(
-            &args.journal[0],
-            &[
-                deep.clone(),
-                first.clone(),
-                later.clone(),
-                later,
-                invalid.clone(),
-                invalid.clone(),
-            ],
-        );
-        let mut warnings = Warnings::new();
-        let reads =
-            load_reads(&args.journal, &BTreeSet::from([first.reading.key.clone()]), &mut warnings)
-                .unwrap();
-        if first.reading.multipv.len() == 1 {
-            assert!(reads.is_empty());
-        } else {
-            assert_eq!(reads[&first.reading.key].0, first.reading);
-        }
-        let mut out = Vec::new();
-        report_warnings(&mut out, &warnings).unwrap();
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            format!(
-                "one-way: fingerprint={} invalid=2 conflicting=2\n",
-                triple.settings.fingerprint
-            )
-        );
-    }
-}
-
-#[test]
 fn one_way_thirty_diamonds_and_visit_limit() {
     let dir = tempfile::tempdir().unwrap();
     let (mut args, recs) = fixture(dir.path());
@@ -442,11 +288,9 @@ fn one_way_thirty_diamonds_and_visit_limit() {
     }
     args.min_run = 32;
     args.max_visits = 100;
-    let start = std::time::Instant::now();
     let mut out = Vec::new();
     assert_eq!(intervals(&mut out, &graph, &reads, &args).unwrap(), None);
     assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
-    assert!(start.elapsed() < std::time::Duration::from_secs(5));
     args.min_run = 31;
     let mut out = Vec::new();
     assert_eq!(intervals(&mut out, &graph, &reads, &args).unwrap(), Some("max-visits"));

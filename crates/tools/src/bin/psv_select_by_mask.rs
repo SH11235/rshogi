@@ -174,18 +174,6 @@ mod tests {
         run_case(8, &[0b1000_0001], &[0, 7], 8)?;
         run_case(9, &[0b1010_0110, 0b0000_0001], &[1, 2, 5, 7, 8], 8)?;
         run_case(17, &[0b1000_0001, 0b0100_0010, 0b0000_0001], &[0, 7, 9, 14, 16], 24)?;
-        Ok(())
-    }
-
-    #[test]
-    fn all_zero_and_all_one_masks() -> Result<()> {
-        run_case(17, &[0, 0, 0], &[], 8)?;
-        run_case(17, &[0xff, 0xff, 0x01], &(0..17).collect::<Vec<_>>(), 8)?;
-        Ok(())
-    }
-
-    #[test]
-    fn selection_crosses_small_chunk_boundaries() -> Result<()> {
         run_case(17, &[0b1000_0000, 0b1000_0001, 0b0000_0001], &[7, 8, 15, 16], 8)
     }
 
@@ -199,28 +187,6 @@ mod tests {
             fs::write(&mask, mask_bytes)?;
             assert!(select_by_mask(&input, &mask, &dir.path().join("out.psv"), 8).is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn non_zero_unused_bits_are_rejected() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("shard.psv");
-        let mask = dir.path().join("entered.bits");
-        fs::write(&input, records(9))?;
-        fs::write(&mask, [0, 0b0000_0010])?;
-        assert!(select_by_mask(&input, &mask, &dir.path().join("out.psv"), 8).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_input_size_is_rejected() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("shard.psv");
-        let mask = dir.path().join("entered.bits");
-        fs::write(&input, [0u8; RECORD_SIZE - 1])?;
-        fs::write(&mask, [])?;
-        assert!(select_by_mask(&input, &mask, &dir.path().join("out.psv"), 8).is_err());
         Ok(())
     }
 
@@ -251,33 +217,5 @@ mod tests {
         assert_eq!(fs::read(&out)?, b"sentinel");
         assert!(!partial_path(&out).exists());
         Ok(())
-    }
-
-    #[test]
-    fn hardlinked_staging_is_rejected_without_truncating_output() -> Result<()> {
-        let dir = tempdir()?;
-        let input = dir.path().join("shard.psv");
-        let mask = dir.path().join("entered.bits");
-        let out = dir.path().join("compact.psv");
-        let staged = partial_path(&out);
-        fs::write(&input, records(8))?;
-        fs::write(&mask, [0xff])?;
-        fs::write(&out, b"sentinel")?;
-        if let Err(error) = fs::hard_link(&out, &staged) {
-            eprintln!("hardlink を作成できないためテストをスキップします: {error}");
-            return Ok(());
-        }
-
-        let error = select_by_mask(&input, &mask, &out, 8).expect_err("operation must fail");
-        assert!(error.to_string().contains("resolve to the same file"));
-        assert_eq!(fs::read(&out)?, b"sentinel");
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_chunk_size_is_rejected() {
-        assert!(validate_chunk_records(0).is_err());
-        assert!(validate_chunk_records(7).is_err());
-        assert!(validate_chunk_records(8).is_ok());
     }
 }

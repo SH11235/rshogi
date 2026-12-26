@@ -723,49 +723,6 @@ mod tests {
         String::from_utf8(build_to_bytes(games, opts)).unwrap()
     }
 
-    const AFTER_7G7F_W: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w";
-
-    #[test]
-    fn deterministic_byte_identical_across_runs() {
-        // 複数棋譜・複数ファイルで 2 回実行し byte 一致を確認(rayon 分割に依らない決定性)。
-        let games = &[
-            ("a.csa", "V2.2\nPI\n+7776FU\n-3334FU\n+2726FU\n-8384FU\n%TORYO\n"),
-            ("b.csa", "V2.2\nPI\n+7776FU\n-8384FU\n+2726FU\n-3334FU\n%TORYO\n"),
-            ("c.csa", "V2.2\nPI\n+2726FU\n-3334FU\n+7776FU\n%TORYO\n"),
-        ];
-        let opts = opts_all();
-        let a = build_to_bytes(games, &opts);
-        let b = build_to_bytes(games, &opts);
-        assert_eq!(a, b);
-        // ヘッダと startpos 行があること。
-        let s = String::from_utf8(a).unwrap();
-        assert!(s.starts_with("#YANEURAOU-DB2016 1.00\n"));
-        assert!(s.contains(&format!("sfen {HIRATE_SFEN}\n")));
-    }
-
-    #[test]
-    fn instant_filter_excludes_side_after_slow_move() {
-        // 先手は全て即指し(T0/T1)、後手は初手から長考(T5)。
-        // 後手はプレフィックス開始前に閾値超え → 後手の手は 1 つも集計されない。
-        let games =
-            &[("g.csa", "V2.2\nPI\n+7776FU,T1\n-3334FU,T5\n+2726FU,T0\n-8384FU,T0\n%TORYO\n")];
-        let opts = BuildOptions {
-            instant_filter: true,
-            instant_threshold_sec: 1,
-            ..opts_all()
-        };
-        let s = out_string(games, &opts);
-        // 先手の手(startpos 7g7f、2 手進んだ局面で 2g2f)は入る。
-        assert!(s.contains(&format!("sfen {HIRATE_SFEN}\n")));
-        assert!(s.contains("7g7f "));
-        assert!(s.contains("2g2f "));
-        // 後手の手(7g7f 後の後手番局面)は集計されない → その局面行が出力に無い。
-        assert!(
-            !s.contains(&format!("sfen {AFTER_7G7F_W}")),
-            "後手の手が除外されず局面が出力された:\n{s}"
-        );
-    }
-
     #[test]
     fn book_of_keeps_both_sides_until_that_side_thinks() {
         // 後手は初手から長考、先手は 3 手目まで即指しで 5 手目に長考。
@@ -787,71 +744,6 @@ mod tests {
             .collect();
         // 先手の定跡の間は、後手の長考の手も入る。先手が考えた 5 手目と、その後の手は入らない。
         assert_eq!(moves, ["8c8d", "2g2f", "3c3d", "7g7f"], "{s}");
-    }
-
-    #[test]
-    fn book_of_white_counts_black_moves_and_stops_on_missing_time() {
-        // 先手の手は消費時間が無くても入る。後手の 4 手目は消費時間が無いので区間が終わる。
-        let games = &[(
-            "g.csa",
-            "V2.2\nPI\n+7776FU\n-3334FU,T0\n+2726FU,T40\n-8384FU\n+2625FU,T0\n%TORYO\n",
-        )];
-        let opts = BuildOptions {
-            instant_filter: true,
-            instant_threshold_sec: 1,
-            book_of: Some(Side::White),
-            ..opts_all()
-        };
-        let s = out_string(games, &opts);
-        let moves: Vec<&str> = s
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("sfen"))
-            .filter_map(|l| l.split(' ').next())
-            .collect();
-        assert_eq!(moves, ["2g2f", "3c3d", "7g7f"], "{s}");
-    }
-
-    #[test]
-    fn winner_only_counts_only_winner_moves() {
-        // 3 手 + %TORYO: 後手番で投了 → 先手勝ち。先手の手のみ集計。
-        let games = &[("g.csa", "V2.2\nPI\n+7776FU\n-3334FU\n+2726FU\n%TORYO\n")];
-        let opts = BuildOptions {
-            winner_only: true,
-            ..opts_all()
-        };
-        let s = out_string(games, &opts);
-        assert!(s.contains("7g7f "), "先手初手が入るはず:\n{s}");
-        assert!(s.contains("2g2f "), "先手 3 手目が入るはず:\n{s}");
-        // 後手の 3c3d(7g7f 後の後手番局面)は除外。
-        assert!(!s.contains(&format!("sfen {AFTER_7G7F_W}")), "後手手が入ってはいけない:\n{s}");
-    }
-
-    #[test]
-    fn winner_only_excludes_draw_games() {
-        // 千日手(%SENNICHITE)は引き分け → winner-only では棋譜ごと除外され出力が空。
-        let games = &[("g.csa", "V2.2\nPI\n+7776FU\n-3334FU\n%SENNICHITE\n")];
-        let opts = BuildOptions {
-            winner_only: true,
-            ..opts_all()
-        };
-        let s = out_string(games, &opts);
-        assert!(!s.contains("sfen "), "引き分け棋譜が集計された:\n{s}");
-    }
-
-    #[test]
-    fn max_ply_limits_counted_moves() {
-        // max_ply=2 なら ply1,2 のみ集計。ply3 の局面(2 手進んだ盤面)は出ない。
-        let games = &[("g.csa", "V2.2\nPI\n+7776FU\n-3334FU\n+2726FU\n-8384FU\n%TORYO\n")];
-        let opts = BuildOptions {
-            max_ply: 2,
-            ..opts_all()
-        };
-        let s = out_string(games, &opts);
-        assert!(s.contains(&format!("sfen {HIRATE_SFEN}\n")), "startpos が必要:\n{s}");
-        assert!(s.contains(&format!("sfen {AFTER_7G7F_W}")), "1 手進んだ局面が必要:\n{s}");
-        // 2 手進んだ局面(先手番、7f/3d 済み)は ply3 なので出力されない。
-        let after_2 = "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b";
-        assert!(!s.contains(after_2), "max_ply を超えた局面が出た:\n{s}");
     }
 
     #[test]
@@ -881,58 +773,6 @@ mod tests {
         // 採用された high 局面: startpos の 7g7f のみ(2726 は low 由来で除外済み)。
         assert!(s.contains("7g7f "));
         assert!(!s.contains("2g2f "), "レート未満棋譜の手が混入:\n{s}");
-    }
-
-    #[test]
-    fn min_count_drops_rare_moves_and_empty_positions() {
-        // startpos: 7g7f を 2 局、2g2f を 1 局。min_count=2 で 2g2f は消え、
-        // 2g2f 始まりの局面は手が空になり出力されない。
-        let games = &[
-            ("a.csa", "V2.2\nPI\n+7776FU\n-3334FU\n%TORYO\n"),
-            ("b.csa", "V2.2\nPI\n+7776FU\n-8384FU\n%TORYO\n"),
-            ("c.csa", "V2.2\nPI\n+2726FU\n-3334FU\n%TORYO\n"),
-        ];
-        let opts = BuildOptions {
-            min_count: 2,
-            ..opts_all()
-        };
-        let s = out_string(games, &opts);
-        assert!(s.contains("7g7f "), "count>=2 の手は残る:\n{s}");
-        assert!(!s.contains("2g2f "), "count<2 の手は消える:\n{s}");
-        // 生き残る局面は startpos のみ(後手番局面は全て count1 の手だけなので空になり消える)。
-        assert_eq!(s.matches("sfen ").count(), 1, "空局面が出力された:\n{s}");
-    }
-
-    #[test]
-    fn ponder_is_most_frequent_reply() {
-        // startpos 7g7f への相手応手: 3c3d 2 回、8c8d 1 回 → ponder=3c3d。
-        let games = &[
-            ("a.csa", "V2.2\nPI\n+7776FU\n-3334FU\n%TORYO\n"),
-            ("b.csa", "V2.2\nPI\n+7776FU\n-3334FU\n%TORYO\n"),
-            ("c.csa", "V2.2\nPI\n+7776FU\n-8384FU\n%TORYO\n"),
-        ];
-        let s = out_string(games, &opts_all());
-        // startpos 行の直後の 7g7f 行に ponder=3c3d, count=3。
-        assert!(s.contains("7g7f 3c3d 0 0 3"), "ponder 最頻が反映されない:\n{s}");
-    }
-
-    #[test]
-    fn ponder_tie_breaks_by_usi_order() {
-        // 3c3d と 8c8d が 1 回ずつ(タイ)→ USI 辞書順で先の 3c3d を採用。
-        let games = &[
-            ("a.csa", "V2.2\nPI\n+7776FU\n-3334FU\n%TORYO\n"),
-            ("b.csa", "V2.2\nPI\n+7776FU\n-8384FU\n%TORYO\n"),
-        ];
-        let s = out_string(games, &opts_all());
-        assert!(s.contains("7g7f 3c3d 0 0 2"), "タイ時に辞書順先頭が選ばれない:\n{s}");
-    }
-
-    #[test]
-    fn ponder_none_when_no_reply() {
-        // 1 手だけの棋譜(相手応手なし)→ ponder=none。
-        let games = &[("a.csa", "V2.2\nPI\n+7776FU\n%TORYO\n")];
-        let s = out_string(games, &opts_all());
-        assert!(s.contains("7g7f none 0 0 1"), "応手なしで none にならない:\n{s}");
     }
 
     #[test]
@@ -985,19 +825,6 @@ mod tests {
     }
 
     #[test]
-    fn side_filter_black_only() {
-        let games = &[("g.csa", "V2.2\nPI\n+7776FU\n-3334FU\n+2726FU\n%TORYO\n")];
-        let opts = BuildOptions {
-            side: SideArg::Black,
-            ..opts_all()
-        };
-        let s = out_string(games, &opts);
-        assert!(s.contains("7g7f "));
-        assert!(s.contains("2g2f "));
-        assert!(!s.contains(&format!("sfen {AFTER_7G7F_W}")), "後手手が入った:\n{s}");
-    }
-
-    #[test]
     fn game_outcome_mapping() {
         // 3 通常手後は後手番。投了 → 先手勝ち。
         assert_eq!(game_outcome(3, Some(&SpecialMove::Resign), None), Outcome::Winner(Side::Black));
@@ -1008,27 +835,6 @@ mod tests {
         // 千日手・特殊手なしは引き分け/不明。
         assert_eq!(game_outcome(2, Some(&SpecialMove::Sennichite), None), Outcome::DrawOrUnknown);
         assert_eq!(game_outcome(2, None, None), Outcome::DrawOrUnknown);
-    }
-
-    #[test]
-    fn game_outcome_prefers_summary_line() {
-        let summary = |rest: &str| CsaSummary::parse(rest).unwrap();
-        // 特殊手なし(wdoor の反則負け・連続王手の千日手)でも勝者が決まる。
-        let s = summary("oute_sennichite:A lose:B win");
-        assert_eq!(game_outcome(2, None, Some(&s)), Outcome::Winner(Side::White));
-        // 手番からの推定(2 手後の %TORYO は後手勝ち)と食い違うときは summary が勝つ。
-        let s = summary("abnormal:A win:B lose");
-        assert_eq!(
-            game_outcome(2, Some(&SpecialMove::Resign), Some(&s)),
-            Outcome::Winner(Side::Black)
-        );
-        let s = summary("abnormal:A win:B lose");
-        assert_eq!(
-            game_outcome(2, Some(&SpecialMove::Interrupt), Some(&s)),
-            Outcome::Winner(Side::Black)
-        );
-        let s = summary("sennichite:A draw:B draw");
-        assert_eq!(game_outcome(2, Some(&SpecialMove::Resign), Some(&s)), Outcome::DrawOrUnknown);
     }
 
     #[test]

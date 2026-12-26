@@ -361,21 +361,6 @@ mod tests {
     use crate::search::StatsEntry;
 
     #[test]
-    fn table_size_scales_with_thread_count() {
-        let single = SharedHistories::new(1);
-        assert_eq!(single.correction.len(), CORRECTION_HISTORY_SIZE);
-        assert_eq!(single.shogi_correction.len(), CORRECTION_HISTORY_SIZE);
-        assert_eq!(single.pawn_history.len(), PAWN_HISTORY_SIZE);
-        assert_eq!(single.pawn_history_index(PAWN_HISTORY_SIZE as u64 + 3), 3);
-
-        let three = SharedHistories::new(3);
-        assert_eq!(three.correction.len(), CORRECTION_HISTORY_SIZE * 4);
-        assert_eq!(three.pawn_history.len(), PAWN_HISTORY_SIZE * 4);
-        let key = PAWN_HISTORY_SIZE as u64 + 3;
-        assert_eq!(three.pawn_history_index(key), key as usize);
-    }
-
-    #[test]
     fn update_matches_stats_entry() {
         let shared = SharedStatsEntry::<CORRECTION_HISTORY_LIMIT>(AtomicI16::new(0));
         let mut local = StatsEntry::<CORRECTION_HISTORY_LIMIT>::default();

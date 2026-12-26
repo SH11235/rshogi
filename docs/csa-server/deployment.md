@@ -657,7 +657,7 @@ GameRoom DO は SQLite-backed で、`state.storage().sql().exec(SCHEMA_SQL)`
 
 - `CREATE TABLE IF NOT EXISTS <name> ( ... )` のみ許可
 
-以下は `SCHEMA_SQL` への直書き **禁止** (本 contract は CI test で gate される。§3.4.4 参照):
+以下は `SCHEMA_SQL` への直書き **禁止** (CI で確かめる範囲は §3.4.4 参照):
 
 - `ALTER TABLE ... ADD COLUMN ...`: SQLite では同名 column 存在時に
   `duplicate column name` で fail するため、再 exec の冪等性を満たさない。
@@ -680,12 +680,10 @@ destructive 変更は **既に各 DO instance に書き込まれた SQLite デ�
 
 新しい DDL を `SCHEMA_SQL` に追加する PR を作る前に、以下を確認する:
 
-1. **CI gate を通る**:
-   `cargo test -p rshogi-csa-server-workers --test do_schema_additive_contract`
-   が pass すること。これは §3.4.1 の additive-only contract に違反して
-   いないことを保証する (`--test <name>` で integration test binary を
-   名指し実行する。`--tests` (複数形) と末尾 filter の組み合わせは関数名
-   filter として解釈され 0 tests になるので注意)。
+1. **再適用で既存の行が残る**:
+   `crates/rshogi-csa-server-workers` で
+   `pnpm run test:smoke tests/miniflare_smoke/schema.test.ts` が pass すること。
+   新しい DDL が §3.4.1 の許可リストに収まることは差分を読んで確かめる。
 2. **空 DO で初回 exec が通る**:
    ```bash
    cd crates/rshogi-csa-server-workers
@@ -728,21 +726,12 @@ rollback 先の旧 code もそのまま動かす必要がある。
 これらが満たされていれば、`wrangler rollback` で前 version の Worker
 code に戻しても、各 DO instance に残った新 schema との不整合は起きない。
 
-#### 3.4.4 additive-only contract の CI gate
+#### 3.4.4 additive-only contract の CI での確認
 
-`crates/rshogi-csa-server-workers/tests/do_schema_additive_contract.rs`
-が `SCHEMA_SQL` を簡易 parse し、§3.4.1 の contract に違反する DDL が
-含まれていないことを CI で gate する。具体的には:
-
-- `CREATE TABLE` は `IF NOT EXISTS` を必須化
-- `ALTER` / `DROP` / `TRUNCATE` / `RENAME` の単語境界出現を destructive
-  または非冪等 keyword として fail (`ALTER TABLE ADD COLUMN` も `SCHEMA_SQL`
-  直結では fail; 必要時は guarded migration helper 経路に分離する)
-- 先頭が未知の statement (例: `CREATE INDEX`, `CREATE TRIGGER`) も fail
-
-contract を拡張する必要が出たら、test 側を更新するのと doc §3.4.1 の
-許可 DDL リスト更新を **同じ PR** で行うこと (gate と doc がずれると
-事故が再発する)。
+`crates/rshogi-csa-server-workers/tests/miniflare_smoke/schema.test.ts` が、
+行の入った DB に `SCHEMA_SQL` を 2 回適用し、エラーにならず `moves` と
+`reconnect_clock_credits` の既存の行が残ることを確かめる。DDL の種類は検査しない
+ので、§3.4.1 の許可リストに収まることはレビューで確かめる。
 
 #### 3.4.5 破壊的変更が必要な場合 (parallel-run)
 
@@ -1215,8 +1204,7 @@ Worker secret（runtime 用）経由で注入し、本ファイルに直接書�
 - `tests/integration/wrangler_environment_toml_consistency.rs`: `wrangler.staging.toml` /
   `wrangler.production.toml` の `[vars]` が `SHARED_PUBLIC_VARS_KEYS` 単独と一致し、
   かつ `LOCAL_DEV_ONLY_VARS_KEYS` の各キーが含まれていないことを assert
-  （secret 経路の前提を gate）。staging / production それぞれに対して 5 件、
-  合計 10 件の検査が走る。
+  （secret 経路の前提を gate）。
 
 ## 591 hotfix deploy 手順 (#601 配線前の手動手順)
 

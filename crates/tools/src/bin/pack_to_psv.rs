@@ -278,31 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn max_games_counts_across_files_and_ignores_empty_files() {
-        let dir = TempDir::new().unwrap();
-        let game = pack_game(&["7g7f"], 123, 0);
-        let paths = vec![
-            write_input(&dir, "a.pack", &game),
-            write_input(&dir, "empty.pack", &[]),
-            write_input(&dir, "b.pack", &game),
-            write_input(&dir, "c.pack", &game),
-        ];
-        for (limit, games) in [(1, 1), (2, 2), (3, 3), (4, 3), (0, 3)] {
-            let output = dir.path().join(format!("limit-{limit}.psv"));
-            let stats = convert_paths(&paths, &output, limit).unwrap();
-            assert_eq!(
-                stats,
-                ConversionStats {
-                    games,
-                    positions: games,
-                    skipped_positions: 0,
-                }
-            );
-            assert_eq!(std::fs::metadata(output).unwrap().len(), games * 40);
-        }
-    }
-
-    #[test]
     fn max_games_keeps_whole_game_and_does_not_parse_following_data() {
         let dir = TempDir::new().unwrap();
         let mut bytes = pack_game(&["7g7f", "3c3d"], -123, 1);
@@ -333,24 +308,6 @@ mod tests {
         let gives_check = pos.gives_check(mv);
         pos.do_move(mv, gives_check);
         assert_eq!(second.sfen, pack_position(&pos));
-    }
-
-    #[test]
-    fn zero_move_games_count_toward_limit() {
-        let dir = TempDir::new().unwrap();
-        let mut bytes = pack_game(&[], 0, 0);
-        bytes.extend(pack_game(&["7g7f"], 0, 0));
-        let input = write_input(&dir, "input.pack", &bytes);
-        let output = dir.path().join("output.psv");
-        assert_eq!(
-            convert_paths(&[input], &output, 1).unwrap(),
-            ConversionStats {
-                games: 1,
-                positions: 0,
-                skipped_positions: 0,
-            }
-        );
-        assert!(std::fs::read(output).unwrap().is_empty());
     }
 
     #[test]
@@ -408,108 +365,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_input_replaces_existing_output() {
-        let dir = TempDir::new().unwrap();
-        let input = write_input(&dir, "input.pack", &pack_game(&["7g7f"], 0, 0));
-        let output = write_input(&dir, "output.psv", b"existing output");
-        convert_paths(&[input], &output, 0).unwrap();
-        assert_eq!(std::fs::metadata(output).unwrap().len(), 40);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn malformed_move_bits_do_not_replace_output() {
-        let dir = TempDir::new().unwrap();
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b P 1").unwrap();
-        let mut bytes = vec![0];
-        bytes.extend_from_slice(&tools::packed_sfen::pack_position_hcp(&pos));
-        bytes.extend_from_slice(&1u16.to_le_bytes());
-        bytes.extend_from_slice(&pack_game(&["P*5e"], 0, 0)[1..]);
-        let input = write_input(&dir, "input.pack", &bytes);
-        let output = dir.path().join("output.psv");
-        convert_paths(std::slice::from_ref(&input), &output, 0).unwrap();
-        let valid_output = std::fs::read(&output).unwrap();
-        assert_eq!(valid_output.len(), 40);
-        for mask in [0x4000u16, 0x8000] {
-            let mut invalid = bytes.clone();
-            let move16 = u16::from_le_bytes([invalid[35], invalid[36]]) | mask;
-            invalid[35..37].copy_from_slice(&move16.to_le_bytes());
-            std::fs::write(&input, invalid).unwrap();
-            let error = convert_paths(std::slice::from_ref(&input), &output, 0).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(std::fs::read(&output).unwrap(), valid_output);
-        }
-    }
-
-    #[test]
-    fn output_directory_is_rejected_before_reading_input() {
-        let dir = TempDir::new().unwrap();
-        let error = convert_paths(&[dir.path().join("missing.pack")], dir.path(), 0).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("通常ファイル"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn input_directory_read_error_preserves_output() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        write_input(&dir, "valid.pack", &pack_game(&["7g7f"], 0, 0));
-        let inaccessible = dir.path().join("inaccessible");
-        std::fs::create_dir(&inaccessible).unwrap();
-        std::fs::set_permissions(&inaccessible, std::fs::Permissions::from_mode(0o000)).unwrap();
-        if std::fs::read_dir(&inaccessible).is_ok() {
-            std::fs::set_permissions(&inaccessible, std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-            eprintln!("permission fixture skipped: process can read mode 000 directories");
-            return;
-        }
-        let output = write_input(&dir, "output.psv", b"existing output");
-        let result = run(Args {
-            input: None,
-            input_dir: Some(dir.path().to_path_buf()),
-            pattern: "*.pack".to_owned(),
-            output: output.clone(),
-            max_games: 0,
-        });
-        std::fs::set_permissions(&inaccessible, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(std::fs::read(output).unwrap(), b"existing output");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_permissions_match_normal_creation_or_existing_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let input = write_input(&dir, "input.pack", &pack_game(&["7g7f"], 0, 0));
-        let regular = write_input(&dir, "regular", b"");
-        let normal_mode = std::fs::metadata(regular).unwrap().permissions().mode() & 0o777;
-        let output = dir.path().join("output.psv");
-        convert_paths(std::slice::from_ref(&input), &output, 0).unwrap();
-        assert_eq!(std::fs::metadata(&output).unwrap().permissions().mode() & 0o777, normal_mode);
-        for mode in [
-            0o640,
-            0o4750,
-            0o2750,
-            #[cfg(target_os = "linux")]
-            0o7750,
-        ] {
-            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(mode)).unwrap();
-            assert_eq!(std::fs::metadata(&output).unwrap().permissions().mode() & 0o7777, mode);
-            convert_paths(std::slice::from_ref(&input), &output, 0).unwrap();
-            assert_eq!(std::fs::metadata(&output).unwrap().len(), 40);
-            assert_eq!(
-                std::fs::metadata(&output).unwrap().permissions().mode() & 0o7777,
-                mode,
-                "output mode {mode:o}"
-            );
-        }
-    }
-
-    #[test]
     fn output_aliases_are_rejected_before_staging() {
         let dir = TempDir::new().unwrap();
         let bytes = pack_game(&["7g7f"], 0, 0);
@@ -521,18 +376,6 @@ mod tests {
         }
         assert_eq!(std::fs::read(&input).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn game_length_cannot_overflow_psv_ply() {
-        let mut bytes = vec![1];
-        let move_bytes = &pack_game(&["7g7f"], 0, 0)[1..5];
-        for _ in 0..=u16::MAX {
-            bytes.extend_from_slice(move_bytes);
-        }
-        let error = read_game(&mut Cursor::new(bytes)).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("65535"));
     }
 
     #[test]

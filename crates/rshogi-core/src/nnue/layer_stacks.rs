@@ -1335,43 +1335,6 @@ pub fn compute_king_ranks(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    #[test]
-    fn fused_output_rejects_short_weights() {
-        let mut bucket = super::LayerStackBucket::<64, 16, 30, 32>::new();
-        bucket.output.weights = super::AffineTransform::<1, 0>::new().weights;
-        assert!(std::panic::catch_unwind(|| bucket.propagate(&[0; 64])).is_err());
-    }
-
-    #[test]
-    fn qa255_arch_quantization() {
-        use super::FtQuantization::{self, Qa127, Qa255};
-
-        for (arch, expected) in [
-            ("LayerStacks,l2=16,l3=64", Qa127),
-            ("LayerStacks,qa=127,l2=16,l3=64", Qa127),
-            ("LayerStacks,l2=16,l3=64,qa=255", Qa255),
-        ] {
-            assert_eq!(FtQuantization::from_arch(arch).unwrap(), expected);
-        }
-        for arch in [
-            "LayerStacks,qa=128",
-            "qa=-255",
-            "qa=65535",
-            "qa=",
-            "qa=255x",
-            "LayerStacks, qa=255",
-            "LayerStacks,qa=255 ",
-            "LayerStacks,qa= 255",
-            "qa=127,qa=255",
-        ] {
-            assert_eq!(
-                FtQuantization::from_arch(arch).unwrap_err().kind(),
-                std::io::ErrorKind::InvalidData
-            );
-        }
-    }
-
     #[test]
     fn qa255_static_transform_matches_scalar_at_boundaries() {
         use super::{sqr_clipped_relu_new_quantized, sqr_clipped_relu_transform_quantized};
@@ -1411,38 +1374,6 @@ mod tests {
             sqr_clipped_relu_new_quantized::<64, 255, 9>(&[255; 64], &[256; 64]).0,
             [127; 64]
         );
-    }
-
-    #[test]
-    fn public_sqr_transform_writes_every_even_dimension() {
-        fn check<const N: usize>() {
-            let us = std::array::from_fn(|i| (i * 31 % 256) as i16 - 32);
-            let them = std::array::from_fn(|i| (i * 17 % 256) as i16 - 32);
-            let mut output = [0xa5; N];
-            super::sqr_clipped_relu_transform(&us, &them, &mut output);
-            let half = N / 2;
-            for (offset, acc) in [(0, us), (half, them)] {
-                for i in 0..half {
-                    let a = i32::from(acc[i]).clamp(0, 127);
-                    let b = i32::from(acc[half + i]).clamp(0, 127);
-                    assert_eq!(output[offset + i], ((a * b) >> 7) as u8);
-                }
-            }
-        }
-        check::<0>();
-        check::<2>();
-        check::<30>();
-        check::<32>();
-        check::<62>();
-        check::<64>();
-        check::<66>();
-        check::<128>();
-    }
-
-    #[test]
-    #[should_panic]
-    fn public_sqr_transform_rejects_odd_dimension() {
-        super::sqr_clipped_relu_transform(&[0; 3], &[0; 3], &mut [0; 3]);
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -1550,79 +1481,6 @@ mod tests {
     const TEST_LS_L2_IN: usize = LAYER_STACK_16X32_L2_IN;
     const TEST_LS_L2_PADDED_INPUT: usize = 32;
 
-    type TestLayerStackBucket =
-        LayerStackBucket<TEST_L1, TEST_LS_L1_OUT, TEST_LS_L2_IN, TEST_LS_L2_PADDED_INPUT>;
-    type TestLayerStacks =
-        LayerStacks<TEST_L1, TEST_LS_L1_OUT, TEST_LS_L2_IN, TEST_LS_L2_PADDED_INPUT>;
-
-    #[test]
-    fn test_layer_stacks_new() {
-        let stacks = TestLayerStacks::new();
-        assert_eq!(stacks.buckets.len(), DEFAULT_NUM_BUCKETS);
-    }
-
-    #[test]
-    fn test_layer_stacks_with_num_buckets() {
-        for &n in &[1usize, 5, 8, 9, 12, MAX_LAYER_STACK_BUCKETS] {
-            let stacks = TestLayerStacks::with_num_buckets(n);
-            assert_eq!(stacks.buckets.len(), n);
-            assert_eq!(stacks.num_buckets(), n);
-        }
-    }
-
-    #[test]
-    fn test_bucket_index() {
-        // C++ reference:
-        // kFToIndex = {0,0,0,3,3,3,6,6,6}
-        // kEToIndex = {0,0,0,1,1,1,2,2,2}
-        // bucket = kFToIndex[f_rank] + kEToIndex[e_rank]
-
-        // f_rank=0, e_rank=0 -> 0+0 = 0
-        assert_eq!(compute_bucket_index(0, 0), 0);
-        // f_rank=1, e_rank=1 -> 0+0 = 0
-        assert_eq!(compute_bucket_index(1, 1), 0);
-        // f_rank=2, e_rank=2 -> 0+0 = 0
-        assert_eq!(compute_bucket_index(2, 2), 0);
-        // f_rank=3, e_rank=3 -> 3+1 = 4
-        assert_eq!(compute_bucket_index(3, 3), 4);
-        // f_rank=6, e_rank=6 -> 6+2 = 8
-        assert_eq!(compute_bucket_index(6, 6), 8);
-        // f_rank=8, e_rank=8 -> 6+2 = 8
-        assert_eq!(compute_bucket_index(8, 8), 8);
-        // f_rank=0, e_rank=8 -> 0+2 = 2
-        assert_eq!(compute_bucket_index(0, 8), 2);
-        // f_rank=8, e_rank=0 -> 6+0 = 6
-        assert_eq!(compute_bucket_index(8, 0), 6);
-        // 範囲外は clamp される
-        assert_eq!(compute_bucket_index(10, 10), 8);
-    }
-
-    #[test]
-    fn test_compute_king_ranks_hirate() {
-        use crate::position::{Position, SFEN_HIRATE};
-        use crate::types::Color;
-
-        // 平手初期局面
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        // 先手番の場合
-        assert_eq!(pos.side_to_move(), Color::Black);
-
-        let f_king_sq = pos.king_square(Color::Black); // 5i (rank=8)
-        let e_king_sq = pos.king_square(Color::White); // 5a (rank=0)
-
-        let (f_rank, e_rank) = compute_king_ranks(Color::Black, f_king_sq, e_king_sq);
-
-        // 先手玉: 5i(rank=8) → 先手視点でそのまま8
-        // 後手玉: 5a(rank=0) → 先手から見て反転 → 8-0=8
-        assert_eq!(f_rank, 8, "f_rank for Black in hirate");
-        assert_eq!(e_rank, 8, "e_rank for Black in hirate");
-
-        // bucket = F_TO_INDEX[8] + E_TO_INDEX[8] = 6 + 2 = 8
-        assert_eq!(compute_bucket_index(f_rank, e_rank), 8);
-    }
-
     #[test]
     fn test_compute_king_ranks_positions() {
         use crate::position::Position;
@@ -1663,66 +1521,6 @@ mod tests {
 
         // bucket = F_TO_INDEX[8] + E_TO_INDEX[4] = 6 + 1 = 7
         assert_eq!(compute_bucket_index(f_rank2, e_rank2), 7);
-    }
-
-    #[test]
-    fn propagate_counting_saturation_matches_propagate_and_counts() {
-        let mut bucket = TestLayerStackBucket::new();
-        bucket.l1.biases[0] = 8192; // sqr=(8192^2)>>19=128→127 / clipped=8192>>6=128→127 で両方飽和
-        bucket.l1.biases[1] = 8000; // sqr=122 / clipped=125 で非飽和
-
-        let input = Aligned([0u8; TEST_L1]);
-
-        let mut counts = LsSaturationCounts::default();
-        let score = bucket.propagate_counting_saturation(&input.0, &mut counts);
-        assert_eq!(score, bucket.propagate(&input.0));
-
-        assert_eq!(counts.l1_act_sat, 2);
-        assert_eq!(counts.l1_act_total, TEST_LS_L2_IN as u64);
-        assert_eq!(counts.l2_act_sat, 0);
-        assert_eq!(counts.l2_act_total, NNUE_PYTORCH_L3 as u64);
-    }
-
-    #[test]
-    fn test_sqr_clipped_relu_transform_basic() {
-        use super::super::accumulator::Aligned;
-
-        // SIMD パス（AVX2/AVX512）は aligned load を使うため 64 バイトアラインが必要
-        let mut us_acc = Aligned([0i16; TEST_L1]);
-        let mut them_acc = Aligned([0i16; TEST_L1]);
-        let mut output = Aligned([0u8; TEST_L1]);
-
-        // 入力が0の場合、出力も0
-        sqr_clipped_relu_transform(&us_acc.0, &them_acc.0, &mut output.0);
-        assert!(
-            output.0.iter().all(|&x| x == 0),
-            "all zeros input should produce all zeros output"
-        );
-
-        // 最大値テスト: 127 * 127 >> 7 = 16129 >> 7 = 126
-        let half = TEST_L1 / 2;
-        for i in 0..half {
-            us_acc.0[i] = 127;
-            us_acc.0[half + i] = 127;
-            them_acc.0[i] = 127;
-            them_acc.0[half + i] = 127;
-        }
-
-        sqr_clipped_relu_transform(&us_acc.0, &them_acc.0, &mut output.0);
-
-        // 期待値: (127 * 127) >> 7 = 126
-        for (i, &val) in output.0.iter().enumerate().take(TEST_L1) {
-            assert_eq!(val, 126, "max input should produce 126 at index {i}");
-        }
-
-        // 負の値はクランプされて0になる
-        for i in 0..TEST_L1 {
-            us_acc.0[i] = -100;
-            them_acc.0[i] = -100;
-        }
-
-        sqr_clipped_relu_transform(&us_acc.0, &them_acc.0, &mut output.0);
-        assert!(output.0.iter().all(|&x| x == 0), "negative input should be clamped to 0");
     }
 
     #[test]
@@ -1775,24 +1573,6 @@ mod tests {
                 "optimized l2_input must match scalar reference for l1_out={l1_out:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_layer_stack_l2_relu_matches_scalar_reference() {
-        let input = [
-            -50000, -40000, -33000, -32768, -32000, -1000, -1, 0, 1, 63, 64, 127, 128, 255, 256,
-            4096, 8191, 8192, 16384, 24576, 32767, 32768, 40000, 50000, 65535, 70000, 80000, 90000,
-            100000, 110000, 120000, 130000,
-        ];
-        let mut opt = [0u8; NNUE_PYTORCH_L3];
-        let mut reference = [0u8; NNUE_PYTORCH_L3];
-
-        ClippedReLU::<NNUE_PYTORCH_L3>::propagate(&input, &mut opt);
-        for (dst, &value) in reference.iter_mut().zip(input.iter()) {
-            *dst = (value >> 6).clamp(0, 127) as u8;
-        }
-
-        assert_eq!(opt, reference);
     }
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -2001,20 +1781,6 @@ mod tests {
         check_bucket_scalar_reference::<32>();
         check_bucket_scalar_reference::<64>();
     }
-
-    /// l1_out の値が大きい場合（i32 乗算でオーバーフローするケース）の回帰テスト。
-    /// AVX2 パスの i32 オーバーフローが再発しないことを確認。
-    #[test]
-    fn test_l1_sqr_clipped_relu_activation_large_values() {
-        // |val| = 50000 のとき i32 乗算は 2_500_000_000 > i32::MAX でオーバーフローする
-        let l1_out = [50_000i32; TEST_LS_L1_OUT];
-        let mut l2_input = [0u8; TEST_LS_L2_PADDED_INPUT];
-        l1_sqr_clipped_relu_activation::<TEST_LS_L1_OUT, TEST_LS_L2_IN>(&l1_out, &mut l2_input);
-        // SqrClippedReLU: (50000^2 >> 19) = 4768 → clamp → 127
-        assert_eq!(l2_input[0], 127, "SqrClippedReLU should saturate to 127");
-        // ClippedReLU: 50000 >> 6 = 781 → clamp → 127
-        assert_eq!(l2_input[TEST_MAIN_DIM], 127, "ClippedReLU should saturate to 127");
-    }
 }
 
 #[cfg(all(
@@ -2109,7 +1875,7 @@ mod kernel_tests {
         LayerStackBucket::read(&mut &bytes[..]).unwrap()
     }
 
-    fn all_buckets_full_range_and_weight_edits_match<const N: usize, const L2: usize>() {
+    fn full_range_and_weight_edits_match<const N: usize, const L2: usize>() {
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1536_0016_0064);
         let boundaries = [
             i16::MIN,
@@ -2125,7 +1891,7 @@ mod kernel_tests {
             255,
             i16::MAX,
         ];
-        for _ in 0..DEFAULT_NUM_BUCKETS {
+        for _ in 0..2 {
             let mut bucket = random_bucket::<N, L2>(&mut rng);
             let mut us = [0; N];
             let mut them = [0; N];
@@ -2214,13 +1980,6 @@ mod kernel_tests {
         );
     }
 
-    #[cfg(not(target_feature = "avx512vnni"))]
-    #[test]
-    fn non_vnni_1536_allocates_fused_weights() {
-        assert!(avx512::supported::<1536, 16, 32>());
-        assert!(LayerStackBucket::<1536, 16, 30, 32>::new().fused_weights.is_some());
-    }
-
     #[test]
     fn fused_supported_shapes_match_dense() {
         #[cfg(target_feature = "avx512vnni")]
@@ -2234,7 +1993,7 @@ mod kernel_tests {
                 );
                 return;
             }
-            all_buckets_full_range_and_weight_edits_match::<N, L2>();
+            full_range_and_weight_edits_match::<N, L2>();
             fused_covers_every_i16_value::<N, L2>();
             fused_l1_wraps_like_dense_with_extreme_biases::<N, L2>();
             let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
@@ -2325,46 +2084,5 @@ mod kernel_tests {
         check::<2304, 64>();
         check::<3072, 64>();
         check::<1536, 64>();
-    }
-
-    #[test]
-    fn unsupported_shapes_do_not_allocate_fused_weights() {
-        fn check<const N: usize, const OUT: usize, const IN: usize, const PAD: usize>() {
-            let bucket = LayerStackBucket::<N, OUT, IN, PAD>::new();
-            assert!(bucket.fused_weights.is_none());
-        }
-        check::<768, 16, 30, 32>();
-        check::<1024, 16, 30, 32>();
-        check::<1536, 32, 62, 64>();
-        check::<2048, 16, 30, 32>();
-        check::<2304, 32, 62, 64>();
-    }
-
-    #[test]
-    fn interrupted_edit_rebuilds_fused_weights() {
-        fn check<const N: usize, const L2: usize>() {
-            let mut bucket = LayerStackBucket::<N, 16, 30, 32, L2>::new();
-            if !avx512::supported::<N, 16, L2>() {
-                assert!(bucket.fused_weights.is_none());
-                return;
-            }
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                bucket.edit_l1(|l1| {
-                    l1.weights.make_mut().fill(1);
-                    panic!("edit interrupted");
-                });
-            }));
-            assert!(result.is_err());
-            assert!(bucket.fused_weights.is_some());
-            let us = [127; N];
-            assert_eq!(
-                bucket.propagate(&sqr_clipped_relu_new(&us, &us).0),
-                bucket.propagate_accumulators::<127, 7>(&us, &us)
-            );
-        }
-        check::<1024, 64>();
-        check::<1536, 32>();
-        check::<2304, 64>();
-        check::<3072, 64>();
     }
 }

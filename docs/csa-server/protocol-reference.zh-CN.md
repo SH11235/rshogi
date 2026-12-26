@@ -103,7 +103,7 @@ TCP 的 `%%CHAT` 最多受理 64 KiB（包含带 handle 名称的广播行及末
 超出上限时，向发送者返回 `##[CHAT] TOO_LONG` 和 `##[CHAT] END`，既不截断正文，也不进行广播。
 发送者及其他观战者的连接均保持不断开。此上限适用于 TCP frontend。
 
-`%%HELP` 按照 `advertise == accept` 原则实现，`%%HELP` 的单行摘要与本表列出的命令始终保持一致（`info.rs::help_lines` 中的列表与 `command.rs::parse_x1` 的 `match` 分支通过 `info.rs::tests::help_lines_cover_currently_wired_commands` 进行关联校验）。此外，由于仅 TCP frontend 响应 `%%HELP`，在 Workers 中切勿将 `info::help_lines` 的 advertise list 直接视作 wire 约定。
+`%%HELP` 按照 `advertise == accept` 原则实现，`%%HELP` 的单行摘要须与本表列出的命令保持一致（添加命令时，请同时更新 `info.rs::help_lines` 中的列表与 `command.rs::parse_x1` 的 `match` 分支）。此外，由于仅 TCP frontend 响应 `%%HELP`，在 Workers 中切勿将 `info::help_lines` 的 advertise list 直接视作 wire 约定。
 
 ## 6. 服务器响应 framing
 

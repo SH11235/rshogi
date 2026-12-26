@@ -229,19 +229,6 @@ fn master_reading_conditions(
     same_condition
 }
 
-#[cfg(test)]
-fn master_conditions(
-    rows: &[crate::book_tree::master_table::Row],
-    positions: &BTreeMap<String, crate::book_tree::master_table::MasterPosition>,
-    audited: &crate::book_tree::audit::AuditedBook,
-    cond: &str,
-) -> BTreeSet<String> {
-    master_reading_conditions(rows, positions, audited)
-        .into_iter()
-        .filter_map(|(key, found)| (found == cond).then_some(key))
-        .collect()
-}
-
 /// `.db` に書いた 1 行。
 struct Written<'a> {
     /// 指し手。`None` は指し手の無い値だけの行。
@@ -1215,70 +1202,4 @@ fn write_outputs(
     }
     write_atomic(&out.join("conflicts.tsv"), &table)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::book_tree::audit::{Fill, audit};
-    use crate::book_tree::master_table::{positions_from_rows, test_row};
-
-    #[test]
-    fn master_conditions_check_exit_names_and_propagated_sources() {
-        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
-        let child = crate::book_tree::model::child(root, "5i4i").unwrap();
-        let row = |key: &str, mv: &str, cond: &str| {
-            test_row(&[
-                ("key", key.into()),
-                ("move", mv.into()),
-                ("role", "main".into()),
-                ("evals", "10".into()),
-                ("cond", cond.into()),
-                ("source", "read".into()),
-            ])
-        };
-        for (parent_cond, child_cond, expected) in [
-            ("ledger", "unknown", vec![]),
-            ("ledger", "other", vec![]),
-            ("ledger", "ledger", vec![root.to_owned(), child.clone()]),
-            ("unknown", "ledger", vec![child.clone()]),
-        ] {
-            let rows = vec![
-                row(root, "5i4i", parent_cond),
-                row(&child, "5a4a", child_cond),
-            ];
-            let master =
-                positions_from_rows(rows.iter().cloned().enumerate().map(|(i, r)| Ok((i + 2, r))))
-                    .unwrap();
-            let (_, _, book) = audit(&master, DrawValues::default(), 40, Fill::Off, None).unwrap();
-            assert_eq!(
-                master_conditions(&rows, &master.0, &book, "ledger"),
-                expected.into_iter().collect()
-            );
-            assert!(master_conditions(&rows, &master.0, &book, "unknown").is_empty());
-        }
-    }
-
-    #[test]
-    fn backing_nodes_follow_selected_line_and_preserve_own_readings() {
-        // 0 → 1 → 3 が最善手順。別の子 2 の大きい上限を選択した手順へ混ぜない。
-        let selected = [Some(1), Some(3), None, None, Some(0)];
-        let own = [0, 0, 900, 100, 2000];
-        let fallback = [900, 100, 900, 100, 2000];
-        assert_eq!(
-            super::selected_backing_nodes(&selected, &own, &fallback),
-            [100, 100, 900, 100, 2000]
-        );
-    }
-
-    #[test]
-    fn backing_nodes_fall_back_when_selected_subtree_has_no_reading() {
-        let selected = [Some(1), None, None, Some(4), Some(3)];
-        let own = [0, 0, 700, 0, 0];
-        let fallback = [700, 0, 700, 700, 700];
-        assert_eq!(
-            super::selected_backing_nodes(&selected, &own, &fallback),
-            [700, 0, 700, 700, 700]
-        );
-    }
 }

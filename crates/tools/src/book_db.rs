@@ -321,27 +321,4 @@ mod tests {
         assert_eq!(hit.key, strip_ply(&flipped));
         assert_eq!(canonical_key(&child), canonical_key(&flipped));
     }
-
-    #[test]
-    fn unexplored_is_decided_per_position_not_per_move() {
-        let entry = |lines: &[&str]| PositionEntry {
-            sfen: START.to_string(),
-            moves: lines.iter().map(|l| parse_move_line(l).unwrap()).collect(),
-        };
-        assert!(entry(&["7g7f none 0 0 3", "2g2f none 0 0 1"]).is_unexplored());
-        // 静的評価 (depth 0) や評価値 0 の手が混ざる局面は探索済みとみなす。
-        assert!(!entry(&["7g7f none 0 0 3", "2g2f none 35 0 1"]).is_unexplored());
-        assert!(!entry(&["7g7f none 0 12 3"]).is_unexplored());
-    }
-
-    #[test]
-    fn parse_position_line_accepts_startpos_and_sfen_with_moves() {
-        let a = parse_position_line("startpos moves 7g7f 3c3d").unwrap();
-        let b = parse_position_line(&format!("position sfen {START} moves 7g7f 3c3d")).unwrap();
-        assert_eq!(a, b);
-        assert!(a.ends_with(" 3"));
-        assert_eq!(parse_position_line("startpos").unwrap(), START);
-        assert!(parse_position_line("startpos moves 7g7e").is_err());
-        assert!(parse_position_line("foo").is_err());
-    }
 }

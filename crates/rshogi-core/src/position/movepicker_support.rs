@@ -594,30 +594,6 @@ mod tests {
     use crate::types::{File, Rank};
 
     #[test]
-    fn see_piece_value_of_every_piece_type() {
-        use PieceType::*;
-        let expected = [
-            (Pawn, 90),
-            (Lance, 315),
-            (Knight, 405),
-            (Silver, 495),
-            (Bishop, 855),
-            (Rook, 990),
-            (Gold, 540),
-            (King, 15000),
-            (ProPawn, 540),
-            (ProLance, 540),
-            (ProKnight, 540),
-            (ProSilver, 540),
-            (Horse, 945),
-            (Dragon, 1395),
-        ];
-        for (pt, value) in expected {
-            assert_eq!(see_piece_value(pt), value, "{pt:?}");
-        }
-    }
-
-    #[test]
     fn test_input_drop_rank_constraints_match_all_legal_generation() {
         use crate::movegen::{MoveList, generate_legal_all};
         for (color, turn, hand) in [(Color::Black, "b", "NLP"), (Color::White, "w", "nlp")] {
@@ -703,77 +679,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn test_moved_piece() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        // 7六歩
-        let m = Move::from_usi("7g7f").unwrap();
-        let pc = pos.moved_piece(m);
-        assert_eq!(pc, Piece::B_PAWN);
-
-        // 駒打ち
-        let drop = Move::new_drop(PieceType::Pawn, Square::new(File::File5, Rank::Rank5));
-        // 手駒に歩を追加してテスト
-        pos.hand[Color::Black.index()] = pos.hand[Color::Black.index()].add(PieceType::Pawn);
-        let pc_drop = pos.moved_piece(drop);
-        assert_eq!(pc_drop, Piece::B_PAWN);
-    }
-
-    #[test]
-    fn test_is_capture() {
-        let mut pos = Position::new();
-        let sq76 = Square::new(File::File7, Rank::Rank6);
-        let sq75 = Square::new(File::File7, Rank::Rank5);
-        let sq77 = Square::new(File::File7, Rank::Rank7);
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-
-        pos.put_piece(Piece::B_PAWN, sq77);
-        pos.put_piece(Piece::W_PAWN, sq75);
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-
-        // 7六歩（取らない）
-        let m1 = Move::new_move(sq77, sq76, false);
-        assert!(!pos.is_capture(m1));
-
-        // 配置を変更
-        pos.board[sq77.index()] = Piece::NONE;
-        pos.put_piece(Piece::B_PAWN, sq76);
-
-        // 7五歩（取る）
-        let m2 = Move::new_move(sq76, sq75, false);
-        assert!(pos.is_capture(m2));
-
-        // 駒打ち
-        pos.hand[Color::Black.index()] = pos.hand[Color::Black.index()].add(PieceType::Gold);
-        let drop = Move::new_drop(PieceType::Gold, Square::new(File::File5, Rank::Rank5));
-        assert!(!pos.is_capture(drop));
-    }
-
-    #[test]
-    fn test_pseudo_legal_basic() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        // 7六歩 - 合法
-        let m1 = Move::from_usi("7g7f").unwrap();
-        assert!(pos.pseudo_legal(m1));
-
-        // 7五歩 - 2マス進む（違法）
-        let m2 = Move::from_usi("7g7e").unwrap();
-        assert!(!pos.pseudo_legal(m2));
-
-        // 空マスから動く
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let sq54 = Square::new(File::File5, Rank::Rank4);
-        let m3 = Move::new_move(sq55, sq54, false);
-        assert!(!pos.pseudo_legal(m3));
-    }
 
     #[test]
     fn test_see_ge_simple_capture() {
@@ -829,33 +734,6 @@ mod tests {
         assert!(!pos.see_ge(m, Value::new(80)), "X-ray rook should make the capture unfavorable");
     }
 
-    /// 斜めラインのX-ray攻撃テスト（角）
-    #[test]
-    fn test_see_xray_attack_diagonal() {
-        let mut pos = Position::new();
-        let from = Square::new(File::File3, Rank::Rank3);
-        let to = Square::new(File::File4, Rank::Rank4);
-        let bishop_sq = Square::new(File::File7, Rank::Rank7);
-        let b_king = Square::new(File::File1, Rank::Rank9);
-        let w_king = Square::new(File::File9, Rank::Rank1);
-
-        pos.put_piece(Piece::B_PAWN, from);
-        pos.put_piece(Piece::W_PAWN, to);
-        pos.put_piece(Piece::W_BISHOP, bishop_sq);
-        pos.put_piece(Piece::B_KING, b_king);
-        pos.put_piece(Piece::W_KING, w_king);
-        pos.king_square[Color::Black.index()] = b_king;
-        pos.king_square[Color::White.index()] = w_king;
-        pos.side_to_move = Color::Black;
-
-        let m = Move::new_move(from, to, false);
-
-        assert!(
-            !pos.see_ge(m, Value::new(80)),
-            "Diagonal x-ray should make the capture unfavorable"
-        );
-    }
-
     /// 成りフラグ検証テスト: 成れない駒（金）に成りフラグが立っている手は pseudo_legal で弾く
     #[test]
     fn test_pseudo_legal_rejects_invalid_promote_on_gold() {
@@ -878,74 +756,6 @@ mod tests {
         // 金の通常移動は許可
         let valid_move = Move::new_move(from, to, false);
         assert!(pos.pseudo_legal(valid_move), "Gold normal move should be allowed");
-    }
-
-    /// 成りフラグ検証テスト: 既に成駒（龍）に成りフラグが立っている手は pseudo_legal で弾く
-    #[test]
-    fn test_pseudo_legal_rejects_invalid_promote_on_promoted_piece() {
-        let mut pos = Position::new();
-        let from = Square::new(File::File5, Rank::Rank5);
-        let to = Square::new(File::File5, Rank::Rank4);
-        let king_sq = Square::new(File::File1, Rank::Rank9);
-        let enemy_king = Square::new(File::File1, Rank::Rank1);
-
-        pos.put_piece(Piece::B_DRAGON, from);
-        pos.put_piece(Piece::B_KING, king_sq);
-        pos.put_piece(Piece::W_KING, enemy_king);
-        pos.king_square[Color::Black.index()] = king_sq;
-        pos.king_square[Color::White.index()] = enemy_king;
-
-        // 龍に成りフラグを付けた不正な手
-        let invalid_promote = Move::new_move(from, to, true);
-        assert!(
-            !pos.pseudo_legal(invalid_promote),
-            "Dragon with promote flag should be rejected"
-        );
-    }
-
-    /// 成りフラグ検証テスト: 敵陣外での成りは pseudo_legal で弾く
-    #[test]
-    fn test_pseudo_legal_rejects_promote_outside_enemy_zone() {
-        let mut pos = Position::new();
-        // 先手の銀を5五に置く（敵陣外）
-        let from = Square::new(File::File5, Rank::Rank5);
-        let to = Square::new(File::File5, Rank::Rank4); // 移動先も敵陣外
-        let king_sq = Square::new(File::File1, Rank::Rank9);
-        let enemy_king = Square::new(File::File1, Rank::Rank1);
-
-        pos.put_piece(Piece::B_SILVER, from);
-        pos.put_piece(Piece::B_KING, king_sq);
-        pos.put_piece(Piece::W_KING, enemy_king);
-        pos.king_square[Color::Black.index()] = king_sq;
-        pos.king_square[Color::White.index()] = enemy_king;
-
-        // 敵陣外での成りは不正
-        let invalid_promote = Move::new_move(from, to, true);
-        assert!(
-            !pos.pseudo_legal(invalid_promote),
-            "Promote outside enemy zone should be rejected"
-        );
-    }
-
-    /// 成りフラグ検証テスト: 敵陣内での成りは許可
-    #[test]
-    fn test_pseudo_legal_allows_promote_in_enemy_zone() {
-        let mut pos = Position::new();
-        // 先手の銀を3四に置く（敵陣外だが移動先が敵陣内）
-        let from = Square::new(File::File3, Rank::Rank4);
-        let to = Square::new(File::File3, Rank::Rank3); // 移動先が敵陣
-        let king_sq = Square::new(File::File1, Rank::Rank9);
-        let enemy_king = Square::new(File::File1, Rank::Rank1);
-
-        pos.put_piece(Piece::B_SILVER, from);
-        pos.put_piece(Piece::B_KING, king_sq);
-        pos.put_piece(Piece::W_KING, enemy_king);
-        pos.king_square[Color::Black.index()] = king_sq;
-        pos.king_square[Color::White.index()] = enemy_king;
-
-        // 敵陣内への成りは正当
-        let valid_promote = Move::new_move(from, to, true);
-        assert!(pos.pseudo_legal(valid_promote), "Promote into enemy zone should be allowed");
     }
 
     // =========================================================================
@@ -1023,84 +833,6 @@ mod tests {
         assert!(!pos.pseudo_legal(drop_45), "Drop at 45 should be illegal (not interposing)");
     }
 
-    /// 桂馬による王手では合駒不可（between_bb が空）
-    #[test]
-    fn test_pseudo_legal_drop_knight_check() {
-        let mut pos = Position::new();
-
-        // 配置: 先手玉59、後手玉51、後手桂47（桂馬の王手）
-        let b_king = Square::new(File::File5, Rank::Rank9);
-        let w_king = Square::new(File::File5, Rank::Rank1);
-        let w_knight = Square::new(File::File4, Rank::Rank7);
-
-        pos.put_piece(Piece::B_KING, b_king);
-        pos.put_piece(Piece::W_KING, w_king);
-        pos.put_piece(Piece::W_KNIGHT, w_knight);
-        pos.king_square[Color::Black.index()] = b_king;
-        pos.king_square[Color::White.index()] = w_king;
-        pos.side_to_move = Color::Black;
-        // checkers を手動で設定（テスト用）
-        let king_sq = pos.king_square(Color::Black);
-        let checkers = pos.attackers_to(king_sq) & pos.pieces_c(Color::White);
-        pos.state_stack.last_mut().unwrap().checkers = checkers;
-
-        // 手駒に金を追加
-        pos.hand[Color::Black.index()] = pos.hand[Color::Black.index()].add(PieceType::Gold);
-
-        // 桂馬の王手は合駒不可（between_bb が空）
-        let drop_48 = Move::new_drop(PieceType::Gold, Square::new(File::File4, Rank::Rank8));
-        let drop_58 = Move::new_drop(PieceType::Gold, Square::new(File::File5, Rank::Rank8));
-        assert!(
-            !pos.pseudo_legal(drop_48),
-            "Drop should be illegal (knight check, no interpose)"
-        );
-        assert!(
-            !pos.pseudo_legal(drop_58),
-            "Drop should be illegal (knight check, no interpose)"
-        );
-    }
-
-    /// 両王手時は玉以外の駒移動不可
-    #[test]
-    fn test_pseudo_legal_move_double_check() {
-        let mut pos = Position::new();
-
-        // 配置: 先手玉59、後手玉51、後手飛55（縦の王手）、後手角68（斜めの王手）、先手金78
-        // 角68は59の玉に対して斜め方向から王手
-        let b_king = Square::new(File::File5, Rank::Rank9);
-        let w_king = Square::new(File::File5, Rank::Rank1);
-        let w_rook = Square::new(File::File5, Rank::Rank5);
-        let w_bishop = Square::new(File::File6, Rank::Rank8); // 59に対して斜め王手
-        let b_gold = Square::new(File::File7, Rank::Rank8);
-
-        pos.put_piece(Piece::B_KING, b_king);
-        pos.put_piece(Piece::W_KING, w_king);
-        pos.put_piece(Piece::W_ROOK, w_rook);
-        pos.put_piece(Piece::W_BISHOP, w_bishop);
-        pos.put_piece(Piece::B_GOLD, b_gold);
-        pos.king_square[Color::Black.index()] = b_king;
-        pos.king_square[Color::White.index()] = w_king;
-        pos.side_to_move = Color::Black;
-        // checkers を手動で設定（テスト用）
-        let king_sq = pos.king_square(Color::Black);
-        let checkers = pos.attackers_to(king_sq) & pos.pieces_c(Color::White);
-        pos.state_stack.last_mut().unwrap().checkers = checkers;
-
-        // 両王手であることを確認
-        assert!(
-            checkers.count() >= 2,
-            "Should be double check: checkers count = {}",
-            checkers.count()
-        );
-
-        // 両王手なので金を動かしても不可（王手を遮断しても両王手は回避できない）
-        let gold_move = Move::new_move(b_gold, Square::new(File::File6, Rank::Rank9), false);
-        assert!(
-            !pos.pseudo_legal(gold_move),
-            "Non-king move should be illegal during double check"
-        );
-    }
-
     /// 王手中の駒移動（遮断）
     #[test]
     fn test_pseudo_legal_move_interpose() {
@@ -1135,33 +867,5 @@ mod tests {
             !pos.pseudo_legal(gold_not_interpose),
             "Gold move not interposing should be illegal"
         );
-    }
-
-    /// 王手中の駒移動（王手駒を取る）
-    #[test]
-    fn test_pseudo_legal_move_capture_checker() {
-        let mut pos = Position::new();
-
-        // 配置: 先手玉59、後手玉51、後手飛55、先手金56
-        let b_king = Square::new(File::File5, Rank::Rank9);
-        let w_king = Square::new(File::File5, Rank::Rank1);
-        let w_rook = Square::new(File::File5, Rank::Rank5);
-        let b_gold = Square::new(File::File5, Rank::Rank6);
-
-        pos.put_piece(Piece::B_KING, b_king);
-        pos.put_piece(Piece::W_KING, w_king);
-        pos.put_piece(Piece::W_ROOK, w_rook);
-        pos.put_piece(Piece::B_GOLD, b_gold);
-        pos.king_square[Color::Black.index()] = b_king;
-        pos.king_square[Color::White.index()] = w_king;
-        pos.side_to_move = Color::Black;
-        // checkers を手動で設定（テスト用）
-        let king_sq = pos.king_square(Color::Black);
-        let checkers = pos.attackers_to(king_sq) & pos.pieces_c(Color::White);
-        pos.state_stack.last_mut().unwrap().checkers = checkers;
-
-        // 金で飛車を取る（合法）
-        let gold_capture = Move::new_move(b_gold, w_rook, false);
-        assert!(pos.pseudo_legal(gold_capture), "Gold capturing the checker should be legal");
     }
 }

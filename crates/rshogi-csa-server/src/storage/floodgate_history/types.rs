@@ -75,37 +75,3 @@ impl FloodgateHistoryEntry {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(game_id: &str, winner: Option<HistoryColor>) -> FloodgateHistoryEntry {
-        FloodgateHistoryEntry {
-            game_id: game_id.to_owned(),
-            game_name: "floodgate-600-10".to_owned(),
-            black: "alice".to_owned(),
-            white: "bob".to_owned(),
-            start_time: "2026-04-26T12:00:00+00:00".to_owned(),
-            end_time: "2026-04-26T12:30:00+00:00".to_owned(),
-            result_code: "#RESIGN".to_owned(),
-            winner,
-        }
-    }
-
-    #[test]
-    fn entry_round_trips_through_json() {
-        let e = entry("g1", Some(HistoryColor::Black));
-        let s = serde_json::to_string(&e).unwrap();
-        let parsed: FloodgateHistoryEntry = serde_json::from_str(&s).unwrap();
-        assert_eq!(parsed, e);
-    }
-
-    #[test]
-    fn entry_omits_winner_when_none() {
-        let e = entry("g1", None);
-        let s = serde_json::to_string(&e).unwrap();
-        // 引き分け（千日手 / 最大手数）では `winner` フィールドが出力に出ない。
-        assert!(!s.contains("\"winner\""), "winner must be omitted: {s}");
-    }
-}

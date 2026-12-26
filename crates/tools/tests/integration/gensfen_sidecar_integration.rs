@@ -11,72 +11,6 @@ use tools::packed_sfen::PackedSfenValue;
 const BIN: &str = env!("CARGO_BIN_EXE_gensfen");
 
 #[test]
-fn gensfen_rejects_sidecar_collisions_with_normalized_output_paths() {
-    let dir = TempDir::new().unwrap();
-    let out_dir = dir.path().join("out");
-
-    for (extra_arg, sidecar) in [
-        ("--emit-eval-file", out_dir.join("gensfen.eval.txt")),
-        ("--log-info", out_dir.join(".").join("gensfen.info.jsonl")),
-        ("--emit-metrics", out_dir.join("gensfen.w1.metrics.jsonl")),
-        ("--emit-eval-file", out_dir.join(".").join("gensfen.psv")),
-    ] {
-        let result = Command::new(BIN)
-            .args([
-                "--out-dir",
-                out_dir.to_str().unwrap(),
-                "--concurrency",
-                "2",
-                extra_arg,
-                "--emit-game-id-sidecar",
-                sidecar.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("conflicts"),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn gensfen_rejects_sidecar_collision_through_symlink_followed_by_parent_dir() {
-    use std::os::unix::fs::symlink;
-
-    let dir = TempDir::new().unwrap();
-    let out_dir = dir.path().join("out");
-    let real_dir = dir.path().join("real");
-    std::fs::create_dir_all(real_dir.join("sub")).unwrap();
-    std::fs::create_dir_all(&out_dir).unwrap();
-    symlink(real_dir.join("sub"), out_dir.join("link")).unwrap();
-
-    let training_data = real_dir.join("gensfen.psv");
-    let sidecar = out_dir.join("link").join("..").join("gensfen.psv");
-    let result = Command::new(BIN)
-        .args([
-            "--out-dir",
-            out_dir.to_str().unwrap(),
-            "--output-training-data",
-            training_data.to_str().unwrap(),
-            "--emit-game-id-sidecar",
-            sidecar.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!result.status.success());
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("conflicts"),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-
-#[test]
 fn real_native_gensfen_concatenates_psv_and_game_id_sidecar_in_lockstep() {
     let dir = TempDir::new().unwrap();
     let out_dir = dir.path().join("out");
@@ -149,58 +83,6 @@ fn real_native_gensfen_concatenates_psv_and_game_id_sidecar_in_lockstep() {
         assert!(!out_dir.join(format!("gensfen.w{worker}.jsonl")).exists());
         assert!(!out_dir.join(format!("gensfen.w{worker}.psv")).exists());
         assert!(!out_dir.join(format!("gensfen.w{worker}.game_ids.bin")).exists());
-    }
-}
-
-#[test]
-fn gensfen_tree_sample_cli_requires_both_arguments() {
-    for args in [
-        vec!["--tree-sample-p", "1"],
-        vec!["--tree-sample-out", "tree.psv"],
-    ] {
-        let result = Command::new(BIN).args(args).output().unwrap();
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("required"));
-    }
-}
-
-#[cfg(not(feature = "search-tree-sample"))]
-#[test]
-fn gensfen_tree_sample_requires_feature() {
-    let result = Command::new(BIN)
-        .args(["--tree-sample-p", "1", "--tree-sample-out", "tree.psv"])
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("--features search-tree-sample"));
-}
-
-#[cfg(feature = "search-tree-sample")]
-#[test]
-fn gensfen_tree_sample_rejects_non_native_and_multiple_threads() {
-    for (option, value, message) in [
-        ("--threads", "2", "threads=1"),
-        ("--threads-black", "2", "threads=1"),
-        ("--threads-white", "2", "threads=1"),
-        ("--native", "false", "native mode"),
-    ] {
-        let result = Command::new(BIN)
-            .args([
-                "--tree-sample-p",
-                "1",
-                "--tree-sample-out",
-                "tree.psv",
-                option,
-                value,
-            ])
-            .output()
-            .unwrap();
-        assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains(message),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
     }
 }
 

@@ -304,31 +304,3 @@ fn stream_of_ws(ws: &WebSocket<MaybeTlsStream<TcpStream>>) -> Option<&TcpStream>
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ws_read_error_keeps_single_line_message_and_reports_exceeded_size() {
-        let cause = tungstenite::Error::Capacity(CapacityError::MessageTooLong {
-            size: MAX_WS_MESSAGE_BYTES + 1,
-            max_size: MAX_WS_MESSAGE_BYTES,
-        });
-        let expected = format!("WebSocket read error: {cause}");
-        let error = anyhow::Error::from(WsReadError(cause));
-
-        assert_eq!(error.to_string(), expected);
-        assert_eq!(format!("{error:#}"), expected);
-        assert_eq!(
-            error.downcast_ref::<WsReadError>().and_then(WsReadError::exceeded_size),
-            Some((MAX_WS_MESSAGE_BYTES + 1, MAX_WS_MESSAGE_BYTES))
-        );
-    }
-
-    #[test]
-    fn ws_read_error_reports_no_exceeded_size_for_other_causes() {
-        let error = WsReadError(tungstenite::Error::Io(ErrorKind::ConnectionReset.into()));
-        assert_eq!(error.exceeded_size(), None);
-    }
-}

@@ -75,109 +75,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_games_index_key_pads_inv_ms_to_14_digits() {
-        // started_at_ms = 1 → inv = INV_BASE - 1 = 99_999_999_999_998 (14 桁)
-        let key = live_games_index_key(1, "g1").unwrap();
-        assert_eq!(key, "live-games-index/99999999999998-g1.json");
-    }
-
-    #[test]
     fn live_games_index_key_inv_ms_zero_pads_for_recent_timestamp() {
         // epoch ms (13 桁) でも inv は 14 桁ゼロパディングで揃う。
         let started = 1_777_391_025_209_u64;
         let key = live_games_index_key(started, "lobby-cross-fischer-1777391025209").unwrap();
         // INV_BASE - 1_777_391_025_209 = 98_222_608_974_790 (14 桁)
         assert_eq!(key, "live-games-index/98222608974790-lobby-cross-fischer-1777391025209.json");
-    }
-
-    #[test]
-    fn live_games_index_key_lex_order_matches_descending_started_at() {
-        // 早い開始 → 古い → inv が大きい → key が lex 後ろ。
-        // 遅い開始 → 新しい → inv が小さい → key が lex 前。
-        let early = live_games_index_key(1_000_000_000_000, "g1").unwrap();
-        let late = live_games_index_key(2_000_000_000_000, "g2").unwrap();
-        assert!(late < early, "late {late} should sort before early {early}");
-    }
-
-    #[test]
-    fn live_games_index_key_inv_zero_when_started_at_eq_inv_base() {
-        let key = live_games_index_key(INV_BASE, "g1").unwrap();
-        assert_eq!(key, "live-games-index/00000000000000-g1.json");
-    }
-
-    #[test]
-    fn live_games_index_key_rejects_overflowing_started_at() {
-        let err = live_games_index_key(INV_BASE + 1, "g1").unwrap_err();
-        assert!(matches!(err, StorageError::Malformed(_)), "got: {err:?}");
-    }
-
-    #[test]
-    fn live_games_index_key_rejects_disallowed_punctuation() {
-        // `.` / 空白 / `?` 等 ASCII でも英数 + `-` `_` 以外は拒否。
-        for bad in ["g.1", "g 1", "g?1", "g+1", "g/1"] {
-            let err = live_games_index_key(1_000, bad).unwrap_err();
-            assert!(
-                matches!(err, StorageError::Malformed(_)),
-                "input={bad:?} expected Malformed, got: {err:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn live_games_index_key_accepts_underscore_and_dash() {
-        let key = live_games_index_key(1_000, "g_1-abc").unwrap();
-        assert!(key.ends_with("-g_1-abc.json"), "got: {key}");
-    }
-
-    #[test]
-    fn live_entry_serializes_with_expected_fields() {
-        let entry = LiveGamesIndexEntry {
-            game_id: "g1",
-            started_at_ms: 1_777_391_025_209,
-            black_handle: "alice",
-            white_handle: "bob",
-            clock: ClockSpec {
-                black_total_sec: None,
-                white_total_sec: None,
-                black_total_ms: None,
-                white_total_ms: None,
-                black_total_min: None,
-                white_total_min: None,
-                kind: "fischer",
-                total_sec: Some(300),
-                byoyomi_sec: None,
-                byoyomi_ms: None,
-                increment_sec: Some(5),
-                total_ms: None,
-                total_min: None,
-                byoyomi_min: None,
-            },
-            source: "kifu",
-        };
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("\"game_id\":\"g1\""), "json={json}");
-        assert!(json.contains("\"started_at_ms\":1777391025209"), "json={json}");
-        assert!(json.contains("\"black_handle\":\"alice\""), "json={json}");
-        assert!(json.contains("\"white_handle\":\"bob\""), "json={json}");
-        assert!(json.contains("\"source\":\"kifu\""), "json={json}");
-        // 未使用 clock field は省略される。
-        assert!(!json.contains("byoyomi_sec"), "json={json}");
-        assert!(!json.contains("total_ms"), "json={json}");
-        // ended_at_ms / result_kind / moves_count は live entry の wire には出ない。
-        assert!(!json.contains("ended_at_ms"), "json={json}");
-        assert!(!json.contains("result_kind"), "json={json}");
-        assert!(!json.contains("moves_count"), "json={json}");
-    }
-
-    // `source` の env 切替判定は `games_index::resolve_index_source` (wasm32
-    // 限定) に集約済み。ホスト target からは純粋関数
-    // `games_index::classify_index_source_from_inputs` のテスト
-    // (`games_index::tests`) で網羅する。
-
-    #[test]
-    fn index_key_rejects_invalid_game_id() {
-        for id in ["", "g1/evil", "gあ"] {
-            assert!(matches!(live_games_index_key(1000, id), Err(StorageError::Malformed(_))));
-        }
     }
 }

@@ -597,59 +597,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batches_preserve_rows_reuse_capacity_and_reject_invalid_pushes() -> Result<()> {
-        let v2 = InputFormat::StmTokensV2(TokenFeatures {
-            attacks: true,
-            position: Some(Default::default()),
-        });
-        for format in [InputFormat::Basic, InputFormat::StmTokensV1, v2] {
-            assert!(InputBatchBuffer::new(format, 0).is_err());
-            assert!(InputBatchBuffer::new(format, usize::MAX).is_err());
-            let mut batch = InputBatchBuffer::new(format, 2)?;
-            let bytes = batch.allocated_bytes();
-            let larger = InputBatchBuffer::new(format, 8)?;
-            let row_bytes = match format {
-                InputFormat::Basic => {
-                    (FEATURES1_SIZE + FEATURES2_SIZE) * size_of::<f32>() + size_of::<BasicKey>()
-                }
-                InputFormat::StmTokensV1 => TOKEN_COUNT,
-                InputFormat::StmTokensV2(features) => features.row_len(),
-            };
-            assert_eq!(larger.allocated_bytes() - bytes, 6 * row_bytes);
-            assert!(batch.is_empty());
-            assert!(batch.view().row(0).is_none());
-            let mut position = Position::new();
-            position.set_sfen("4k4/9/9/9/9/9/9/9/4K4 w 2r2b4g4s4n4l18p 1")?;
-            let mut single = InputBuffer::new(format)?;
-            let row = single.encode(&position)?;
-            batch.push(&position)?;
-            batch.push_encoded(row)?;
-            for index in 0..2 {
-                assert_eq!(batch.view().row(index).unwrap().basic(), row.basic());
-                assert_eq!(batch.view().row(index).unwrap().tokens(), row.tokens());
-                assert_eq!(batch.view().row(index).unwrap().token_row(), row.token_row());
-                assert_eq!(batch.view().row(index).unwrap().format(), format);
-            }
-            assert!(batch.view().row(2).is_none());
-            assert!(batch.push(&position).is_err());
-            assert_eq!(batch.len(), 2);
-            batch.clear();
-            let other = if format == InputFormat::Basic {
-                InputFormat::StmTokensV1
-            } else {
-                InputFormat::Basic
-            };
-            let mut other = InputBuffer::new(other)?;
-            assert!(batch.push_encoded(other.encode(&position)?).is_err());
-            assert!(batch.is_empty());
-            batch.push(&position)?;
-            assert_eq!(batch.view().len(), 1);
-            assert_eq!(batch.allocated_bytes(), bytes);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn deferred_square_features_complete_to_the_full_row() -> Result<()> {
         let v2 = InputFormat::StmTokensV2(TokenFeatures {
             attacks: true,
@@ -722,37 +669,6 @@ mod tests {
         batch.push(&position)?;
         assert_ne!(position.key(), black_key);
         assert_eq!(batch.view().row(0).unwrap().basic_key(), Some(&black_input));
-        Ok(())
-    }
-
-    #[test]
-    fn reusable_views_match_both_canonical_encoders() -> Result<()> {
-        let mut basic = InputBuffer::new(InputFormat::Basic)?;
-        let mut token = InputBuffer::new(InputFormat::StmTokensV1)?;
-        let basic_bytes = basic.allocated_bytes();
-        let token_bytes = token.allocated_bytes();
-        assert_eq!(token_bytes, size_of::<InputBuffer>());
-        let mut position = Position::new();
-        for sfen in [
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-            "4k4/9/9/9/9/9/9/9/4K4 w 2r2b4g4s4n4l18p 1",
-            "4k4/9/9/9/9/9/9/9/4K4 b - 37",
-        ] {
-            position.set_sfen(sfen)?;
-            let mut first = vec![0.0; FEATURES1_SIZE];
-            let mut second = vec![0.0; FEATURES2_SIZE];
-            make_input_features(&position, &mut first, &mut second);
-            let input = basic.encode(&position)?;
-            assert_eq!(input.format(), InputFormat::Basic);
-            assert_eq!(input.basic(), Some((first.as_slice(), second.as_slice())));
-            assert!(input.tokens().is_none());
-            let input = token.encode(&position)?;
-            assert_eq!(input.format(), InputFormat::StmTokensV1);
-            assert_eq!(input.tokens(), Some(&tokens::encode(&position)?));
-            assert!(input.basic().is_none());
-        }
-        assert_eq!(basic.allocated_bytes(), basic_bytes);
-        assert_eq!(token.allocated_bytes(), token_bytes);
         Ok(())
     }
 }

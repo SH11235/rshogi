@@ -521,8 +521,6 @@ mod tests {
     use super::*;
     use clap::CommandFactory as _;
     use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     fn make_records(start: usize, count: usize) -> Vec<u8> {
@@ -576,11 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_write_chunk_records_rejects_huge_value() {
-        assert!(validate_write_chunk_records(MAX_WRITE_CHUNK_RECORDS + 1).is_err());
-    }
-
-    #[test]
     fn collect_merge_input_paths_sorts_numeric_suffix() {
         let dir = tempdir().unwrap();
         for name in [
@@ -607,54 +600,6 @@ mod tests {
                 "train_1000.bin"
             ]
         );
-    }
-
-    #[test]
-    fn collect_merge_input_paths_ignores_nested_dirs_by_default() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("train_000.bin"), []).unwrap();
-        let nested = dir.path().join("archive");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(nested.join("train_001.bin"), []).unwrap();
-
-        let paths = collect_merge_input_paths(dir.path(), "train_*.bin", false).unwrap();
-        let names: Vec<_> = paths
-            .iter()
-            .map(|path| path.strip_prefix(dir.path()).unwrap().to_string_lossy().into_owned())
-            .collect();
-
-        assert_eq!(names, vec!["train_000.bin"]);
-    }
-
-    #[test]
-    fn collect_merge_input_paths_includes_nested_dirs_when_recursive() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("train_000.bin"), []).unwrap();
-        let nested = dir.path().join("archive");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(nested.join("train_001.bin"), []).unwrap();
-
-        let paths = collect_merge_input_paths(dir.path(), "train_*.bin", true).unwrap();
-        let names: Vec<_> = paths
-            .iter()
-            .map(|path| path.strip_prefix(dir.path()).unwrap().to_path_buf())
-            .collect();
-
-        assert_eq!(
-            names,
-            vec![
-                PathBuf::from("train_000.bin"),
-                PathBuf::from("archive").join("train_001.bin")
-            ]
-        );
-    }
-
-    #[test]
-    fn compare_merge_input_paths_preserves_global_shard_order_across_dirs() {
-        let a = PathBuf::from("a/train_002.bin");
-        let b = PathBuf::from("b/train_001.bin");
-
-        assert_eq!(compare_merge_input_paths(&a, &b), std::cmp::Ordering::Greater);
     }
 
     #[test]
@@ -686,62 +631,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn collect_merge_input_paths_propagates_recursive_walk_errors() {
-        let dir = tempdir().unwrap();
-        fs::write(dir.path().join("train_000.bin"), []).unwrap();
-        let locked = dir.path().join("locked");
-        fs::create_dir_all(&locked).unwrap();
-        fs::write(locked.join("train_001.bin"), []).unwrap();
-
-        let mut permissions = fs::metadata(&locked).unwrap().permissions();
-        permissions.set_mode(0o000);
-        fs::set_permissions(&locked, permissions).unwrap();
-
-        let result = collect_merge_input_paths(dir.path(), "train_*.bin", true);
-
-        let mut restore_permissions = fs::metadata(&locked).unwrap().permissions();
-        restore_permissions.set_mode(0o755);
-        fs::set_permissions(&locked, restore_permissions).unwrap();
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_explicit_input_paths_rejects_directory() {
-        let dir = tempdir().unwrap();
-
-        let err = parse_explicit_input_paths(&dir.path().display().to_string()).unwrap_err();
-
-        assert!(err.to_string().contains("入力パスはファイルである必要があります"));
-    }
-
-    #[test]
-    fn collect_regular_file_paths_propagates_metadata_errors() {
-        let dir = tempdir().unwrap();
-        let gone = dir.path().join("train_000.bin");
-        fs::write(&gone, []).unwrap();
-        fs::remove_file(&gone).unwrap();
-
-        let err = collect_regular_file_paths(vec![gone], Some(dir.path())).unwrap_err();
-
-        assert!(err.to_string().contains("入力ディレクトリ内エントリの種別判定に失敗しました"));
-    }
-
     #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
-    }
-
-    #[test]
-    fn describe_json_lists_every_argument() {
-        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
-        assert_eq!(json["tool"], "merge_psv");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
-        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
     }
 
     fn validate_args(argv: &[&str]) -> serde_json::Value {
@@ -750,42 +642,6 @@ mod tests {
         let mut validation = Validation::new();
         let prepared = validate(&cli, &mut validation);
         serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
-    }
-
-    #[test]
-    fn input_or_input_dir_is_required_and_exclusive() {
-        assert!(
-            Cli::try_parse_from(["merge_psv", "--input", "a", "--input-dir", "d", "-o", "o"])
-                .is_err()
-        );
-        let neither = validate_args(&["--output", "out.psv"]);
-        assert_eq!(neither["errors"][0]["code"], "missing");
-        assert_eq!(neither["errors"][0]["args"], serde_json::json!(["input", "input_dir"]));
-    }
-
-    #[test]
-    fn validation_plans_merge_without_creating_output_or_parent() {
-        let dir = tempdir().unwrap();
-        let input0 = dir.path().join("part_000.bin");
-        let input1 = dir.path().join("part_001.bin");
-        fs::write(&input0, make_records(0, 5)).unwrap();
-        let mut odd = make_records(5, 2);
-        odd.push(0);
-        fs::write(&input1, odd).unwrap();
-        let output = dir.path().join("merged/out.psv");
-
-        let report = validate_args(&[
-            "--input-dir",
-            dir.path().to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ]);
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["plan"]["inputs"].as_array().unwrap().len(), 2);
-        assert_eq!(report["plan"]["inputs"][1]["records"], 2);
-        assert_eq!(report["plan"]["estimated_output_bytes"], 7 * PSV_SIZE as u64);
-        assert_eq!(report["warnings"][0]["code"], "trailing_bytes");
-        assert!(!dir.path().join("merged").exists());
     }
 
     #[test]

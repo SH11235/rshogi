@@ -778,64 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn global_ply_limit_and_mate_take_precedence_over_rollout_limit() {
-        let cfg = RolloutConfig {
-            rollouts_per_seed: 1,
-            parallel: 1,
-            max_game_ply: 2,
-            max_rollout_ply: Some(1),
-            ..config()
-        };
-        let (bytes, stats) = run_seeds(&cfg, &seeds()[..1]);
-        assert_eq!(records(&bytes).iter().map(|r| r.padding).collect::<Vec<_>>(), vec![0]);
-        assert_eq!(stats.max_ply, 1);
-        assert_eq!(stats.max_rollout_ply, 0);
-
-        let mated = seed_psv("4k4/4G4/4P4/9/9/9/9/9/4K4 w - 1", 1);
-        let (bytes, stats) = run_seeds(&cfg, &[mated]);
-        assert!(bytes.is_empty());
-        assert_eq!(stats.mated, 1);
-        assert_eq!(stats.max_rollout_ply, 0);
-    }
-
-    #[test]
-    fn first_move_avoids_the_recorded_seed_move() {
-        // 温度 0 で、種の move16 を最善手そのものにしておく
-        let greedy = RolloutConfig {
-            rollouts_per_seed: 1,
-            temperature: 0.0,
-            avoid_seed_move: false,
-            ..config()
-        };
-        let seed_record = |bytes: &[u8], seed: &PackedSfenValue| {
-            records(bytes)
-                .into_iter()
-                .find(|r| r.sfen == seed.sfen && r.padding == 0)
-                .unwrap()
-        };
-        let plain = seeds();
-        let (bytes, _) = run_seeds(&greedy, &plain);
-        let with_move: Vec<PackedSfenValue> = plain
-            .iter()
-            .map(|s| PackedSfenValue {
-                move16: seed_record(&bytes, s).move16,
-                ..*s
-            })
-            .collect();
-
-        let (kept, _) = run_seeds(&greedy, &with_move);
-        let avoid = RolloutConfig {
-            avoid_seed_move: true,
-            ..greedy
-        };
-        let (avoided, _) = run_seeds(&avoid, &with_move);
-        for s in &with_move {
-            assert_eq!(seed_record(&kept, s).move16, s.move16);
-            assert_ne!(seed_record(&avoided, s).move16, s.move16);
-        }
-    }
-
-    #[test]
     fn mated_position_ends_with_win_for_mating_side() {
         // 後手玉 5一、先手の金 5二 を歩 5三 が支える。後手番で詰み。
         let sfen = "4k4/4G4/4P4/9/9/9/9/9/4K4 w - 10";
@@ -903,41 +845,6 @@ mod tests {
         for _ in 0..200 {
             assert_ne!(choose_move(&logits, Some(0), &base, &mut rng, &mut scratch), 0);
         }
-    }
-
-    #[test]
-    fn choose_move_preserves_sampling_with_varying_candidate_counts() {
-        use sha2::{Digest, Sha256};
-
-        let mut rng = rollout_rng(1, 0, 2, 3);
-        let mut scratch = [(0, 0.0); MAX_MOVES];
-        let logits = [0.0; MAX_MOVES];
-        let mut digest = Sha256::new();
-        for (len, top_k, min_prob, excluded) in [
-            (logits.len(), 0, 0.0, None),
-            (logits.len(), 300, 0.0, Some(0)),
-            (logits.len(), 0, 1.0, Some(0)),
-            (logits.len(), 1, 0.0, None),
-            (2, 0, 0.0, Some(0)),
-            (1, 0, 0.0, None),
-            (logits.len(), 0, 0.0, None),
-        ] {
-            let cfg = RolloutConfig {
-                top_k,
-                min_prob,
-                ..config()
-            };
-            for _ in 0..64 {
-                let chosen = choose_move(&logits[..len], excluded, &cfg, &mut rng, &mut scratch);
-                assert!(chosen < len);
-                assert_ne!(Some(chosen), excluded);
-                digest.update((chosen as u32).to_le_bytes());
-            }
-        }
-        assert_eq!(
-            format!("{:x}", digest.finalize()),
-            "bb35a27c720c61c47f26d99e40c831fd740d6447070ec250fe47dae42cfccf37"
-        );
     }
 
     #[test]

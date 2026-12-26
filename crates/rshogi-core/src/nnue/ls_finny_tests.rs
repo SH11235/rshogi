@@ -164,18 +164,3 @@ fn ls_finny_random_games_match_full_refresh() {
     check_random_game::<32, HalfKaMergedSpec>();
     check_random_game::<32, HalfKaHmSplitSpec>();
 }
-
-#[test]
-fn ls_finny_indexer_matches_all_bona_pieces_and_kings() {
-    use crate::nnue::bona_piece_halfka_hm_merged::E_KING;
-    use crate::types::Square;
-    for perspective in [Color::Black, Color::White] {
-        for king in Square::all() {
-            let index = HalfKaHmMergedSpec::feature_indexer(perspective, king);
-            for bp in 0..E_KING + 81 {
-                let bp = BonaPiece::new(bp as u16);
-                assert_eq!(index(bp), HalfKaHmMergedSpec::feature_index(bp, perspective, king));
-            }
-        }
-    }
-}

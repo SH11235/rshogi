@@ -62,7 +62,7 @@ cargo test -j 4 -p rshogi-core --lib --no-default-features --features edition-la
 `evaluate_with_bucket` が先手番・後手番ともスカラー変換＋従来の密 L1 と一致することを確認する。
 accumulator は直接入力し、このテストで使わない FT / PSQT / Threat 重みは確保しない。
 カーネル単体では乱数重み、i16 全域と境界入力、i32 bias の wrap、L1 の編集・差し替え・
-unwind、prepacked の copy-on-write を参照実装と照合する。
+prepacked の copy-on-write を参照実装と照合する。
 
 AVX-512 を持たない機械ではカーネルを実行せず、次の静的検査だけを行う。
 明示的な `--target` により build script / proc macro は host 向けに構築する。

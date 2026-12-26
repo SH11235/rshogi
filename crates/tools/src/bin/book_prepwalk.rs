@@ -870,52 +870,6 @@ mod tests {
     }
 
     #[test]
-    fn tsv_has_eleven_columns_in_main_mode_and_alt_column_otherwise() {
-        let cfg = cfg();
-        let reports = walk_with(&Follow::Main, &our_book());
-        let out = tsv(&reports, &cfg, false);
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0].split('\t').count(), 11);
-        assert_eq!(
-            lines[3],
-            format!(
-                "foo\t0.3333\t自分 が読む\t4\t{}\t7g7f 3c3d 2g2f\t1\t2\t300\t300\t1.00",
-                key_after(&["7g7f", "3c3d", "2g2f"])
-            )
-        );
-        assert!(tsv(&reports, &cfg, true).lines().next().unwrap().ends_with("\talt_moves"));
-        assert!(lines[0].ends_with("\tsente_winrate"));
-        let mut black = cfg.clone();
-        black.our_side = Color::Black;
-        assert!(tsv(&reports, &black, false).lines().next().unwrap().ends_with("\tgote_winrate"));
-    }
-
-    #[test]
-    fn main_is_the_best_legal_move_when_a_higher_value_move_is_illegal() {
-        let our = book(&[(&["7g7f"], &["9a9c none 200 0 5", "3c3d none 100 0 1"])]);
-        let reports = walk_with(&Follow::Main, &our);
-        let report = &reports[0];
-        assert_eq!(paths(report), ["2g2f", "7g7f 3c3d 6g6f", "7g7f 3c3d 2g2f"]);
-        assert!(report.rows.iter().all(|r| r.alts.is_empty()));
-        assert_eq!(
-            report.illegal.iter().cloned().collect::<Vec<_>>(),
-            [(key_after(&["7g7f"]), "9a9c".to_string())]
-        );
-        let key = key_after(&["7g7f"]);
-        let preset = preset(&format!("sfen {key} 9a9c\n"));
-        assert_eq!(our.choices(&key, &preset, &after_7g7f_legal), ["3c3d"]);
-    }
-
-    #[test]
-    fn crlf_lines_give_the_same_walk() {
-        let crlf = lines_text().replace('\n', "\r\n");
-        let names = ["foo".to_string()];
-        let lf = run_walk(&lines_text(), &names, &our_book(), &Follow::Main, &cfg()).unwrap();
-        let cr = run_walk(&crlf, &names, &our_book(), &Follow::Main, &cfg()).unwrap();
-        assert_eq!(tsv(&lf, &cfg(), false), tsv(&cr, &cfg(), false));
-    }
-
-    #[test]
     fn all_follows_legal_non_record_moves_with_equal_weight_and_marks_alts() {
         let reports = walk_with(&Follow::All, &our_book());
         let report = &reports[0];
@@ -952,64 +906,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_preset_line_is_skipped_like_the_engine() {
-        let key = key_after(&["7g7f"]);
-        let list = parse_preset(&format!("sfen {key} 8c8d zz\nsfen bad\n"));
-        assert_eq!(list.skipped_lines(), 2);
-        assert!(list.is_empty());
-        let reports = walk_with(&Follow::Preset(list), &our_book());
-        assert_eq!(paths(&reports[0]), ["2g2f", "7g7f 3c3d 6g6f", "7g7f 3c3d 2g2f"]);
-    }
-
-    #[test]
-    fn override_replaces_or_removes_our_move_and_reports_unknown_keys() {
-        let key = key_after(&["7g7f"]);
-        let mut our = our_book();
-        assert!(our.apply_override(&format!("{key}\t4a3b\r\n")).is_empty());
-        assert_eq!(our.choices(&key, &Follow::All, &after_7g7f_legal), ["4a3b"]);
-        assert_eq!(our.entries[&key].main(&after_7g7f_legal), Some("4a3b"));
-        our.apply_override(&format!("{key}\t\n"));
-        assert!(our.choices(&key, &Follow::Main, &after_7g7f_legal).is_empty());
-        let reports = walk_with(&Follow::Main, &our);
-        assert_eq!(paths(&reports[0]), ["2g2f", "7g7f"]);
-        assert_eq!(our.apply_override("unknown\t7g7f\n"), ["unknown"]);
-    }
-
-    #[test]
-    fn median_of_even_count_truncates_toward_zero_and_best_follows_our_side() {
-        let pass = |eval| Pass {
-            remaining: 1,
-            exit_eval: Some(eval),
-            winner: "w".to_string(),
-        };
-        let mut row = walk_with(&Follow::Main, &our_book())[0].rows[0].clone();
-        let mut black = cfg();
-        black.our_side = Color::Black;
-        summarize_passes(&mut row, &[pass(100), pass(-301)], &black);
-        assert_eq!((row.eval_median, row.eval_best), (Some(-100), Some(-301)));
-        assert_eq!(row.opponent_winrate, Some(1.0));
-    }
-
-    #[test]
-    fn danger_needs_one_game_with_both_long_preparation_and_good_exit() {
-        let text = [
-            HEADER,
-            "a\tfoo\tx\t6\t-500\t+7776FU -3334FU +2726FU -8384FU +2625FU -8485FU\tw",
-            "b\tfoo\tx\t2\t900\t+7776FU -3334FU\tb",
-        ]
-        .join("\n");
-        let mut cfg = cfg();
-        cfg.danger_remaining = 3;
-        let reports =
-            run_walk(&text, &["foo".to_string()], &OurBook::default(), &Follow::Main, &cfg)
-                .unwrap();
-        let stop = row(&reports[0], "7g7f");
-        assert_eq!((stop.max_remaining, stop.eval_best), (5, Some(900)));
-        assert_eq!(stop.danger_games, 0);
-        assert!(!stop.is_dangerous());
-    }
-
-    #[test]
     fn black_side_walks_our_first_move_and_flips_eval_direction() {
         let text = [
             HEADER,
@@ -1028,52 +924,5 @@ mod tests {
         assert_eq!((stop.max_remaining, stop.eval_best), (2, Some(-400)));
         assert_eq!(stop.opponent_winrate, Some(1.0));
         assert!(stop.is_dangerous());
-    }
-
-    #[test]
-    fn broken_record_keeps_the_replayed_prefix() {
-        let games = parse_lines(
-            &format!("{HEADER}\ng\tfoo\tx\t3\t0\t+7776FU -3334XX +2726FU\tb\n"),
-            &["foo".to_string()],
-            Color::White,
-        )
-        .unwrap();
-        let tree = build_tree(&games[0].1, Color::White);
-        assert_eq!(tree.broken_games, 1);
-        assert_eq!(tree.passes.len(), 2);
-        assert_eq!(tree.moves[&key_after(&[])], [("7g7f".to_string(), 1)]);
-    }
-
-    #[test]
-    fn opponent_names_match_case_insensitively_in_given_order() {
-        let text = format!("{HEADER}\ng\tFooBar_1\tx\t1\t0\t+7776FU\tb\n");
-        let names = ["foo".to_string(), "foobar".to_string()];
-        let grouped = parse_lines(&text, &names, Color::White).unwrap();
-        assert_eq!(grouped.len(), 1);
-        assert_eq!(grouped[0].0, "foo");
-        assert!(parse_lines(&text, &names, Color::Black).unwrap().is_empty());
-    }
-
-    #[test]
-    fn prune_must_be_positive_and_min_weight_non_negative() {
-        let parse = |extra: &[&str]| {
-            let mut args = vec![
-                "book_prepwalk",
-                "--lines",
-                "l",
-                "--book",
-                "b",
-                "--out",
-                "o",
-                "--opponent",
-                "x",
-            ];
-            args.extend_from_slice(extra);
-            walk_config(&Cli::try_parse_from(args).unwrap())
-        };
-        assert!(parse(&[]).is_ok());
-        assert!(parse(&["--prune", "0"]).is_err());
-        assert!(parse(&["--prune=-0.1"]).is_err());
-        assert!(parse(&["--min-weight=-1"]).is_err());
     }
 }

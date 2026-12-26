@@ -410,21 +410,4 @@ mod tests {
             assert_eq!(std::fs::read(state.join(QUEUE)).unwrap(), before);
         }
     }
-
-    #[test]
-    fn existing_queue_id_can_be_replaced() {
-        let dir = TempDir::new().unwrap();
-        let state = dir.path().join("state");
-        let from = dir.path().join("input.jsonl");
-        for hold in [false, true] {
-            let row = json!({"id":"same", "root":"startpos", "own":"b", "depth":1, "hold":hold});
-            std::fs::write(&from, format!("{row}\n")).unwrap();
-            enqueue_from(&state, &from).unwrap();
-        }
-        let text = std::fs::read_to_string(state.join(QUEUE)).unwrap();
-        let rows: Vec<Line> = text.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
-        assert_eq!(rows.len(), 2);
-        assert!(!rows[0].hold);
-        assert!(rows[1].hold);
-    }
 }

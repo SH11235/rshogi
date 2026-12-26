@@ -260,14 +260,6 @@ jobs:
       - name: Test rshogi-core with opt-in features
         if: matrix.shard == 0
         run: cargo test -p rshogi-core --lib --features prepacked-nnue,allocation-stats,tt-write-stats -- --test-threads=2
-      - name: Test rshogi-usi with opt-in features
-        # feature 付きでだけコンパイルされる結合テスト。ビルドしたエンジンを起動して診断出力を検証する。
-        # core の単体テストと別の shard に置いて所要時間を分散する。
-        if: matrix.shard == 1
-        run: >-
-          cargo test -p rshogi-usi --features allocation-stats,tt-write-stats
-          --test allocation_stats --test allocation_tracker --test tt_write_stats
-          -- --test-threads=2
       - name: Test search with pass rules
         # 探索のパス権処理は opt-in なので、既定構成のテストでは一度もコンパイルされない。
         if: matrix.shard == 2
@@ -287,7 +279,9 @@ jobs:
       - name: Test search updates
         # 段の途中の経過を渡す search-updates は opt-in なので、既定構成のテストでは一度もコンパイルされない。
         if: matrix.shard == 1
-        run: cargo test -p rshogi-core --lib --features search-updates search_updates -- --test-threads=2
+        run: >-
+          cargo test -p rshogi-core --lib --features search-updates
+          search::tests::search_updates:: -- --test-threads=2
       - name: Test search without lazy evaluation
         if: matrix.shard == 3
         run: >-

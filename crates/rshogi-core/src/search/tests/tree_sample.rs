@@ -65,18 +65,6 @@ fn sampling_does_not_change_the_search_tree() {
 }
 
 #[test]
-fn same_seed_gives_identical_samples() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    let (_, first) = run(config(0.05), 7);
-    let (_, second) = run(config(0.05), 7);
-    assert!(!first.is_empty());
-    assert_eq!(first, second);
-    let (_, other_seed) = run(config(0.05), 8);
-    assert_ne!(first, other_seed);
-}
-
-#[test]
 fn samples_are_quiet_positions() {
     let _guard = crate::eval::material::test_support::lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);

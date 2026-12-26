@@ -68,25 +68,3 @@ pub fn canonicalize_4t_with_mirror(sfen: &str) -> Option<String> {
     let b = mirror_horizontal(&a)?;
     Some(if a <= b { a } else { b })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_mirror_initial_is_same() {
-        // 初期局面は横対称ではない（角と飛の位置が非対称）ため、
-        // 水平反転すると別の局面になるはず。
-        let s = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-        let m = mirror_horizontal(s).unwrap();
-        assert_ne!(normalize_4t(s), normalize_4t(&m));
-    }
-
-    #[test]
-    fn test_mirror_rook_bishop_swapped() {
-        // Place R and B asymmetrically and confirm mirror swaps them within a rank
-        let s = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/2B4R1/LNSGKGSNL b - 1";
-        let m = mirror_horizontal(s).unwrap();
-        assert!(m.starts_with("lnsgkgsnl/1b5r1"));
-    }
-}

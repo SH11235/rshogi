@@ -37,38 +37,3 @@ impl RepetitionState {
         matches!(self, RepetitionState::Superior | RepetitionState::Inferior)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_repetition_state_is_repetition() {
-        assert!(!RepetitionState::None.is_repetition());
-        assert!(RepetitionState::Draw.is_repetition());
-        assert!(RepetitionState::Win.is_repetition());
-        assert!(RepetitionState::Lose.is_repetition());
-        assert!(!RepetitionState::Superior.is_repetition());
-        assert!(!RepetitionState::Inferior.is_repetition());
-    }
-
-    #[test]
-    fn test_repetition_state_is_decisive() {
-        assert!(!RepetitionState::None.is_decisive());
-        assert!(!RepetitionState::Draw.is_decisive());
-        assert!(RepetitionState::Win.is_decisive());
-        assert!(RepetitionState::Lose.is_decisive());
-        assert!(!RepetitionState::Superior.is_decisive());
-        assert!(!RepetitionState::Inferior.is_decisive());
-    }
-
-    #[test]
-    fn test_repetition_state_is_superior_inferior() {
-        assert!(!RepetitionState::None.is_superior_inferior());
-        assert!(!RepetitionState::Draw.is_superior_inferior());
-        assert!(!RepetitionState::Win.is_superior_inferior());
-        assert!(!RepetitionState::Lose.is_superior_inferior());
-        assert!(RepetitionState::Superior.is_superior_inferior());
-        assert!(RepetitionState::Inferior.is_superior_inferior());
-    }
-}

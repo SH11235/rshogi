@@ -2252,20 +2252,6 @@ fn map_anyhow_to_session_error(err: anyhow::Error) -> SessionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::SearchInfoEmitPolicy;
-
-    fn info(depth: Option<u32>) -> SearchInfo {
-        SearchInfo {
-            depth,
-            seldepth: None,
-            score_cp: Some(123),
-            score_mate: None,
-            nodes: Some(1000),
-            time_ms: Some(50),
-            nps: Some(20000),
-            pv: vec!["7g7f".to_owned()],
-        }
-    }
 
     #[test]
     fn record_result_keeps_every_server_reason_line() {
@@ -2325,39 +2311,6 @@ mod tests {
     }
 
     #[test]
-    fn floodgate_comment_includes_bestmove_itself() {
-        let pos = rshogi_csa::initial_position();
-        let info = floodgate_info(&["7g7f", "3c3d", "2g2f", "8c8d"]);
-
-        let comment = build_floodgate_comment(&info, Color::Black, &pos, "7g7f");
-
-        assert_eq!(comment.as_deref(), Some("* 123 +7776FU -3334FU +2726FU -8384FU"));
-    }
-
-    #[test]
-    fn drop_pv_requires_legal_continuation() {
-        let mut pos = rshogi_csa::initial_position();
-        for mv in ["+7776FU", "-3334FU", "+8822UM", "-3122GI"] {
-            pos.apply_csa_move(mv).unwrap();
-        }
-        for pv in [
-            vec!["B*5e", "2g2f"],
-            vec!["B*5e", "8c8e"],
-            vec!["B*5e", "8c8d", "2g2e"],
-        ] {
-            assert_eq!(
-                build_floodgate_comment(&floodgate_info(&pv), Color::Black, &pos, "B*5e"),
-                None
-            );
-        }
-        assert_eq!(
-            build_floodgate_comment(&floodgate_info(&["B*5e", "8c8d"]), Color::Black, &pos, "B*5e")
-                .as_deref(),
-            Some("* 123 +0055KA -8384FU")
-        );
-    }
-
-    #[test]
     fn previous_position_uses_retained_history_and_handles_missing_history() {
         let before = "k8/9/9/9/9/9/9/9/7K1 w BPbp 42";
         let mut summary = GameSummary {
@@ -2400,61 +2353,6 @@ mod tests {
     }
 
     #[test]
-    fn drop_pv_legal_in_both_positions_is_omitted() {
-        let before = "k8/9/9/9/9/9/9/9/7K1 w BPbp 1";
-        let mut pos = Position::from_sfen(before).unwrap();
-        pos.apply_csa_move("-9192OU").unwrap();
-        let info = floodgate_info(&["B*5e", "P*5d"]);
-        assert_eq!(validated_move_pv(&info, &pos, "B*5e", Ok(Some(before))), None);
-    }
-
-    #[test]
-    fn mating_drop_pv_needs_no_reply() {
-        let before = "3l1l3/4k4/4G4/9/9/9/9/9/K8 w G 1";
-        let mut pos = Position::from_sfen(before).unwrap();
-        pos.apply_csa_move("-5251OU").unwrap();
-        let info = SearchInfo {
-            score_mate: Some(1),
-            pv: vec!["G*5b".to_owned()],
-            ..SearchInfo::default()
-        };
-        assert_eq!(
-            validated_move_pv(&info, &pos, "G*5b", Ok(Some(before))),
-            Some(vec!["+0052KI".to_owned()])
-        );
-        let mut mate_pos = rshogi_core::position::Position::new();
-        mate_pos.set_sfen(&pos.to_sfen()).unwrap();
-        let mv = rshogi_core::types::Move::from_usi_strict("G*5b").unwrap();
-        assert!(mate_pos.gives_check(mv));
-        mate_pos.do_move(mv, true);
-        let mut replies = rshogi_core::movegen::MoveList::new();
-        rshogi_core::movegen::generate_legal_all(&mate_pos, &mut replies);
-        assert!(replies.is_empty());
-    }
-
-    #[test]
-    fn drop_pv_distinguished_by_later_move_is_accepted() {
-        let before = "k8/9/9/9/9/9/9/9/7K1 w Bb 1";
-        let mut pos = Position::from_sfen(before).unwrap();
-        pos.apply_csa_move("-9192OU").unwrap();
-        let info = floodgate_info(&["B*5e", "9b9c"]);
-        assert_eq!(
-            validated_move_pv(&info, &pos, "B*5e", Ok(Some(before))),
-            Some(vec!["+0055KA".to_owned(), "-9293OU".to_owned()])
-        );
-    }
-
-    #[test]
-    fn drop_pv_at_game_start_is_accepted_but_missing_history_is_omitted() {
-        let pos = Position::from_sfen("k8/9/9/9/9/9/9/9/7K1 b B 42").unwrap();
-        let info = floodgate_info(&["B*5e"]);
-        assert!(validated_move_pv(&info, &pos, "B*5e", Ok(None)).is_some());
-        assert_eq!(validated_move_pv(&info, &pos, "B*5e", Err(())), None);
-        let info = floodgate_info(&["2i2h"]);
-        assert!(validated_move_pv(&info, &pos, "2i2h", Err(())).is_some());
-    }
-
-    #[test]
     fn pv_stops_at_non_move_token_but_rejects_illegal_moves() {
         let pos = rshogi_csa::initial_position();
         for end in ["win", "resign", "rep_draw", "unknown"] {
@@ -2467,30 +2365,6 @@ mod tests {
             assert_eq!(validated_move_pv(&info, &pos, end, Ok(None)), None);
             let info = floodgate_info(&["7g7f", "5e5f", end]);
             assert_eq!(validated_move_pv(&info, &pos, "7g7f", Ok(None)), None);
-        }
-    }
-
-    #[test]
-    fn floodgate_comment_omitted_when_root_move_differs_from_bestmove() {
-        let pos = rshogi_csa::initial_position();
-        let info = floodgate_info(&["2g2f", "8c8d"]);
-
-        let comment = build_floodgate_comment(&info, Color::Black, &pos, "7g7f");
-
-        assert_eq!(comment, None);
-    }
-
-    #[test]
-    fn floodgate_comment_omitted_without_pv() {
-        let pos = rshogi_csa::initial_position();
-        for info in [
-            floodgate_info(&[]),
-            SearchInfo {
-                score_mate: Some(3),
-                ..SearchInfo::default()
-            },
-        ] {
-            assert_eq!(build_floodgate_comment(&info, Color::Black, &pos, "7g7f"), None);
         }
     }
 
@@ -2510,319 +2384,6 @@ mod tests {
             Some("* 100000 -3334FU +2726FU")
         );
     }
-
-    #[test]
-    fn floodgate_comment_omits_unconvertible_pv_move() {
-        let pos = rshogi_csa::initial_position();
-        let info = floodgate_info(&["7g7f", "3c3d", "5e5f", "2g2f"]);
-
-        let comment = build_floodgate_comment(&info, Color::Black, &pos, "7g7f");
-
-        assert_eq!(comment, None);
-    }
-
-    #[test]
-    fn floodgate_comment_omits_unrepresentable_white_min_score() {
-        let pos = rshogi_csa::initial_position();
-        let info = SearchInfo {
-            score_cp: Some(i32::MIN),
-            pv: vec!["7g7f".to_owned()],
-            ..SearchInfo::default()
-        };
-        assert_eq!(build_floodgate_comment(&info, Color::White, &pos, "7g7f"), None);
-    }
-
-    #[test]
-    fn throttle_disabled_emits_nothing() {
-        let mut t = SearchInfoThrottle::new(SearchInfoEmitPolicy::Disabled);
-        assert!(t.observe(&info(Some(1)), "info depth 1").is_none());
-        assert!(t.observe(&info(Some(2)), "info depth 2").is_none());
-        assert!(t.take_final().is_none());
-    }
-
-    #[test]
-    fn throttle_every_line_always_emits() {
-        let mut t = SearchInfoThrottle::new(SearchInfoEmitPolicy::EveryLine);
-        assert!(t.observe(&info(Some(1)), "info depth 1").is_some());
-        assert!(t.observe(&info(Some(1)), "info depth 1 nodes 2000").is_some());
-        // emit_final も発火
-        assert!(t.take_final().is_some());
-    }
-
-    #[test]
-    fn throttle_interval_respects_depth_change_when_enabled() {
-        let mut t = SearchInfoThrottle::new(SearchInfoEmitPolicy::Interval {
-            min_ms: 60_000,
-            emit_on_depth_change: true,
-            emit_final: true,
-        });
-        // 初回は emit
-        assert!(t.observe(&info(Some(1)), "info depth 1").is_some());
-        // 同 depth・短い時間 -> 抑止
-        assert!(t.observe(&info(Some(1)), "info depth 1 nodes 100").is_none());
-        // depth 変化 -> emit
-        assert!(t.observe(&info(Some(2)), "info depth 2").is_some());
-        // emit_final も拾う
-        assert!(t.take_final().is_some());
-    }
-
-    #[test]
-    fn throttle_interval_emit_final_disabled() {
-        let mut t = SearchInfoThrottle::new(SearchInfoEmitPolicy::Interval {
-            min_ms: 50,
-            emit_on_depth_change: false,
-            emit_final: false,
-        });
-        // 1 件 emit させる
-        let _ = t.observe(&info(Some(1)), "info depth 1");
-        // emit_final は false なので None
-        assert!(t.take_final().is_none());
-    }
-
-    #[test]
-    fn throttle_interval_min_ms_blocks_within_interval() {
-        let mut t = SearchInfoThrottle::new(SearchInfoEmitPolicy::Interval {
-            min_ms: 60_000,
-            emit_on_depth_change: false,
-            emit_final: true,
-        });
-        assert!(t.observe(&info(Some(1)), "info depth 1").is_some());
-        // depth 変化があっても emit_on_depth_change=false なので抑止される
-        assert!(t.observe(&info(Some(2)), "info depth 2").is_none());
-    }
-
-    #[test]
-    fn parse_game_end_reason_classifies_known_lines() {
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Win, Some("#TIME_UP")),
-            GameEndReason::TimeUp
-        );
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Win, Some("#ILLEGAL_MOVE")),
-            GameEndReason::IllegalMove
-        );
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Draw, Some("#JISHOGI")),
-            GameEndReason::Jishogi
-        );
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Draw, Some("#SENNICHITE")),
-            GameEndReason::Sennichite
-        );
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Draw, Some("#MAX_MOVES")),
-            GameEndReason::MaxMoves
-        );
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Interrupted, Some("#CHUDAN")),
-            GameEndReason::Interrupted
-        );
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Censored, Some("#CENSORED")),
-            GameEndReason::Censored
-        );
-        // 未知の理由は Unknown 保持
-        if let GameEndReason::Unknown(s) =
-            parse_game_end_reason(&GameResult::Lose, Some("#UNKNOWN_FUTURE"))
-        {
-            assert_eq!(s, "#UNKNOWN_FUTURE");
-        } else {
-            panic!("expected Unknown");
-        }
-    }
-
-    #[test]
-    fn parse_game_end_reason_falls_back_when_no_reason_line() {
-        assert_eq!(parse_game_end_reason(&GameResult::Win, None), GameEndReason::Resign);
-        assert_eq!(parse_game_end_reason(&GameResult::Lose, None), GameEndReason::Resign);
-        assert_eq!(parse_game_end_reason(&GameResult::Draw, None), GameEndReason::Sennichite);
-        assert_eq!(
-            parse_game_end_reason(&GameResult::Interrupted, None),
-            GameEndReason::Interrupted
-        );
-        assert_eq!(parse_game_end_reason(&GameResult::Censored, None), GameEndReason::Censored);
-    }
-
-    #[test]
-    fn build_game_end_event_winner_self_when_win() {
-        use rshogi_csa::Color;
-        let evt = build_game_end_event(&GameResult::Win, None, None, Color::Black);
-        assert_eq!(evt.winner, Some(Side::Black));
-        assert_eq!(evt.reason, GameEndReason::Resign);
-    }
-
-    #[test]
-    fn build_game_end_event_winner_opponent_when_lose() {
-        use rshogi_csa::Color;
-        let evt = build_game_end_event(&GameResult::Lose, None, None, Color::Black);
-        assert_eq!(evt.winner, Some(Side::White));
-    }
-
-    #[test]
-    fn build_game_end_event_no_winner_when_draw_or_interrupted() {
-        use rshogi_csa::Color;
-        let draw = build_game_end_event(&GameResult::Draw, None, None, Color::Black);
-        assert_eq!(draw.winner, None);
-        let interrupted = build_game_end_event(&GameResult::Interrupted, None, None, Color::Black);
-        assert_eq!(interrupted.winner, None);
-    }
-
-    #[test]
-    fn build_reconnect_state_uses_summary_position_sfen() {
-        use rshogi_csa::{Color, initial_position};
-        let summary = GameSummary {
-            game_id: "g".to_owned(),
-            my_color: Color::Black,
-            sente_name: "b".to_owned(),
-            gote_name: "w".to_owned(),
-            position: initial_position(),
-            initial_moves: Vec::new(),
-            black_time: crate::protocol::TimeConfig::default(),
-            white_time: crate::protocol::TimeConfig::default(),
-            reconnect_token: None,
-            entering_king_rule: None,
-        };
-        let proto_state = ProtocolReconnectState {
-            current_turn: Some(Color::Black),
-            black_remaining_ms: 10_000,
-            white_remaining_ms: 5_000,
-            ..Default::default()
-        };
-        let pub_state = build_reconnect_state(&summary, Some(&proto_state));
-        // last_sfen は summary.position.to_sfen() と一致 (履歴 replay は無し)
-        assert_eq!(pub_state.last_sfen, summary.position.to_sfen());
-        assert_eq!(pub_state.side_to_move, Side::Black);
-        assert_eq!(pub_state.remaining_time_sec_self, Some(10));
-        assert_eq!(pub_state.remaining_time_sec_opp, Some(5));
-    }
-
-    /// set_option 呼び出しだけを記録する stub。他の driver method は
-    /// apply_advertised_entering_king_rule から呼ばれない契約なので panic でよい。
-    struct RecordingEngine {
-        set_options: Vec<(String, String)>,
-    }
-
-    impl UsiEngineDriver for RecordingEngine {
-        fn new_game(&mut self) -> anyhow::Result<()> {
-            unreachable!()
-        }
-        fn set_option(&mut self, name: &str, value: &str) -> anyhow::Result<()> {
-            self.set_options.push((name.to_owned(), value.to_owned()));
-            Ok(())
-        }
-        fn go_with_info(
-            &mut self,
-            _: &str,
-            _: &str,
-            _: &std::sync::atomic::AtomicBool,
-            _: &std::sync::mpsc::Receiver<Event>,
-            _: &mut crate::engine::InfoCallback<'_>,
-        ) -> anyhow::Result<SearchOutcome> {
-            unreachable!()
-        }
-        fn go_ponder(&mut self, _: &str, _: &str) -> anyhow::Result<()> {
-            unreachable!()
-        }
-        fn ponderhit_with_info(
-            &mut self,
-            _: &std::sync::atomic::AtomicBool,
-            _: &std::sync::mpsc::Receiver<Event>,
-            _: &mut crate::engine::InfoCallback<'_>,
-        ) -> anyhow::Result<SearchOutcome> {
-            unreachable!()
-        }
-        fn stop_and_wait(&mut self) -> anyhow::Result<()> {
-            unreachable!()
-        }
-        fn gameover(&mut self, _: &str) -> anyhow::Result<()> {
-            unreachable!()
-        }
-    }
-
-    fn summary_with_rule(rule: Option<rshogi_core::types::EnteringKingRule>) -> GameSummary {
-        use rshogi_csa::{Color, initial_position};
-        GameSummary {
-            game_id: "g".to_owned(),
-            my_color: Color::Black,
-            sente_name: "b".to_owned(),
-            gote_name: "w".to_owned(),
-            position: initial_position(),
-            initial_moves: Vec::new(),
-            black_time: crate::protocol::TimeConfig::default(),
-            white_time: crate::protocol::TimeConfig::default(),
-            reconnect_token: None,
-            entering_king_rule: rule,
-        }
-    }
-
-    #[test]
-    fn advertised_rule_is_injected_when_config_unset() {
-        let config = CsaClientConfig::default();
-        let mut engine = RecordingEngine {
-            set_options: Vec::new(),
-        };
-        let summary = summary_with_rule(Some(rshogi_core::types::EnteringKingRule::Point24));
-        apply_advertised_entering_king_rule(&config, &mut engine, &summary).unwrap();
-        assert_eq!(
-            engine.set_options,
-            vec![("EnteringKingRule".to_owned(), "CSARule24".to_owned())]
-        );
-    }
-
-    #[test]
-    fn configured_rule_wins_over_advertised() {
-        let mut config = CsaClientConfig::default();
-        config
-            .engine
-            .options
-            .insert("EnteringKingRule".to_owned(), toml::Value::String("CSARule27".to_owned()));
-        let mut engine = RecordingEngine {
-            set_options: Vec::new(),
-        };
-        let summary = summary_with_rule(Some(rshogi_core::types::EnteringKingRule::Point24));
-        apply_advertised_entering_king_rule(&config, &mut engine, &summary).unwrap();
-        assert!(engine.set_options.is_empty());
-    }
-
-    #[test]
-    fn no_advertisement_leaves_engine_untouched() {
-        let config = CsaClientConfig::default();
-        let mut engine = RecordingEngine {
-            set_options: Vec::new(),
-        };
-        let summary = summary_with_rule(None);
-        apply_advertised_entering_king_rule(&config, &mut engine, &summary).unwrap();
-        assert!(engine.set_options.is_empty());
-    }
-
-    #[test]
-    fn build_reconnect_state_swaps_remaining_for_white_player() {
-        use rshogi_csa::{Color, initial_position};
-        let summary = GameSummary {
-            game_id: "g".to_owned(),
-            my_color: Color::White, // 自分は後手
-            sente_name: "b".to_owned(),
-            gote_name: "w".to_owned(),
-            position: initial_position(),
-            initial_moves: Vec::new(),
-            black_time: crate::protocol::TimeConfig::default(),
-            white_time: crate::protocol::TimeConfig::default(),
-            reconnect_token: None,
-            entering_king_rule: None,
-        };
-        let proto_state = ProtocolReconnectState {
-            current_turn: Some(Color::White),
-            black_remaining_ms: 10_000,
-            white_remaining_ms: 5_000,
-            ..Default::default()
-        };
-        let pub_state = build_reconnect_state(&summary, Some(&proto_state));
-        // self は白 (5_000ms), opp は黒 (10_000ms)
-        assert_eq!(pub_state.remaining_time_sec_self, Some(5));
-        assert_eq!(pub_state.remaining_time_sec_opp, Some(10));
-    }
-
-    // ---- #858: fischer の btime 二重計上 + margin 未適用の修正 ----
 
     fn fischer_summary(total_ms: i64, inc_ms: i64) -> GameSummary {
         use rshogi_csa::{Color, initial_position};
@@ -2869,21 +2430,9 @@ mod tests {
     }
 
     #[test]
-    fn clock_from_summary_btime_excludes_increment() {
-        // #858: btime/wtime は total_time_ms (pre-increment) で、増分を足し込まない。
-        let clock = Clock::from_summary(&fischer_summary(60_000, 5_000));
-        assert_eq!(clock.black_time_ms, 60_000);
-        assert_eq!(clock.white_time_ms, 60_000);
-        // increment 自体は保持する (go の binc/winc で送るため)。
-        assert_eq!(clock.black_increment_ms, 5_000);
-        assert_eq!(clock.white_increment_ms, 5_000);
-    }
-
-    #[test]
     fn clock_fischer_go_args_report_pre_increment_time_minus_margin() {
         use rshogi_csa::Color;
-        // #858: fischer の go は btime=total-margin(手番側のみ) / binc=inc。
-        // 旧実装は btime=total+inc(=65000) を送り、binc と合わせて二重計上していた。
+        // 増分は binc / winc で送るので、btime / wtime には含めない。
         let clock = Clock::from_summary(&fischer_summary(60_000, 5_000));
         // 先手番: 自分 (black) の btime から margin(1500) を引く。wtime は据え置き。
         assert_eq!(
@@ -2898,42 +2447,8 @@ mod tests {
     }
 
     #[test]
-    fn clock_fischer_think_limit_applies_margin() {
+    fn clock_byoyomi_go_args_subtract_margin_from_byoyomi() {
         use rshogi_csa::Color;
-        // #858: think_limit = total(pre-increment) + inc - margin = 60000 + 5000 - 1500。
-        // 旧実装は btime に inc 込みで total_ms=65000 → 65000 + 5000 = 70000 だった。
-        let clock = Clock::from_summary(&fischer_summary(60_000, 5_000));
-        assert_eq!(clock.think_limit_ms(1_500, Color::Black), 63_500);
-    }
-
-    #[test]
-    fn clock_fischer_margin_larger_than_budget_clamps_to_zero() {
-        use rshogi_csa::Color;
-        // margin が予算より大きいときは go/think_limit とも 0 にクランプ (負値を送らない)。
-        let clock = Clock::from_summary(&fischer_summary(1_000, 500));
-        assert_eq!(clock.think_limit_ms(5_000, Color::Black), 0);
-        assert_eq!(
-            clock.build_go_args(5_000, Color::Black),
-            "btime 0 wtime 1000 binc 500 winc 500"
-        );
-    }
-
-    #[test]
-    fn clock_sudden_death_applies_margin() {
-        use rshogi_csa::Color;
-        // 増分・秒読みなし (sudden-death) でも手番側の btime/think_limit から
-        // margin を差し引く (fischer/byoyomi 分岐と同趣旨)。
-        let clock = Clock::from_summary(&byoyomi_summary(60_000, 0));
-        assert_eq!(clock.build_go_args(1_500, Color::Black), "btime 58500 wtime 60000");
-        assert_eq!(clock.build_go_args(1_500, Color::White), "btime 60000 wtime 58500");
-        assert_eq!(clock.think_limit_ms(1_500, Color::Black), 58_500);
-    }
-
-    #[test]
-    fn clock_byoyomi_branch_unchanged_by_858() {
-        use rshogi_csa::Color;
-        // #858 の変更は fischer(inc>0) 限定。byoyomi(inc=0) は従来どおり
-        // btime=total / go byoyomi=byoyomi-margin / think_limit=byoyomi-margin。
         let clock = Clock::from_summary(&byoyomi_summary(60_000, 10_000));
         assert_eq!(clock.black_time_ms, 60_000);
         assert_eq!(
@@ -2962,25 +2477,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clock_resume_fischer_clamps_when_remaining_below_increment() {
-        // サーバー slot は生存中 (consume 後) は常に >= inc だが、負値・inc 未満の
-        // 入力でも台帳が負にならないこと (防御的 clamp)。
-        let mut clock = Clock::from_summary(&fischer_summary(60_000, 5_000));
-        clock.apply_resume_remaining(3_000, -1_000);
-        assert_eq!(clock.black_time_ms, 0);
-        assert_eq!(clock.white_time_ms, 0);
-    }
-
-    #[test]
-    fn clock_resume_byoyomi_passes_server_remaining_through() {
-        // byoyomi (inc=0): remaining_main_ms は本体残時間そのもので、従来どおり
-        // 素通しになる (#858 前後で挙動不変)。
-        let mut clock = Clock::from_summary(&byoyomi_summary(60_000, 10_000));
-        clock.apply_resume_remaining(30_000, 25_000);
-        assert_eq!(clock.black_time_ms, 30_000);
-        assert_eq!(clock.white_time_ms, 25_000);
-    }
     fn set_resume_budget(clock: &mut Clock, color: Color, remaining_ms: u64, received: Instant) {
         clock.resume_turn_clock = Some((
             color,

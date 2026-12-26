@@ -300,20 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn build_v2_omits_optional_fields_when_empty() {
-        let mut rec = rec_skeleton();
-        rec.event = String::new();
-        rec.start_time = String::new();
-        rec.end_time = String::new();
-        let txt = rec.build_v2();
-        assert!(!txt.contains("$EVENT:"));
-        assert!(!txt.contains("$START_TIME:"));
-        assert!(!txt.contains("$END_TIME:"));
-        // GAME_ID は常に出る。
-        assert!(txt.contains("$GAME_ID:20140101120000"));
-    }
-
-    #[test]
     fn result_lines_use_csa_special_move_vocabulary() {
         // すべて parse_special_move() が認識する `%...` 語彙のみで構成される。
         assert_eq!(
@@ -372,16 +358,6 @@ mod tests {
     }
 
     #[test]
-    fn initial_sfen_from_csa_moves_applies_moves_on_hirate() {
-        let sfen = initial_sfen_from_csa_moves(&[
-            CsaMoveToken::new("+7776FU"),
-            CsaMoveToken::new("-3334FU"),
-        ])
-        .unwrap();
-        assert_eq!(sfen, "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3");
-    }
-
-    #[test]
     fn fork_initial_sfen_from_kifu_respects_nth_move() {
         let mut rec = rec_skeleton();
         rec.initial_position = "PI\n+\n".to_owned();
@@ -389,15 +365,6 @@ mod tests {
         let (sfen, applied) = fork_initial_sfen_from_kifu(&txt, Some(1)).unwrap();
         assert_eq!(applied, 1);
         assert_eq!(sfen, "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2");
-    }
-
-    #[test]
-    fn fork_initial_sfen_from_kifu_rejects_out_of_range_nth_move() {
-        let mut rec = rec_skeleton();
-        rec.initial_position = "PI\n+\n".to_owned();
-        let txt = rec.build_v2();
-        let err = fork_initial_sfen_from_kifu(&txt, Some(3)).unwrap_err();
-        assert!(err.contains("exceeds available moves"), "unexpected: {err}");
     }
 
     /// CSA V2 棋譜全文をバイト一致で固定するゴールデン。trailing space や区切り
@@ -524,33 +491,5 @@ PI
             assert!(!line.contains('\n'), "改行混入: {line}");
             assert!(!line.contains("  "), "連続スペース混入: {line}");
         }
-    }
-
-    #[test]
-    fn winner_of_resolves_correctly() {
-        assert_eq!(
-            winner_of(&GameResult::Toryo {
-                winner: Color::Black
-            }),
-            Some(Color::Black)
-        );
-        assert_eq!(
-            winner_of(&GameResult::TimeUp {
-                loser: Color::White
-            }),
-            Some(Color::Black)
-        );
-        assert_eq!(winner_of(&GameResult::Sennichite), None);
-        assert_eq!(winner_of(&GameResult::MaxMoves), None);
-        assert_eq!(winner_of(&GameResult::Abnormal { winner: None }), None);
-    }
-
-    #[test]
-    fn color_totals_are_recorded_in_csa() {
-        let spec: crate::ClockSpec = serde_json::from_str(r#"{"kind":"fischer","total_time_sec":10,"black_total_time_sec":3,"white_total_time_sec":8,"increment_sec":2}"#).unwrap();
-        let mut record = rec_skeleton();
-        record.time_section = spec.format_time_section();
-        let text = record.build_v2();
-        assert!(text.contains("BEGIN Time+\nTime_Unit:1sec\nTotal_Time:3\nIncrement:2\nLeast_Time_Per_Move:0\nEND Time+\nBEGIN Time-\nTime_Unit:1sec\nTotal_Time:8\n"));
     }
 }

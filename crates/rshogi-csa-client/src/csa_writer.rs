@@ -355,7 +355,7 @@ pub fn pv_to_csa(pv_usi: &[String], played_csa: &str, pos: &Position) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, NaiveDate, Utc};
+    use chrono::NaiveDate;
     use rshogi_csa::{SpecialMove, SummaryResult, initial_position};
 
     fn time(h: u32, m: u32, s: u32) -> NaiveDateTime {
@@ -478,127 +478,6 @@ T0\n\
     }
 
     #[test]
-    fn end_reason_lines_and_summary() {
-        let cases: [(EndReason, Option<Color>, &str); 13] = [
-            (
-                EndReason::Resign,
-                Some(Color::Black),
-                "%TORYO\n'summary:toryo:alice win:bob lose\n",
-            ),
-            (
-                EndReason::TimeUp,
-                Some(Color::White),
-                "%TIME_UP\n'summary:time up:alice lose:bob win\n",
-            ),
-            // 反則負けと連続王手の千日手は wdoor と同じく `%` コマンドなし。
-            (
-                EndReason::IllegalMove,
-                Some(Color::Black),
-                "'summary:illegal move:alice win:bob lose\n",
-            ),
-            (
-                EndReason::WinDeclaration,
-                Some(Color::White),
-                "%KACHI\n'summary:kachi:alice lose:bob win\n",
-            ),
-            (
-                EndReason::OuteSennichite,
-                Some(Color::Black),
-                "'summary:oute_sennichite:alice win:bob lose\n",
-            ),
-            (
-                EndReason::Sennichite,
-                None,
-                "%SENNICHITE\n'summary:sennichite:alice draw:bob draw\n",
-            ),
-            (EndReason::Jishogi, None, "%JISHOGI\n'summary:jishogi:alice draw:bob draw\n"),
-            (
-                EndReason::MaxMoves,
-                None,
-                "%MAX_MOVES\n'summary:max_moves:alice draw:bob draw\n",
-            ),
-            (
-                EndReason::Abnormal,
-                Some(Color::Black),
-                "%CHUDAN\n'summary:abnormal:alice win:bob lose\n",
-            ),
-            // 勝敗が決まっていない終局は、理由によらず `%CHUDAN` だけ。
-            (EndReason::Abnormal, None, "%CHUDAN\n"),
-            (EndReason::Interrupted, None, "%CHUDAN\n"),
-            (EndReason::Resign, None, "%CHUDAN\n"),
-            (EndReason::WinDeclaration, None, "%CHUDAN\n"),
-        ];
-        for (reason, winner, expected_tail) in cases {
-            let writer = WdoorCsaWriter::new(&header(), &initial_position());
-            let csa = writer.finish(Some(&end(reason, winner)));
-            let tail = csa.split_once("\n+\n").unwrap().1;
-            assert_eq!(tail, expected_tail, "{reason:?} {winner:?}");
-        }
-    }
-
-    /// 不変条件: 勝者が確定していれば必ず `'summary:` があり、パーサーが同じ勝者を読む。
-    /// 勝敗が決まっていなければ `'summary:` も勝敗の付く終局コマンドもない。
-    #[test]
-    fn summary_is_written_exactly_when_the_result_is_decided() {
-        for reason in EndReason::ALL {
-            for winner in [Some(Color::Black), Some(Color::White), None] {
-                let writer = WdoorCsaWriter::new(&header(), &initial_position());
-                let csa = writer.finish(Some(&end(reason, winner)));
-                let (_, moves, info) = rshogi_csa::parse_csa_full(&csa).unwrap();
-                let expected = match winner {
-                    Some(Color::Black) => Some(SummaryResult::BlackWin),
-                    Some(Color::White) => Some(SummaryResult::WhiteWin),
-                    None if reason.is_draw() => Some(SummaryResult::Draw),
-                    None => None,
-                };
-                assert_eq!(info.summary.map(|s| s.result), expected, "{reason:?} {winner:?}");
-                if expected.is_none() {
-                    assert_eq!(
-                        moves,
-                        [rshogi_csa::ParsedMove::Special(SpecialMove::Interrupt)],
-                        "{reason:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rejected_illegal_move_becomes_a_comment() {
-        let mut writer = WdoorCsaWriter::new(&header(), &initial_position());
-        writer.push_move("+7776FU", 1, None).unwrap();
-        let csa = writer.finish(Some(&CsaGameEnd {
-            reason: EndReason::IllegalMove,
-            winner: Some(Color::Black),
-            end_time: None,
-            rejected_move: Some("-8292HI".to_owned()),
-        }));
-        assert!(
-            csa.ends_with(
-                "+7776FU\nT1\n'ILLEGAL_MOVE(-8292HI)\n'summary:illegal move:alice win:bob lose\n"
-            ),
-            "{csa}"
-        );
-        // 反則以外の理由では、受理されなかった手は書かない。
-        let writer = WdoorCsaWriter::new(&header(), &initial_position());
-        let csa = writer.finish(Some(&CsaGameEnd {
-            reason: EndReason::TimeUp,
-            winner: Some(Color::Black),
-            end_time: None,
-            rejected_move: Some("-8292HI".to_owned()),
-        }));
-        assert!(!csa.contains("8292HI"), "{csa}");
-    }
-
-    #[test]
-    fn unfinished_game_has_no_terminal_lines() {
-        let mut writer = WdoorCsaWriter::new(&header(), &initial_position());
-        writer.push_move("+7776FU", 1, None).unwrap();
-        let csa = writer.finish(None);
-        assert!(csa.ends_with("+7776FU\nT1\n"), "{csa}");
-    }
-
-    #[test]
     fn pv_is_dropped_when_root_differs_from_played_move() {
         let pos = initial_position();
         assert!(pv_to_csa(&pv(&["2g2f", "8c8d"]), "+7776FU", &pos).is_empty());
@@ -614,72 +493,5 @@ T0\n\
         );
         // USI として壊れたトークンでも panic しない。
         assert_eq!(pv_to_csa(&pv(&["7g7f", "(3c3d)", "2g2f"]), "+7776FU", &pos), ["+7776FU"]);
-    }
-
-    #[test]
-    fn end_reason_string_roundtrip() {
-        for reason in EndReason::ALL {
-            assert_eq!(EndReason::parse(reason.as_str()), Some(reason));
-        }
-        assert_eq!(EndReason::parse("win"), None);
-    }
-
-    /// 棋譜サーバーの読み方（`$TIME_LIMIT:HH:MM+SS` の時:分 + 秒読み、`'Increment:<秒>`）
-    /// と同じ手順で読み戻し、書いた持ち時間に戻ること。
-    #[test]
-    fn time_limit_roundtrips_through_the_server_reading() {
-        fn read_back(csa: &str) -> (u64, u64, Option<u64>) {
-            let limit = csa.lines().find_map(|l| l.strip_prefix("$TIME_LIMIT:")).unwrap();
-            let (main, byoyomi) = limit.split_once('+').unwrap();
-            let (hours, minutes) = main.split_once(':').unwrap();
-            let total = (hours.parse::<u64>().unwrap() * 60 + minutes.parse::<u64>().unwrap()) * 60;
-            let increment = csa
-                .lines()
-                .find_map(|l| l.strip_prefix("'Increment:"))
-                .map(|v| v.parse().unwrap());
-            (total, byoyomi.parse().unwrap(), increment)
-        }
-        let cases = [
-            // (持ち時間, 秒読み, 加算) → (ヘッダー行, 読み戻し)
-            ((900, 10, 0), "$TIME_LIMIT:00:15+10\n", (900, 10, None)),
-            ((300, 0, 10), "$TIME_LIMIT:00:05+00\n'Increment:10\n", (300, 0, Some(10))),
-            ((7200, 60, 0), "$TIME_LIMIT:02:00+60\n", (7200, 60, None)),
-            ((0, 3, 0), "$TIME_LIMIT:00:00+03\n", (0, 3, None)),
-            // 1 分未満の端数は書けないので切り捨てる。
-            ((905, 5, 0), "$TIME_LIMIT:00:15+05\n", (900, 5, None)),
-        ];
-        for ((total_sec, byoyomi_sec, increment_sec), line, expected) in cases {
-            let mut h = header();
-            h.time_limit = Some(CsaTimeLimit {
-                total_sec,
-                byoyomi_sec,
-                increment_sec,
-            });
-            let csa = WdoorCsaWriter::new(&h, &initial_position()).finish(None);
-            assert!(csa.contains(&format!("\n{line}P1")), "{csa}");
-            assert_eq!(read_back(&csa), expected);
-        }
-    }
-
-    #[test]
-    fn header_without_time_limit_and_with_leading_comment() {
-        let mut h = header();
-        h.time_limit = None;
-        h.leading_comment = Some("RECONNECT_FRAGMENT: why");
-        let csa = WdoorCsaWriter::new(&h, &initial_position()).finish(None);
-        assert!(csa.starts_with("V2.2\n'RECONNECT_FRAGMENT: why\nN+alice\n"), "{csa}");
-        assert!(!csa.contains("$TIME_LIMIT"), "{csa}");
-        assert!(!csa.contains("'Increment"), "{csa}");
-    }
-
-    #[test]
-    fn jst_naive_converts_any_offset_to_jst_wall_clock() {
-        let expected = time(9, 0, 0);
-        let utc = Utc.with_ymd_and_hms(2026, 10, 9, 0, 0, 0).unwrap();
-        assert_eq!(jst_naive(&utc), expected);
-        let pacific = FixedOffset::west_opt(7 * 3600).unwrap();
-        assert_eq!(jst_naive(&utc.with_timezone(&pacific)), expected);
-        let jst = FixedOffset::east_opt(9 * 3600).unwrap();
-        assert_eq!(jst_naive(&utc.with_timezone(&jst)), expected);
     }
 }

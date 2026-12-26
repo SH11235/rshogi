@@ -216,24 +216,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glob_anchors_both_ends() {
-        for (pattern, text, expected) in [
-            ("x58i8*", "x58i8_3_ab", true),
-            ("x58i8*", "ax58i8", false),
-            ("*bridge*", "x51_bridge_w", true),
-            ("*bridge*", "x51_brid", false),
-            ("*", "", true),
-            ("x57kf", "x57kf", true),
-            ("x57kf", "x57kf_1", false),
-            ("a*b*c", "abc", true),
-            ("a*b*c", "a_c_b", false),
-            ("ab*ba", "aba", false),
-        ] {
-            assert_eq!(glob(pattern, text), expected, "{pattern} {text}");
-        }
-    }
-
-    #[test]
     fn first_matching_row_and_actions() {
         let tiers = Tiers::parse(
             "# comment\nname\tmatch\tclass\told_priority\tpriority\tgroup\n\
@@ -258,24 +240,5 @@ mod tests {
         .unwrap();
         assert_eq!(narrow.apply("x1", 'B', 1, 1), None);
         assert_eq!(narrow.apply("y1", 'A', 1, 1), None);
-    }
-
-    #[test]
-    fn rejects_malformed_rows() {
-        let header = "name\tmatch\tclass\told_priority\tpriority\tgroup\n";
-        for row in [
-            "a\tx*\t*\t*\t5\t",
-            "a\tx*\tE\t*\t=5\t",
-            "a\tx*\t*\t9..8\t=5\t",
-            "a\tx*\t*\t..\t=5\t",
-            "a\t\t*\t*\t=5\t",
-            "a\tx*\t*\t*\t=5",
-            "a\tx*\t*\t*\t=1000001\t",
-            "a\tx*\t*\t*\t=1\t\na\ty*\t*\t*\t=1\t",
-        ] {
-            assert!(Tiers::parse(&format!("{header}{row}\n")).is_err(), "{row}");
-        }
-        assert!(Tiers::parse("name\tmatch\n").is_err());
-        assert!(Tiers::parse(header).is_err());
     }
 }

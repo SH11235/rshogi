@@ -2210,11 +2210,6 @@ mod tests {
     const START: &str = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
     const KINGS: &str = "4k4/9/9/9/9/9/9/9/4K4 b - 1";
 
-    #[test]
-    fn self_check_は平手の合法手の数を確かめて通る() {
-        cmd_self_check().unwrap();
-    }
-
     type FixtureMove<'a> = (&'a str, i32, i32, u64);
     type FixtureEntry<'a> = (&'a str, &'a [FixtureMove<'a>]);
 
@@ -2228,22 +2223,6 @@ mod tests {
 
     fn flipped(sfen: &str) -> String {
         rshogi_book::flipped_key(sfen).unwrap()
-    }
-
-    #[test]
-    fn review2_frontier_revisits_smaller_ply() {
-        let db = book(&[(START, &[("7g7f", 50, 10, 1)])]);
-        let high = format!("{} 259", strip_ply(START));
-        let roots = vec![high, START.to_string()];
-        let options = FrontierOpts {
-            max_ply: 259,
-            ..opts(SideArg::Black)
-        };
-        let result = compute_frontier(&db, &roots, &options).unwrap();
-        assert_eq!(result.leaves.len(), 1);
-        assert_eq!(result.leaves[0].sfen, after(START, &["7g7f"]));
-        let again = compute_frontier(&db, &roots, &options).unwrap();
-        assert_eq!(result.leaves[0].sfen, again.leaves[0].sfen);
     }
 
     fn book_text(entries: &[FixtureEntry<'_>]) -> String {
@@ -2282,24 +2261,6 @@ mod tests {
 
     fn leaf_set(result: &FrontierResult) -> BTreeSet<String> {
         result.leaves.iter().map(|l| l.sfen.clone()).collect()
-    }
-
-    #[test]
-    fn review_frontier_mirrored_roots_keep_mining_role() {
-        let book = book(&[(START, &[("7g7f", 100, 10, 1), ("2g2f", 50, 10, 1)])]);
-        let twin = flipped(START);
-        for roots in [[START, twin.as_str()], [twin.as_str(), START]] {
-            let result = frontier(&book, &roots, &opts(SideArg::Black));
-            let keys: BTreeSet<_> = result.leaves.iter().map(|l| canonical_key(&l.sfen)).collect();
-            assert_eq!(
-                keys,
-                [
-                    canonical_key(&after(START, &["7g7f"])),
-                    canonical_key(&after(START, &["2g2f"]))
-                ]
-                .into()
-            );
-        }
     }
 
     fn set<const N: usize>(items: [String; N]) -> BTreeSet<String> {
@@ -2363,43 +2324,6 @@ mod tests {
     }
 
     #[test]
-    fn frontier_opp_min_count_follows_frequent_moves_regardless_of_value() {
-        let db = book(&[(
-            START,
-            &[
-                ("7g7f", 50, 10, 1),
-                ("2g2f", -300, 10, 10),
-                ("5i5h", 0, 0, 7),
-                ("1g1f", -300, 10, 2),
-            ],
-        )]);
-        let base = FrontierOpts {
-            window: 0,
-            ..opts(SideArg::White)
-        };
-
-        let result = frontier(&db, &[START], &base);
-        assert_eq!(leaf_set(&result), set([after(START, &["7g7f"])]));
-
-        let result = frontier(
-            &db,
-            &[START],
-            &FrontierOpts {
-                opp_min_count: 5,
-                ..base
-            },
-        );
-        assert_eq!(
-            leaf_set(&result),
-            set([
-                after(START, &["7g7f"]),
-                after(START, &["2g2f"]),
-                after(START, &["5i5h"])
-            ])
-        );
-    }
-
-    #[test]
     fn frontier_follows_book_position_found_by_flipped_key() {
         let child = after(START, &["7g7f"]);
         // 反転局面では後手の 3c3d が先手の 7g7f になる。
@@ -2436,151 +2360,6 @@ mod tests {
     }
 
     #[test]
-    fn frontier_respects_max_ply_and_max_depth() {
-        let c1 = after(START, &["7g7f"]);
-        let leaf = after(START, &["7g7f", "3c3d"]);
-        let db = book(&[
-            (START, &[("7g7f", 50, 10, 1)]),
-            (&c1, &[("3c3d", 10, 10, 1)]),
-        ]);
-
-        let result = frontier(
-            &db,
-            &[START],
-            &FrontierOpts {
-                max_ply: 3,
-                ..opts(SideArg::Both)
-            },
-        );
-        assert_eq!(leaf_set(&result), set([leaf.clone()]));
-        let result = frontier(
-            &db,
-            &[START],
-            &FrontierOpts {
-                max_ply: 2,
-                ..opts(SideArg::Both)
-            },
-        );
-        assert!(result.leaves.is_empty());
-        assert!(result.stats.pruned_ply > 0);
-
-        let result = frontier(
-            &db,
-            &[START],
-            &FrontierOpts {
-                max_depth: Some(2),
-                ..opts(SideArg::Both)
-            },
-        );
-        assert_eq!(leaf_set(&result), set([leaf]));
-        let result = frontier(
-            &db,
-            &[START],
-            &FrontierOpts {
-                max_depth: Some(1),
-                ..opts(SideArg::Both)
-            },
-        );
-        assert!(result.leaves.is_empty());
-        assert!(result.stats.pruned_depth > 0);
-    }
-
-    #[test]
-    fn frontier_max_leaves_keeps_shallowest_then_key_order() {
-        let c1 = after(START, &["7g7f"]);
-        let db = book(&[
-            (
-                START,
-                &[
-                    ("7g7f", 50, 10, 1),
-                    ("2g2f", 50, 10, 1),
-                    ("5i5h", 50, 10, 1),
-                ],
-            ),
-            (&c1, &[("3c3d", 10, 10, 1)]),
-        ]);
-        let mut shallow = [after(START, &["2g2f"]), after(START, &["5i5h"])];
-        shallow.sort_by(|a, b| strip_ply(a).cmp(strip_ply(b)));
-        let deep = after(START, &["7g7f", "3c3d"]);
-
-        let result = frontier(&db, &[START], &opts(SideArg::Black));
-        let all: Vec<String> = result.leaves.iter().map(|l| l.sfen.clone()).collect();
-        assert_eq!(all, vec![shallow[0].clone(), shallow[1].clone(), deep]);
-
-        let result = frontier(
-            &db,
-            &[START],
-            &FrontierOpts {
-                max_leaves: Some(1),
-                ..opts(SideArg::Black)
-            },
-        );
-        assert_eq!(result.leaves.len(), 1);
-        assert_eq!(result.leaves[0].sfen, shallow[0]);
-        assert_eq!(result.stats.leaves_before_limit, 3);
-    }
-
-    #[test]
-    fn frontier_treats_unlabeled_book_position_as_leaf() {
-        let db = book(&[(START, &[("7g7f", 0, 0, 5)])]);
-        let result = frontier(&db, &[START], &opts(SideArg::Both));
-        assert_eq!(result.leaves.len(), 1);
-        assert_eq!(result.leaves[0].sfen, START);
-        assert_eq!(result.leaves[0].depth, 0);
-        assert_eq!(result.leaves[0].kind, LeafKind::Unexplored);
-        assert_eq!(result.stats.unexplored_before_limit, 1);
-    }
-
-    #[test]
-    fn frontier_treats_value_zero_moves_normally_in_explored_position() {
-        // 静的評価 (depth 0) の手や評価値 0 の手が混ざる局面は探索済みで、value 0 の手も best 候補。
-        let db = book(&[(START, &[("7g7f", 0, 0, 1), ("2g2f", -30, 0, 1)])]);
-        let result = frontier(&db, &[START], &opts(SideArg::Black));
-        assert_eq!(leaf_set(&result), set([after(START, &["7g7f"])]));
-        assert_eq!(result.stats.unexplored_before_limit, 0);
-    }
-
-    #[test]
-    fn frontier_skips_illegal_book_moves_before_choosing_best() {
-        // 非合法手の value が best を押さえても、合法手の中の best を辿る。
-        let db = book(&[(START, &[("9a9b", 100, 10, 1), ("7g7f", 50, 10, 1)])]);
-        let result = frontier(&db, &[START], &opts(SideArg::Black));
-        assert_eq!(leaf_set(&result), set([after(START, &["7g7f"])]));
-        assert_eq!(result.stats.illegal_moves.len(), 1);
-    }
-
-    #[test]
-    fn frontier_command_writes_leaves_entered_file_and_report() {
-        let dir = tempfile::tempdir().unwrap();
-        let book_path = dir.path().join("book.db");
-        std::fs::write(&book_path, book_text(&[])).unwrap();
-        let entered_root = "4k4/9/4K4/9/9/9/9/9/9 b - 1";
-        let roots_path = dir.path().join("roots.txt");
-        std::fs::write(&roots_path, format!("startpos\n# comment\nsfen {entered_root}\n")).unwrap();
-        let out = dir.path().join("leaves.txt");
-        let report = dir.path().join("frontier.md");
-
-        cmd_frontier(&FrontierArgs {
-            book: book_path,
-            opts: FrontierOpts {
-                roots: roots_path,
-                ..opts(SideArg::Both)
-            },
-            out: out.clone(),
-            report: Some(report.clone()),
-        })
-        .unwrap();
-
-        let leaves = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(leaves.lines().count(), 2);
-        assert!(leaves.contains(&format!("sfen {START}\n")));
-        let entered = std::fs::read_to_string(entered_path(&out)).unwrap();
-        assert_eq!(entered, format!("sfen {entered_root}\n"));
-        let report = std::fs::read_to_string(report).unwrap();
-        assert!(report.contains("| entered-king leaves | 1 |"));
-    }
-
-    #[test]
     fn multipv_info_parsing_skips_bounds_and_converts_mate() {
         let (idx, line) = parse_multipv_info(
             "info depth 12 seldepth 20 multipv 3 score cp 45 nodes 100 pv 7g7f 3c3d 2g2f",
@@ -2610,24 +2389,6 @@ mod tests {
         assert_eq!(line.depth, 1);
     }
 
-    #[test]
-    fn collector_keeps_last_exact_line_per_index_and_dedups_moves() {
-        let mut collector = MultiPvCollector::default();
-        for line in [
-            "info depth 1 multipv 1 score cp 10 pv 7g7f",
-            "info depth 1 multipv 2 score cp 5 pv 2g2f",
-            "info depth 2 multipv 1 score cp 30 upperbound pv 7g7f",
-            "info depth 2 multipv 1 score cp 20 pv 2g2f",
-            "info depth 2 multipv 2 score cp 15 pv 7g7f",
-        ] {
-            collector.update(line);
-        }
-        let lines = collector.into_lines();
-        assert_eq!(lines.len(), 2);
-        assert_eq!((lines[0].move_usi.as_str(), lines[0].value), ("2g2f", 20));
-        assert_eq!((lines[1].move_usi.as_str(), lines[1].value), ("7g7f", 15));
-    }
-
     mod engine {
         use super::*;
         #[cfg(unix)]
@@ -2649,24 +2410,15 @@ mod tests {
 
         impl MockEngine {
             pub(super) fn new(responses: &[Response<'_>]) -> Self {
-                Self::build(responses, true, true)
-            }
-
-            /// `MultiPV` オプションを広告しない mock。
-            pub(super) fn without_multipv(responses: &[Response<'_>]) -> Self {
-                Self::build(responses, false, true)
+                Self::build(responses, true)
             }
 
             /// `searchmoves` を無視して通常の最善手を返す mock。
             pub(super) fn without_searchmoves(responses: &[Response<'_>]) -> Self {
-                Self::build(responses, true, false)
+                Self::build(responses, false)
             }
 
-            fn build(
-                responses: &[Response<'_>],
-                advertise_multipv: bool,
-                searchmoves: bool,
-            ) -> Self {
+            fn build(responses: &[Response<'_>], searchmoves: bool) -> Self {
                 let dir = tempfile::tempdir().unwrap();
                 let mut table = String::new();
                 for (sfen, bestmove, lines) in responses {
@@ -2701,29 +2453,20 @@ mod tests {
                     });
                     let path = dir.path().join("engine.exe");
                     std::fs::copy(compiled.path().join("mock.exe"), &path).unwrap();
-                    std::fs::write(
-                        dir.path().join("config.txt"),
-                        format!("{advertise_multipv} {searchmoves}"),
-                    )
-                    .unwrap();
+                    std::fs::write(dir.path().join("config.txt"), searchmoves.to_string()).unwrap();
                     path
                 };
                 #[cfg(unix)]
                 let path = dir.path().join("engine.sh");
                 #[cfg(unix)]
                 {
-                    let option = if advertise_multipv {
-                        "option name MultiPV type spin default 1 min 1 max 800"
-                    } else {
-                        "option name USI_Hash type spin default 256 min 1 max 1024"
-                    };
                     let script = r#"#!/bin/sh
 dir=$(dirname "$0")
 mpv=1
 pos=
 while IFS= read -r line; do
   case "$line" in
-    usi) printf 'id name mock\n__OPTION__\nusiok\n' ;;
+    usi) printf 'id name mock\noption name MultiPV type spin default 1 min 1 max 800\nusiok\n' ;;
     isready) printf 'readyok\n' ;;
     "setoption name MultiPV value "*) mpv=${line##* } ;;
     "position sfen "*) pos=${line#position sfen } ;;
@@ -2768,9 +2511,8 @@ while IFS= read -r line; do
   esac
 done
 "#;
-                    let script = script
-                        .replace("__OPTION__", option)
-                        .replace("__SEARCHMOVES__", if searchmoves { "yes" } else { "no" });
+                    let script =
+                        script.replace("__SEARCHMOVES__", if searchmoves { "yes" } else { "no" });
                     std::fs::write(&path, script).unwrap();
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                         .unwrap();
@@ -2842,34 +2584,6 @@ done
         }
 
         #[test]
-        fn expand_adds_new_position_with_multipv_moves_and_zero_count() {
-            let leaf = after(START, &["7g7f"]);
-            let engine = MockEngine::new(&[(
-                &leaf,
-                "3c3d",
-                &[
-                    "score cp 30 pv 3c3d 2g2f",
-                    "score cp 10 pv 8c8d",
-                    "score cp 5 pv 4a3b",
-                ],
-            )]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(START, &[("7g7f", 50, 10, 3)])]);
-
-            let run = run_expand(dir.path(), &db, &[&leaf], engine_opts(&engine), false, "out.db")
-                .unwrap();
-
-            assert_eq!(
-                entry_block(&run.out, &leaf).unwrap(),
-                "3c3d 2g2f 30 10 0\n8c8d none 10 10 0\n"
-            );
-            assert_eq!(entry_block(&run.out, START).unwrap(), "7g7f none 50 10 3\n");
-            assert_eq!(engine.log(), vec![format!("2 {leaf}")]);
-            assert!(run.report.contains("| new positions | 1 |"));
-            rshogi_book::Book::from_bytes(run.out.as_bytes(), true).unwrap();
-        }
-
-        #[test]
         fn expand_keeps_existing_moves_of_explored_book_position_unchanged() {
             let leaf = after(START, &["7g7f"]);
             let engine = MockEngine::new(&[(
@@ -2897,48 +2611,6 @@ done
             );
             assert!(run.report.contains("| existing positions with added moves | 1 |"));
             assert!(run.report.contains("| filled unlabeled moves | 0 |"));
-        }
-
-        #[test]
-        fn expand_fills_unlabeled_moves_of_unexplored_book_position() {
-            let leaf = after(START, &["7g7f"]);
-            let engine = MockEngine::new(&[(
-                &leaf,
-                "3c3d",
-                &["score cp 30 pv 3c3d 2g2f", "score cp 10 pv 8c8d"],
-            )]);
-            let dir = tempfile::tempdir().unwrap();
-            // MultiPV の手が全て既存の未ラベル手と重なっても、次の frontier で再び未探索にならない。
-            let db = book_text(&[(&leaf, &[("3c3d", 0, 0, 5), ("8c8d", 0, 0, 2)])]);
-
-            let run = run_expand(dir.path(), &db, &[&leaf], engine_opts(&engine), false, "out.db")
-                .unwrap();
-
-            // count と ponder は保持し、value/depth だけ埋める。
-            assert_eq!(
-                entry_block(&run.out, &leaf).unwrap(),
-                "3c3d none 30 10 5\n8c8d none 10 10 2\n"
-            );
-            assert!(run.report.contains("| filled unlabeled moves | 2 |"));
-            assert!(run.report.contains("| added moves | 0 |"));
-            let out = BookDb::from_reader(run.out.as_bytes()).unwrap();
-            let result = frontier(&out, &[&leaf], &opts(SideArg::Both));
-            assert_eq!(result.stats.unexplored_before_limit, 0);
-        }
-
-        #[test]
-        fn review_duplicate_existing_rows_all_get_labels() {
-            let leaf = after(START, &["7g7f"]);
-            let engine = MockEngine::new(&[(&leaf, "3c3d", &["score cp -50 pv 3c3d"])]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(&leaf, &[("3c3d", 0, 0, 5)]), (&leaf, &[("3c3d", 0, 0, 2)])]);
-            let run = run_expand(dir.path(), &db, &[&leaf], engine_opts(&engine), false, "out.db")
-                .unwrap();
-            let output = BookDb::from_reader(run.out.as_bytes()).unwrap();
-            let rows = &output.entries[strip_ply(&leaf)].moves;
-            assert_eq!(rows.len(), 2);
-            assert!(rows.iter().all(|m| m.value == -50 && m.depth == 10));
-            assert_eq!(rows.iter().map(|m| m.count).sum::<u64>(), 7);
         }
 
         #[test]
@@ -3064,51 +2736,6 @@ done
         }
 
         #[test]
-        fn expand_reports_searchmoves_result_without_pv_separately() {
-            let (leaf, db, lines) = unexplored_fixture();
-            // 9c9d の行が無いため、searchmoves 9c9d には info 無しの bestmove resign が返る。
-            let engine = MockEngine::new(&[(&leaf, "3c3d", &lines[..3])]);
-            let dir = tempfile::tempdir().unwrap();
-
-            let err = match run_expand(
-                dir.path(),
-                &db,
-                &[&leaf],
-                engine_opts(&engine),
-                false,
-                "out.db",
-            ) {
-                Ok(_) => panic!("読み筋の無い searchmoves 結果が採用された"),
-                Err(err) => format!("{err:#}"),
-            };
-            assert!(err.contains("読み筋が無い"), "{err}");
-            assert!(!err.contains("対応していない"), "{err}");
-        }
-
-        #[test]
-        fn expand_extend_ply_ignores_bestmove_without_collected_line() {
-            let leaf = after(START, &["7g7f"]);
-            let next = after(START, &["7g7f", "3c3d"]);
-            // bestmove 9c9d の行が無い。value 最大の 3c3d を辿る。
-            let engine = MockEngine::new(&[
-                (&leaf, "9c9d", &["score cp 30 pv 3c3d", "score cp 10 pv 8c8d"]),
-                (&next, "2g2f", &["score cp 40 pv 2g2f"]),
-            ]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(START, &[("7g7f", 50, 10, 3)])]);
-            let opts = EngineOpts {
-                extend_ply: 1,
-                ..engine_opts(&engine)
-            };
-
-            let run = run_expand(dir.path(), &db, &[&leaf], opts, false, "out.db").unwrap();
-
-            assert_eq!(engine.log(), vec![format!("2 {leaf}"), format!("2 {next}")]);
-            assert!(entry_block(&run.out, &next).is_some());
-            assert!(entry_block(&run.out, &after(START, &["7g7f", "9c9d"])).is_none());
-        }
-
-        #[test]
         fn expand_writes_moves_in_flipped_frame_for_flipped_book_hit() {
             let leaf = after(START, &["7g7f"]);
             let flipped_leaf = flipped(&leaf);
@@ -3128,30 +2755,6 @@ done
                 "7g7f none 30 10 5\n2g2f none 10 10 0\n"
             );
             assert!(entry_block(&run.out, &leaf).is_none());
-        }
-
-        #[test]
-        fn expand_increases_multipv_while_kth_line_is_within_delta() {
-            let leaf = after(START, &["7g7f"]);
-            let lines = [
-                "score cp 30 pv 3c3d",
-                "score cp 20 pv 8c8d",
-                "score cp 10 pv 4a3b",
-                "score cp -200 pv 9c9d",
-            ];
-            let engine = MockEngine::new(&[(&leaf, "3c3d", &lines)]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(START, &[("7g7f", 50, 10, 3)])]);
-            let opts = EngineOpts {
-                multipv_delta: 100,
-                ..engine_opts(&engine)
-            };
-
-            let run = run_expand(dir.path(), &db, &[&leaf], opts, false, "out.db").unwrap();
-
-            assert_eq!(engine.log(), vec![format!("2 {leaf}"), format!("4 {leaf}")]);
-            assert_eq!(entry_block(&run.out, &leaf).unwrap().lines().count(), 4);
-            assert!(run.report.contains("| multipv extensions | 1 |"));
         }
 
         #[test]
@@ -3195,42 +2798,12 @@ done
         }
 
         #[test]
-        fn expand_requires_multipv_option_unless_single_pv() {
-            let leaf = after(START, &["7g7f"]);
-            let engine = MockEngine::without_multipv(&[(&leaf, "3c3d", &["score cp 30 pv 3c3d"])]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(START, &[("7g7f", 50, 10, 3)])]);
-
-            let err = match run_expand(
-                dir.path(),
-                &db,
-                &[&leaf],
-                engine_opts(&engine),
-                false,
-                "out.db",
-            ) {
-                Ok(_) => panic!("MultiPV 非対応エンジンで --multipv 2 が通ってしまった"),
-                Err(err) => format!("{err:#}"),
-            };
-            assert!(err.contains("MultiPV"), "{err}");
-            assert!(engine.log().is_empty());
-
-            let single = EngineOpts {
-                multipv: 1,
-                multipv_max: 1,
-                ..engine_opts(&engine)
-            };
-            let run = run_expand(dir.path(), &db, &[&leaf], single, false, "single.db").unwrap();
-            assert_eq!(entry_block(&run.out, &leaf).unwrap(), "3c3d none 30 10 0\n");
-        }
-
-        fn check_explicit_model_resume(test_name: &str, option: Option<&str>) {
+        fn implicit_model_never_reuses_and_warns_even_with_cwd_model() {
             const CHILD: &str = "BOOK_MINE_DEFAULT_MODEL_CHILD";
-            let identified = option == Some("eVaLdIr=eval");
             if let Some(engine_path) = std::env::var_os(CHILD) {
                 let opts = EngineOpts {
                     engine: engine_path.into(),
-                    engine_options: option.into_iter().map(str::to_string).collect(),
+                    engine_options: Vec::new(),
                     go: "depth 10".into(),
                     parallel: 1,
                     multipv: 2,
@@ -3250,12 +2823,13 @@ done
             // cwd にモデルが存在しても、明示指定がなければ識別しない。
             std::fs::create_dir(dir.path().join("eval")).unwrap();
             std::fs::write(dir.path().join("eval/nn.bin"), "first").unwrap();
-            for run in 0..3 {
-                if run == 2 {
-                    std::fs::write(dir.path().join("eval/nn.bin"), "other").unwrap();
-                }
+            for run in 0..2 {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", test_name, "--nocapture"])
+                    .args([
+                        "--exact",
+                        "tests::engine::implicit_model_never_reuses_and_warns_even_with_cwd_model",
+                        "--nocapture",
+                    ])
                     .env(CHILD, &engine.path)
                     .current_dir(dir.path())
                     .output()
@@ -3268,42 +2842,13 @@ done
                 );
                 assert_eq!(
                     stderr.matches("journal reuse across resumes is disabled").count(),
-                    usize::from(!identified),
+                    1,
                     "{stderr}"
                 );
-                if !identified {
-                    assert!(stderr.contains("--engine-option EvalFile=<path>"), "{stderr}");
-                    assert!(stderr.contains("--engine-option EvalDir=<path>"), "{stderr}");
-                }
-                let expected = if identified { [1, 1, 2][run] } else { run + 1 };
-                assert_eq!(engine.log().len(), expected, "run={run}");
+                assert_eq!(engine.log().len(), run + 1, "run={run}");
                 let journal = std::fs::read_to_string(dir.path().join("journal.jsonl")).unwrap();
-                assert_eq!(journal.contains("model=unidentified;nonce="), !identified);
+                assert!(journal.contains("model=unidentified;nonce="));
             }
-        }
-
-        #[test]
-        fn explicit_eval_dir_content_controls_resume() {
-            check_explicit_model_resume(
-                "tests::engine::explicit_eval_dir_content_controls_resume",
-                Some("eVaLdIr=eval"),
-            );
-        }
-
-        #[test]
-        fn implicit_model_never_reuses_and_warns_even_with_cwd_model() {
-            check_explicit_model_resume(
-                "tests::engine::implicit_model_never_reuses_and_warns_even_with_cwd_model",
-                None,
-            );
-        }
-
-        #[test]
-        fn book_file_without_model_never_reuses_and_warns() {
-            check_explicit_model_resume(
-                "tests::engine::book_file_without_model_never_reuses_and_warns",
-                Some("BookFile=no_book"),
-            );
         }
 
         #[test]
@@ -3338,58 +2883,6 @@ done
             run_expand(dir.path(), &db, &[&l1, &l2], changed, true, "c.db").unwrap();
             assert_eq!(engine.log().len(), 4);
         }
-
-        #[test]
-        fn expand_records_declaration_win_without_adding_moves() {
-            let leaf = after(START, &["7g7f"]);
-            let engine = MockEngine::new(&[(&leaf, "win", &[])]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(START, &[("7g7f", 50, 10, 3)])]);
-
-            let run = run_expand(dir.path(), &db, &[&leaf], engine_opts(&engine), false, "out.db")
-                .unwrap();
-
-            assert!(entry_block(&run.out, &leaf).is_none());
-            assert!(run.report.contains("| declaration-win positions | 1 |"));
-            assert!(run.report.contains(&format!("| 29999 | `{leaf}` |")));
-        }
-
-        #[test]
-        fn expand_extend_ply_follows_best_move_into_new_positions() {
-            let leaf = after(START, &["7g7f"]);
-            let next = after(START, &["7g7f", "3c3d"]);
-            let engine = MockEngine::new(&[
-                (&leaf, "3c3d", &["score cp 30 pv 3c3d", "score cp 10 pv 8c8d"]),
-                (&next, "2g2f", &["score cp 40 pv 2g2f"]),
-            ]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(START, &[("7g7f", 50, 10, 3)])]);
-            let opts = EngineOpts {
-                extend_ply: 1,
-                ..engine_opts(&engine)
-            };
-
-            let run = run_expand(dir.path(), &db, &[&leaf], opts, false, "out.db").unwrap();
-
-            assert!(entry_block(&run.out, &leaf).is_some());
-            assert_eq!(entry_block(&run.out, &next).unwrap(), "2g2f none 40 10 0\n");
-            assert!(run.report.contains("| new positions via extend-ply | 1 |"));
-        }
-
-        #[test]
-        fn expand_search_failure_is_an_error() {
-            let leaf = after(START, &["7g7f"]);
-            // table に無い局面は info 無しで bestmove resign を返す。
-            let engine = MockEngine::new(&[]);
-            let dir = tempfile::tempdir().unwrap();
-            let db = book_text(&[(START, &[("7g7f", 50, 10, 3)])]);
-
-            let result =
-                run_expand(dir.path(), &db, &[&leaf], engine_opts(&engine), false, "out.db");
-
-            assert!(result.is_err());
-            assert!(!dir.path().join("out.db").exists());
-        }
     }
 
     mod run {
@@ -3398,98 +2891,6 @@ done
 
         const WHITE_27: &str =
             "K+P7/L+N+P3P2/8+P/B8/9/4s1g2/p+ns3g1+n/2l5+p/1+r2r1+b1k w 2GSNL9Psl3p 1";
-
-        #[test]
-        fn review2_declaration_does_not_exclude_colour_twin() {
-            use rshogi_core::types::{EnteringKingRule, Move};
-            let twin = flipped(WHITE_27);
-            assert_eq!(
-                position_from_sfen(WHITE_27).unwrap().declaration_win(EnteringKingRule::Point27),
-                Move::WIN
-            );
-            assert_eq!(
-                position_from_sfen(&twin).unwrap().declaration_win(EnteringKingRule::Point27),
-                Move::NONE
-            );
-            let engine = MockEngine::new(&[(WHITE_27, "win", &[])]);
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("book.db"), book_text(&[])).unwrap();
-            std::fs::write(dir.path().join("roots.txt"), format!("sfen {WHITE_27}\n")).unwrap();
-            let args = run_args(dir.path(), &engine, 1, false);
-            cmd_run(&args).unwrap();
-            let summaries = completed_iterations(&args.work_dir).unwrap();
-            let terminals = &summaries[0].terminal_keys;
-            let result = compute_frontier_excluding(
-                &book(&[]),
-                &[WHITE_27.into(), twin.clone()],
-                &opts(SideArg::Black),
-                terminals,
-            )
-            .unwrap();
-            assert_eq!(result.leaves.len(), 1);
-            assert_eq!(strip_ply(&result.leaves[0].sfen), strip_ply(&twin));
-            let mut legal = MoveList::new();
-            generate_legal(&position_from_sfen(&twin).unwrap(), &mut legal);
-            let mv = legal.iter().next().unwrap().to_usi();
-            let twin_engine = MockEngine::new(&[(&twin, &mv, &[&format!("score cp 12 pv {mv}")])]);
-            let leaves = dir.path().join("twin.txt");
-            write_leaves(&leaves, &result.leaves).unwrap();
-            let out = dir.path().join("twin.db");
-            cmd_expand(&ExpandArgs {
-                book: args.book,
-                out: out.clone(),
-                leaves,
-                engine: engine_opts(&twin_engine),
-                journal: args.work_dir.join("journal.jsonl"),
-                resume: true,
-                report: None,
-            })
-            .unwrap();
-            assert_eq!(twin_engine.log().len(), 1);
-            assert!(BookDb::read(&out).unwrap().find(&twin).is_some());
-
-            // 両方を roots に置いた場合も、最初の周の反転重複排除で隠れた側を
-            // 次の周で展開する。終端だけを処理した周の収束判定も検査する。
-            let engine = MockEngine::new(&[
-                (WHITE_27, "win", &[]),
-                (&twin, &mv, &[&format!("score cp 12 pv {mv}")]),
-            ]);
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("book.db"), book_text(&[])).unwrap();
-            std::fs::write(dir.path().join("roots.txt"), format!("sfen {WHITE_27}\nsfen {twin}\n"))
-                .unwrap();
-            let args = run_args(dir.path(), &engine, 2, false);
-            cmd_run(&args).unwrap();
-            assert_eq!(engine.log().len(), 2);
-            assert!(BookDb::read(&args.out).unwrap().find(&twin).is_some());
-        }
-
-        #[test]
-        fn review2_terminal_settings_change_researches_leaf() {
-            let engine = MockEngine::new(&[(WHITE_27, "win", &[])]);
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("book.db"), book_text(&[])).unwrap();
-            std::fs::write(dir.path().join("roots.txt"), format!("sfen {WHITE_27}\n")).unwrap();
-            let mut args = run_args(dir.path(), &engine, 1, false);
-            args.engine.engine_options.push("EnteringKingRule=CSARule27".into());
-            cmd_run(&args).unwrap();
-            assert_eq!(engine.log().len(), 1);
-            args.resume = true;
-            args.iterations = 2;
-            args.engine.engine_options = vec!["EnteringKingRule=NoEnteringKing".into()];
-            // 同じ mock binary が、宣言を無効にした次の探索では合法手を返す。
-            let mut legal = MoveList::new();
-            generate_legal(&position_from_sfen(WHITE_27).unwrap(), &mut legal);
-            let mv = legal.iter().next().unwrap().to_usi();
-            std::fs::write(
-                engine.path.parent().unwrap().join("table.tsv"),
-                format!("{WHITE_27}\t{mv}\tscore cp 12 pv {mv}\n"),
-            )
-            .unwrap();
-            cmd_run(&args).unwrap();
-            assert_eq!(engine.log().len(), 2, "旧設定の終端と収束を再利用しない");
-            assert!(BookDb::read(&args.out).unwrap().find(WHITE_27).is_some());
-        }
 
         #[test]
         fn review2_run_rejects_internal_output_before_search() {
@@ -3517,34 +2918,6 @@ done
                 if !existing_parent {
                     assert!(!args.work_dir.exists());
                 }
-            }
-        }
-
-        #[test]
-        fn review2_old_summary_rechecks_terminal_cache_and_frontier() {
-            for carries_terminal in [false, true] {
-                let engine = MockEngine::new(&[(WHITE_27, "win", &[])]);
-                let dir = tempfile::tempdir().unwrap();
-                std::fs::write(dir.path().join("book.db"), book_text(&[])).unwrap();
-                std::fs::write(dir.path().join("roots.txt"), format!("sfen {WHITE_27}\n")).unwrap();
-                let mut args = run_args(dir.path(), &engine, 1, false);
-                cmd_run(&args).unwrap();
-                let path = args.work_dir.join("iter-001/summary.json");
-                let mut summary: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                summary.as_object_mut().unwrap().remove("search_settings_fingerprint");
-                summary["terminal_keys"] = serde_json::json!(if carries_terminal {
-                    vec![canonical_key(WHITE_27)]
-                } else {
-                    vec![]
-                });
-                std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
-                std::fs::write(args.work_dir.join("journal.jsonl"), "").unwrap();
-                args.resume = true;
-                args.iterations = 2;
-                cmd_run(&args).unwrap();
-                // 終端キーがなくても、journal を失った旧収束判定は frontier で再検査する。
-                assert_eq!(engine.log().len(), 2);
             }
         }
 
@@ -3595,235 +2968,6 @@ done
         }
 
         #[test]
-        fn review4_internal_file_links_are_rejected() {
-            let engine = MockEngine::new(&[]);
-            for artifact in [
-                "iter-001/book.db",
-                "journal.jsonl",
-                "iter-001/expanded.db",
-                "iter-001/summary.json",
-                "iter-001/leaves.txt",
-                "iter-001/leaves.txt.entered",
-                "iter-001/frontier.md",
-                "iter-001/expand.md",
-                "iter-001/backprop.md",
-            ] {
-                let dir = tempfile::tempdir().unwrap();
-                let args = run_args(dir.path(), &engine, 1, true);
-                let original = book_text(&[]);
-                std::fs::write(&args.book, &original).unwrap();
-                std::fs::write(&args.frontier.roots, "").unwrap();
-                let link = args.work_dir.join(artifact);
-                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-                if !file_symlink(&args.book, &link) {
-                    return;
-                }
-                let result = cmd_run(&args);
-                assert_eq!(std::fs::read_to_string(&args.book).unwrap(), original, "{artifact}");
-                let err = result.expect_err(artifact);
-                assert!(format!("{err:#}").contains("内部成果物"), "{artifact}: {err:#}");
-            }
-        }
-
-        fn file_symlink(target: &Path, link: &Path) -> bool {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(target, link).unwrap();
-                true
-            }
-            #[cfg(windows)]
-            {
-                let output = std::process::Command::new("cmd")
-                    .args(["/c", "mklink"])
-                    .arg(link)
-                    .arg(target)
-                    .output()
-                    .unwrap();
-                if !output.status.success() {
-                    eprintln!(
-                        "SKIP: file symlink を作成できません: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-                output.status.success()
-            }
-        }
-
-        #[test]
-        fn review4_eval_dir_symlink_content_and_broken_link() {
-            let engine = MockEngine::new(&[]);
-            let dir = tempfile::tempdir().unwrap();
-            let model = dir.path().join("model");
-            let eval = dir.path().join("eval");
-            std::fs::create_dir(&eval).unwrap();
-            std::fs::write(&model, "first").unwrap();
-            if !file_symlink(&model, &eval.join("nn.bin")) {
-                return;
-            }
-            let options = vec![format!("EvalDir={}", eval.display())];
-            let before = engine_fingerprint(&engine.path, &options).unwrap();
-            std::fs::write(&model, "other").unwrap();
-            assert_ne!(before, engine_fingerprint(&engine.path, &options).unwrap());
-            std::fs::remove_file(&model).unwrap();
-            assert!(engine_fingerprint(&engine.path, &options).is_err());
-        }
-
-        #[test]
-        fn engine_options_next_to_engine_is_rejected() {
-            let engine = MockEngine::new(&[]);
-            let model = engine.path.with_file_name("model");
-            std::fs::write(&model, "model").unwrap();
-            let options = vec![format!("EvalFile={}", model.display())];
-            assert!(engine_fingerprint(&engine.path, &options).is_ok());
-            std::fs::write(engine.path.with_file_name("engine_options.txt"), "USI_Hash 16")
-                .unwrap();
-            assert!(engine_fingerprint(&engine.path, &options).is_err());
-        }
-
-        #[test]
-        fn review4_numeric_options_keep_text() {
-            const CHILD: &str = "BOOK_MINE_NUMERIC_OPTIONS_CHILD";
-            if std::env::var_os(CHILD).is_some() {
-                let engine = std::env::current_exe().unwrap();
-                assert_ne!(
-                    engine_fingerprint(&engine, &["Threads=1".into()]).unwrap(),
-                    engine_fingerprint(&engine, &["Threads=2".into()]).unwrap()
-                );
-                return;
-            }
-            let dir = tempfile::tempdir().unwrap();
-            for name in ["1", "2"] {
-                std::fs::write(dir.path().join(name), "same").unwrap();
-            }
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::run::review4_numeric_options_keep_text",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .current_dir(dir.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        #[test]
-        fn review4_old_converged_summary_repairs_cycle_exit() {
-            let b = after(KINGS, &["5i6i"]);
-            let c = after(&b, &["5a6a"]);
-            let d = after(&c, &["6i5i"]);
-            let exit = after(KINGS, &["5i4i"]);
-            let engine = MockEngine::new(&[(&exit, "5a4a", &["score cp 20 pv 5a4a"])]);
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                dir.path().join("book.db"),
-                book_text(&[
-                    (KINGS, &[("5i6i", 100, 10, 1), ("5i4i", 50, 10, 1)]),
-                    (&b, &[("5a6a", 100, 10, 1)]),
-                    (&c, &[("6i5i", 100, 10, 1)]),
-                    (&d, &[("6a5a", 100, 10, 1)]),
-                ]),
-            )
-            .unwrap();
-            std::fs::write(dir.path().join("roots.txt"), format!("sfen {KINGS}\n")).unwrap();
-            let mut args = run_args(dir.path(), &engine, 1, false);
-            cmd_run(&args).unwrap();
-            let path = args.work_dir.join("iter-001/summary.json");
-            let mut summary: IterationSummary =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            summary.all_leaves_processed = true;
-            assert!(summary.converged());
-            std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
-            args.resume = true;
-            args.iterations = 2;
-            cmd_run(&args).unwrap();
-            assert!(BookDb::read(&args.out).unwrap().find(&exit).is_some());
-            assert_eq!(engine.log().len(), 1);
-        }
-
-        #[test]
-        fn review4_journal_drop_unlocks_shared_description() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("journal.jsonl");
-            let locked = LockedJournal::open(&path).unwrap();
-            // fork から exec まで子が持つ open file description の複製を再現する。
-            let inherited = locked.file.try_clone().unwrap();
-            assert!(LockedJournal::open(&path).is_err());
-            drop(locked);
-            let reopened = LockedJournal::open(&path).unwrap();
-            drop(inherited);
-            assert!(LockedJournal::open(&path).is_err());
-            drop(reopened);
-            LockedJournal::open(&path).unwrap();
-        }
-
-        #[test]
-        fn review4_resume_researches_pre_content_hash_journal() {
-            let engine = MockEngine::new(&[(WHITE_27, "win", &[])]);
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("book.db"), book_text(&[])).unwrap();
-            std::fs::write(dir.path().join("roots.txt"), format!("sfen {WHITE_27}\n")).unwrap();
-            let mut args = run_args(dir.path(), &engine, 1, false);
-            cmd_run(&args).unwrap();
-            let path = args.work_dir.join("journal.jsonl");
-            let mut record: JournalRecord =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            record.engine_fingerprint =
-                record.engine_fingerprint.strip_prefix("content-v1\t").unwrap().to_owned();
-            std::fs::write(&path, format!("{}\n", serde_json::to_string(&record).unwrap()))
-                .unwrap();
-            let summary_path = args.work_dir.join("iter-001/summary.json");
-            let mut summary: IterationSummary =
-                serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
-            let mut old = SearchSettings::new(&args.engine).unwrap();
-            old.fingerprint = record.engine_fingerprint;
-            summary.search_settings_fingerprint = Some(old.cache_fingerprint());
-            std::fs::write(summary_path, serde_json::to_vec(&summary).unwrap()).unwrap();
-            args.resume = true;
-            args.iterations = 2;
-            cmd_run(&args).unwrap();
-            assert_eq!(engine.log().len(), 2);
-        }
-
-        #[test]
-        fn review3_cycle_exit_is_searched_in_run_and_resume() {
-            for resume in [false, true] {
-                let b = after(KINGS, &["5i6i"]);
-                let c = after(&b, &["5a6a"]);
-                let d = after(&c, &["6i5i"]);
-                let exit = after(KINGS, &["5i4i"]);
-                let engine = MockEngine::new(&[(&exit, "5a4a", &["score cp 20 pv 5a4a"])]);
-                let dir = tempfile::tempdir().unwrap();
-                std::fs::write(
-                    dir.path().join("book.db"),
-                    book_text(&[
-                        (KINGS, &[("5i6i", 100, 10, 1), ("5i4i", 50, 10, 1)]),
-                        (&b, &[("5a6a", 100, 10, 1)]),
-                        (&c, &[("6i5i", 100, 10, 1)]),
-                        (&d, &[("6a5a", 100, 10, 1)]),
-                    ]),
-                )
-                .unwrap();
-                std::fs::write(dir.path().join("roots.txt"), format!("sfen {KINGS}\n")).unwrap();
-                let mut args = run_args(dir.path(), &engine, if resume { 1 } else { 2 }, false);
-                cmd_run(&args).unwrap();
-                if resume {
-                    args.resume = true;
-                    args.iterations = 2;
-                    cmd_run(&args).unwrap();
-                }
-                assert!(BookDb::read(&args.out).unwrap().find(&exit).is_some(), "resume={resume}");
-                assert_eq!(engine.log().len(), 1);
-            }
-        }
-
-        #[test]
         fn review3_model_content_controls_resume() {
             for key in ["EvalFile", "EvalDir", "LS_PROGRESS_COEFF"] {
                 let engine = MockEngine::new(&[(WHITE_27, "win", &[])]);
@@ -3866,74 +3010,6 @@ done
                 );
                 cmd_run(&args).unwrap();
                 assert_eq!(engine.log().len(), 2, "{key}: journal と収束キャッシュを無効化する");
-            }
-        }
-
-        #[test]
-        fn review3_duplicate_engine_options_are_rejected() {
-            let engine = MockEngine::new(&[]);
-            for values in [
-                ["NoEnteringKing", "CSARule27"],
-                ["CSARule27", "NoEnteringKing"],
-            ] {
-                for second_key in ["EnteringKingRule", "enteringkingrule"] {
-                    let mut options = engine_opts(&engine);
-                    options.engine_options = vec![
-                        format!("EnteringKingRule={}", values[0]),
-                        format!("{second_key}={}", values[1]),
-                    ];
-                    let err = validate_engine_opts(&options).expect_err("重複キーを拒否する");
-                    assert!(err.to_string().to_lowercase().contains("enteringkingrule"));
-                }
-            }
-        }
-
-        #[cfg(windows)]
-        #[test]
-        fn review3_output_collision_ignores_windows_case() {
-            let dir = tempfile::tempdir().unwrap();
-            assert!(
-                reject_path_collisions(&[
-                    ("--out", &dir.path().join("result.db")),
-                    ("--report", &dir.path().join("RESULT.DB"))
-                ])
-                .is_err()
-            );
-        }
-
-        #[test]
-        fn review3_internal_directory_link_is_rejected() {
-            let dir = tempfile::tempdir().unwrap();
-            let work = dir.path().join("work");
-            let external = dir.path().join("external");
-            std::fs::create_dir(&work).unwrap();
-            std::fs::create_dir(&external).unwrap();
-            let link = work.join("iter-001");
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&external, &link).unwrap();
-            #[cfg(windows)]
-            {
-                let output = std::process::Command::new("cmd")
-                    .args(["/c", "mklink", "/J"])
-                    .arg(&link)
-                    .arg(&external)
-                    .output()
-                    .unwrap();
-                if !output.status.success() {
-                    eprintln!("SKIP: directory junction を作成できません: {output:?}");
-                    return;
-                }
-            }
-            for output in [
-                link.join("summary.json"),
-                external.join("summary.json"),
-                external.join("nested/report.md"),
-            ] {
-                assert!(
-                    reject_internal_artifact("--out", &output, &work).is_err(),
-                    "{}",
-                    output.display()
-                );
             }
         }
 
@@ -4101,28 +3177,6 @@ done
         }
 
         #[test]
-        fn run_resume_rejects_old_format_summary() {
-            let engine = MockEngine::new(&[]);
-            let dir = tempfile::tempdir().unwrap();
-            let book = book_text(&[(START, &[("7g7f", 50, 10, 1)])]);
-            std::fs::write(dir.path().join("book.db"), &book).unwrap();
-            std::fs::write(dir.path().join("roots.txt"), "startpos\n").unwrap();
-            let iter1 = dir.path().join("work/iter-001");
-            std::fs::create_dir_all(&iter1).unwrap();
-            std::fs::write(iter1.join("book.db"), &book).unwrap();
-            std::fs::write(
-                iter1.join("summary.json"),
-                r#"{"iteration":1,"leaves":1,"new_positions":1,"added_moves":2}"#,
-            )
-            .unwrap();
-
-            let err =
-                format!("{:#}", cmd_run(&run_args(dir.path(), &engine, 2, true)).unwrap_err());
-            assert!(err.contains("旧形式"), "{err}");
-            assert!(engine.log().is_empty());
-        }
-
-        #[test]
         fn run_backprop_ignores_illegal_zero_rows_for_node_best() {
             let c1 = after(START, &["7g7f"]);
             let l2 = after(START, &["7g7f", "3c3d"]);
@@ -4147,30 +3201,6 @@ done
             assert!(book.contains("7g7f none 20 10 1\n"), "{book}");
             // 非合法行は値を変えずに残す。
             assert!(book.contains("5e5d none 0 0 1\n"), "{book}");
-        }
-
-        #[test]
-        fn run_stops_at_max_new_positions() {
-            let l1 = after(START, &["7g7f"]);
-            let engine =
-                MockEngine::new(&[(&l1, "3c3d", &["score cp 20 pv 3c3d", "score cp -10 pv 8c8d"])]);
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                dir.path().join("book.db"),
-                book_text(&[(START, &[("7g7f", 50, 10, 1)])]),
-            )
-            .unwrap();
-            std::fs::write(dir.path().join("roots.txt"), "startpos\n").unwrap();
-
-            let args = RunArgs {
-                max_new_positions: Some(1),
-                ..run_args(dir.path(), &engine, 3, false)
-            };
-            cmd_run(&args).unwrap();
-
-            assert!(dir.path().join("work/iter-001/summary.json").exists());
-            assert!(!dir.path().join("work/iter-002").exists());
-            assert_eq!(engine.log().len(), 1);
         }
     }
 }

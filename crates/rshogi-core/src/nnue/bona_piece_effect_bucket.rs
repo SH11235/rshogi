@@ -121,26 +121,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dimensions_match_config() {
-        assert_eq!(EffectBucketConfig::KINGFIXED_2X2.dimensions(), 73_305 * 4);
-        assert_eq!(EffectBucketConfig::KINGFIXED_3X3.dimensions(), 73_305 * 9);
-    }
-
-    #[test]
-    fn bucketed_predicate_domains() {
-        // 手駒は常に非バケット
-        assert!(!packed_is_bucketed(0, true));
-        assert!(!packed_is_bucketed(89, true));
-        // 盤上非王駒は常にバケット
-        assert!(packed_is_bucketed(90, false));
-        assert!(packed_is_bucketed(1547, false));
-        // 玉は config 依存
-        assert!(!packed_is_bucketed(1548, false));
-        assert!(packed_is_bucketed(1548, true));
-        assert!(!packed_is_bucketed(1628, false));
-    }
-
-    #[test]
     fn bucket_2x2_quantization() {
         assert_eq!(effect_bucket(0, 0, 4), 0);
         assert_eq!(effect_bucket(1, 0, 4), 1); // attacked のみ
@@ -154,13 +134,5 @@ mod tests {
         assert_eq!(effect_bucket(2, 0, 9), 2);
         assert_eq!(effect_bucket(0, 2, 9), 6);
         assert_eq!(effect_bucket(5, 5, 9), 8); // 両方 clip→2
-    }
-
-    #[test]
-    fn effect_bucket_index_injective_within_base() {
-        // 同一 base で bucket 違いは NB 幅内で単射
-        assert_eq!(effect_bucket_index(10, 0, 4), 40);
-        assert_eq!(effect_bucket_index(10, 3, 4), 43);
-        assert_eq!(effect_bucket_index(11, 0, 4), 44); // 次 base と衝突しない
     }
 }

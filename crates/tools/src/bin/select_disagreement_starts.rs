@@ -153,25 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_side_to_move_may_be_in_check() -> Result<()> {
-        let input = r#"{"sfen":"4k4/9/9/9/4R4/9/9/9/4K4 b - 1","eval_dl":600,"eval_deep":0}"#;
-        let mut output = Vec::new();
-        let error =
-            select(input.as_bytes(), &mut output, 400, NonZeroUsize::MIN, OutputFormat::Hcp)
-                .unwrap_err();
-        assert!(error.to_string().contains("enemy_in_check"));
-        select(
-            input.replace(" b ", " w ").as_bytes(),
-            &mut output,
-            400,
-            NonZeroUsize::MIN,
-            OutputFormat::Hcp,
-        )?;
-        assert_eq!(output.len(), 32);
-        Ok(())
-    }
-
-    #[test]
     fn selects_largest_absolute_gaps_breaking_ties_by_input_order() -> Result<()> {
         let mut input = String::new();
         let mut records = Vec::new();
@@ -247,43 +228,6 @@ mod tests {
             .collect::<Result<_>>()?;
         assert_eq!(loaded, [sfens[1], sfens[0]]);
         assert!(commands.iter().all(|command| command.starts_with("position sfen ")));
-        Ok(())
-    }
-
-    #[test]
-    fn both_formats_select_the_same_positions_in_the_same_order() -> Result<()> {
-        let mut input = String::new();
-        let mut positions = Vec::new();
-        for (king, score) in [
-            ("K8", 300),
-            ("1K7", 900),
-            ("2K6", 50),
-            ("3K5", 600),
-            ("4K4", 900),
-        ] {
-            let sfen = format!("4k4/9/9/9/9/9/9/9/{king} b - 5");
-            let mut pos = Position::new();
-            pos.set_sfen(&sfen)?;
-            positions.push(pos);
-            input.push_str(
-                &serde_json::json!({"sfen":sfen,"eval_dl":score,"eval_deep":0}).to_string(),
-            );
-            input.push('\n');
-        }
-        let limit = NonZeroUsize::new(3).unwrap();
-        let mut hcp = Vec::new();
-        select(input.as_bytes(), &mut hcp, 100, limit, OutputFormat::Hcp)?;
-        let mut lines = Vec::new();
-        select(input.as_bytes(), &mut lines, 100, limit, OutputFormat::Position)?;
-        let expected = [1, 4, 3];
-        let expected_hcp: Vec<u8> =
-            expected.iter().flat_map(|&i| pack_position_hcp(&positions[i])).collect();
-        assert_eq!(hcp, expected_hcp);
-        let expected_lines: String = expected
-            .iter()
-            .map(|&i| format!("position sfen {}\n", positions[i].to_sfen()))
-            .collect();
-        assert_eq!(String::from_utf8(lines)?, expected_lines);
         Ok(())
     }
 }

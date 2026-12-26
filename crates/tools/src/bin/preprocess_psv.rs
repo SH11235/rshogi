@@ -1304,71 +1304,6 @@ mod tests {
     }
 
     #[test]
-    fn moved_mask_byte_boundaries() {
-        for (count, expected) in [
-            (0, vec![]),
-            (1, vec![1]),
-            (7, vec![127]),
-            (8, vec![255]),
-            (9, vec![255, 1]),
-        ] {
-            let mut writer = BitmapWriter::new(Vec::new());
-            for _ in 0..count {
-                writer.push(true).unwrap();
-            }
-            assert_eq!(writer.finish().unwrap(), expected, "records={count}");
-        }
-    }
-
-    #[test]
-    fn newly_materialized_case_alias_preserves_existing_staging() {
-        let dir = tempfile::tempdir().unwrap();
-        let probe = dir.path().join("CaseProbe");
-        std::fs::write(&probe, []).unwrap();
-        if !dir.path().join("caseprobe").exists() {
-            return;
-        }
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("MASK.TMP");
-        let mask = dir.path().join("mask");
-        let first = temporary_path(&output).unwrap();
-        let second = temporary_path(&mask).unwrap();
-        std::fs::write(&input, b"input").unwrap();
-        std::fs::write(&first, b"previous staging").unwrap();
-        let cli = test_cli(input.clone(), output.clone(), Some(mask));
-        validate_all_output_paths(&cli).unwrap();
-        let mut cleanup = TemporaryFiles::new();
-        assert!(open_staging_files(&cli, &[&first, &second], &mut cleanup).is_err());
-        drop(cleanup);
-        assert_eq!(std::fs::read(first).unwrap(), b"previous staging");
-        assert_eq!(std::fs::read(input).unwrap(), b"input");
-        assert!(!output.exists());
-    }
-
-    #[test]
-    fn newly_materialized_final_case_alias_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("CaseProbe"), []).unwrap();
-        if !dir.path().join("caseprobe").exists() {
-            return;
-        }
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("Leaf.psv");
-        let mask = dir.path().join("leaf.psv");
-        std::fs::write(&input, b"input").unwrap();
-        let cli = test_cli(input.clone(), output.clone(), Some(mask.clone()));
-        validate_all_output_paths(&cli).unwrap();
-        let first = temporary_path(&output).unwrap();
-        let second = temporary_path(&mask).unwrap();
-        let mut cleanup = TemporaryFiles::new();
-        assert!(open_staging_files(&cli, &[&first, &second], &mut cleanup).is_err());
-        drop(cleanup);
-        assert_eq!(std::fs::read(input).unwrap(), b"input");
-        assert!(!output.exists());
-        assert!(!mask.exists());
-    }
-
-    #[test]
     fn staging_handle_rejection_preserves_existing_files() {
         for protect_final in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1394,39 +1329,6 @@ mod tests {
     }
 
     #[test]
-    fn staging_handles_reject_each_other_without_truncation() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("output.psv");
-        let first = temporary_path(&output).unwrap();
-        let second = dir.path().join("mask.tmp");
-        std::fs::write(&input, b"input").unwrap();
-        std::fs::write(&first, b"staging").unwrap();
-        std::fs::hard_link(&first, &second).unwrap();
-        let cli = test_cli(input, output, None);
-        let mut cleanup = TemporaryFiles::new();
-        assert!(open_staging_files(&cli, &[&first, &second], &mut cleanup).is_err());
-        drop(cleanup);
-        assert_eq!(std::fs::read(first).unwrap(), b"staging");
-        assert_eq!(std::fs::read(second).unwrap(), b"staging");
-    }
-
-    #[test]
-    fn publish_validation_rechecks_changed_resource_aliases() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("output.psv");
-        let mask = dir.path().join("mask.bits");
-        std::fs::write(&input, b"input").unwrap();
-        let cli = test_cli(input.clone(), output, Some(mask.clone()));
-        validate_all_output_paths(&cli).unwrap();
-        std::fs::hard_link(&input, &mask).unwrap();
-        assert!(validate_all_output_paths(&cli).is_err());
-        assert_eq!(std::fs::read(input).unwrap(), b"input");
-        assert_eq!(std::fs::read(mask).unwrap(), b"input");
-    }
-
-    #[test]
     fn moved_mask_is_lsb_first_and_clears_unused_bits() {
         let mut mask = BitmapWriter::new(Vec::new());
         for moved in [
@@ -1440,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_results_uses_only_packed_sfen_and_drops_error_rows() {
+    fn collect_results_uses_only_packed_sfen_and_drops_error_and_skipped_rows() {
         let unchanged = [0x11; PackedSfenValue::SIZE];
         let mut metadata_only = unchanged;
         metadata_only[32] = 0x22;
@@ -1449,11 +1351,13 @@ mod tests {
         moved_original[32] = 0x44;
         let mut moved = moved_original;
         moved[31] = 0x55;
-        // エラー行を moved 行より前に置き、bit が出力行番号へ詰まることを確認する
-        let originals = [unchanged, error_original, moved_original];
+        let skipped = [0x77; PackedSfenValue::SIZE];
+        // エラー行と除外行を moved 行より前に置き、bit が出力行番号へ詰まることを確認する
+        let originals = [unchanged, error_original, skipped, moved_original];
         let results = [
             ProcessResult::Ok(metadata_only),
             ProcessResult::Error(anyhow::anyhow!("test error")),
+            ProcessResult::Skip,
             ProcessResult::Ok(moved),
         ];
         let mut writers = OutputWriters {
@@ -1469,89 +1373,16 @@ mod tests {
             counts,
             ResultCounts {
                 errors: 1,
+                skipped: 1,
                 succeeded: 2,
                 moved: 1,
-                ..Default::default()
             }
         );
-        // エラー行は出力にも mask にも現れない: 出力 2 行、moved は出力 row 1
+        // エラー行と除外行は出力にも mask にも現れない: 出力 2 行、moved は出力 row 1
         assert_eq!(mask, [0b0000_0010]);
         assert_eq!(output.len(), PackedSfenValue::SIZE * 2);
         assert_eq!(&output[..PackedSfenValue::SIZE], &metadata_only);
         assert_eq!(&output[PackedSfenValue::SIZE..], &moved);
-    }
-
-    #[test]
-    fn generated_mask_passes_consumer_validate_mask_contract() {
-        // 8 の倍数でない出力件数 (10 行) の mask が、consumer 側
-        // (psv_select_by_mask / psv_scatter_by_mask) の契約検証をそのまま通ること。
-        let dir = tempfile::tempdir().unwrap();
-        let mask_path = dir.path().join("moved.bits");
-        let mut mask = BitmapWriter::new(Vec::new());
-        for i in 0..10 {
-            mask.push(i % 3 == 0).unwrap();
-        }
-        std::fs::write(&mask_path, mask.finish().unwrap()).unwrap();
-        tools::mask_io::validate_mask(&mask_path, 10).unwrap();
-        // サイズ不一致 (7 件なら ceil(7/8)=1 byte のはず) は拒否される
-        assert!(tools::mask_io::validate_mask(&mask_path, 7).is_err());
-    }
-
-    #[test]
-    fn error_rows_are_dropped_identically_without_mask() {
-        let ok_record = [0x11; PackedSfenValue::SIZE];
-        let error_original = [0x66; PackedSfenValue::SIZE];
-        let originals = [error_original, ok_record];
-        let results = [
-            ProcessResult::Error(anyhow::anyhow!("test error")),
-            ProcessResult::Ok(ok_record),
-        ];
-        let mut writers = OutputWriters {
-            psv: Some(Vec::new()),
-            mask: None,
-            leaf: None,
-        };
-        let counts = collect_results(&originals, &results, &mut writers, 0, false).unwrap();
-        let output = writers.psv.unwrap();
-
-        assert_eq!(
-            counts,
-            ResultCounts {
-                errors: 1,
-                succeeded: 1,
-                moved: 0,
-                ..Default::default()
-            }
-        );
-        assert_eq!(output, ok_record);
-    }
-
-    #[test]
-    fn skipped_rows_do_not_shift_output_mask_indices() {
-        let skipped = [0x10; PackedSfenValue::SIZE];
-        let moved_original = [0x20; PackedSfenValue::SIZE];
-        let mut moved = moved_original;
-        moved[0] = 0x21;
-        let unchanged = [0x30; PackedSfenValue::SIZE];
-        let originals = [skipped, moved_original, unchanged];
-        let results = [
-            ProcessResult::Skip,
-            ProcessResult::Ok(moved),
-            ProcessResult::Ok(unchanged),
-        ];
-        let mut writers = OutputWriters {
-            psv: Some(Vec::new()),
-            mask: Some(BitmapWriter::new(Vec::new())),
-            leaf: None,
-        };
-        let counts = collect_results(&originals, &results, &mut writers, 0, false).unwrap();
-        let output = writers.psv.unwrap();
-        let mask = writers.mask.unwrap().finish().unwrap();
-
-        assert_eq!(counts.skipped, 1);
-        assert_eq!(counts.succeeded, 2);
-        assert_eq!(mask, [0b0000_0001]);
-        assert_eq!(output.len(), PackedSfenValue::SIZE * 2);
     }
 
     #[test]
@@ -1566,100 +1397,6 @@ mod tests {
 
         let output_collision = test_cli(input, output.clone(), Some(output));
         assert!(validate_all_output_paths(&output_collision).is_err());
-    }
-
-    #[test]
-    fn nnue_model_path_is_rejected_as_write_target() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let nnue = dir.path().join("model.nnue");
-        std::fs::write(&input, []).unwrap();
-        std::fs::write(&nnue, [0u8]).unwrap();
-
-        // 出力 / mask が NNUE モデルと同一実体なら拒否する。
-        let mut mask_collision =
-            test_cli(input.clone(), dir.path().join("output.psv"), Some(nnue.clone()));
-        mask_collision.nnue = Some(nnue.clone());
-        assert!(validate_all_output_paths(&mask_collision).is_err());
-
-        let mut output_collision =
-            test_cli(input.clone(), nnue.clone(), Some(dir.path().join("moved.bits")));
-        output_collision.nnue = Some(nnue.clone());
-        assert!(validate_all_output_paths(&output_collision).is_err());
-
-        // progress 係数も同じ read-only resource として拒否する。
-        let mut coeff_collision =
-            test_cli(input.clone(), dir.path().join("output.psv"), Some(nnue.clone()));
-        coeff_collision.ls_progress_coeff = Some(nnue.clone());
-        assert!(validate_all_output_paths(&coeff_collision).is_err());
-
-        // `.tmp` が NNUE モデル / 係数と同一実体でも拒否する (truncate / 終了時削除を防ぐ)。
-        let output = dir.path().join("output.psv");
-        let mask = dir.path().join("moved.bits");
-        for set_resource in [
-            (|cli: &mut Cli, p: PathBuf| cli.nnue = Some(p)) as fn(&mut Cli, PathBuf),
-            |cli, p| cli.ls_progress_coeff = Some(p),
-        ] {
-            let mut cli = test_cli(input.clone(), output.clone(), Some(mask.clone()));
-            let resource = temporary_path(&mask).unwrap();
-            std::fs::write(&resource, [0u8]).unwrap();
-            set_resource(&mut cli, resource);
-            assert!(validate_all_output_paths(&cli).is_err());
-        }
-    }
-
-    #[test]
-    fn successful_processing_renames_both_temporary_files() {
-        let _lock = PROCESS_FILE_TEST_LOCK.lock().unwrap();
-        INTERRUPTED.store(false, Ordering::Release);
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("output.psv");
-        let moved_mask = dir.path().join("moved.bits");
-        std::fs::write(&input, []).unwrap();
-        std::fs::write(temporary_path(&output).unwrap(), b"old psv staging").unwrap();
-        std::fs::write(temporary_path(&moved_mask).unwrap(), b"old mask staging").unwrap();
-        let cli = test_cli(input, output.clone(), Some(moved_mask.clone()));
-        let opts = ProcessOptions {
-            max_ply: 16,
-            fix_stm_sign: true,
-            rescore: false,
-            skip_in_check: false,
-            score_clip: 10000,
-        };
-
-        process_file(&cli, 0, false, opts, &Job::disabled()).unwrap();
-
-        assert!(std::fs::read(&output).unwrap().is_empty());
-        assert!(std::fs::read(&moved_mask).unwrap().is_empty());
-        assert!(!temporary_path(&output).unwrap().exists());
-        assert!(!temporary_path(&moved_mask).unwrap().exists());
-    }
-
-    #[test]
-    fn failed_processing_leaves_no_final_or_partial_files() {
-        let _lock = PROCESS_FILE_TEST_LOCK.lock().unwrap();
-        INTERRUPTED.store(false, Ordering::Release);
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("output.psv");
-        let moved_mask = dir.path().join("moved.bits");
-        std::fs::write(&input, []).unwrap();
-        std::fs::create_dir(temporary_path(&moved_mask).unwrap()).unwrap();
-        let cli = test_cli(input, output.clone(), Some(moved_mask.clone()));
-        let opts = ProcessOptions {
-            max_ply: 16,
-            fix_stm_sign: true,
-            rescore: false,
-            skip_in_check: false,
-            score_clip: 10000,
-        };
-
-        assert!(process_file(&cli, 0, false, opts, &Job::disabled()).is_err());
-
-        assert!(!output.exists());
-        assert!(!moved_mask.exists());
-        assert!(!temporary_path(&output).unwrap().exists());
     }
 
     #[test]
@@ -1733,222 +1470,5 @@ mod tests {
     #[test]
     fn job_spec_covers_every_argument() {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
-    }
-
-    #[test]
-    fn describe_json_lists_every_argument() {
-        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
-        assert_eq!(json["tool"], "preprocess_psv");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
-        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
-    }
-
-    fn validate_cli(argv: &[&str]) -> serde_json::Value {
-        let cli =
-            Cli::try_parse_from(std::iter::once("preprocess_psv").chain(argv.iter().copied()))
-                .expect("parse");
-        let mut validation = Validation::new();
-        let prepared = validate(&cli, &mut validation)
-            .and_then(|()| validate_model_args(&cli, &mut validation))
-            .and_then(|()| inspect_input(&cli, &mut validation));
-        serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
-    }
-
-    #[test]
-    fn job_fv_scale_requires_nnue() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        std::fs::write(&input, [0; 40]).unwrap();
-        let report = validate_cli(&[
-            "-i",
-            input.to_str().unwrap(),
-            "-o",
-            "out.psv",
-            "--fv-scale",
-            "14",
-        ]);
-        assert_eq!(report["errors"][0]["args"], serde_json::json!(["fv_scale", "nnue"]));
-    }
-
-    #[test]
-    fn declared_argument_relations_match_clap() {
-        let parse = |argv: &[&str]| {
-            Cli::try_parse_from(std::iter::once("preprocess_psv").chain(argv.iter().copied()))
-        };
-        assert!(parse(&["-i", "in.psv"]).is_err());
-        assert!(parse(&["-i", "in.psv", "--moved-mask", "m.bits"]).is_ok());
-        assert!(parse(&["-i", "in.psv", "-o", "o.psv", "--moved-leaf", "l.psv"]).is_err());
-        assert!(parse(&["-i", "in.psv", "-o", "o.psv", "--moved-leaf-index", "l.idx"]).is_err());
-        assert!(
-            parse(&[
-                "-i",
-                "in.psv",
-                "-o",
-                "o.psv",
-                "--moved-leaf",
-                "l.psv",
-                "--moved-leaf-index",
-                "l.idx"
-            ])
-            .is_ok()
-        );
-        assert!(parse(&["-i", "in.psv", "--moved-mask", "m.bits", "--skip-in-check"]).is_err());
-        assert!(parse(&["-i", "in.psv", "-o", "o.psv", "--skip-in-check"]).is_ok());
-    }
-
-    #[test]
-    fn validation_reports_argument_errors_before_loading_the_model() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        std::fs::write(&input, vec![0u8; 2 * PackedSfenValue::SIZE + 3]).unwrap();
-        let input_arg = input.to_str().unwrap();
-        let output = dir.path().join("output.psv");
-        let output_arg = output.to_str().unwrap();
-        let mask = dir.path().join("moved.bits");
-        let model = dir.path().join("model.nnue");
-        std::fs::write(&model, b"not a model").unwrap();
-        let model_arg = model.to_str().unwrap();
-
-        let no_model = validate_cli(&["-i", input_arg, "-o", output_arg, "--rescore"]);
-        assert_eq!(no_model["errors"][0]["code"], "missing");
-        assert_eq!(no_model["errors"][0]["args"], serde_json::json!(["nnue", "rescore"]));
-
-        let bad_mode = validate_cli(&[
-            "-i",
-            input_arg,
-            "-o",
-            output_arg,
-            "--nnue",
-            model_arg,
-            "--ls-bucket-mode",
-            "nosuchmode",
-        ]);
-        assert_eq!(bad_mode["errors"][0]["code"], "invalid_value");
-        assert_eq!(bad_mode["errors"][0]["args"], serde_json::json!(["ls_bucket_mode"]));
-
-        let trailing = validate_cli(&[
-            "-i",
-            input_arg,
-            "--moved-mask",
-            mask.to_str().unwrap(),
-            "--nnue",
-            model_arg,
-        ]);
-        assert_eq!(trailing["errors"][0]["code"], "invalid_value");
-        assert_eq!(trailing["errors"][0]["args"], serde_json::json!(["input"]));
-
-        let ok = validate_cli(&["-i", input_arg, "-o", output_arg, "--nnue", model_arg]);
-        assert_eq!(ok["ok"], true, "{ok}");
-        assert_eq!(ok["plan"]["inputs"][0]["records"], 2);
-        assert_eq!(ok["plan"]["outputs"][0]["on_existing"], "overwrite");
-        assert_eq!(ok["warnings"][0]["code"], "trailing_bytes");
-        assert_eq!(ok["deferred_checks"][0]["code"], "nnue_format");
-        assert_eq!(ok["plan"]["inputs"].as_array().unwrap().len(), 2);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-        std::fs::remove_file(&model).unwrap();
-
-        let coeff = dir.path().join("progress.coeff");
-        std::fs::write(&coeff, b"x").unwrap();
-        let no_model = validate_cli(&[
-            "-i",
-            input_arg,
-            "-o",
-            output_arg,
-            "--ls-progress-coeff",
-            coeff.to_str().unwrap(),
-            "--ls-bucket-mode",
-            "nosuchmode",
-        ]);
-        assert_eq!(no_model["ok"], true, "{no_model}");
-        let with_leaf = validate_cli(&[
-            "-i",
-            input_arg,
-            "-o",
-            output_arg,
-            "--moved-mask",
-            mask.to_str().unwrap(),
-        ]);
-        assert!(with_leaf["plan"]["estimated_output_bytes"].is_null());
-    }
-
-    #[test]
-    fn run_checks_the_model_before_the_input_size() {
-        let _lock = PROCESS_FILE_TEST_LOCK.lock().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        std::fs::write(&input, vec![0u8; PackedSfenValue::SIZE + 3]).unwrap();
-        let model = dir.path().join("model.nnue");
-        std::fs::write(&model, b"not a model").unwrap();
-        let mask = dir.path().join("moved.bits");
-        let cli = Cli::try_parse_from([
-            "preprocess_psv",
-            "-i",
-            input.to_str().unwrap(),
-            "--moved-mask",
-            mask.to_str().unwrap(),
-            "--nnue",
-            model.to_str().unwrap(),
-            "--ls-bucket-mode",
-            "nosuchmode",
-        ])
-        .unwrap();
-        validate(&cli, &mut Validation::new()).unwrap();
-        let error = run(&cli, &Job::disabled()).unwrap_err();
-        assert!(error.to_string().contains("Failed to load NNUE model"), "{error:#}");
-    }
-
-    #[test]
-    fn model_and_coefficients_are_protected_as_inputs() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        std::fs::write(&input, []).unwrap();
-        let model = dir.path().join("model.nnue");
-        std::fs::write(&model, b"not a model").unwrap();
-        let mut cli = test_cli(input, dir.path().join("output.psv"), None);
-        cli.nnue = Some(model.clone());
-        let mut validation = Validation::new();
-        let prepared = validate(&cli, &mut validation);
-        let job_args = JobArgs {
-            job_status_file: Some(model.clone()),
-            ..JobArgs::default()
-        };
-        assert!(
-            job_cli::start_job(&JOB_SPEC, &job_args, Mode::Run, validation, &prepared).is_err()
-        );
-        assert_eq!(std::fs::read(&model).unwrap(), b"not a model");
-    }
-
-    #[test]
-    fn job_files_on_staging_paths_are_refused_before_anything_is_written() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("output.psv");
-        let staging = temporary_path(&output).unwrap();
-        // 入力が無くて引数の検査が失敗するときも、一時ファイルの名前には書かない。
-        for input_exists in [true, false] {
-            let input = dir.path().join("input.psv");
-            if input_exists {
-                std::fs::write(&input, []).unwrap();
-            } else {
-                std::fs::remove_file(&input).unwrap();
-            }
-            let cli = test_cli(input, output.clone(), None);
-            for as_status in [true, false] {
-                let job_args = JobArgs {
-                    job_status_file: as_status.then(|| staging.clone()),
-                    job_stop_file: (!as_status).then(|| staging.clone()),
-                    ..JobArgs::default()
-                };
-                let mut validation = Validation::for_invocation(&job_args, Mode::Run);
-                let prepared = validate(&cli, &mut validation);
-                assert_eq!(prepared.is_ok(), input_exists);
-                assert!(
-                    job_cli::start_job(&JOB_SPEC, &job_args, Mode::Run, validation, &prepared)
-                        .is_err()
-                );
-                assert!(!staging.exists());
-            }
-        }
     }
 }

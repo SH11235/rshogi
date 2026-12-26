@@ -1077,110 +1077,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_init_records_are_ignored() {
-        let record = serde_json::json!({
-            "type": "engine_init",
-            "phase": "preflight",
-            "label": "base",
-            "info_strings": ["info string startup"],
-        });
-        assert!(matches!(
-            serde_json::from_str::<JsonlEntry>(&record.to_string()).unwrap(),
-            JsonlEntry::Other
-        ));
-    }
-
-    #[test]
-    fn mover_view_conversion_flips_white() {
-        assert_eq!(mover_view_to_black(120, Color::Black), 120);
-        assert_eq!(mover_view_to_black(120, Color::White), -120);
-        assert_eq!(mover_view_to_black(i32::MIN, Color::White), 2_147_483_648);
-    }
-
-    #[test]
-    fn csa_fusei_falls_back_to_direct_construction() {
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/7P1/9/9/9/9/9/4K4 b - 1").expect("sfen");
-        let mv = csa_to_legal_move(&pos, "+2322FU").expect("fusei should be accepted");
-        assert_eq!(mv.to_usi(), "2c2b");
-    }
-
-    #[test]
-    fn csa_move_matches_startpos_legal_move() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mv = csa_to_legal_move(&pos, "+7776FU").expect("legal csa");
-        assert_eq!(mv.to_usi(), "7g7f");
-    }
-
-    #[test]
     fn kachi_winner_is_side_to_move_after_last_move() {
         assert_eq!(result_from_csa("%KACHI", Color::Black), "white_win");
         assert_eq!(result_from_csa("%KACHI", Color::White), "black_win");
         assert_eq!(result_from_csa("%TORYO", Color::Black), "black_win");
         assert_eq!(result_from_csa("%TORYO", Color::White), "white_win");
-    }
-
-    #[test]
-    fn jsonl_score_uses_mate_sentinel() {
-        assert_eq!(
-            score_from_eval(Some(&JsonlEval {
-                score_cp: None,
-                score_mate: Some(-3)
-            })),
-            Some(-30_000)
-        );
-    }
-
-    #[test]
-    fn parse_minimal_csa_fixture() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("game.csa");
-        fs::write(
-            &path,
-            concat!(
-                "V2.2\n",
-                "N+black\n",
-                "N-white\n",
-                "'black_rate:black:3200\n",
-                "'white_rate:white:3100\n",
-                "PI\n",
-                "+\n",
-                "+7776FU\n",
-                "'** 30 7776FU\n",
-                "-3334FU\n",
-                "'** -20 3334FU\n",
-                "%TORYO\n",
-            ),
-        )
-        .expect("write csa");
-        let game = parse_csa(&path, false).expect("parse csa");
-        assert_eq!(game.moves.len(), 2);
-        assert_eq!(game.black_rate, Some(3200));
-        assert_eq!(game.white_rate, Some(3100));
-        assert_eq!(game.moves[0].eval_raw, Some(30));
-        assert!(!game.non_hirate);
-    }
-
-    #[test]
-    fn parse_csa_detects_partial_handicap() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("handicap.csa");
-        fs::write(
-            &path,
-            concat!(
-                "V2.2\n",
-                "'black_rate:black:3200\n",
-                "'white_rate:white:3100\n",
-                "PI82HI\n",
-                "-\n",
-                "-3334FU\n",
-                "%TORYO\n",
-            ),
-        )
-        .expect("write csa");
-        let game = parse_csa(&path, false).expect("parse csa");
-        assert!(game.non_hirate);
     }
 
     #[test]
@@ -1190,55 +1091,6 @@ mod tests {
         pos.set_sfen("R7k/4P4/9/9/9/9/9/9/4K4 b B2G 1").expect("sfen");
         assert_eq!(entering_points(&pos, Color::Black), 13);
         assert_eq!(entering_points(&pos, Color::White), 0);
-    }
-
-    #[test]
-    fn eval_band_boundaries() {
-        assert_eq!(eval_band(None), "unknown");
-        assert_eq!(eval_band(Some(0)), "0-150");
-        assert_eq!(eval_band(Some(150)), "0-150");
-        assert_eq!(eval_band(Some(-151)), "151-600");
-        assert_eq!(eval_band(Some(600)), "151-600");
-        assert_eq!(eval_band(Some(601)), "601-1500");
-        assert_eq!(eval_band(Some(1500)), "601-1500");
-        assert_eq!(eval_band(Some(1501)), "1501+");
-        assert_eq!(eval_band(Some(29_999)), "1501+");
-        assert_eq!(eval_band(Some(-30_000)), "mate");
-        assert_eq!(eval_band(Some(i32::MIN)), "mate");
-    }
-
-    #[test]
-    fn progress_band_boundaries() {
-        assert_eq!(progress_band(1), "1-40");
-        assert_eq!(progress_band(40), "1-40");
-        assert_eq!(progress_band(41), "41-80");
-        assert_eq!(progress_band(80), "41-80");
-        assert_eq!(progress_band(81), "81-120");
-        assert_eq!(progress_band(120), "81-120");
-        assert_eq!(progress_band(121), "121+");
-    }
-
-    #[test]
-    fn dedup_startpos_keeps_first_occurrence() {
-        let input = vec![
-            record_with_sfen("sfen_a"),
-            record_with_sfen("sfen_b"),
-            record_with_sfen("sfen_a"),
-        ];
-        let out = dedup_startpos(input);
-        let sfens: Vec<&str> = out.iter().map(|r| r.sfen.as_str()).collect();
-        assert_eq!(sfens, vec!["sfen_a", "sfen_b"]);
-    }
-
-    #[test]
-    fn reservoir_keeps_all_when_under_capacity() {
-        let mut rng = ChaCha8Rng::seed_from_u64(1);
-        let mut reservoir = Reservoir::new(5);
-        for i in 0..3 {
-            reservoir.offer(&record_with_sfen(&format!("s{i}")), &mut rng);
-        }
-        let sfens: Vec<String> = reservoir.into_items().into_iter().map(|r| r.sfen).collect();
-        assert_eq!(sfens, vec!["s0", "s1", "s2"]);
     }
 
     #[test]

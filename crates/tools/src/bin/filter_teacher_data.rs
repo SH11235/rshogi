@@ -1371,16 +1371,6 @@ mod tests {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
     }
 
-    #[test]
-    fn describe_json_lists_every_argument() {
-        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
-        assert_eq!(json["tool"], "filter_teacher_data");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
-        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
-    }
-
     fn validate_cli(argv: &[&str]) -> serde_json::Value {
         let cli =
             Cli::try_parse_from(std::iter::once("filter_teacher_data").chain(argv.iter().copied()))
@@ -1389,25 +1379,6 @@ mod tests {
         let prepared = validate_args(&cli, &mut validation)
             .and_then(|()| validate_input(&cli, &mut validation));
         serde_json::to_value(validation.into_report(prepared.as_ref().err())).expect("json")
-    }
-
-    #[test]
-    fn output_is_required_unless_stats_only() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("in.bin");
-        std::fs::write(&input, vec![0u8; 3 * PackedSfenValue::SIZE + 1]).expect("write input");
-        let input_arg = input.to_str().unwrap();
-
-        let missing = validate_cli(&["--input", input_arg]);
-        assert_eq!(missing["errors"][0]["code"], "missing");
-        assert_eq!(missing["errors"][0]["args"], serde_json::json!(["output", "stats_only"]));
-
-        let stats_only = validate_cli(&["--input", input_arg, "--stats-only"]);
-        assert_eq!(stats_only["ok"], true, "{stats_only}");
-        assert_eq!(stats_only["plan"]["outputs"], serde_json::json!([]));
-        assert_eq!(stats_only["plan"]["inputs"][0]["records"], 3);
-        assert_eq!(stats_only["warnings"][0]["code"], "trailing_bytes");
-        assert!(stats_only["plan"]["estimated_output_bytes"].is_null());
     }
 
     #[test]

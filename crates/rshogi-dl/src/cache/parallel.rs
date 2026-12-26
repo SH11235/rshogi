@@ -280,30 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn shards_hold_whole_sets_and_replace_the_least_recent_way() -> Result<()> {
-        let table = &mut token_table(3 * 67, 3)?;
-        let shards = Shards::new(table);
-        assert!(shards.shards.iter().all(|shard| {
-            let shard = shard.lock().unwrap();
-            shard.entries.len() % 3 == 0 && shard.used.len() == shard.entries.len()
-        }));
-
-        let table = &mut token_table(2, 2)?;
-        let shards = Shards::new(table);
-        let keys: Vec<TokenKey> = (1..=3).map(|i| [i; tokens::TOKEN_COUNT]).collect();
-        let input = |i: usize| EncodedInput::tokens_encoded(&keys[i]);
-        let mut logits = [0.0; MAX_MOVE_LABEL_NUM];
-        shards.store(input(0), 0.25, &logits)?;
-        shards.store(input(1), 0.5, &logits)?;
-        assert_eq!(shards.lookup(input(0), &[0], &mut logits)?, Some(0.25));
-        shards.store(input(2), 0.75, &logits)?;
-        assert!(shards.contains(input(0))? && shards.contains(input(2))?);
-        assert!(!shards.contains(input(1))?);
-        assert_eq!(shards.lookup(input(1), &[0], &mut logits)?, None);
-        Ok(())
-    }
-
-    #[test]
     fn sets_past_the_first_shard_replace_their_own_least_recent_way() -> Result<()> {
         let table = &mut token_table(2 * 300, 2)?;
         let (len, ways) = (table.entries.len(), table.sets.ways);

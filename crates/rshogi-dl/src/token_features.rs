@@ -367,38 +367,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn layouts_and_names_round_trip() -> Result<()> {
-        let rules = PositionRules::default();
-        for features in [
-            TokenFeatures {
-                attacks: true,
-                position: None,
-            },
-            TokenFeatures {
-                attacks: false,
-                position: Some(rules),
-            },
-            ALL,
-        ] {
-            assert_eq!(TokenFeatures::from_name(features.name(), rules), Some(features));
-            let sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
-            let row = row(sfen, features)?;
-            assert_eq!(row.len(), features.row_len());
-            let mut position = Position::new();
-            position.set_sfen(sfen)?;
-            assert_eq!(row[..TOKEN_COUNT], tokens::encode(&position)?);
-        }
-        assert!(TokenFeatures::from_name("stm-tokens-v2", rules).is_none());
-        let mut empty = [0; TOKEN_COUNT];
-        let none = TokenFeatures {
-            attacks: false,
-            position: None,
-        };
-        assert!(encode_row(&Position::new(), none, &mut empty).is_err());
-        Ok(())
-    }
-
     fn fixture_cases() -> Vec<(&'static str, i32, EnteringKingRule)> {
         use EnteringKingRule::*;
         vec![

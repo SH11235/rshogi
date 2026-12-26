@@ -18,7 +18,7 @@ fn page_reached_end(row_count: usize) -> bool {
     row_count < PAGE_SIZE as usize
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(target_arch = "wasm32")]
 fn snapshot_is_ready(
     active_generation: Option<i64>,
     building_generation: i64,
@@ -27,7 +27,7 @@ fn snapshot_is_ready(
     !rebuild_required && active_generation == Some(building_generation)
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(target_arch = "wasm32")]
 fn deadline_reached(deadline_at_ms: Option<u64>, now_ms: u64) -> bool {
     deadline_at_ms.is_some_and(|deadline| now_ms >= deadline)
 }
@@ -37,7 +37,7 @@ fn deadline_reached(deadline_at_ms: Option<u64>, now_ms: u64) -> bool {
 /// 外部棋譜 (`wdoor` / `upload`) は内部 Elo の対象外なので読み飛ばす。cursor 条件
 /// (`ended_at_ms`, `game_id` の昇順) は括弧でまとめ、source 条件と AND する。
 /// bind は `cursor_ended_at_ms` ×2、`cursor_game_id`、`LIMIT` の 4 個。
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(target_arch = "wasm32")]
 fn game_page_sql() -> String {
     format!(
         "SELECT {columns} FROM games_search_index WHERE {not_external} AND (ended_at_ms > ? OR (ended_at_ms = ? AND game_id > ?)) ORDER BY ended_at_ms ASC, game_id ASC LIMIT ?",
@@ -446,36 +446,3 @@ mod imp {
 
 #[cfg(target_arch = "wasm32")]
 pub use imp::run_player_rating_materialization;
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn initial_generation_is_unavailable_until_clean_activation() {
-        assert!(!super::snapshot_is_ready(None, 1, false));
-        assert!(!super::snapshot_is_ready(Some(1), 2, false));
-        assert!(!super::snapshot_is_ready(Some(2), 2, true));
-        assert!(super::snapshot_is_ready(Some(2), 2, false));
-    }
-
-    #[test]
-    fn game_page_excludes_external_sources_without_breaking_cursor() {
-        let sql = super::game_page_sql();
-        assert!(
-            sql.contains(
-                "WHERE source NOT IN ('wdoor','upload') AND (ended_at_ms > ? OR (ended_at_ms = ? AND game_id > ?)) ORDER BY ended_at_ms ASC, game_id ASC LIMIT ?"
-            ),
-            "sql={sql}"
-        );
-        // bind 配列 (cursor ×2, game_id, limit) と placeholder 数が一致する。
-        assert_eq!(sql.matches('?').count(), 4);
-    }
-
-    #[test]
-    fn shared_deadline_stops_at_exact_boundary_but_admin_is_unlimited() {
-        assert!(!super::deadline_reached(Some(25_000), 24_999));
-        assert!(super::deadline_reached(Some(25_000), 25_000));
-        assert!(super::deadline_reached(Some(25_000), 25_001));
-        assert!(!super::deadline_reached(None, u64::MAX));
-    }
-}

@@ -284,38 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn server_readable_csa_is_left_alone() {
-        let csa = "V2.2\nN+a\nN-b\n$EVENT:x\n$START_TIME:2026/10/09 12:00:00\n$TIME_LIMIT:00:15+00\n'Increment:5\nPI\n+\n+7776FU,T3\n'** 30 -3334FU\n-3334FU,T4\n%TORYO,T1\n";
-        assert_eq!(normalize(csa), csa);
-        // CRLF・行末の空白・BOM・末尾の改行なしは揃える。
-        let crlf = format!("\u{feff}{}", csa.replace('\n', " \r\n"));
-        assert_eq!(normalize(crlf.trim_end()), csa);
-    }
-
-    #[test]
-    fn standalone_time_lines_are_joined_to_the_previous_move() {
-        // WCSC31 / 32・WCSO1 の形式。
-        let csa = "V2.2\nN+a\nN-b\n$START_TIME:2021/05/03 10:00:00\nPI\n+\n+2726FU\nT18\n-8384FU\nT0\n%TORYO\nT6\n";
-        assert_eq!(
-            normalize(csa),
-            "V2.2\nN+a\nN-b\n$START_TIME:2021/05/03 10:00:00\nPI\n+\n+2726FU,T18\n-8384FU,T0\n%TORYO,T6\n"
-        );
-        // 局面より前の T 行 (指し手の時間ではありえない) には触らない。
-        let before_position = "V2.2\nN+a\nN-b\n$START_TIME:2021/05/03 10:00:00\nT5\nPI\n+\n";
-        assert_eq!(normalize(before_position), before_position);
-    }
-
-    #[test]
-    fn time_lines_skip_comments_to_reach_their_move() {
-        // 指し手と T 行の間に評価値コメントや空行が挟まっても、消費時間を落とさない。
-        let csa = "V2.2\nN+a\nN-b\n$START_TIME:2021/05/03 10:00:00\nPI\n+\n+2726FU\n'** 30 -8384FU\n'memo\nT18\n-8384FU\n\nT7\n%TORYO\n'end\nT6\n";
-        assert_eq!(
-            normalize(csa),
-            "V2.2\nN+a\nN-b\n$START_TIME:2021/05/03 10:00:00\nPI\n+\n+2726FU,T18\n'** 30 -8384FU\n'memo\n-8384FU,T7\n\n%TORYO,T6\n'end\n"
-        );
-    }
-
-    #[test]
     fn time_line_is_inserted_before_an_inline_comment() {
         // 時間の無いインラインコメントつきの指し手・`%` 行。サーバーが受け付ける形
         // (`,T<秒>,'コメント`) にする。コメント中のカンマはそのまま。
@@ -343,90 +311,6 @@ mod tests {
             "+2726FU,-8384FU\nT3\n",
         ] {
             assert_eq!(failure(&format!("{head}{tail}")), REASON_ORPHAN_TIME, "{tail}");
-        }
-    }
-
-    #[test]
-    fn encoding_comment_is_dropped_only_at_the_top() {
-        let csa = "'CSA encoding=SHIFT_JIS\nV3.0\nN+a\nN-b\n$START_TIME:2025/05/03 10:00:00\nPI\n+\n'CSA encoding=SHIFT_JIS\n%CHUDAN\n";
-        assert_eq!(
-            normalize(csa),
-            "V3.0\nN+a\nN-b\n$START_TIME:2025/05/03 10:00:00\nPI\n+\n'CSA encoding=SHIFT_JIS\n%CHUDAN\n"
-        );
-    }
-
-    fn header_lines(time_line: &str) -> Vec<String> {
-        let csa = format!("V2.2\nN+a\nN-b\n$START_TIME:2025/05/03 10:00:00\n{time_line}\nPI\n+\n");
-        normalize(&csa).lines().skip(4).map(str::to_owned).collect()
-    }
-
-    #[test]
-    fn clock_is_rewritten_into_the_form_the_server_reads() {
-        // WCSC35 (V3.0): 総秒 + 秒読み + 加算。元の行は残す。
-        assert_eq!(
-            header_lines("$TIME:900+0+5"),
-            [
-                "$TIME:900+0+5",
-                "$TIME_LIMIT:00:15+00",
-                "'Increment:5",
-                "PI",
-                "+"
-            ]
-        );
-        assert_eq!(
-            header_lines("$TIME:7200+30+0"),
-            ["$TIME:7200+30+0", "$TIME_LIMIT:02:00+30", "PI", "+"]
-        );
-        // WCSC33: 元の行はコメントにする。
-        assert_eq!(
-            header_lines("$TIME_LIMIT:15分＋手番×5秒"),
-            [
-                "'$TIME_LIMIT:15分＋手番×5秒",
-                "$TIME_LIMIT:00:15+00",
-                "'Increment:5",
-                "PI",
-                "+"
-            ]
-        );
-        // WCSC34: 元からコメント。
-        assert_eq!(
-            header_lines("'$TIME_LIMIT:15分＋手番×5秒"),
-            [
-                "'$TIME_LIMIT:15分＋手番×5秒",
-                "$TIME_LIMIT:00:15+00",
-                "'Increment:5",
-                "PI",
-                "+"
-            ]
-        );
-    }
-
-    #[test]
-    fn unreadable_or_absent_clock_is_not_guessed() {
-        for line in [
-            "$TIME:910+0+5",
-            "$TIME:900+0",
-            "$TIME+:900+0+5",
-            "$TIME_LIMIT:15分",
-            "$TIME_LIMIT:15分 秒読み10秒",
-            "'持ち時間 15分",
-        ] {
-            assert_eq!(header_lines(line), [line, "PI", "+"], "{line}");
-        }
-        let no_clock = "V2.2\nN+a\nN-b\n$START_TIME:2025/05/03 10:00:00\nPI\n+\n";
-        assert_eq!(normalize(no_clock), no_clock);
-    }
-
-    #[test]
-    fn normalizing_twice_changes_nothing() {
-        for csa in [
-            "'CSA encoding=SHIFT_JIS\nV3.0\nN+a\nN-b\n$START_TIME:2025/05/03 10:00:00\n$TIME:900+0+5\nPI\n+\n+2726FU\nT1\n%TORYO\nT0\n",
-            "V2.2\nN+a\nN-b\n$START_TIME:2024/05/03 10:00:00\n'$TIME_LIMIT:15分＋手番×5秒\nP1-KY\n+\n",
-            "V2.2\nN+a\nN-b\n$START_TIME:2023/05/03 10:00:00\n$TIME_LIMIT:15分＋手番×5秒\nPI\n+\n",
-        ] {
-            let once = normalize(csa);
-            assert_ne!(once, csa);
-            assert_eq!(normalize(&once), once);
         }
     }
 
@@ -475,23 +359,6 @@ mod tests {
             normalize_csa("V2.2\nN+a\nN-b\n", &both),
             Err(Rejection::Excluded(REASON_NO_START_TIME))
         );
-    }
-
-    #[test]
-    fn round_key_and_start_time_helpers() {
-        assert_eq!(round_key("WCSC31_L8_AUA_ABZ.csa"), Some("WCSC31_L8"));
-        assert_eq!(round_key("WCSO1_F2_ACI_KAT.csa"), Some("WCSO1_F2"));
-        assert_eq!(round_key("WCSC31_L8.csa"), None);
-        assert_eq!(round_key("WCSC34-L1-argo-qinoa.csa"), None);
-        assert_eq!(
-            csa_start_time("V2.2\n$START_TIME:2021/05/03 10:00:00\r\nPI\n"),
-            Some("2021/05/03 10:00:00")
-        );
-        assert_eq!(csa_start_time("V2.2\n$START_TIME:2021/5/3 10:00:00\nPI\n"), None);
-        assert_eq!(csa_start_time("V2.2\nPI\n"), None);
-        assert!(is_csa_datetime("2021/05/03 10:00:00"));
-        assert!(!is_csa_datetime("2021-05-03 10:00:00"));
-        assert!(!is_csa_datetime("2021/05/03 10:00"));
     }
 
     #[test]

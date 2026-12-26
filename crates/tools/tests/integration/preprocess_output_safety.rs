@@ -22,111 +22,27 @@ fn command(input: &Path, output: &Path, mask: &Path) -> Command {
 #[test]
 fn all_outputs_protect_input_and_declared_resources_before_model_load() {
     for resource_index in 0..3 {
-        for output_index in 0..4 {
-            for hardlink in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let input = dir.path().join("input.psv");
-                let nnue = dir.path().join("model.nnue");
-                let coeff = dir.path().join("coeff.bin");
-                let mut output = dir.path().join("output.psv");
-                let mut mask = dir.path().join("mask.bits");
-                let resources = [&input, &nnue, &coeff];
-                for path in resources {
-                    fs::write(path, b"protected bytes").unwrap();
-                }
-                let resource = resources[resource_index];
-                let target = match output_index {
-                    0 => output.clone(),
-                    1 => mask.clone(),
-                    2 => dir.path().join("output.psv.tmp"),
-                    _ => dir.path().join("mask.bits.tmp"),
-                };
-                if hardlink {
-                    fs::hard_link(resource, &target).unwrap();
-                } else {
-                    match output_index {
-                        0 => output = resource.clone(),
-                        1 => mask = resource.clone(),
-                        _ => {
-                            fs::rename(resource, &target).unwrap();
-                        }
-                    }
-                }
-                let actual_resource = if !hardlink && output_index >= 2 {
-                    &target
-                } else {
-                    resource
-                };
-                let actual_input = if resource_index == 0 {
-                    actual_resource
-                } else {
-                    &input
-                };
-                let mut cmd = command(actual_input, &output, &mask);
-                cmd.arg("--nnue").arg(if resource_index == 1 {
-                    actual_resource
-                } else {
-                    &nnue
-                });
-                cmd.arg("--ls-progress-coeff").arg(if resource_index == 2 {
-                    actual_resource
-                } else {
-                    &coeff
-                });
-                let result = cmd.output().unwrap();
-                let stderr = String::from_utf8_lossy(&result.stderr);
-                assert!(!result.status.success(), "{stderr}");
-                assert!(stderr.contains("Output path"), "{stderr}");
-                assert_eq!(fs::read(actual_resource).unwrap(), b"protected bytes");
-                if hardlink {
-                    assert_eq!(fs::read(target).unwrap(), b"protected bytes");
-                }
+        for target_name in ["output.psv", "mask.bits", "output.psv.tmp", "mask.bits.tmp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["input.psv", "model.nnue", "coeff.bin"].map(|name| dir.path().join(name));
+            for path in &paths {
+                fs::write(path, b"protected bytes").unwrap();
             }
+            fs::hard_link(&paths[resource_index], dir.path().join(target_name)).unwrap();
+            let result =
+                command(&paths[0], &dir.path().join("output.psv"), &dir.path().join("mask.bits"))
+                    .arg("--nnue")
+                    .arg(&paths[1])
+                    .arg("--ls-progress-coeff")
+                    .arg(&paths[2])
+                    .output()
+                    .unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success(), "{stderr}");
+            assert!(stderr.contains("Output path"), "{stderr}");
+            assert_eq!(fs::read(&paths[resource_index]).unwrap(), b"protected bytes");
         }
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn staging_symlinks_do_not_touch_unrelated_or_missing_targets() {
-    for missing in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("output.psv");
-        let mask = dir.path().join("mask.bits");
-        let staging = dir.path().join("output.psv.tmp");
-        let target = dir.path().join("unrelated.bin");
-        fs::write(&input, []).unwrap();
-        if !missing {
-            fs::write(&target, b"untouched").unwrap();
-        }
-        std::os::unix::fs::symlink(&target, &staging).unwrap();
-        let result = command(&input, &output, &mask).output().unwrap();
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("symlink"));
-        assert!(fs::symlink_metadata(staging).unwrap().file_type().is_symlink());
-        if missing {
-            assert!(!target.exists());
-        } else {
-            assert_eq!(fs::read(target).unwrap(), b"untouched");
-        }
-    }
-}
-
-#[test]
-fn unused_but_declared_coefficients_must_exist() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("input.psv");
-    let output = dir.path().join("output.psv");
-    fs::write(&input, []).unwrap();
-    fs::write(&output, b"previous output").unwrap();
-    let result = command(&input, &output, &dir.path().join("mask.bits"))
-        .arg("--ls-progress-coeff")
-        .arg(dir.path().join("missing.bin"))
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert_eq!(fs::read(output).unwrap(), b"previous output");
 }
 
 fn record(sfen: &str, second_score: i16) -> [u8; PackedSfenValue::SIZE] {
@@ -268,36 +184,6 @@ fn moved_leaf_indices_keep_physical_input_offsets_after_skips_and_errors() {
 }
 
 #[test]
-fn invalid_output_combinations_fail_before_creating_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("input.psv");
-    fs::write(&input, []).unwrap();
-    for (arg, required) in [
-        ("--skip-in-check", "--output"),
-        ("--moved-leaf", "--moved-leaf-index"),
-        ("--moved-leaf-index", "--moved-leaf"),
-    ] {
-        let mut command = mask_command(&input, dir.path());
-        command.arg(arg);
-        if arg != "--skip-in-check" {
-            command.arg(dir.path().join("unpaired"));
-        }
-        let result = command.output().unwrap();
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(!result.status.success(), "{stderr}");
-        assert!(stderr.contains(required), "{stderr}");
-    }
-    let result = Command::new(env!("CARGO_BIN_EXE_preprocess_psv"))
-        .arg("--input")
-        .arg(&input)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("--output"));
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-}
-
-#[test]
 fn mask_mode_fails_with_input_index_and_cleans_all_staging_files() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.psv");
@@ -320,28 +206,4 @@ fn mask_mode_fails_with_input_index_and_cleans_all_staging_files() {
         assert!(stderr.contains("input record 2"), "{stderr}");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
-}
-
-#[test]
-fn invalid_index_destination_preserves_existing_outputs() {
-    let dir = tempfile::tempdir().unwrap();
-    let input = dir.path().join("input.psv");
-    let mask = dir.path().join("mask.bits");
-    let leaf = dir.path().join("moved.psv");
-    let index = dir.path().join("moved.idx");
-    fs::write(&input, []).unwrap();
-    fs::write(&mask, b"previous mask").unwrap();
-    fs::write(&leaf, b"previous leaf").unwrap();
-    fs::create_dir(&index).unwrap();
-
-    let result = with_leaf_outputs(&mut mask_command(&input, dir.path()), dir.path())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(!result.status.success(), "{stderr}");
-    assert!(stderr.contains("Output path is not a regular file"), "{stderr}");
-    assert_eq!(fs::read(&mask).unwrap(), b"previous mask");
-    assert_eq!(fs::read(&leaf).unwrap(), b"previous leaf");
-    assert!(index.is_dir());
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
 }

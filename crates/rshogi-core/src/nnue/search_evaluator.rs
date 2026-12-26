@@ -388,4 +388,4 @@ impl SearchEvaluator {
 
 #[cfg(test)]
 #[path = "search_evaluator_tests.rs"]
-mod tests;
+pub(super) mod tests;

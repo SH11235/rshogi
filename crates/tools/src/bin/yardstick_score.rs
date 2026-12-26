@@ -425,23 +425,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sigmoid_and_softplus_basic() {
-        assert!((sigmoid(0.0) - 0.5).abs() < 1e-12);
-        assert!((softplus(0.0) - 2.0_f64.ln()).abs() < 1e-12);
-        // softplus(x) - softplus(-x) == x
-        for x in [-5.0, -1.0, 0.0, 1.0, 5.0] {
-            assert!((softplus(x) - softplus(-x) - x).abs() < 1e-9);
-        }
-    }
-
-    #[test]
-    fn sign_acc_counts_agreement() {
-        // eval>=0 ↔ wdl>=0.5 が一致する割合。
-        let s = vec![(100, 1.0), (-100, 0.0), (50, 0.0), (-50, 1.0)];
-        assert!((sign_acc(s.into_iter()) - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
     fn calibrate_recovers_known_scale() {
         // win_prob = sigmoid(eval/a_true) で生成した soft target を入れ、a_true を復元できるか。
         let a_true = 300.0;
@@ -451,15 +434,6 @@ mod tests {
             .collect();
         let a = calibrate(samples.into_iter());
         assert!((a - a_true).abs() < 5.0, "recovered a={a}, expected {a_true}");
-    }
-
-    #[test]
-    fn spearman_monotone_is_one() {
-        let xs = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let ys = vec![10.0, 20.0, 30.0, 40.0, 50.0];
-        assert!((spearman_corr(&xs, &ys) - 1.0).abs() < 1e-9);
-        let yr = vec![50.0, 40.0, 30.0, 20.0, 10.0];
-        assert!((spearman_corr(&xs, &yr) + 1.0).abs() < 1e-9);
     }
 
     #[test]

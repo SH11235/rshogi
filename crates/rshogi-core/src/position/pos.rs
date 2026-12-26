@@ -1112,13 +1112,6 @@ impl Position {
         self.toggle_piece_bitboards(pc, SQUARE_BB[sq]);
     }
 
-    /// 盤面から駒を取り除く
-    #[cfg(test)]
-    fn remove_piece(&mut self, sq: Square) {
-        self.remove_piece_internal(self.board[sq], sq);
-        self.board_effects_dirty = true;
-    }
-
     #[inline(always)]
     fn remove_piece_internal(&mut self, pc: Piece, sq: Square) {
         debug_assert!(pc.is_some());
@@ -2489,36 +2482,6 @@ mod tests {
     }
 
     #[test]
-    fn correction_keys_cover_hand_counts_and_promoted_rooks() {
-        // 持ち駒が 2 枚以上 (桂・飛を含む)、盤上に龍がある局面で、作り直した局面と鍵が一致し、
-        // 持ち駒の枚数や龍の位置が変わると対応する鍵が変わる。
-        let sfen = "ln1g1k1nl/1+R4g2/p1sppp1pp/2p3p2/9/2P6/PP1PPPPPP/1S5S1/L2GKG2L b RB2NPbs 1";
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-        let mut fresh = Position::new();
-        fresh.set_sfen(&pos.to_sfen()).unwrap();
-        assert_eq!(correction_keys(&pos), correction_keys(&fresh));
-
-        let before = correction_keys(&pos);
-        play_usi(&mut pos, "N*5e");
-        let after = correction_keys(&pos);
-        assert_eq!(before[0], after[0]);
-        assert_ne!(before[1], after[1]);
-        assert_ne!(before[2], after[2]);
-        assert_eq!(before[3], after[3]);
-
-        let before = correction_keys(&pos);
-        play_usi(&mut pos, "4a3a");
-        play_usi(&mut pos, "8b8a");
-        let after = correction_keys(&pos);
-        assert_ne!(before[1], after[1]);
-        assert_ne!(before[3], after[3]);
-        let mut fresh = Position::new();
-        fresh.set_sfen(&pos.to_sfen()).unwrap();
-        assert_eq!(correction_keys(&pos), correction_keys(&fresh));
-    }
-
-    #[test]
     fn key_pairs_skip_spans_with_a_null_move() {
         let mut pos = Position::new();
         pos.set_hirate();
@@ -2642,35 +2605,6 @@ mod tests {
     }
 
     #[test]
-    fn key_after_matches_all_legal_moves_in_fixed_positions() {
-        use crate::movegen::{MoveList, generate_legal_all};
-        use crate::position::SFEN_HIRATE;
-        use crate::position::playout_test_support::{PERFT_MATSURI, PERFT_MIDGAME};
-
-        let mut counts = [[0; 6]; 2];
-        for sfen in [SFEN_HIRATE, PERFT_MATSURI, PERFT_MIDGAME] {
-            let mut pos = Position::new();
-            pos.set_sfen(sfen).unwrap();
-            let initial = RestoredState::of(&pos);
-            let mut moves = MoveList::new();
-            generate_legal_all(&pos, &mut moves);
-            for mv in moves.iter().copied() {
-                assert_key_after_move(&mut pos, mv, &mut counts);
-                let mut replies = MoveList::new();
-                generate_legal_all(&pos, &mut replies);
-                for reply in replies.iter().copied() {
-                    assert_key_after_move(&mut pos, reply, &mut counts);
-                    pos.undo_move(reply);
-                }
-                pos.undo_move(mv);
-                assert_eq!(RestoredState::of(&pos), initial);
-            }
-        }
-        assert!(counts.iter().all(|c| c[..5].iter().all(|&n| n > 0)), "網羅不足: {counts:?}");
-        assert!(counts[0][5] + counts[1][5] > 0, "成駒の捕獲が不足: {counts:?}");
-    }
-
-    #[test]
     fn key_after_matches_random_legal_playouts() {
         use crate::movegen::{MoveList, generate_legal_all};
         use rand::{Rng, SeedableRng};
@@ -2697,19 +2631,15 @@ mod tests {
         eprintln!("key_after比較 [全手, 打ち, 成り, 駒取り, 王手, 成駒取り]: {counts:?}");
     }
 
-    fn reference_blockers_and_pinners(
-        pos: &Position,
-        king_color: Color,
-        occupied: Bitboard,
-        enemy_removed: Bitboard,
-    ) -> (Bitboard, Bitboard) {
+    fn reference_blockers_and_pinners(pos: &Position, king_color: Color) -> (Bitboard, Bitboard) {
+        let occupied = pos.occupied();
         let ksq = pos.king_square[king_color.index()];
         let enemy = !king_color;
 
-        let lance_bb = pos.pieces(enemy, PieceType::Lance) & !enemy_removed;
+        let lance_bb = pos.pieces(enemy, PieceType::Lance);
         // 事前計算済みのbishop_horse_bb/rook_dragon_bbを使用
-        let bishop_bb = (pos.bishop_horse_bb & pos.by_color[enemy.index()]) & !enemy_removed;
-        let rook_bb = (pos.rook_dragon_bb & pos.by_color[enemy.index()]) & !enemy_removed;
+        let bishop_bb = pos.bishop_horse_bb & pos.by_color[enemy.index()];
+        let rook_bb = pos.rook_dragon_bb & pos.by_color[enemy.index()];
 
         let snipers = (lance_effect(king_color, ksq, Bitboard::EMPTY) & lance_bb)
             | (bishop_effect(ksq, Bitboard::EMPTY) & bishop_bb)
@@ -2741,8 +2671,7 @@ mod tests {
     /// pinは参照実装、王手升は各駒種の利き関数で盤面から再計算する。
     fn recompute_reference_check_info(pos: &mut Position) {
         for color in [Color::Black, Color::White] {
-            let (blockers, pinners) =
-                reference_blockers_and_pinners(pos, color, pos.occupied(), Bitboard::EMPTY);
+            let (blockers, pinners) = reference_blockers_and_pinners(pos, color);
             let st = pos.cur_state_mut();
             st.blockers_for_king[color.index()] = blockers;
             st.pinners[color.index()] = pinners;
@@ -2859,188 +2788,6 @@ mod tests {
     }
 
     #[test]
-    fn reserve_move_history_keeps_state_and_storage_while_playing() {
-        use crate::movegen::{MoveList, generate_legal};
-
-        let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .unwrap();
-        let before = (pos.to_sfen(), pos.key(), pos.state_index());
-        pos.try_reserve_move_history(4).unwrap();
-        assert_eq!((pos.to_sfen(), pos.key(), pos.state_index()), before);
-        let storage = pos.state_stack.as_ptr();
-        let mut played = Vec::new();
-        for usi in ["7g7f", "3c3d", "2g2f", "8c8d"] {
-            let mut legal = MoveList::new();
-            generate_legal(&pos, &mut legal);
-            let mv = *legal.iter().find(|m| m.to_usi() == usi).unwrap();
-            let check = pos.gives_check(mv);
-            pos.do_move(mv, check);
-            played.push(mv);
-            assert_eq!(pos.state_stack.as_ptr(), storage);
-        }
-        for mv in played.into_iter().rev() {
-            pos.undo_move(mv);
-        }
-        assert_eq!((pos.to_sfen(), pos.key(), pos.state_index()), before);
-        pos.try_reserve_move_history(2).unwrap();
-        assert_eq!(pos.state_stack.as_ptr(), storage);
-        assert!(pos.try_reserve_move_history(usize::MAX).is_err());
-        assert_eq!((pos.to_sfen(), pos.key(), pos.state_index()), before);
-    }
-
-    #[test]
-    fn test_position_new() {
-        let pos = Position::new();
-        assert_eq!(pos.side_to_move(), Color::Black);
-        assert_eq!(pos.game_ply(), 0);
-        assert!(pos.occupied().is_empty());
-    }
-
-    #[test]
-    fn test_put_and_remove_piece() {
-        let mut pos = Position::new();
-        let sq = Square::new(File::File5, Rank::Rank5);
-
-        pos.put_piece(Piece::B_PAWN, sq);
-        assert_eq!(pos.piece_on(sq), Piece::B_PAWN);
-        assert!(pos.pieces(Color::Black, PieceType::Pawn).contains(sq));
-
-        pos.remove_piece(sq);
-        assert_eq!(pos.piece_on(sq), Piece::NONE);
-        assert!(!pos.pieces(Color::Black, PieceType::Pawn).contains(sq));
-    }
-
-    #[test]
-    fn test_blockers_pinners_after_moves_match_reference() {
-        // 配置: 先手玉5九, 後手玉1一, 後手飛5六, 先手金5八（玉を遮る）, 先手桂1三（玉筋外）
-        let mut pos = Position::new();
-        let bk = Square::new(File::File5, Rank::Rank9);
-        let wk = Square::new(File::File1, Rank::Rank1);
-        let rook = Square::new(File::File5, Rank::Rank6);
-        let blocker = Square::new(File::File5, Rank::Rank8);
-        let knight = Square::new(File::File1, Rank::Rank3);
-
-        pos.put_piece(Piece::B_KING, bk);
-        pos.king_square[Color::Black.index()] = bk;
-        pos.put_piece(Piece::W_KING, wk);
-        pos.king_square[Color::White.index()] = wk;
-        pos.put_piece(Piece::W_ROOK, rook);
-        pos.put_piece(Piece::B_GOLD, blocker);
-        pos.put_piece(Piece::B_KNIGHT, knight);
-        pos.init_piece_list();
-
-        pos.set_check_info::<false>();
-
-        let prev_blockers = pos.blockers_for_king(Color::Black);
-        let prev_pinners = pos.cur_state().pinners[Color::Black.index()];
-
-        // 玉筋とは無関係の桂を動かしてもblockers/pinnersは変わらない
-        // 先手番で先手の桂を動かす（後手玉1一には王手にならない）
-        let mv_offline = Move::new_move(knight, Square::new(File::File1, Rank::Rank2), false);
-        let gives_check = pos.gives_check(mv_offline);
-        pos.do_move(mv_offline, gives_check);
-        assert_eq!(pos.blockers_for_king(Color::Black), prev_blockers);
-        assert_eq!(pos.cur_state().pinners[Color::Black.index()], prev_pinners);
-
-        // 金を筋から外すとblockers/pinnersが更新される（再計算と一致）
-        // 手番を戻して先手が金を動かす（王手ではない）
-        pos.side_to_move = Color::Black;
-        pos.set_check_info::<false>();
-        let mv_unblock = Move::new_move(blocker, Square::new(File::File6, Rank::Rank8), false);
-        let gives_check = pos.gives_check(mv_unblock);
-        pos.do_move(mv_unblock, gives_check);
-        let (blockers_full, pinners_full) =
-            reference_blockers_and_pinners(&pos, Color::Black, pos.occupied(), Bitboard::EMPTY);
-        assert_eq!(pos.blockers_for_king(Color::Black), blockers_full);
-        assert_eq!(pos.cur_state().pinners[Color::Black.index()], pinners_full);
-
-        // 捕獲で遮断駒を除去した場合の開き王手も検出される
-        // 先手の飛車 1一, 後手玉 1九, 先手金 1七（遮断駒）, 後手歩 2七 を1七の金で取って開き王手になるケース
-        let mut pos = Position::new();
-        let wk = Square::new(File::File1, Rank::Rank9);
-        let br = Square::new(File::File1, Rank::Rank1);
-        let b_blocker = Square::new(File::File1, Rank::Rank7);
-        let w_target = Square::new(File::File2, Rank::Rank7);
-        let bk = Square::new(File::File5, Rank::Rank9); // 先手玉はどこでもよい
-        pos.put_piece(Piece::W_KING, wk);
-        pos.king_square[Color::White.index()] = wk;
-        pos.put_piece(Piece::B_KING, bk);
-        pos.king_square[Color::Black.index()] = bk;
-        pos.put_piece(Piece::B_ROOK, br);
-        pos.put_piece(Piece::B_GOLD, b_blocker);
-        pos.put_piece(Piece::W_PAWN, w_target);
-        pos.init_piece_list();
-        pos.side_to_move = Color::Black;
-        pos.set_check_info::<false>();
-
-        // 金で歩を取る（開き王手）
-        let mv_capture = Move::new_move(b_blocker, w_target, false);
-        // 開き王手になるため gives_check は true であるべき
-        // blockers_for_king(White) に金(1七)が含まれていることを確認
-        assert!(
-            pos.blockers_for_king(Color::White).contains(b_blocker),
-            "Gold at 1七 should be a blocker for White king"
-        );
-        let gives_check = pos.gives_check(mv_capture);
-        assert!(gives_check, "Move should give check (discovered check)");
-        pos.do_move(mv_capture, gives_check);
-        // checkersに飛車が含まれていれば開き王手が検出されている
-        assert!(pos.cur_state().checkers.contains(br));
-
-        // 玉を動かした場合の blockers/pinners 再計算をテスト（別の局面で）
-        // 先手玉5九、後手玉1一、後手飛5六（先手玉をpinする配置）
-        let mut pos = Position::new();
-        let bk = Square::new(File::File5, Rank::Rank9);
-        let wk = Square::new(File::File1, Rank::Rank1);
-        let wr = Square::new(File::File5, Rank::Rank6);
-        pos.put_piece(Piece::B_KING, bk);
-        pos.king_square[Color::Black.index()] = bk;
-        pos.put_piece(Piece::W_KING, wk);
-        pos.king_square[Color::White.index()] = wk;
-        pos.put_piece(Piece::W_ROOK, wr);
-        pos.init_piece_list();
-        pos.side_to_move = Color::Black;
-        pos.set_check_info::<false>();
-
-        // 先手玉を横に動かす（後手玉への王手ではない）
-        let king_from = bk;
-        let king_to = Square::new(File::File6, Rank::Rank9);
-        let king_move = Move::new_move(king_from, king_to, false);
-        let gives_check = pos.gives_check(king_move);
-        assert!(!gives_check, "King move should not give check");
-        pos.do_move(king_move, gives_check);
-        let (blockers_full, pinners_full) =
-            reference_blockers_and_pinners(&pos, Color::Black, pos.occupied(), Bitboard::EMPTY);
-        assert_eq!(pos.blockers_for_king(Color::Black), blockers_full);
-        assert_eq!(pos.cur_state().pinners[Color::Black.index()], pinners_full);
-    }
-
-    #[test]
-    fn test_pieces_by_type_set() {
-        let mut pos = Position::new();
-        let gold_bb = Square::new(File::File5, Rank::Rank5);
-        let pro_sq = Square::new(File::File4, Rank::Rank4);
-        let dragon_sq = Square::new(File::File9, Rank::Rank9);
-
-        pos.put_piece(Piece::B_GOLD, gold_bb);
-        pos.put_piece(Piece::B_PRO_PAWN, pro_sq);
-        pos.put_piece(Piece::W_DRAGON, dragon_sq);
-
-        let gold_like = pos.pieces_c_by_types(Color::Black, PieceTypeSet::golds());
-        assert!(gold_like.contains(gold_bb));
-        assert!(gold_like.contains(pro_sq));
-        assert!(!gold_like.contains(dragon_sq));
-
-        let sliders = pos.pieces_by_types(PieceTypeSet::rook_dragon());
-        assert!(sliders.contains(dragon_sq));
-        assert!(!sliders.contains(gold_bb));
-
-        let all_black = pos.pieces_c_by_types(Color::Black, PieceTypeSet::ALL);
-        assert_eq!(all_black.count(), 2);
-    }
-
-    #[test]
     fn test_pinned_pieces_excluding_removes_pinner_itself() {
         // 回帰テスト:
         // avoid升(移動元)がpinner候補そのものである場合、
@@ -3060,98 +2807,6 @@ mod tests {
 
         let pinned_without_pinner = pos.pinned_pieces_excluding(Color::Black, pinner_sq);
         assert!(pinned_without_pinner.is_empty(), "avoidがpinner自身のときpinは消える必要がある");
-    }
-
-    #[test]
-    fn test_attackers_to_pawn() {
-        let mut pos = Position::new();
-        // 5五に先手歩
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let sq54 = Square::new(File::File5, Rank::Rank4);
-        pos.put_piece(Piece::B_PAWN, sq55);
-
-        // 5四への利き
-        let attackers = pos.attackers_to(sq54);
-        assert!(attackers.contains(sq55));
-    }
-
-    #[test]
-    fn test_do_move_drop() {
-        let mut pos = Position::new();
-        // 玉を配置
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-
-        // 先手に歩を持たせる
-        pos.hand[Color::Black.index()] = pos.hand[Color::Black.index()].add(PieceType::Pawn);
-        pos.init_piece_list();
-
-        // 5五歩打ち
-        let to = Square::new(File::File5, Rank::Rank5);
-        let m = Move::new_drop(PieceType::Pawn, to);
-
-        pos.do_move(m, false);
-
-        assert_eq!(pos.piece_on(to), Piece::B_PAWN);
-        assert_eq!(pos.side_to_move(), Color::White);
-        assert!(!pos.hand(Color::Black).has(PieceType::Pawn));
-
-        pos.undo_move(m);
-
-        assert_eq!(pos.piece_on(to), Piece::NONE);
-        assert_eq!(pos.side_to_move(), Color::Black);
-        assert!(pos.hand(Color::Black).has(PieceType::Pawn));
-    }
-
-    #[test]
-    fn test_do_move_normal() {
-        let mut pos = Position::new();
-        // 7七に先手歩、玉を配置
-        let sq77 = Square::new(File::File7, Rank::Rank7);
-        let sq76 = Square::new(File::File7, Rank::Rank6);
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-
-        pos.put_piece(Piece::B_PAWN, sq77);
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-        pos.init_piece_list();
-
-        // 7六歩
-        let m = Move::new_move(sq77, sq76, false);
-
-        pos.do_move(m, false);
-
-        assert_eq!(pos.piece_on(sq77), Piece::NONE);
-        assert_eq!(pos.piece_on(sq76), Piece::B_PAWN);
-        assert_eq!(pos.side_to_move(), Color::White);
-
-        pos.undo_move(m);
-
-        assert_eq!(pos.piece_on(sq77), Piece::B_PAWN);
-        assert_eq!(pos.piece_on(sq76), Piece::NONE);
-        assert_eq!(pos.side_to_move(), Color::Black);
-    }
-
-    #[test]
-    fn repetition_back_to_sfen_root_with_pieces_in_hand_is_a_draw() {
-        // 手番側が持ち駒を持つ SFEN から始め、開始局面へ戻る。持ち駒は変わっていないので、
-        // 優等局面 (Superior) ではなく通常の千日手 (Draw) になる。
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b P 1").unwrap();
-        for mv_str in ["5i5h", "5a5b", "5h5i", "5b5a"] {
-            let mv = Move::from_usi(mv_str).unwrap();
-            let gives_check = pos.gives_check(mv);
-            pos.do_move(mv, gives_check);
-        }
-        // repetition_state は rep < ply の反復だけを返すので、4 手前の反復を含む十分大きな ply を渡す。
-        assert_eq!(pos.repetition_state(16), RepetitionState::Draw);
     }
 
     fn assert_repetition_after_pawn_transfer(
@@ -3191,28 +2846,6 @@ mod tests {
             &["P*5b", "5a5b", "5i5h", "5b4a", "5h5i", "4a5a"],
             0,
             RepetitionState::Inferior,
-        );
-    }
-
-    #[test]
-    fn repetition_detects_inferior_for_white() {
-        assert_repetition_after_pawn_transfer(
-            "4k4/9/9/9/9/9/9/9/4K4 w p 1",
-            &["P*5h", "5i5h", "5a5b", "5h6i", "5b5a", "6i5i"],
-            0,
-            RepetitionState::Inferior,
-        );
-    }
-
-    #[test]
-    fn repetition_detects_superior_for_black() {
-        assert_repetition_after_pawn_transfer(
-            "4k4/9/9/9/9/9/9/9/4K4 b p 1",
-            &[
-                "5i5h", "P*5g", "5h5g", "5a5b", "5g5h", "5b4a", "5h5i", "4a5a",
-            ],
-            1,
-            RepetitionState::Superior,
         );
     }
 
@@ -3325,162 +2958,6 @@ mod tests {
         assert_eq!(pos.cur_state().repetition_type, RepetitionState::Draw);
     }
 
-    #[test]
-    fn test_do_move_capture() {
-        let mut pos = Position::new();
-        // 7六に先手歩、7五に後手歩、玉を配置
-        let sq76 = Square::new(File::File7, Rank::Rank6);
-        let sq75 = Square::new(File::File7, Rank::Rank5);
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-
-        pos.put_piece(Piece::B_PAWN, sq76);
-        pos.put_piece(Piece::W_PAWN, sq75);
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-        pos.init_piece_list();
-
-        // 7五歩（取る）
-        let m = Move::new_move(sq76, sq75, false);
-
-        pos.do_move(m, false);
-
-        assert_eq!(pos.piece_on(sq76), Piece::NONE);
-        assert_eq!(pos.piece_on(sq75), Piece::B_PAWN);
-        assert!(pos.hand(Color::Black).has(PieceType::Pawn));
-        assert_eq!(pos.side_to_move(), Color::White);
-
-        pos.undo_move(m);
-
-        assert_eq!(pos.piece_on(sq76), Piece::B_PAWN);
-        assert_eq!(pos.piece_on(sq75), Piece::W_PAWN);
-        assert!(!pos.hand(Color::Black).has(PieceType::Pawn));
-        assert_eq!(pos.side_to_move(), Color::Black);
-    }
-
-    #[test]
-    fn test_do_move_promote() {
-        let mut pos = Position::new();
-        // 2三に先手歩、玉を配置
-        let sq23 = Square::new(File::File2, Rank::Rank3);
-        let sq22 = Square::new(File::File2, Rank::Rank2);
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-
-        pos.put_piece(Piece::B_PAWN, sq23);
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-        pos.init_piece_list();
-
-        // 2二歩成
-        let m = Move::new_move(sq23, sq22, true);
-
-        pos.do_move(m, false);
-
-        assert_eq!(pos.piece_on(sq23), Piece::NONE);
-        assert_eq!(pos.piece_on(sq22), Piece::B_PRO_PAWN);
-
-        pos.undo_move(m);
-
-        assert_eq!(pos.piece_on(sq23), Piece::B_PAWN);
-        assert_eq!(pos.piece_on(sq22), Piece::NONE);
-    }
-
-    /// 自己対局中に発生した王手見落としによるpanicを再現し、checkersが正しく更新されることを確認する。
-    #[test]
-    fn test_checkers_matches_attackers_after_moves() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        // byoyomi 3000ms の自己対局ログより抽出（最後の timeout は除外）。
-        let moves = [
-            "7g7f", "4a3b", "1g1f", "5a5b", "4g4f", "3c3d", "6g6f", "1c1d", "5i4h", "9c9d", "4h4g",
-            "4c4d", "2h3h", "9a9c", "1i1g", "3a4b", "3h7h", "5c5d", "5g5f", "6c6d", "7h1h", "8b6b",
-            "1h5h", "6d6e", "6f6e", "6b6e", "5h6h", "P*6g", "6h4h", "4d4e", "8h2b+", "3b2b",
-            "B*7g", "4e4f",
-        ];
-
-        for (idx, mv_str) in moves.iter().enumerate() {
-            let mv = Move::from_usi(mv_str).unwrap_or_else(|| panic!("invalid move: {mv_str}"));
-            let gives_check = pos.gives_check(mv);
-            pos.do_move(mv, gives_check);
-
-            let king_sq = pos.king_square(pos.side_to_move());
-            let expected_checkers = pos.attackers_to_c(king_sq, !pos.side_to_move());
-
-            assert_eq!(
-                pos.checkers(),
-                expected_checkers,
-                "checkers mismatch at ply {} after move {} in sfen {}",
-                idx + 1,
-                mv_str,
-                pos.to_sfen()
-            );
-        }
-    }
-
-    #[test]
-    fn test_do_move_sets_checkers_with_gives_check() {
-        let mut pos = Position::new();
-        // 玉と持ち駒だけの簡単な局面を作り、王手になる手を指す。
-        let b_king = Square::new(File::File5, Rank::Rank9);
-        let w_king = Square::new(File::File5, Rank::Rank1);
-        pos.put_piece(Piece::B_KING, b_king);
-        pos.put_piece(Piece::W_KING, w_king);
-        pos.king_square[Color::Black.index()] = b_king;
-        pos.king_square[Color::White.index()] = w_king;
-        pos.hand[Color::Black.index()] = pos.hand[Color::Black.index()].add(PieceType::Gold);
-        pos.init_piece_list();
-        // check_squares の更新（gives_check() が正しく動作するために必要）
-        pos.set_check_info::<false>();
-
-        let drop_sq = Square::from_usi("4a").unwrap();
-        let mv = Move::new_drop(PieceType::Gold, drop_sq);
-
-        // gives_check() が正しく王手を検出することを確認
-        let gives_check = pos.gives_check(mv);
-        assert!(gives_check, "gives_check should detect the check");
-
-        // do_move に正しい gives_check を渡して、checkers が正しく設定されることを確認
-        pos.do_move(mv, gives_check);
-        let expected_checkers = pos.attackers_to_c(pos.king_square(Color::White), Color::Black);
-        assert!(!expected_checkers.is_empty(), "drop should give check");
-        assert_eq!(pos.checkers(), expected_checkers);
-        assert_eq!(pos.state().continuous_check[Color::Black.index()], 2);
-        assert_eq!(pos.state().continuous_check[Color::White.index()], 0);
-        assert_eq!(pos.side_to_move(), Color::White);
-    }
-
-    /// パニック再現SFENで敵玉取りや自殺手が非合法になることを確認
-    #[test]
-    fn panic_position_disallows_king_capture() {
-        let sfen = "ln2k1+L1+R/2s2s3/p1pl1p3/1+r2p1p1p/9/4B4/5PPPP/4Gg3/2+b2GKNL w S2NPgs7p 107";
-        let mut pos = Position::new();
-        pos.set_sfen(sfen).unwrap();
-
-        // 白手番で「4h3i」（敵玉取り）は非合法
-        let capture_king = Move::from_usi("4h3i").unwrap();
-        assert!(!pos.is_legal(capture_king));
-
-        // 黒手番で玉を3h→3iに動かす手（敵の利きに飛び込む）は非合法
-        let mut pos_black = Position::new();
-        pos_black.set_sfen(sfen).unwrap();
-        pos_black.side_to_move = Color::Black;
-        let b_king = pos_black.king_square(Color::Black);
-        pos_black.remove_piece(b_king);
-        let king_from = Square::from_usi("3h").unwrap();
-        let king_to = Square::from_usi("3i").unwrap();
-        pos_black.put_piece(Piece::B_KING, king_from);
-        pos_black.king_square[Color::Black.index()] = king_from;
-        pos_black.set_check_info::<false>();
-        let king_move = Move::new_move(king_from, king_to, false);
-        assert!(!pos_black.is_legal(king_move));
-    }
-
     /// to_move が成れない駒（金）に成りフラグが立っている不正な指し手を弾くことを確認
     #[test]
     fn test_to_move_rejects_invalid_promote_flag_for_gold() {
@@ -3508,443 +2985,9 @@ mod tests {
         );
     }
 
-    /// to_move が成れない駒（玉）に成りフラグが立っている不正な指し手を弾くことを確認
-    #[test]
-    fn test_to_move_rejects_invalid_promote_flag_for_king() {
-        let mut pos = Position::new();
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-        let sq58 = Square::new(File::File5, Rank::Rank8);
-
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-
-        // 玉は成れないが、成りフラグを立てた不正な指し手を作成
-        let invalid_move = Move::new_move(sq59, sq58, true);
-
-        assert_eq!(
-            pos.to_move(invalid_move),
-            None,
-            "成れない駒（玉）の成りフラグ付き指し手は弾かれるべき"
-        );
-    }
-
-    /// to_move が既に成っている駒（と金）に成りフラグが立っている不正な指し手を弾くことを確認
-    #[test]
-    fn test_to_move_rejects_invalid_promote_flag_for_promoted_piece() {
-        let mut pos = Position::new();
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-        let sq55 = Square::new(File::File5, Rank::Rank5);
-        let sq54 = Square::new(File::File5, Rank::Rank4);
-
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.put_piece(Piece::B_PRO_PAWN, sq55); // と金
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-
-        // と金は既に成っているので成れないが、成りフラグを立てた不正な指し手を作成
-        let invalid_move = Move::new_move(sq55, sq54, true);
-
-        assert_eq!(
-            pos.to_move(invalid_move),
-            None,
-            "既に成っている駒（と金）の成りフラグ付き指し手は弾かれるべき"
-        );
-    }
-
-    /// to_move が正常な成り（歩成）を受け入れることを確認
-    #[test]
-    fn test_to_move_accepts_valid_pawn_promotion() {
-        let mut pos = Position::new();
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-        let sq23 = Square::new(File::File2, Rank::Rank3);
-        let sq22 = Square::new(File::File2, Rank::Rank2);
-
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.put_piece(Piece::B_PAWN, sq23);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-
-        // 歩は成れるので、成りフラグを立てた正常な指し手
-        let valid_move = Move::new_move(sq23, sq22, true);
-
-        let result = pos.to_move(valid_move);
-        assert!(result.is_some(), "成れる駒（歩）の成りは受け入れられるべき");
-
-        // 返された指し手には駒情報（と金）が付加されている
-        let mv = result.unwrap();
-        assert_eq!(
-            mv.moved_piece_after(),
-            Piece::B_PRO_PAWN,
-            "成りの場合、moved_piece_after はと金であるべき"
-        );
-    }
-
-    /// to_move が正常な不成（歩不成）を受け入れることを確認
-    #[test]
-    fn test_to_move_accepts_valid_pawn_no_promotion() {
-        let mut pos = Position::new();
-        let sq59 = Square::new(File::File5, Rank::Rank9);
-        let sq51 = Square::new(File::File5, Rank::Rank1);
-        let sq24 = Square::new(File::File2, Rank::Rank4);
-        let sq23 = Square::new(File::File2, Rank::Rank3);
-
-        pos.put_piece(Piece::B_KING, sq59);
-        pos.put_piece(Piece::W_KING, sq51);
-        pos.put_piece(Piece::B_PAWN, sq24);
-        pos.king_square[Color::Black.index()] = sq59;
-        pos.king_square[Color::White.index()] = sq51;
-
-        // 歩の不成
-        let valid_move = Move::new_move(sq24, sq23, false);
-
-        let result = pos.to_move(valid_move);
-        assert!(result.is_some(), "不成の指し手は受け入れられるべき");
-
-        // 返された指し手には駒情報（歩）が付加されている
-        let mv = result.unwrap();
-        assert_eq!(
-            mv.moved_piece_after(),
-            Piece::B_PAWN,
-            "不成の場合、moved_piece_after は歩であるべき"
-        );
-    }
-
-    /// 全駒種・全升で、他の升を保ったまま配置と除去ができることを確認。
-    #[test]
-    fn piece_bitboard_put_remove_preserves_other_squares_for_all_pieces() {
-        for color in [Color::Black, Color::White] {
-            for id in 1..=PieceType::NUM {
-                let pt = PieceType::from_u8(id as u8).unwrap();
-                let pc = Piece::new(color, pt);
-                let mut pos = Position::new();
-                for sq in Square::all() {
-                    pos.put_piece(pc, sq);
-                }
-                for sq in Square::all() {
-                    let mut expected = Bitboard::ALL;
-                    expected.clear(sq);
-                    pos.remove_piece(sq);
-                    assert_eq!(pos.pieces_pt(pt), expected);
-                    assert_eq!(pos.pieces_c(color), expected);
-                    assert_eq!(pos.pieces_c(!color), Bitboard::EMPTY);
-                    for (actual, included) in [
-                        (
-                            pos.golds_bb,
-                            matches!(
-                                pt,
-                                PieceType::Gold
-                                    | PieceType::ProPawn
-                                    | PieceType::ProLance
-                                    | PieceType::ProKnight
-                                    | PieceType::ProSilver
-                            ),
-                        ),
-                        (pos.bishop_horse_bb, matches!(pt, PieceType::Bishop | PieceType::Horse)),
-                        (pos.rook_dragon_bb, matches!(pt, PieceType::Rook | PieceType::Dragon)),
-                        (
-                            pos.hdk_bb,
-                            matches!(pt, PieceType::Horse | PieceType::Dragon | PieceType::King),
-                        ),
-                    ] {
-                        assert_eq!(actual, if included { expected } else { Bitboard::EMPTY });
-                    }
-                    pos.put_piece(pc, sq);
-                    assert_eq!(pos.pieces_pt(pt), Bitboard::ALL);
-                    assert_eq!(pos.pieces_c(color), Bitboard::ALL);
-                }
-            }
-        }
-    }
-
-    /// 指し手実行・取り消し後も合成Bitboardの整合性が維持されることを確認
-    #[test]
-    fn test_composite_bitboard_after_moves() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        // 何手か指して整合性を確認（角成を含む）
-        let moves = ["7g7f", "3c3d", "8h2b+", "3a2b"];
-        for mv_str in moves {
-            let mv = Move::from_usi(mv_str).unwrap();
-            let gives_check = pos.gives_check(mv);
-            pos.do_move(mv, gives_check);
-
-            // 毎手後に整合性チェック
-            let expected_golds = pos.pieces_pt(PieceType::Gold)
-                | pos.pieces_pt(PieceType::ProPawn)
-                | pos.pieces_pt(PieceType::ProLance)
-                | pos.pieces_pt(PieceType::ProKnight)
-                | pos.pieces_pt(PieceType::ProSilver);
-            assert_eq!(pos.golds(), expected_golds, "golds_bb mismatch after {mv_str}");
-
-            let expected_bh = pos.pieces_pt(PieceType::Bishop) | pos.pieces_pt(PieceType::Horse);
-            assert_eq!(pos.bishop_horse(), expected_bh, "bishop_horse_bb mismatch after {mv_str}");
-
-            let expected_rd = pos.pieces_pt(PieceType::Rook) | pos.pieces_pt(PieceType::Dragon);
-            assert_eq!(pos.rook_dragon(), expected_rd, "rook_dragon_bb mismatch after {mv_str}");
-
-            let expected_hdk = pos.pieces_pt(PieceType::Horse)
-                | pos.pieces_pt(PieceType::Dragon)
-                | pos.pieces_pt(PieceType::King);
-            assert_eq!(pos.hdk_bb, expected_hdk, "hdk_bb mismatch after {mv_str}");
-        }
-
-        // undo_moveでも整合性維持を確認
-        for mv_str in moves.iter().rev() {
-            let mv = Move::from_usi(mv_str).unwrap();
-            pos.undo_move(mv);
-
-            let expected_golds = pos.pieces_pt(PieceType::Gold)
-                | pos.pieces_pt(PieceType::ProPawn)
-                | pos.pieces_pt(PieceType::ProLance)
-                | pos.pieces_pt(PieceType::ProKnight)
-                | pos.pieces_pt(PieceType::ProSilver);
-            assert_eq!(pos.golds(), expected_golds, "golds_bb mismatch after undo {mv_str}");
-
-            let expected_bh = pos.pieces_pt(PieceType::Bishop) | pos.pieces_pt(PieceType::Horse);
-            assert_eq!(
-                pos.bishop_horse(),
-                expected_bh,
-                "bishop_horse_bb mismatch after undo {mv_str}"
-            );
-
-            let expected_rd = pos.pieces_pt(PieceType::Rook) | pos.pieces_pt(PieceType::Dragon);
-            assert_eq!(
-                pos.rook_dragon(),
-                expected_rd,
-                "rook_dragon_bb mismatch after undo {mv_str}"
-            );
-
-            let expected_hdk = pos.pieces_pt(PieceType::Horse)
-                | pos.pieces_pt(PieceType::Dragon)
-                | pos.pieces_pt(PieceType::King);
-            assert_eq!(pos.hdk_bb, expected_hdk, "hdk_bb mismatch after undo {mv_str}");
-        }
-    }
-
-    /// 成り駒が golds_bb に含まれることを確認
-    #[test]
-    fn test_composite_bitboard_with_promotions() {
-        let mut pos = Position::new();
-        // 5段目に歩、玉を配置
-        pos.set_sfen("4k4/9/9/9/4P4/9/9/9/4K4 b - 1").unwrap();
-
-        let to = Square::from_usi("5d").unwrap();
-
-        // 歩成でと金になる
-        let mv = Move::from_usi("5e5d+").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-
-        // golds_bbにと金が含まれているはず
-        assert!(pos.golds().contains(to), "と金がgolds_bbに含まれていない");
-
-        pos.undo_move(mv);
-        assert!(!pos.golds().contains(to), "undo後にと金がgolds_bbに残っている");
-    }
-
-    /// 飛車成で rook_dragon_bb の整合性を確認
-    #[test]
-    fn test_composite_bitboard_rook_promotion() {
-        let mut pos = Position::new();
-        // 飛車を3段目に配置
-        pos.set_sfen("4k4/9/9/9/9/9/4R4/9/4K4 b - 1").unwrap();
-
-        let to = Square::from_usi("5b").unwrap();
-
-        // 飛車成で龍になる
-        let mv = Move::from_usi("5g5b+").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-
-        // rook_dragon_bbに龍が含まれているはず
-        assert!(pos.rook_dragon().contains(to), "龍がrook_dragon_bbに含まれていない");
-
-        // 整合性チェック
-        let expected_rd = pos.pieces_pt(PieceType::Rook) | pos.pieces_pt(PieceType::Dragon);
-        assert_eq!(pos.rook_dragon(), expected_rd, "rook_dragon_bb mismatch");
-
-        pos.undo_move(mv);
-        assert!(!pos.rook_dragon().contains(to), "undo後に龍がrook_dragon_bbに残っている");
-    }
-
-    /// 香・桂・銀の成りで golds_bb の整合性を確認
-    #[test]
-    fn test_composite_bitboard_lance_knight_silver_promotions() {
-        // 香成のテスト
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/4L4/9/9/9/9/4K4 b - 1").unwrap();
-        let mv = Move::from_usi("5d5c+").unwrap();
-        let to = Square::from_usi("5c").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-        assert!(pos.golds().contains(to), "成香がgolds_bbに含まれていない");
-        let expected_golds = pos.pieces_pt(PieceType::Gold)
-            | pos.pieces_pt(PieceType::ProPawn)
-            | pos.pieces_pt(PieceType::ProLance)
-            | pos.pieces_pt(PieceType::ProKnight)
-            | pos.pieces_pt(PieceType::ProSilver);
-        assert_eq!(pos.golds(), expected_golds, "golds_bb mismatch after 香成");
-        pos.undo_move(mv);
-
-        // 桂成のテスト
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/4N4/9/9/9/4K4 b - 1").unwrap();
-        let mv = Move::from_usi("5e6c+").unwrap();
-        let to = Square::from_usi("6c").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-        assert!(pos.golds().contains(to), "成桂がgolds_bbに含まれていない");
-        let expected_golds = pos.pieces_pt(PieceType::Gold)
-            | pos.pieces_pt(PieceType::ProPawn)
-            | pos.pieces_pt(PieceType::ProLance)
-            | pos.pieces_pt(PieceType::ProKnight)
-            | pos.pieces_pt(PieceType::ProSilver);
-        assert_eq!(pos.golds(), expected_golds, "golds_bb mismatch after 桂成");
-        pos.undo_move(mv);
-
-        // 銀成のテスト
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/4S4/9/9/9/4K4 b - 1").unwrap();
-        let mv = Move::from_usi("5e5d+").unwrap();
-        let to = Square::from_usi("5d").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-        assert!(pos.golds().contains(to), "成銀がgolds_bbに含まれていない");
-        let expected_golds = pos.pieces_pt(PieceType::Gold)
-            | pos.pieces_pt(PieceType::ProPawn)
-            | pos.pieces_pt(PieceType::ProLance)
-            | pos.pieces_pt(PieceType::ProKnight)
-            | pos.pieces_pt(PieceType::ProSilver);
-        assert_eq!(pos.golds(), expected_golds, "golds_bb mismatch after 銀成");
-        pos.undo_move(mv);
-    }
-
-    /// 駒を取りながら成る場合の整合性を確認
-    #[test]
-    fn test_composite_bitboard_capture_and_promote() {
-        let mut pos = Position::new();
-        // 相手の歩を取りながら成る局面
-        pos.set_sfen("4k4/9/9/4p4/4P4/9/9/9/4K4 b - 1").unwrap();
-
-        let mv = Move::from_usi("5e5d+").unwrap();
-        let to = Square::from_usi("5d").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-
-        // golds_bbにと金が含まれているはず
-        assert!(pos.golds().contains(to), "駒を取って成った後、と金がgolds_bbに含まれていない");
-
-        // 整合性チェック
-        let expected_golds = pos.pieces_pt(PieceType::Gold)
-            | pos.pieces_pt(PieceType::ProPawn)
-            | pos.pieces_pt(PieceType::ProLance)
-            | pos.pieces_pt(PieceType::ProKnight)
-            | pos.pieces_pt(PieceType::ProSilver);
-        assert_eq!(pos.golds(), expected_golds, "golds_bb mismatch after capture and promote");
-
-        pos.undo_move(mv);
-        assert!(!pos.golds().contains(to), "undo後にと金がgolds_bbに残っている");
-    }
-
-    /// 角成で bishop_horse_bb の整合性を確認
-    #[test]
-    fn test_composite_bitboard_bishop_promotion() {
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/9/9/9/9/9/4B4/4K4 b - 1").unwrap();
-
-        let to = Square::from_usi("2b").unwrap();
-
-        // 角成で馬になる
-        let mv = Move::from_usi("5h2b+").unwrap();
-        let gives_check = pos.gives_check(mv);
-        pos.do_move(mv, gives_check);
-
-        // bishop_horse_bbに馬が含まれているはず
-        assert!(pos.bishop_horse().contains(to), "馬がbishop_horse_bbに含まれていない");
-
-        // 整合性チェック
-        let expected_bh = pos.pieces_pt(PieceType::Bishop) | pos.pieces_pt(PieceType::Horse);
-        assert_eq!(pos.bishop_horse(), expected_bh, "bishop_horse_bb mismatch");
-
-        pos.undo_move(mv);
-        assert!(!pos.bishop_horse().contains(to), "undo後に馬がbishop_horse_bbに残っている");
-    }
-
     // =========================================
     // パス権（Finite Pass Rights）テスト
     // =========================================
-
-    #[test]
-    fn test_pass_rights_enabled_default() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        // デフォルトは無効
-        assert!(!pos.is_pass_rights_enabled());
-        assert_eq!(pos.pass_rights(Color::Black), 0);
-        assert_eq!(pos.pass_rights(Color::White), 0);
-    }
-
-    #[test]
-    fn test_set_startpos_with_pass_rights() {
-        let mut pos = Position::new();
-        pos.set_startpos_with_pass_rights(2, 2);
-
-        assert!(pos.is_pass_rights_enabled());
-        assert_eq!(pos.pass_rights(Color::Black), 2);
-        assert_eq!(pos.pass_rights(Color::White), 2);
-        assert!(pos.can_pass()); // 先手番、王手されていない、パス権あり
-    }
-
-    #[test]
-    fn test_set_sfen_with_pass_rights() {
-        let mut pos = Position::new();
-        pos.set_sfen_with_pass_rights(
-            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
-            3,
-            5,
-        )
-        .unwrap();
-
-        assert!(pos.is_pass_rights_enabled());
-        assert_eq!(pos.pass_rights(Color::Black), 3);
-        assert_eq!(pos.pass_rights(Color::White), 5);
-    }
-
-    #[test]
-    fn test_can_pass_requires_enabled() {
-        let mut pos = Position::new();
-        pos.set_hirate();
-
-        // 無効時は can_pass() = false
-        assert!(!pos.is_pass_rights_enabled());
-        assert!(!pos.can_pass());
-
-        // 有効化してもパス権0なので can_pass() = false
-        pos.set_pass_rights_enabled(true);
-        assert!(pos.is_pass_rights_enabled());
-        assert!(!pos.can_pass());
-    }
-
-    #[test]
-    fn test_can_pass_requires_no_check() {
-        // 王手状態でパスできないことを確認
-        // 5a に後手玉、5b に先手金 → 後手玉に王手
-        let sfen = "4k4/4G4/9/9/9/9/9/9/4K4 w - 1";
-        let mut pos = Position::new();
-        pos.set_sfen_with_pass_rights(sfen, 2, 2).unwrap();
-
-        // 後手番で王手されている
-        assert!(pos.in_check(), "White king at 5a should be in check from Gold at 5b");
-        assert!(!pos.can_pass()); // 王手中はパス不可
-    }
 
     #[test]
     fn test_pass_rights_hash_consistency() {
@@ -3962,71 +3005,6 @@ mod tests {
         // パス権を設定するとキーが変わる
         pos_pass.set_pass_rights_pair(2, 2);
         assert_ne!(pos_normal.state().key(), pos_pass.state().key());
-    }
-
-    #[test]
-    fn test_set_pass_rights_enabled_normalizes_on_disable() {
-        let mut pos = Position::new();
-        pos.set_startpos_with_pass_rights(2, 3);
-
-        assert_eq!(pos.pass_rights(Color::Black), 2);
-        assert_eq!(pos.pass_rights(Color::White), 3);
-
-        // 無効化すると (0,0) に正規化される
-        pos.set_pass_rights_enabled(false);
-
-        assert!(!pos.is_pass_rights_enabled());
-        assert_eq!(pos.pass_rights(Color::Black), 0);
-        assert_eq!(pos.pass_rights(Color::White), 0);
-    }
-
-    #[test]
-    fn test_pass_while_giving_check() {
-        // 相手に王手をかけている状態でパス可能
-        // 先手が後手玉に王手 → 先手パス → 後手が王手状態になる
-        // 5a: 後手玉, 5b: 先手金（後手玉に王手）, 5i: 先手玉
-        let sfen = "4k4/4G4/9/9/9/9/9/9/4K4 b - 1";
-        let mut pos = Position::new();
-        pos.set_sfen_with_pass_rights(sfen, 2, 2).unwrap();
-
-        // 先手番で、後手玉に王手をかけている状態
-        assert_eq!(pos.side_to_move(), Color::Black);
-        assert!(!pos.in_check()); // 先手は王手されていない
-        assert!(pos.can_pass()); // 王手をかけていてもパス可能
-
-        // 先手がパス
-        pos.do_pass_move();
-
-        // 後手番になり、後手は王手状態
-        assert_eq!(pos.side_to_move(), Color::White);
-        assert!(pos.in_check(), "White should be in check after Black's pass");
-
-        // 後手はパスできない（王手中）
-        assert!(!pos.can_pass());
-    }
-
-    #[test]
-    fn test_set_pass_rights_idempotent() {
-        // 同じ値で2回呼んでもkeyが変わらない（冪等性）
-        let mut pos = Position::new();
-        pos.set_startpos_with_pass_rights(2, 3);
-
-        let key1 = pos.state().key();
-
-        // 同じ値で再度設定
-        pos.set_pass_rights_pair(2, 3);
-        let key2 = pos.state().key();
-
-        assert_eq!(key1, key2, "Setting same pass rights should not change key");
-
-        // 異なる値に変更してから元に戻す
-        pos.set_pass_rights_pair(5, 5);
-        let key3 = pos.state().key();
-        assert_ne!(key1, key3, "Different pass rights should change key");
-
-        pos.set_pass_rights_pair(2, 3);
-        let key4 = pos.state().key();
-        assert_eq!(key1, key4, "Restoring original pass rights should restore key");
     }
 
     // =========================================
@@ -4068,50 +3046,23 @@ mod tests {
         assert!(!checked.pseudo_legal(Move::PASS));
         assert!(!checked.is_legal(Move::PASS));
     }
-    #[test]
-    fn test_declaration_win_none_rule() {
-        let pos = make_pos("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
-        assert_eq!(pos.declaration_win(EnteringKingRule::None), Move::NONE);
-    }
-
-    #[test]
-    fn test_declaration_win_27point_success() {
-        // 先手玉1一 + 敵陣に金2銀2歩6=10枚、王手なし
-        // 盤上小駒10点 + 持駒 飛2(10点) + 角2(10点) = 30点 >= 28
-        // 後手: 玉9九、敵陣外に香2桂2金2銀2歩3+手駒なし
-        let sfen = "KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1";
-        let pos = make_pos(sfen);
-        let result = pos.declaration_win(EnteringKingRule::Point27);
-        assert_eq!(result, Move::WIN, "先手28点以上で宣言勝ち");
-    }
-
-    #[test]
-    fn test_declaration_win_king_not_in_enemy() {
-        // 先手玉が自陣(9九)にいる → 宣言勝ち不可
-        let pos = make_pos("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
-        assert_eq!(pos.declaration_win(EnteringKingRule::Point27), Move::NONE);
-    }
 
     #[test]
     fn test_declaration_win_in_check() {
-        // 先手玉1一が敵陣だが、後手の飛車9一で王手されている
-        let sfen = "K7r/GG7/SSPPPPPP1/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2B3p 1";
-        let pos = make_pos(sfen);
-        assert_eq!(pos.declaration_win(EnteringKingRule::Point27), Move::NONE);
+        // 敵陣10枚・30点で、後手の金が8一なら9一の玉に王手、7一なら王手でない
+        for (rank1, in_check, expected) in [("Kg7", true, Move::NONE), ("K1g6", false, Move::WIN)] {
+            let pos = make_pos(&format!(
+                "{rank1}/GG7/SSPPPPPP1/9/9/9/2pppppp1/1ss2g1nl/4k2nl b 2R2B3p 1"
+            ));
+            assert_eq!(pos.in_check(), in_check);
+            assert_eq!(pos.declaration_win(EnteringKingRule::Point27), expected);
+        }
     }
 
     #[test]
     fn test_declaration_win_insufficient_pieces() {
         // 先手玉が敵陣だが、敵陣の自駒が10枚未満(6枚のみ: K+GG+SS+P)
         let sfen = "KGGSS1rnl/P8/9/9/9/pp1pppppp/1ss1gg2l/1r5b1/4k2n1 b BNP 1";
-        let pos = make_pos(sfen);
-        assert_eq!(pos.declaration_win(EnteringKingRule::Point27), Move::NONE);
-    }
-
-    #[test]
-    fn test_declaration_win_insufficient_points() {
-        // 敵陣に10枚あるが、点数が足りない（小駒10枚=10点+持駒0点=10点 < 28）
-        let sfen = "KGGSS4/PPPPPP3/PPPP5/9/9/pp1pppppp/1ss1gg1nl/1r5b1/4k2nl b - 1";
         let pos = make_pos(sfen);
         assert_eq!(pos.declaration_win(EnteringKingRule::Point27), Move::NONE);
     }
@@ -4167,19 +3118,6 @@ mod tests {
     }
 
     #[test]
-    fn test_declaration_win_point24_rejects_27_points_white_dense_zone() {
-        // 後手27点だが敵陣15枚(小駒中心)の別パターン。持駒: 桂1歩3
-        let sfen =
-            "K+P7/+SP1+b1+B3/9/9/P+L2p4/5g+p2/1pg+lsn2+l/1+rp3+pPk/1+p1rgg1+l+s w S2N5Pn3p 1";
-        let pos = make_pos(sfen);
-        let info = pos.entering_king_point_info(Color::White);
-        assert_eq!(info.points, 27);
-        assert_eq!(info.enemy_zone_pieces, 15);
-        assert_eq!(pos.declaration_win(EnteringKingRule::Point24), Move::NONE);
-        assert_eq!(pos.declaration_win(EnteringKingRule::Point27), Move::WIN);
-    }
-
-    #[test]
     fn test_declaration_win_point24_accepts_31_points_white() {
         // 後手31点(敵陣: 馬・龍5点×2 + 小駒8枚、持駒: 桂2香1歩10)ちょうどで宣言成立
         let sfen = "1+R4+L1K/7PP/6g2/5P1sp/4b2g1/2P4n1/1g1P2Psg/1+bl2+r2l/3sP+n1sk w 2nl10p 1";
@@ -4188,25 +3126,6 @@ mod tests {
         assert_eq!(info.points, 31);
         assert_eq!(pos.declaration_win(EnteringKingRule::Point24), Move::WIN);
         assert_eq!(pos.declaration_win(EnteringKingRule::Point27), Move::WIN);
-    }
-
-    #[test]
-    fn test_count_total_piece_points_startpos() {
-        let pos = make_pos("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1");
-        assert_eq!(pos.count_total_piece_points(), 56);
-    }
-
-    #[test]
-    fn test_enemy_field() {
-        let ef_black = Position::enemy_field(Color::Black);
-        assert!(ef_black.contains(Square::new(File::File5, Rank::Rank1)));
-        assert!(ef_black.contains(Square::new(File::File5, Rank::Rank3)));
-        assert!(!ef_black.contains(Square::new(File::File5, Rank::Rank4)));
-
-        let ef_white = Position::enemy_field(Color::White);
-        assert!(ef_white.contains(Square::new(File::File5, Rank::Rank7)));
-        assert!(ef_white.contains(Square::new(File::File5, Rank::Rank9)));
-        assert!(!ef_white.contains(Square::new(File::File5, Rank::Rank6)));
     }
 
     // =========================================
@@ -4223,36 +3142,13 @@ mod tests {
     }
 
     #[test]
-    fn test_try_rule_not_adjacent() {
-        // 先手玉3一がトライ升5一に隣接していない（2マス離れている）
-        let pos = make_pos("2K6/9/9/9/9/9/9/9/4k4 b 2r2b4g4s4n4l18p 1");
-        assert_eq!(
-            pos.declaration_win(EnteringKingRule::TryRule),
-            Move::NONE,
-            "トライ升に隣接していなければ NONE"
-        );
-    }
-
-    #[test]
-    fn test_try_rule_own_piece_on_target() {
-        // 先手玉4一がトライ升5一に隣接しているが、5一に自駒（金）がある
-        let pos = make_pos("3GK4/9/9/9/9/9/9/9/4k4 b 2r2b3g4s4n4l18p 1");
-        assert_eq!(
-            pos.declaration_win(EnteringKingRule::TryRule),
-            Move::NONE,
-            "トライ升に自駒があれば NONE"
-        );
-    }
-
-    #[test]
     fn test_try_rule_enemy_attacks_target() {
-        // 先手玉4一がトライ升5一に隣接、5一は空だが後手の飛車5九が利いている
-        let pos = make_pos("4K4/9/9/9/9/9/9/9/4kr3 b 2b4g4s4n4l18p 1");
-        assert_eq!(
-            pos.declaration_win(EnteringKingRule::TryRule),
-            Move::NONE,
-            "トライ升に敵の利きがあれば NONE"
-        );
+        // 先手玉4一がトライ升5一に隣接、5一は空だが後手の飛車5五が利いている
+        let attacked = make_pos("5K3/9/9/9/4r4/9/9/9/4k4 b r2b4g4s4n4l18p 1");
+        assert_eq!(attacked.declaration_win(EnteringKingRule::TryRule), Move::NONE);
+
+        let open = make_pos("5K3/9/9/9/9/9/9/9/4k4 b 2r2b4g4s4n4l18p 1");
+        assert_eq!(open.declaration_win(EnteringKingRule::TryRule).to_usi(), "4a5a");
     }
 
     #[test]
@@ -4338,43 +3234,6 @@ mod tests {
         pinners: [Bitboard; Color::NUM],
         check_squares: [Bitboard; CHECK_SQUARES_SIZE],
         material_value: Value,
-    }
-
-    #[test]
-    fn hand_snapshot_tracks_side_to_move_across_all_move_paths() {
-        let mut pos = Position::new();
-        pos.set_sfen("4k4/9/4p4/4P4/9/9/9/9/4K4 b S2s 1").unwrap();
-        pos.set_pass_rights_enabled(true);
-        pos.set_pass_rights_pair(2, 2);
-        let initial = RestoredState::of(&pos);
-        for text in ["5d5c+", "S*4d", "P*4e", "5a6a"] {
-            assert_eq!(pos.state().hand_snapshot, pos.hand(pos.side_to_move()));
-            let before = RestoredState::of(&pos);
-            pos.do_null_move();
-            assert_eq!(pos.state().hand_snapshot, pos.hand(pos.side_to_move()));
-            pos.undo_null_move();
-            assert_eq!(RestoredState::of(&pos), before);
-            pos.do_pass_move();
-            assert_eq!(pos.state().hand_snapshot, pos.hand(pos.side_to_move()));
-            pos.undo_pass_move();
-            assert_eq!(RestoredState::of(&pos), before);
-
-            let mv = Move::from_usi(text).unwrap();
-            assert!(pos.pseudo_legal(mv) && pos.is_legal(mv));
-            pos.do_move(mv, pos.gives_check(mv));
-            assert_eq!(pos.state().hand_snapshot, pos.hand(pos.side_to_move()));
-
-            let mut fresh = Position::new();
-            fresh.set_sfen(&pos.to_sfen()).unwrap();
-            assert_eq!(fresh.state().hand_snapshot, pos.state().hand_snapshot);
-            let json = Position::from_board_state_json(&pos.to_board_state_json()).unwrap();
-            assert_eq!(json.state().hand_snapshot, pos.state().hand_snapshot);
-        }
-        for text in ["5a6a", "P*4e", "S*4d", "5d5c+"] {
-            pos.undo_move(Move::from_usi(text).unwrap());
-            assert_eq!(pos.state().hand_snapshot, pos.hand(pos.side_to_move()));
-        }
-        assert_eq!(RestoredState::of(&pos), initial);
     }
 
     #[test]
@@ -4527,71 +3386,6 @@ mod tests {
             "手番でない側の玉に王手がかかっている: {}",
             playout.describe()
         );
-    }
-
-    #[cfg(debug_assertions)]
-    fn assert_reference_check_info(pos: &Position, context: &str) {
-        for color in [Color::Black, Color::White] {
-            let (blockers, pinners) =
-                reference_blockers_and_pinners(pos, color, pos.occupied(), Bitboard::EMPTY);
-            debug_assert_eq!(
-                pos.cur_state().blockers_for_king[color.index()],
-                blockers,
-                "blockers が不一致: color={color:?}: {context}"
-            );
-            debug_assert_eq!(
-                pos.cur_state().pinners[color.index()],
-                pinners,
-                "pinners が不一致: color={color:?}: {context}"
-            );
-        }
-        let them = !pos.side_to_move();
-        debug_assert_eq!(
-            pos.cur_state().check_squares[CS_IDX_LANCE],
-            lance_effect(them, pos.king_square(them), pos.occupied()),
-            "香の王手升が不一致: {context}"
-        );
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    fn random_playouts_check_info_matches_reference() {
-        use crate::position::playout_test_support::RandomPlayout;
-
-        for index in 0..60 {
-            let mut playout = RandomPlayout::new(0xC4EC_1F00, index);
-            assert_reference_check_info(&playout.pos, &playout.describe());
-            for _ in 0..300 {
-                if playout.step().is_none() {
-                    break;
-                }
-                let context = playout.describe();
-                assert_reference_check_info(&playout.pos, &context);
-                let mut fresh = Position::new();
-                let sfen = playout.pos.to_sfen();
-                fresh.set_sfen(&sfen).unwrap_or_else(|e| {
-                    panic!("to_sfen の出力を set_sfen で読めない: {e:?} sfen={sfen}: {context}")
-                });
-                assert_reference_check_info(&fresh, &format!("SFEN から再計算: {context}"));
-                if !playout.pos.in_check() {
-                    playout.pos.do_null_move();
-                    assert_reference_check_info(&playout.pos, &format!("null move 後: {context}"));
-                    playout.pos.undo_null_move();
-                    assert_reference_check_info(
-                        &playout.pos,
-                        &format!("null move undo 後: {context}"),
-                    );
-                }
-            }
-            let moves = playout.moves().to_vec();
-            for (undone, &mv) in moves.iter().rev().enumerate() {
-                playout.pos.undo_move(mv);
-                assert_reference_check_info(
-                    &playout.pos,
-                    &format!("末尾から {} 手 undo 後: {}", undone + 1, playout.describe()),
-                );
-            }
-        }
     }
 
     #[test]

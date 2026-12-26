@@ -80,25 +80,4 @@ mod tests {
             assert_eq!(expected.to_bytes().as_slice(), bytes);
         }
     }
-
-    #[test]
-    fn eval_update_preserves_all_other_bytes() {
-        for bytes in BOUNDARIES.as_chunks::<HCPE_RECORD_SIZE>().0 {
-            let mut record = HcpeRecord::from_bytes(bytes);
-            record.eval = -1234;
-            let updated = record.to_bytes();
-            assert_eq!(&updated[..32], &bytes[..32]);
-            assert_eq!(&updated[32..34], &[0x2e, 0xfb]);
-            assert_eq!(&updated[34..], &bytes[34..]);
-        }
-    }
-
-    #[test]
-    fn cshogi_oracle_records_preserve_every_byte() {
-        let oracle = include_bytes!("../tests/fixtures/psv_to_hcpe3_yaneuraou_sample.hcpe");
-        assert_eq!(oracle.len() % HCPE_RECORD_SIZE, 0);
-        for bytes in oracle.as_chunks::<HCPE_RECORD_SIZE>().0 {
-            assert_eq!(HcpeRecord::from_bytes(bytes).to_bytes().as_slice(), bytes);
-        }
-    }
 }

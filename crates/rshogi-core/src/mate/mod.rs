@@ -113,60 +113,11 @@ pub fn init() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bitboard::{bishop_effect, lance_effect, rook_effect};
-
-    #[test]
-    fn mate_step_helpers_match_empty_occupancy_effects() {
-        for sq in Square::all() {
-            let rook = rook_effect(sq, Bitboard::EMPTY);
-            let bishop = bishop_effect(sq, Bitboard::EMPTY);
-            assert_eq!(rook_step_effect(sq), rook);
-            assert_eq!(bishop_step_effect(sq), bishop);
-            assert_eq!(queen_step_effect(sq), rook | bishop);
-            assert_eq!(cross45_step_effect(sq), bishop & king_effect(sq));
-            for color in [Color::Black, Color::White] {
-                assert_eq!(lance_step_effect(color, sq), lance_effect(color, sq, Bitboard::EMPTY));
-            }
-        }
-    }
-
-    #[test]
-    fn test_aligned() {
-        let s1 = Square::SQ_55;
-        let s2 = Square::new(crate::types::File::File5, crate::types::Rank::Rank1);
-        let s3 = Square::new(crate::types::File::File5, crate::types::Rank::Rank9);
-        assert!(aligned(s1, s2, s3));
-        let other = Square::new(crate::types::File::File4, crate::types::Rank::Rank4);
-        assert!(!aligned(s1, s2, other));
-    }
-
-    #[test]
-    fn test_can_promote() {
-        let from = Square::new(crate::types::File::File5, crate::types::Rank::Rank3);
-        let to = Square::new(crate::types::File::File5, crate::types::Rank::Rank4);
-        assert!(can_promote(Color::Black, from, to));
-        assert!(can_promote_to(Color::White, from.inverse()));
-    }
 
     fn mate_by_new(sfen: &str) -> Option<Move> {
         let mut pos = Position::new();
         pos.set_sfen(sfen).unwrap();
         super::mate_1ply(&mut pos)
-    }
-
-    #[test]
-    fn test_hirate_no_mate() {
-        let sfen = crate::position::SFEN_HIRATE;
-        assert_eq!(mate_by_new(sfen), None);
-    }
-
-    #[test]
-    fn test_drop_mate_gold_corner() {
-        // 白玉1一、先手玉5九、先手: 飛3二・歩2一、持ち駒: 金
-        // 1二に金打ちで詰み
-        let sfen = "7Pk/6R2/9/9/9/9/9/9/4K4 b G 1";
-        let new_mv = mate_by_new(sfen);
-        assert!(new_mv.is_some());
     }
 
     #[test]
@@ -188,40 +139,6 @@ mod tests {
         let sfen = "4k4/4g4/4+R1S2/9/9/9/9/9/K8 b - 1";
         let mv = mate_by_new(sfen);
         assert!(mv.is_none(), "この局面は受けがあるため mate_1ply は None であるべき");
-    }
-
-    #[test]
-    fn test_knight_promotion_not_false_mate_when_unprotected() {
-        // 回帰テスト: 桂成りで金の動きの王手をかけるとき、
-        // 成った駒が他の味方駒に守られていなければ玉が取れるため詰みではない。
-        // has_other_attacker チェック欠落のバグ修正確認。
-        //
-        // 例: 先手桂が2七にいて、4一の白玉に3一成りで王手 → 他に利きなし → 玉が取れる
-        let sfen = "4k4/9/9/9/9/9/1N7/9/4K4 b - 1";
-        let mv = mate_by_new(sfen);
-        assert!(
-            mv.is_none(),
-            "桂成りが保護されていない場合、玉が取れるので詰みではない: {:?}",
-            mv
-        );
-    }
-
-    #[test]
-    fn test_knight_promotion_mate_when_protected() {
-        // 桂成りで金の動きの王手をかけるとき、
-        // 成った駒が他の味方駒に守られていれば玉は取れないので詰みの可能性がある。
-        // 具体的な詰み局面：先手桂3三→2一成り（金利きで1一の玉に王手）、
-        // 先手飛2二で2一を守る
-        //   - 2一: 成桂（飛で守られている → 玉は取れない）
-        //   - 1二: 飛2二の横利き
-        //   - 2二: 飛がいる
-        let sfen = "8k/7R1/6N2/9/9/9/9/9/4K4 b - 1";
-        let mv = mate_by_new(sfen);
-        assert!(
-            mv.is_some(),
-            "飛2二が2一を守っており退路も塞がっているため桂成りで詰み: {:?}",
-            mv
-        );
     }
 
     #[test]

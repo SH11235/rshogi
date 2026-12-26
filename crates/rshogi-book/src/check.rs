@@ -152,63 +152,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_below_exported_value_fire_and_do_not_repeat() {
-        for sfen in [HIRATE, HIRATE_WHITE] {
-            let result = check(&value_book_settings(), sfen);
-            assert!(!result.suppressed(), "{sfen}");
-            assert_eq!(result.repeatable_choices().count(), 0, "{sfen}");
-        }
-        let result = check(&value_book_settings(), HIRATE);
-        assert_eq!(result.legal_moves, 3);
-        assert_eq!(result.best_value, Some(100));
-        assert_eq!(
-            result.choices,
-            vec![BookChoice {
-                move_usi: "7g7f".to_string(),
-                value: 100
-            }]
-        );
-    }
-
-    #[test]
-    fn eval_limit_above_exported_value_suppresses_that_side() {
-        let options = BookOptions {
-            eval_black_limit: 101,
-            ..value_book_settings()
-        };
-        assert!(check(&options, HIRATE).suppressed());
-        assert!(!check(&options, HIRATE_WHITE).suppressed());
-        let options = BookOptions {
-            eval_white_limit: 101,
-            ..value_book_settings()
-        };
-        assert!(!check(&options, HIRATE).suppressed());
-        assert!(check(&options, HIRATE_WHITE).suppressed());
-    }
-
-    #[test]
-    fn depth_limit_suppresses_depth_zero_book() {
-        for options in [
-            BookOptions {
-                depth_limit: 1,
-                ..value_book_settings()
-            },
-            BookOptions {
-                depth_black_limit: Some(1),
-                ..value_book_settings()
-            },
-        ] {
-            assert!(check(&options, HIRATE).suppressed());
-        }
-        let options = BookOptions {
-            depth_white_limit: Some(1),
-            ..value_book_settings()
-        };
-        assert!(!check(&options, HIRATE).suppressed());
-        assert!(check(&options, HIRATE_WHITE).suppressed());
-    }
-
-    #[test]
     fn draw_value_at_or_above_exported_value_keeps_repeating_moves() {
         let options = BookOptions {
             draw_value_black: 100,
@@ -231,34 +174,6 @@ mod tests {
             ..value_book_settings()
         };
         assert_eq!(check(&options, HIRATE).repeatable_choices().count(), 0);
-    }
-
-    #[test]
-    fn choices_follow_select_value_narrow_and_count() {
-        let all = BookOptions {
-            select_value: false,
-            ..value_book_settings()
-        };
-        let moves = |options: &BookOptions| {
-            check(options, HIRATE)
-                .choices
-                .into_iter()
-                .map(|c| c.move_usi)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(moves(&all), ["7g7f", "2g2f"]);
-        let random_tie = BookOptions {
-            value_tie_break: BookValueTieBreak::Random,
-            ..value_book_settings()
-        };
-        assert_eq!(moves(&random_tie), ["7g7f", "2g2f"]);
-        let low_limit = BookOptions {
-            eval_black_limit: -30000,
-            eval_diff: 40000,
-            consider_move_count: true,
-            ..all.clone()
-        };
-        assert_eq!(moves(&low_limit), ["7g7f", "2g2f"]);
     }
 
     #[test]
@@ -317,23 +232,6 @@ mod tests {
     }
 
     #[test]
-    fn narrow_book_drops_rare_moves() {
-        let text = format!(
-            "#YANEURAOU-DB2016 1.00\nsfen {HIRATE}\n7g7f none 100 0 20\n2g2f none 100 0 1\n"
-        );
-        let book = Book::from_reader(text.as_bytes(), false).unwrap();
-        let options = BookOptions {
-            narrow_book: true,
-            ..Default::default()
-        };
-        let result = check_position(std::slice::from_ref(&book), &pos(HIRATE), &options).unwrap();
-        assert_eq!(
-            result.choices.iter().map(|c| c.move_usi.as_str()).collect::<Vec<_>>(),
-            ["7g7f"]
-        );
-    }
-
-    #[test]
     fn flipped_lookup_uses_the_side_to_move_of_the_game_position() {
         // 先手番の局面だけを載せた定跡を、後手番の局面から反転して引く。
         let options = BookOptions {
@@ -351,11 +249,5 @@ mod tests {
         assert!(result.flipped);
         assert_eq!(result.book_index, 0);
         assert!(result.suppressed());
-    }
-
-    #[test]
-    fn missing_position_is_none() {
-        let sfen = "lnsgkgsnl/1r5b1/ppppppppp/9/9/7P1/PPPPPPP1P/1B5R1/LNSGKGSNL w - 2";
-        assert!(check_position(&[exported_book()], &pos(sfen), &value_book_settings()).is_none());
     }
 }

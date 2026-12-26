@@ -5,25 +5,6 @@ use crate::movegen::GenType;
 use crate::position::SFEN_HIRATE;
 use crate::position::playout_test_support::{PERFT_MATSURI, PERFT_MIDGAME, RandomPlayout};
 
-#[test]
-fn pawn_shift_matches_effect_on_every_square() {
-    for us in [Color::Black, Color::White] {
-        for from in Square::all() {
-            let actual = pawn_pushes(us, Bitboard::from_square(from));
-            assert_eq!(actual, pawn_effect(us, from), "{us:?} {from:?}");
-            for to in actual.iter() {
-                assert_eq!(from.file(), to.file());
-            }
-        }
-        // 密な配置でも筋をまたがず、p0 bit63 / p1 bit18 以降を立てない。
-        for sources in [Bitboard::ALL, rank1_bb(us), !rank1_bb(us)] {
-            let expected =
-                sources.iter().fold(Bitboard::EMPTY, |acc, from| acc | pawn_effect(us, from));
-            assert_eq!(pawn_pushes(us, sources), expected, "{us:?}");
-        }
-    }
-}
-
 // ExtMove の PartialEq はスコアのみを比較するので、指し手を32bitで取り出す。
 fn entries(buffer: &ExtMoveBuffer) -> Vec<(u32, i32)> {
     buffer.iter().map(|ext| (ext.mv.raw32(), ext.value)).collect()

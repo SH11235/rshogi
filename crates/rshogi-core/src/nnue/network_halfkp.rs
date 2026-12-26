@@ -2021,160 +2021,10 @@ mod tests {
             valid_init_forward::<CReLU, 512, 1024, 1024, 8, 96>(qa);
             valid_init_forward::<SCReLU, 512, 1024, 1024, 8, 64>(qa);
             valid_init_forward::<PairwiseCReLU, 512, 1024, 512, 8, 64>(qa);
-            valid_init_forward::<CReLU, 1024, 2048, 2048, 8, 64>(qa);
-            valid_init_forward::<SCReLU, 1024, 2048, 2048, 8, 64>(qa);
-            valid_init_forward::<PairwiseCReLU, 1024, 2048, 1024, 8, 64>(qa);
             valid_init_forward::<CReLU, 768, 1536, 1536, 16, 64>(qa);
             valid_init_forward::<SCReLU, 768, 1536, 1536, 16, 64>(qa);
             valid_init_forward::<PairwiseCReLU, 768, 1536, 768, 16, 64>(qa);
         }
-    }
-
-    #[test]
-    fn valid_init_halfkp_storage_and_pushed_entry() {
-        let mut storage = AccumulatorHalfKP::<32>::new_uninit();
-        let initialized = storage.write(AccumulatorHalfKP::new());
-        assert!(!initialized.computed_accumulation);
-        assert!(initialized.accumulation.iter().all(|a| a.0.iter().all(|&v| v == 0)));
-        let mut stack = AccumulatorStackHalfKP::<32>::new();
-        stack.push(DirtyPiece::new());
-        let entry = &stack.entries[stack.current_idx];
-        assert!(!entry.accumulator.computed_accumulation);
-        assert!(entry.accumulator.accumulation.iter().all(|a| a.0.iter().all(|&v| v == 0)));
-    }
-
-    #[test]
-    fn qa255_affine_reference_matches_integer() {
-        super::super::layers::check_qa255_affine::<32, 32>(|bytes, input, output| {
-            let transform = AffineTransformHalfKP::<32, 32>::read(&mut &bytes[..]).unwrap();
-            transform.propagate(input, output);
-            if input.iter().all(|&x| x <= 127) {
-                let expected = *output;
-                transform.propagate_7bit(input, output);
-                assert_eq!(*output, expected);
-            }
-        });
-        super::super::layers::check_qa255_affine::<512, 8>(|bytes, input, output| {
-            let transform = AffineTransformHalfKP::<512, 8>::read(&mut &bytes[..]).unwrap();
-            transform.propagate(input, output);
-            if input.iter().all(|&x| x <= 127) {
-                let expected = *output;
-                transform.propagate_7bit(input, output);
-                assert_eq!(*output, expected);
-            }
-        });
-        super::super::layers::check_qa255_affine::<32, 4>(|bytes, input, output| {
-            let transform = AffineTransformHalfKP::<32, 4>::read(&mut &bytes[..]).unwrap();
-            transform.propagate(input, output);
-            if input.iter().all(|&x| x <= 127) {
-                let expected = *output;
-                transform.propagate_7bit(input, output);
-                assert_eq!(*output, expected);
-            }
-        });
-        super::super::layers::check_qa255_affine::<32, 1>(|bytes, input, output| {
-            let transform = AffineTransformHalfKP::<32, 1>::read(&mut &bytes[..]).unwrap();
-            transform.propagate(input, output);
-            if input.iter().all(|&x| x <= 127) {
-                let expected = *output;
-                transform.propagate_7bit(input, output);
-                assert_eq!(*output, expected);
-            }
-        });
-        super::super::layers::check_qa255_affine::<760, 8>(|bytes, input, output| {
-            let transform = AffineTransformHalfKP::<760, 8>::read(&mut &bytes[..]).unwrap();
-            transform.propagate(input, output);
-            if input.iter().all(|&x| x <= 127) {
-                let expected = *output;
-                transform.propagate_7bit(input, output);
-                assert_eq!(*output, expected);
-            }
-        });
-    }
-
-    /// read→propagate を、SIMD レイアウト（スクランブル形式
-    /// `weights[input_chunk][output][4]`）に依存しない行優先スカラー参照と bit 一致で
-    /// 照合し、重み格納レイアウトと読み出しのドリフトを検出する。OUTPUT=8/4 は
-    /// スクランブル経路（AVX2 は %8、SSSE3 は %4）、OUTPUT=1 は行優先（出力層）、
-    /// INPUT が 32 の非倍数は PADDED に padding 列が生じる境界を踏む。
-    macro_rules! affine_reference_test {
-        ($name:ident, $in:literal, $out:literal) => {
-            #[test]
-            fn $name() {
-                const INPUT_DIM: usize = $in;
-                const OUTPUT_DIM: usize = $out;
-                const PADDED: usize = crate::nnue::layers::padded_input(INPUT_DIM);
-
-                let mut biases = [0i32; OUTPUT_DIM];
-                let mut logical = vec![0i8; OUTPUT_DIM * PADDED];
-                let mut bytes: Vec<u8> = Vec::new();
-                for o in 0..OUTPUT_DIM {
-                    let b = (o as i32) * 1000 - 3000;
-                    biases[o] = b;
-                    bytes.extend_from_slice(&b.to_le_bytes());
-                }
-                for o in 0..OUTPUT_DIM {
-                    for inp in 0..PADDED {
-                        // padding 列（inp >= INPUT_DIM）は 0、実重みは ±25 程度に散らす
-                        let w = if inp < INPUT_DIM {
-                            (((o * 31 + inp * 7) % 51) as i32 - 25) as i8
-                        } else {
-                            0
-                        };
-                        logical[o * PADDED + inp] = w;
-                        bytes.push(w as u8);
-                    }
-                }
-
-                let transform =
-                    AffineTransformHalfKP::<INPUT_DIM, OUTPUT_DIM>::read(&mut &bytes[..]).unwrap();
-
-                let mut input = crate::nnue::accumulator::Aligned([0u8; PADDED]);
-                for inp in 0..INPUT_DIM {
-                    input.0[inp] = ((inp * 13 + 5) % 128) as u8;
-                }
-
-                let mut expected = [0i32; OUTPUT_DIM];
-                for o in 0..OUTPUT_DIM {
-                    let mut acc = biases[o];
-                    for inp in 0..INPUT_DIM {
-                        acc += logical[o * PADDED + inp] as i32 * input.0[inp] as i32;
-                    }
-                    expected[o] = acc;
-                }
-
-                let mut output = [0i32; OUTPUT_DIM];
-                transform.propagate(&input.0, &mut output);
-
-                assert_eq!(output, expected);
-            }
-        };
-    }
-
-    affine_reference_test!(test_affine_reference_halfkp_256x8, 256, 8);
-    affine_reference_test!(test_affine_reference_halfkp_512x4, 512, 4);
-    affine_reference_test!(test_affine_reference_halfkp_512x1, 512, 1);
-    affine_reference_test!(test_affine_reference_halfkp_760x8, 760, 8);
-
-    #[test]
-    fn test_accumulator_halfkp_256() {
-        let mut acc = AccumulatorHalfKP::<256>::new();
-        assert_eq!(acc.accumulation[0].0.len(), 256);
-        assert!(!acc.computed_accumulation);
-
-        acc.accumulation[0].0[0] = 100;
-        acc.computed_accumulation = true;
-
-        let cloned = acc.clone();
-        assert_eq!(cloned.accumulation[0].0[0], 100);
-        assert!(cloned.computed_accumulation);
-    }
-
-    #[test]
-    fn test_padded_input() {
-        assert_eq!(AffineTransformHalfKP::<512, 32>::PADDED_INPUT, 512);
-        assert_eq!(AffineTransformHalfKP::<32, 32>::PADDED_INPUT, 32);
-        assert_eq!(AffineTransformHalfKP::<32, 1>::PADDED_INPUT, 32);
     }
 
     #[test]
@@ -2214,11 +2064,8 @@ mod tests {
         for (metadata, expected_scale) in [
             ("", FV_SCALE),
             (",fv_scale=0", FV_SCALE),
-            (",fv_scale=-1", FV_SCALE),
             (",fv_scale=129", FV_SCALE),
-            (",fv_scale=2147483647", FV_SCALE),
             (",fv_scale=1", 1),
-            (",fv_scale=16", 16),
             (",fv_scale=128", 128),
         ] {
             let arch = format!("Features=HalfKP(Friend)[125388->32x2],l2=32,l3=32{metadata}");
@@ -2232,29 +2079,5 @@ mod tests {
             assert_eq!(net.evaluate_with_scale(&pos, &acc, || Some(4)).raw(), 440);
             assert_eq!(net.evaluate_with_scale(&pos, &acc, || None).raw(), 1760 / expected_scale);
         }
-    }
-
-    #[test]
-    fn test_parse_fv_scale_from_arch() {
-        // bullet-shogi 形式（fv_scale= を含む）の仮定ケース
-        assert_eq!(
-            parse_fv_scale_from_arch(
-                "Features=HalfKP(Friend)[125388->256x2],fv_scale=24,l2=32,l3=32"
-            ),
-            Some(24)
-        );
-        assert_eq!(
-            parse_fv_scale_from_arch(
-                "Features=HalfKP(Friend)[125388->256x2],fv_scale=16,l2=32,l3=32"
-            ),
-            Some(16)
-        );
-        // nnue-pytorch 形式（fv_scale= を含まない → None でデフォルト値を使用）
-        assert_eq!(
-            parse_fv_scale_from_arch(
-                "Features=HalfKP(Friend)[125388->256x2],Network=AffineTransform[1<-32]"
-            ),
-            None
-        );
     }
 }

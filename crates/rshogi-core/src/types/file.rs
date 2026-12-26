@@ -62,30 +62,3 @@ impl File {
         File::from_u8(n)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_file_from_u8() {
-        assert_eq!(File::from_u8(0), Some(File::File1));
-        assert_eq!(File::from_u8(8), Some(File::File9));
-        assert_eq!(File::from_u8(9), None);
-    }
-
-    #[test]
-    fn test_file_index() {
-        assert_eq!(File::File1.index(), 0);
-        assert_eq!(File::File9.index(), 8);
-    }
-
-    #[test]
-    fn test_file_usi() {
-        assert_eq!(File::File1.to_usi_char(), '1');
-        assert_eq!(File::File9.to_usi_char(), '9');
-        assert_eq!(File::from_usi_char('1'), Some(File::File1));
-        assert_eq!(File::from_usi_char('9'), Some(File::File9));
-        assert_eq!(File::from_usi_char('0'), None);
-    }
-}

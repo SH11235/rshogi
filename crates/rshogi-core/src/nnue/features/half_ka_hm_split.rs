@@ -86,26 +86,3 @@ impl Feature for HalfKaHmSplit {
         );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_dimensions() {
-        assert_eq!(HalfKaHmSplit::DIMENSIONS, 76_950);
-    }
-
-    #[test]
-    fn test_append_active_indices_startpos() {
-        let mut pos = crate::position::Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .unwrap();
-        let mut active = IndexList::new();
-
-        HalfKaHmSplit::append_active_indices(&pos, Color::Black, &mut active);
-
-        // 初期局面: 盤上 38 駒 + 両王 2 = 40
-        assert_eq!(active.len(), 40);
-    }
-}

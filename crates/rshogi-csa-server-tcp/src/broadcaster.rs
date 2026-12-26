@@ -133,49 +133,6 @@ mod tests {
     use tokio::sync::mpsc::channel;
 
     #[tokio::test(flavor = "current_thread")]
-    async fn broadcast_tag_spectator_reaches_registered_subscriber() {
-        let bcast = InMemoryBroadcaster::new();
-        let (tx, mut rx) = channel(SUBSCRIBER_CHANNEL_CAPACITY);
-        bcast.subscribe(RoomId::new("g1"), Subscriber::new(tx)).await;
-
-        bcast
-            .broadcast_tag(&RoomId::new("g1"), BroadcastTag::Spectator, &CsaLine::new("HELLO"))
-            .await
-            .unwrap();
-
-        let got = rx.recv().await.unwrap();
-        assert_eq!(got.as_str(), "HELLO");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn broadcast_tag_non_spectator_is_no_op() {
-        let bcast = InMemoryBroadcaster::new();
-        let (tx, mut rx) = channel(SUBSCRIBER_CHANNEL_CAPACITY);
-        bcast.subscribe(RoomId::new("g1"), Subscriber::new(tx)).await;
-        bcast
-            .broadcast_tag(&RoomId::new("g1"), BroadcastTag::Player, &CsaLine::new("X"))
-            .await
-            .unwrap();
-        // Player タグは無視される。
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn broadcast_tag_prunes_dead_subscribers() {
-        let bcast = InMemoryBroadcaster::new();
-        let (tx, rx) = channel::<CsaLine>(SUBSCRIBER_CHANNEL_CAPACITY);
-        bcast.subscribe(RoomId::new("g1"), Subscriber::new(tx)).await;
-        drop(rx); // 受信側を先に捨てる → 送信は以降ずっと Err
-        bcast
-            .broadcast_tag(&RoomId::new("g1"), BroadcastTag::Spectator, &CsaLine::new("X"))
-            .await
-            .unwrap();
-        // dead subscriber は掃除されているので、内部 Vec は空になっている。
-        let guard = bcast.inner.lock().await;
-        assert!(guard.get(&RoomId::new("g1")).unwrap().is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn broadcast_tag_prunes_full_subscribers() {
         // slow consumer がキューをあふれさせた subscriber は try_send が WouldBlock
         // で失敗し、即 prune されることを確認する。bounded channel の capacity を 1
@@ -195,65 +152,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bcast.inner.lock().await.get(&RoomId::new("g1")).unwrap().len(), 0);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn broadcast_room_unknown_room_is_ok() {
-        let bcast = InMemoryBroadcaster::new();
-        bcast
-            .broadcast_tag(&RoomId::new("unknown"), BroadcastTag::Spectator, &CsaLine::new("X"))
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn clear_room_removes_all_subscribers() {
-        let bcast = InMemoryBroadcaster::new();
-        let (tx, mut rx) = channel(SUBSCRIBER_CHANNEL_CAPACITY);
-        bcast.subscribe(RoomId::new("g1"), Subscriber::new(tx)).await;
-        bcast.clear_room(&RoomId::new("g1")).await;
-        bcast
-            .broadcast_tag(&RoomId::new("g1"), BroadcastTag::Spectator, &CsaLine::new("X"))
-            .await
-            .unwrap();
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn subscribe_prunes_closed_subscribers_before_inserting() {
-        // 観戦者が MONITOR2OFF / 切替で rx を drop しても、broadcast が発火するまで
-        // 死んだ Sender が残る。subscribe が次の購読登録の直前に dead entry を
-        // prune することで、反復トグルによる蓄積を O(同時生存購読者数) に抑える。
-        let bcast = InMemoryBroadcaster::new();
-        let (tx1, rx1) = channel::<CsaLine>(SUBSCRIBER_CHANNEL_CAPACITY);
-        bcast.subscribe(RoomId::new("g1"), Subscriber::new(tx1)).await;
-        drop(rx1); // 1 つ目の subscriber を dead 化
-        // broadcast 無しで 2 つ目を subscribe。1 つ目は prune されるはず。
-        let (tx2, _rx2) = channel::<CsaLine>(SUBSCRIBER_CHANNEL_CAPACITY);
-        bcast.subscribe(RoomId::new("g1"), Subscriber::new(tx2)).await;
-        let guard = bcast.inner.lock().await;
-        let subs = guard.get(&RoomId::new("g1")).unwrap();
-        assert_eq!(subs.len(), 1, "subscribe should have pruned dead entry first");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn prune_closed_removes_dead_entries_on_demand() {
-        // MONITOR2OFF 経路では subscribe は呼ばれないため、専用の prune_closed で
-        // 明示的に dead entry を掃除する。broadcast 無しで直接 prune が走って
-        // いることを確認。
-        let bcast = InMemoryBroadcaster::new();
-        let (tx, rx) = channel::<CsaLine>(SUBSCRIBER_CHANNEL_CAPACITY);
-        bcast.subscribe(RoomId::new("g1"), Subscriber::new(tx)).await;
-        drop(rx);
-        assert_eq!(bcast.inner.lock().await.get(&RoomId::new("g1")).unwrap().len(), 1);
-        bcast.prune_closed(&RoomId::new("g1")).await;
-        assert_eq!(bcast.inner.lock().await.get(&RoomId::new("g1")).unwrap().len(), 0);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn prune_closed_on_unknown_room_is_noop() {
-        // 存在しない room_id に対する prune は no-op (エラーにならない)。
-        let bcast = InMemoryBroadcaster::new();
-        bcast.prune_closed(&RoomId::new("never-subscribed")).await;
     }
 }

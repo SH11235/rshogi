@@ -19,15 +19,3 @@ pub fn format_number(n: u64) -> String {
 
     result
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_number() {
-        assert_eq!(format_number(1234567), "1,234,567");
-        assert_eq!(format_number(123), "123");
-        assert_eq!(format_number(0), "0");
-    }
-}

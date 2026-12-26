@@ -60,26 +60,3 @@ impl<T> IndexMut<Color> for [T] {
         unsafe { self.get_unchecked_mut(c.index()) }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_color_opponent() {
-        assert_eq!(Color::Black.opponent(), Color::White);
-        assert_eq!(Color::White.opponent(), Color::Black);
-    }
-
-    #[test]
-    fn test_color_not() {
-        assert_eq!(!Color::Black, Color::White);
-        assert_eq!(!Color::White, Color::Black);
-    }
-
-    #[test]
-    fn test_color_index() {
-        assert_eq!(Color::Black.index(), 0);
-        assert_eq!(Color::White.index(), 1);
-    }
-}

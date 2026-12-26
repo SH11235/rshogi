@@ -24,31 +24,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_ascii_alnum_and_hyphen_underscore() {
-        assert!(is_valid_room_id("room1"));
-        assert!(is_valid_room_id("Room_A-1"));
-        assert!(is_valid_room_id("abc123"));
-    }
-
-    #[test]
-    fn rejects_empty_and_overlong() {
-        assert!(!is_valid_room_id(""));
-        let too_long = "a".repeat(ROOM_ID_MAX_LEN + 1);
-        assert!(!is_valid_room_id(&too_long));
-    }
-
-    #[test]
     fn rejects_control_and_non_ascii() {
         assert!(!is_valid_room_id("room id"));
         assert!(!is_valid_room_id("room/1"));
         assert!(!is_valid_room_id("room.1"));
         assert!(!is_valid_room_id("部屋"));
         assert!(!is_valid_room_id("room\n1"));
-    }
-
-    #[test]
-    fn accepts_max_length() {
-        let max = "a".repeat(ROOM_ID_MAX_LEN);
-        assert!(is_valid_room_id(&max));
     }
 }

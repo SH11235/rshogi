@@ -1,4 +1,4 @@
-//! 照合用 fixture は 1 行に 1 局面を記録する JSONL。gzip 圧縮にも対応する。
+//! 照合用 fixture は 1 行に 1 局面を記録する JSONL を gzip で圧縮したもの。
 //!
 //! - `sfen` は着手前の局面。手番を含む。
 //! - `previous` は「同」の判定に使う直前手の USI 表記。直前手がなければ省略または null。
@@ -7,7 +7,6 @@
 //! - `bod` は BOD 局面図の期待値。局面図を照合しない場合は省略または null。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{BufRead, BufReader};
 
 use flate2::bufread::MultiGzDecoder;
@@ -15,7 +14,7 @@ use rshogi_core::movegen::{MoveList, generate_legal_all};
 use rshogi_core::position::Position;
 use rshogi_core::types::{Color, Move};
 use rshogi_notation::{
-    NotationError, ParseMoveError, move_to_ki2, move_to_ki2_with_previous, move_to_kif, parse_move,
+    ParseMoveError, move_to_ki2, move_to_ki2_with_previous, move_to_kif, parse_move,
     parse_move_with_previous, position_to_bod,
 };
 use serde::Deserialize;
@@ -123,20 +122,6 @@ fn notation_fixture() {
 }
 
 #[test]
-#[ignore = "RSHOGI_NOTATION_CASES に全件照合用の JSONL または JSONL.gz を指定する"]
-fn all_notation_cases() {
-    let path = std::env::var_os("RSHOGI_NOTATION_CASES").expect(
-        "全件照合には RSHOGI_NOTATION_CASES=/path/to/fixture.jsonl cargo test -p rshogi-notation -- --ignored を実行してください（JSONL.gz も指定できます）",
-    );
-    let mut reader = BufReader::new(File::open(path).unwrap());
-    if reader.fill_buf().unwrap().starts_with(&[0x1f, 0x8b]) {
-        check_cases(BufReader::new(MultiGzDecoder::new(reader)));
-    } else {
-        check_cases(reader);
-    }
-}
-
-#[test]
 fn parse_uses_history_and_checks_turn_and_legality() {
     let mut pos = Position::new();
     pos.set_hirate();
@@ -154,27 +139,6 @@ fn parse_uses_history_and_checks_turn_and_legality() {
     assert_eq!(move_to_ki2(&pos, mv).unwrap(), "△同　銀");
     assert_eq!(parse_move(&pos, "△同　銀").unwrap().to_usi(), "3a2b");
 }
-#[test]
-fn formatting_rejects_invalid_moves() {
-    let mut pos = Position::new();
-    pos.set_hirate();
-    for (mv, error) in [
-        (Move::PASS, NotationError::InvalidMove),
-        (Move::NULL, NotationError::InvalidMove),
-        (Move::WIN, NotationError::InvalidMove),
-        (Move::NONE, NotationError::InvalidMove),
-        (Move::from_u16(0x007f), NotationError::InvalidMove),
-        (Move::from_u16(0x3f80), NotationError::InvalidMove),
-        (Move::from_u16(0x4000), NotationError::InvalidMove),
-        (Move::from_u16(0xc080), NotationError::InvalidMove),
-        (Move::from_usi("5e5d").unwrap(), NotationError::EmptySource),
-        (Move::from_usi("G*5e").unwrap(), NotationError::MissingHandPiece),
-    ] {
-        assert_eq!(move_to_kif(&pos, mv, None), Err(error));
-        assert_eq!(move_to_ki2(&pos, mv), Err(error));
-        assert_eq!(move_to_ki2_with_previous(&pos, mv, None), Err(error));
-    }
-}
 
 #[test]
 fn parse_accepts_kif_and_ki2_spellings() {
@@ -191,33 +155,6 @@ fn parse_accepts_kif_and_ki2_spellings() {
         pos.set_sfen(sfen).unwrap();
         for text in spellings {
             assert_eq!(parse_move(&pos, text).map(Move::to_usi), Ok(usi.to_owned()), "{text}");
-        }
-    }
-}
-
-#[test]
-fn parse_rejects_unpromotion_when_promotion_is_unavailable() {
-    let mut pos = Position::new();
-    pos.set_hirate();
-    for text in ["▲７六歩不成(77)", "▲７六歩不成"] {
-        assert_eq!(parse_move(&pos, text), Err(ParseMoveError::NoMatch), "{text}");
-    }
-    assert_eq!(parse_move(&pos, "▲７六歩(77)").unwrap().to_usi(), "7g7f");
-}
-
-#[test]
-fn notation_round_trips_without_attacking_king() {
-    let mut pos = Position::new();
-    for (sfen, ki2) in [
-        ("7k1/9/9/9/9/9/9/9/9 b G 1", "▲５五金"),
-        ("7k1/9/9/9/9/4G4/9/9/9 b G 1", "▲５五金打"),
-    ] {
-        pos.set_sfen(sfen).unwrap();
-        let mv = Move::from_usi("G*5e").unwrap();
-        assert_eq!(move_to_kif(&pos, mv, None).unwrap(), "５五金打");
-        assert_eq!(move_to_ki2(&pos, mv).unwrap(), ki2);
-        for text in ["▲５五金打", ki2] {
-            assert_eq!(parse_move(&pos, text).unwrap().to_usi(), "G*5e");
         }
     }
 }

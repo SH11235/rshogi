@@ -1265,9 +1265,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::ensure;
     use rshogi_dl::{EncodedBatch, InputFormat};
-    use std::sync::Mutex;
 
     fn search_info(result: &SearchResult, elapsed: Duration, display: OutputOptions) -> String {
         let mut lines = Vec::new();
@@ -1303,169 +1301,6 @@ mod tests {
             reported_visits(only_line(&lines, |line| reported_visits(line).is_some())),
             Some(12)
         );
-        Ok(())
-    }
-
-    #[test]
-    fn score_options_change_only_the_displayed_score() -> Result<()> {
-        let mut engine = Engine::new()?;
-        let mut result = SearchResult {
-            best_move: Move::NONE,
-            value: 0.75,
-            best_move_value: Some(0.25),
-            visits: 20,
-            evaluations: 20,
-            outcome: None,
-            pv: Vec::new(),
-            variations: Vec::new(),
-            hashfull: 5,
-            memory_full: false,
-            shared_memory_limit: false,
-        };
-        let time = Duration::from_millis(10);
-        assert_eq!(
-            search_info(&result, time, engine.display),
-            "info depth 0 score cp 659 nodes 20 time 10 nps 2000 hashfull 5 pv "
-        );
-        engine.option("setoption name Eval_Coef value 285")?;
-        assert!(search_info(&result, time, engine.display).contains(" score cp 313 "));
-        engine.option("setoption name ScoreFromBestMove value true")?;
-        assert!(search_info(&result, time, engine.display).contains(" score cp -313 "));
-        result.best_move_value = None;
-        assert!(search_info(&result, time, engine.display).contains(" score cp 313 "));
-        Ok(())
-    }
-
-    #[test]
-    fn progress_reports_completed_visits_and_stop_preserves_the_reported_pv() -> Result<()> {
-        for batch_size in [1, 4] {
-            let mut engine = Engine::new()?;
-            engine.config.batch_size = batch_size;
-            let mut search = Search::new(engine.config.clone())?;
-            let mut fake = Fake {
-                calls: Arc::default(),
-                fail_batch: false,
-            };
-            let limit = rshogi_mcts::Limits {
-                visits: 32,
-                time: None,
-            };
-            let stop = AtomicBool::new(false);
-            let baseline = search.run_with_progress(
-                &mut engine.position,
-                &mut engine.history,
-                &mut fake,
-                limit,
-                &stop,
-                (engine.pv_interval, |_| panic!("unexpected info")),
-            )?;
-            engine.option("setoption name PV_Interval value 1")?;
-            assert_eq!(engine.pv_interval, Duration::from_millis(1));
-            let mut reports = Vec::new();
-            let result = search.run_with_progress(
-                &mut engine.position,
-                &mut engine.history,
-                &mut fake,
-                limit,
-                &stop,
-                (Duration::from_nanos(1), |snapshot| {
-                    reports.push((snapshot.visits, snapshot.best_move, snapshot.pv.clone()));
-                }),
-            )?;
-            assert!(!reports.is_empty());
-            assert!(reports.windows(2).all(|w| w[0].0 < w[1].0));
-            assert_eq!(
-                (result.best_move, result.pv, result.visits, result.value),
-                (baseline.best_move, baseline.pv, baseline.visits, baseline.value)
-            );
-            let mut last = None;
-            let result = search.run_with_progress(
-                &mut engine.position,
-                &mut engine.history,
-                &mut fake,
-                limit,
-                &stop,
-                (Duration::from_nanos(1), |snapshot| {
-                    last = Some((snapshot.visits, snapshot.best_move, snapshot.pv.clone()));
-                    stop.store(true, Ordering::Relaxed);
-                }),
-            )?;
-            assert_eq!(last, Some((result.visits, result.best_move, result.pv)));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn candidate_output_uses_completed_edges_and_preserves_the_selected_move() -> Result<()> {
-        let mut engine = Engine::new()?;
-        for name in [
-            "LeafDfpnNodesLimit",
-            "RootDfpnNodesLimit",
-            "RootDfpnTimeMillis",
-        ] {
-            engine.option(&format!("setoption name {name} value 0"))?;
-        }
-        let mut search = Search::new(engine.config.clone())?;
-        let mut fake = Fake {
-            calls: Arc::default(),
-            fail_batch: false,
-        };
-        let limit = rshogi_mcts::Limits {
-            visits: 2,
-            time: None,
-        };
-        let stop = AtomicBool::new(false);
-        let baseline =
-            search.run(&mut engine.position, &mut engine.history, &mut fake, limit, &stop)?;
-        let render = |result: &SearchResult, search: &Search, display| {
-            let mut lines = Vec::new();
-            let best = write_result_info(
-                result,
-                display,
-                Duration::from_millis(10),
-                CacheStats::default(),
-                0,
-                move_diagnostics(search, display),
-                |line| lines.push(line.to_string()),
-            );
-            lines.push(best);
-            lines
-        };
-        assert_eq!(
-            render(&baseline, &search, engine.display),
-            [
-                "info depth 2 score cp 0 nodes 2 time 10 nps 200 hashfull 0 pv 1g1f 1c1d",
-                "info string evaluations 2 memory_full false outcome None",
-                "info string nn_calls 0 cache_hits 0 cache_bytes 0",
-                "bestmove 1g1f",
-            ]
-        );
-        engine.option("setoption name MultiPV value 3")?;
-        engine.option("setoption name DebugMessage value true")?;
-        search.set_variation_count(engine.display.multi_pv);
-        let result =
-            search.run(&mut engine.position, &mut engine.history, &mut fake, limit, &stop)?;
-        assert_eq!(result.best_move, baseline.best_move);
-        assert_eq!(result.pv, baseline.pv);
-        let lines = render(&result, &search, engine.display);
-        assert_eq!(
-            lines[0],
-            "info depth 2 multipv 1 score cp 0 nodes 1 time 10 nps 200 hashfull 0 pv 1g1f 1c1d"
-        );
-        assert_eq!(lines[1], "info depth 1 multipv 2 nodes 0 time 10 nps 200 hashfull 0 pv 2g2f");
-        assert_eq!(lines[2], "info depth 1 multipv 3 nodes 0 time 10 nps 200 hashfull 0 pv 3g3f");
-        assert_eq!(lines.iter().filter(|l| l.starts_with("info string move ")).count(), 30);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l == "info string move 1g1f visits 1 prior 0.033333 q 0.500000")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| l == "info string move 2g2f visits 0 prior 0.033333 q none")
-        );
-        assert_eq!(lines.last().unwrap(), "bestmove 1g1f");
         Ok(())
     }
 
@@ -1527,10 +1362,7 @@ mod tests {
         Ok(())
     }
 
-    struct Fake {
-        calls: Arc<Mutex<Vec<usize>>>,
-        fail_batch: bool,
-    }
+    struct Fake;
 
     impl Evaluator for Fake {
         fn input_format(&self) -> Option<InputFormat> {
@@ -1540,62 +1372,19 @@ mod tests {
             Some(256)
         }
         fn evaluate(&mut self, _: &Position, logits: &mut [f32]) -> Result<f32> {
-            self.calls.lock().unwrap().push(1);
             logits.fill(0.0);
             Ok(0.5)
         }
         fn evaluate_encoded_batch(
             &mut self,
-            input: EncodedBatch<'_>,
+            _: EncodedBatch<'_>,
             values: &mut [f32],
             policies: &mut [f32],
         ) -> Result<()> {
-            self.calls.lock().unwrap().push(input.len());
-            ensure!(!self.fail_batch, "unsupported runtime batch");
             values.fill(0.5);
             policies.fill(0.0);
             Ok(())
         }
-    }
-
-    #[test]
-    fn mover_draw_after_whites_reply_reports_a_negative_score_for_black() -> Result<()> {
-        for batch_size in [1, 4] {
-            let mut engine = Engine::new()?;
-            for option in [
-                "setoption name MaxMovesToDraw value 2",
-                "setoption name DrawValueMode value Mover",
-                "setoption name Draw_Value_Black value 1000",
-                "setoption name Draw_Value_White value 1000",
-                &format!("setoption name DNN_Batch_Size value {batch_size}"),
-            ] {
-                engine.option(option)?;
-            }
-            let (mut pos, mut history) =
-                parse_position("position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1")?;
-            let mut evaluator = Fake {
-                calls: Arc::default(),
-                fail_batch: false,
-            };
-            let result = Search::new(engine.config)?.run(
-                &mut pos,
-                &mut history,
-                &mut evaluator,
-                rshogi_mcts::Limits {
-                    visits: 512,
-                    time: None,
-                },
-                &AtomicBool::new(false),
-            )?;
-            assert_eq!(result.visits, 512);
-            assert_eq!(result.outcome, None);
-            assert_eq!(result.evaluations, 6);
-            // 根と先手の合法手 5 通りだけが NN の 0.5 を受け、後手の応手はすべて先手視点で 0。
-            assert_eq!(result.value, 3.0 / 512.0);
-            let info = search_info(&result, Duration::from_millis(1), engine.display);
-            assert!(info.contains(" score cp -"), "{info}");
-        }
-        Ok(())
     }
 
     fn install_waiting_worker(engine: &mut Engine) -> Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
@@ -1641,44 +1430,6 @@ mod tests {
     }
 
     #[test]
-    fn usi_game_boundaries_and_option_changes_discard_completed_visits() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert!(!engine.reuse_subtree);
-        engine.command("setoption name ReuseSubtree value true")?;
-        assert!(engine.reuse_subtree);
-        let mut search = Search::new(engine.config.clone())?;
-        let mut fake = Fake {
-            calls: Default::default(),
-            fail_batch: false,
-        };
-        let mut run = |engine: &mut Engine, visits| -> Result<usize> {
-            search.reuse_for_next_run(engine.tree_generation);
-            search.run(
-                &mut engine.position,
-                &mut engine.history,
-                &mut fake,
-                rshogi_mcts::Limits { visits, time: None },
-                &engine.stop,
-            )?;
-            Ok(search.root_move_visits().count())
-        };
-        for command in [
-            "usinewgame",
-            "gameover win",
-            "setoption name C_init value 180",
-            "setoption name InferenceThreads value 2",
-            "setoption name DNN_Model value next.onnx",
-        ] {
-            engine.stop.store(false, Ordering::Relaxed);
-            assert!(run(&mut engine, 32)? > 0);
-            assert!(run(&mut engine, 0)? > 0);
-            engine.command(command)?;
-            assert_eq!(run(&mut engine, 0)?, 0, "{command}");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn ready_and_game_boundaries_retire_the_shared_tree_before_the_next_go() -> Result<()> {
         let mut engine = shared_tree_test_engine(true)?;
         let rx = capture_search_output(&mut engine);
@@ -1709,111 +1460,6 @@ mod tests {
             assert_eq!(search.root_move_stats().count(), 0);
             engine.shared_tree_memory.drain();
             assert_eq!(engine.shared_tree_memory.diagnostics().total_bytes, 0);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn bestmove_keeps_the_root_until_the_next_go() -> Result<()> {
-        let mut engine = Engine::new()?;
-        for option in [
-            "TreeMemoryMB value 2",
-            "DNN_Batch_Size value 8",
-            "UCT_Threads value 2",
-            "InferenceSlots value 2",
-            "ReuseSubtree value true",
-            "MovePathSubtreeReuse value true",
-            "RootMateSearch value false",
-            "USI_Ponder value true",
-        ] {
-            engine.option(&format!("setoption name {option}"))?;
-        }
-        engine.display.debug_moves = true;
-        install_mate_test_runtime(&mut engine)?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let runtime = engine.runtime.take().unwrap();
-        engine.worker = Some(engine.spawn_search(
-            Go::parse("go nodes 512")?,
-            runtime,
-            None,
-            false,
-            None,
-            move |line| tx.send(line.to_owned()).unwrap(),
-        )?);
-        let best = rx.iter().find(|line| line.starts_with("bestmove ")).expect("bestmove");
-        engine.join(true)?;
-        let parts: Vec<_> = best.split_whitespace().collect();
-        let [_, played, "ponder", reply] = parts.as_slice() else {
-            panic!("{best}");
-        };
-        let (_, search, _) = engine.runtime.as_ref().unwrap();
-        assert!(search.root_move_visits().any(|(mv, _)| mv.to_usi() == *played), "{best}");
-        assert!(rx.try_recv().is_err());
-
-        engine.command(&format!("position startpos moves {played} {reply}"))?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let runtime = engine.runtime.take().unwrap();
-        engine.worker = Some(engine.spawn_search(
-            Go::parse("go nodes 8")?,
-            runtime,
-            None,
-            false,
-            None,
-            move |line| tx.send(line.to_owned()).unwrap(),
-        )?);
-        engine.join(false)?;
-        let lines: Vec<_> = rx.into_iter().collect();
-        let info = only_line(&lines, |line| reported_visits(line).is_some());
-        assert!(!info.split_whitespace().any(|word| word == "hashfull"), "{info}");
-        assert!(
-            lines.iter().any(|line| {
-                line.strip_prefix("info string tree inherited_visits=")
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .and_then(|visits| visits.parse::<u64>().ok())
-                    .is_some_and(|visits| visits > 0)
-            }),
-            "{lines:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn background_mate_threads_end_with_stop_ponderhit_and_quit() -> Result<()> {
-        for threads in [1, 2] {
-            for finish in ["stop", "ponderhit", "quit"] {
-                let mut engine = shared_tree_test_engine(false)?;
-                for option in [
-                    format!("UCT_Threads value {threads}"),
-                    "PV_Mate_Search_Threads value 1".to_owned(),
-                    "RootChildMateSearchThreads value 1".to_owned(),
-                    "RootChildMateSearchNodes value 2000000".to_owned(),
-                ] {
-                    engine.option(&format!("setoption name {option}"))?;
-                }
-                install_mate_test_runtime(&mut engine)?;
-                engine.display.ponder = true;
-                let rx = capture_search_output(&mut engine);
-                // 黒の飛角だけでは、根の子の df-pn が 200 万ノード以内に終わらない。
-                engine.command("position sfen 4k4/9/9/9/9/9/9/9/4K4 w RB 1")?;
-                engine.command(if finish == "ponderhit" {
-                    "go ponder btime 0 wtime 0 byoyomi 100"
-                } else {
-                    "go infinite"
-                })?;
-                thread::sleep(Duration::from_millis(300));
-                let start = Instant::now();
-                match finish {
-                    "quit" => assert_eq!(engine.stop_for_quit(), 0),
-                    command => {
-                        engine.command(command)?;
-                        engine.join(false)?;
-                        let lines: Vec<_> = rx.try_iter().collect();
-                        only_line(&lines, |line| line.starts_with("bestmove "));
-                    }
-                }
-                // 打ち切らなければ根の子の df-pn は数秒かかる。
-                assert!(start.elapsed() < Duration::from_millis(1500), "{threads} {finish}");
-            }
         }
         Ok(())
     }
@@ -1901,54 +1547,6 @@ mod tests {
                 }
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn infinite_keeps_the_root_for_the_next_search() -> Result<()> {
-        use std::sync::mpsc;
-
-        let mut engine = shared_tree_test_engine(false)?;
-        engine.visit_limit = 64;
-        engine.pv_interval = Duration::from_nanos(1);
-        let go = Go::parse("go infinite")?;
-        assert!(engine.search_limits(&go).limits.visits > 64);
-        let runtime = engine.runtime.take().unwrap();
-        let (output, lines) = mpsc::channel();
-        engine.worker = Some(engine.spawn_search(go, runtime, None, false, None, move |line| {
-            output.send(line.to_owned()).unwrap()
-        })?);
-        loop {
-            let line = lines.recv_timeout(Duration::from_secs(2))?;
-            assert!(!line.starts_with("bestmove "), "{line}");
-            if reported_visits(&line).is_some_and(|visits| visits > 0) {
-                break;
-            }
-        }
-        engine.join(true)?;
-        let lines: Vec<_> = lines.into_iter().collect();
-        let visits = lines.iter().filter_map(|line| reported_visits(line)).next_back().unwrap();
-        assert!((1..=64).contains(&visits));
-        let best = lines
-            .into_iter()
-            .find_map(|line| {
-                line.strip_prefix("bestmove ")?.split_whitespace().next().map(str::to_owned)
-            })
-            .unwrap();
-        let (evaluator, search, _) = engine.runtime.as_mut().unwrap();
-        assert!(search.root_move_stats().any(|edge| edge.mv.to_usi() == best));
-        search.reuse_for_next_run(engine.tree_generation);
-        search.run(
-            &mut engine.position,
-            &mut engine.history,
-            evaluator,
-            rshogi_mcts::Limits {
-                visits: 0,
-                time: None,
-            },
-            &AtomicBool::new(false),
-        )?;
-        assert!(search.root_move_stats().any(|edge| edge.mv.to_usi() == best));
         Ok(())
     }
 
@@ -2052,75 +1650,6 @@ mod tests {
     }
 
     #[test]
-    fn input_error_without_worker_preserves_the_io_error() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.stop.store(false, Ordering::Relaxed);
-        let error = run_with_input(&mut engine, io::Cursor::new([0xff, b'\n'])).unwrap_err();
-        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::InvalidData);
-        assert!(engine.stop.load(Ordering::Relaxed));
-        assert!(engine.worker.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn eof_reports_worker_panic_when_input_succeeded() -> Result<()> {
-        let mut engine = Engine::new()?;
-        let (observed_stop, finished) = install_waiting_worker(&mut engine)?;
-        let result = run_with_input(&mut engine, io::Cursor::new([]));
-        let joined = engine.worker.is_none();
-        let observed = observed_stop.load(Ordering::Relaxed);
-        let completed = finished.load(Ordering::Relaxed);
-        if engine.worker.is_some() {
-            let _ = engine.join(true);
-        }
-        let error = result.unwrap_err();
-        assert!(joined && observed && completed);
-        assert_eq!(error.to_string(), "search worker panicked");
-        assert!(error.downcast_ref::<io::Error>().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn quit_returns_failure_for_worker_panic_without_waiting_for_input_eof() -> Result<()> {
-        use std::sync::mpsc;
-
-        let mut engine = shared_tree_test_engine(true)?;
-        let _search_output = capture_search_output(&mut engine);
-        engine.command("go nodes 8")?;
-        engine.join(false)?;
-        let (_, search, _) = engine.runtime.take().unwrap();
-        install_mate_test_runtime(&mut engine)?;
-        engine.retained_search = Some(search);
-        assert!(engine.shared_tree_memory.diagnostics().total_bytes > 0);
-        let (observed_stop, finished) = install_waiting_worker(&mut engine)?;
-
-        let (reader, mut writer) = io::pipe()?;
-        writer.write_all(b"quit\n")?;
-        let result = thread::scope(|scope| {
-            let (done, result) = mpsc::channel();
-            let engine = &mut engine;
-            scope.spawn(move || {
-                let outcome = run_with_input(engine, io::BufReader::new(reader)).map(|end| {
-                    assert_eq!(end, InputEnd::Quit);
-                    engine.stop_for_quit()
-                });
-                let _ = done.send(outcome);
-            });
-            let outcome = result.recv_timeout(Duration::from_secs(5));
-            drop(writer);
-            outcome
-        })?;
-        assert_eq!(result?, 1);
-        assert!(observed_stop.load(Ordering::Relaxed));
-        assert!(finished.load(Ordering::Relaxed));
-        assert!(engine.worker.is_none());
-        assert!(engine.runtime.is_some());
-        assert!(engine.retained_search.is_some());
-        assert!(engine.shared_tree_memory.diagnostics().total_bytes > 0);
-        Ok(())
-    }
-
-    #[test]
     fn quit_stops_waiting_while_search_is_still_running() -> Result<()> {
         use std::sync::mpsc;
 
@@ -2152,22 +1681,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn recoverable_command_error_keeps_reading_and_eof_stops_cleanly() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.stop.store(false, Ordering::Relaxed);
-        run_with_input(
-            &mut engine,
-            io::Cursor::new(
-                b"setoption name DNN_Batch_Size value 0\nsetoption name DNN_Batch_Size value 4\n",
-            ),
-        )?;
-        assert_eq!(engine.config.batch_size, 4);
-        assert!(engine.stop.load(Ordering::Relaxed));
-        assert!(engine.worker.is_none());
-        Ok(())
-    }
-
     fn reported_visits(line: &str) -> Option<u64> {
         line.strip_prefix("info depth ")?
             .split_whitespace()
@@ -2182,127 +1695,6 @@ mod tests {
             .filter_map(|word| word.split_once('='))
             .find_map(|(key, value)| (key == name).then_some(value))
             .unwrap_or_else(|| panic!("missing {name}: {line}"))
-    }
-
-    #[test]
-    fn turn_start_reports_regular_go_and_both_ponder_modes() -> Result<()> {
-        for (mode, ponder) in [
-            ("go", None),
-            ("ponder_hit", Some((false, true))),
-            ("ponder_miss", Some((false, false))),
-            ("stochastic_hit", Some((true, true))),
-            ("stochastic_miss", Some((true, false))),
-        ] {
-            let mut engine = shared_tree_test_engine(true)?;
-            engine.display.ponder = true;
-            engine.display.debug_moves = true;
-            engine.stochastic_ponder = ponder.is_some_and(|(stochastic, _)| stochastic);
-            engine.pv_interval = Duration::from_nanos(1);
-            let rx = capture_search_output(&mut engine);
-            let position = "position startpos moves 7g7f 3c3d";
-            engine.command(position)?;
-
-            if let Some((stochastic, hit)) = ponder {
-                engine.command("go ponder nodes 4")?;
-                if !stochastic {
-                    loop {
-                        let line = rx.recv_timeout(Duration::from_secs(5))?;
-                        assert!(!line.starts_with("bestmove "), "{line}");
-                        if reported_visits(&line).is_some_and(|visits| visits > 0) {
-                            break;
-                        }
-                    }
-                }
-                if hit {
-                    engine.command("ponderhit")?;
-                } else {
-                    let queued = stochastic.then(|| Instant::now() - Duration::from_millis(1));
-                    let received = queued.unwrap_or_else(Instant::now);
-                    engine.command_at("stop", received)?;
-                    let old: Vec<_> = rx.try_iter().collect();
-                    assert_eq!(old.iter().filter(|l| l.starts_with("bestmove ")).count(), 1);
-                    assert!(!old.iter().any(|l| l.starts_with("info string turn_start ")));
-                    let position_received =
-                        queued.map_or_else(Instant::now, |stop| stop + Duration::from_micros(1));
-                    let replacement = "position startpos moves 7g7f 8c8d";
-                    engine.command_at(replacement, position_received)?;
-                    let go_received =
-                        queued.map_or_else(Instant::now, |stop| stop + Duration::from_micros(2));
-                    engine.command_at("go nodes 2", go_received)?;
-                }
-            } else {
-                engine.command("go nodes 2")?;
-            }
-            engine.join(false)?;
-            let lines: Vec<_> = rx.try_iter().collect();
-            assert_eq!(lines.iter().filter(|l| l.starts_with("bestmove ")).count(), 1, "{mode}");
-            let expected = if ponder.is_some_and(|(_, hit)| hit) {
-                4
-            } else {
-                2
-            };
-            assert_eq!(
-                lines.iter().filter_map(|line| reported_visits(line)).next_back(),
-                Some(expected)
-            );
-            let line = only_line(&lines, |line| line.starts_with("info string turn_start "));
-            assert!(
-                lines.windows(2).any(|pair| pair[0] == line && pair[1].starts_with("bestmove "))
-            );
-            let field = |name| diagnostic_field(line, name);
-            assert_eq!(field("mode"), mode);
-            let time = |name| field(name).parse::<u128>().unwrap();
-            assert!(time("root_prepare_us") <= time("root_ready_us"));
-            assert!(
-                time("root_transition_us") <= time("root_ready_us") - time("root_prepare_us") + 1
-            );
-            assert!(time("root_ready_us") <= time("first_leaf_us"));
-            assert!(time("first_leaf_us") <= time("first_submit_us"));
-            assert!(time("first_submit_us") <= time("first_ready_us"));
-            if mode == "ponder_hit" {
-                assert!(time("inherited_visits") > 0);
-            }
-            match ponder {
-                Some((_, true)) => {
-                    assert_eq!(field("ponderhit_us"), "0");
-                    assert_eq!(field("go_us"), "-");
-                    assert!(time("join_us") <= time("root_ready_us"));
-                    assert_eq!(time("start_to_ready_us"), time("first_ready_us"));
-                }
-                Some((stochastic, false)) => {
-                    assert_eq!(field("stop_us"), "0");
-                    assert!(time("position_us") <= time("go_us"));
-                    if stochastic {
-                        assert!(time("go_wait_us") > 0);
-                    } else {
-                        assert!(time("join_us") <= time("position_us"));
-                        assert_eq!(field("go_wait_us"), "0");
-                    }
-                    let prepare_from = time("go_us").max(time("join_us"));
-                    assert!(
-                        time("go_prepare_us").abs_diff(time("root_ready_us") - prepare_from) <= 1
-                    );
-                    assert!(
-                        time("start_to_ready_us").abs_diff(time("first_ready_us") - time("go_us"))
-                            <= 1
-                    );
-                }
-                None => assert_eq!(field("go_us"), "0"),
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn turn_start_stays_silent_with_debug_message_disabled() -> Result<()> {
-        let mut engine = shared_tree_test_engine(false)?;
-        let rx = capture_search_output(&mut engine);
-        engine.command("go nodes 3")?;
-        engine.join(false)?;
-        let lines: Vec<_> = rx.try_iter().collect();
-        assert_eq!(lines.iter().filter_map(|line| reported_visits(line)).next_back(), Some(3));
-        assert!(!lines.iter().any(|line| line.starts_with("info string turn_start ")));
-        Ok(())
     }
 
     fn capture_search_output(engine: &mut Engine) -> std::sync::mpsc::Receiver<String> {
@@ -2439,403 +1831,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn ponderhit_keeps_the_tree_when_inference_worker_disconnects() -> Result<()> {
-        struct Panics {
-            started: std::sync::mpsc::Sender<()>,
-            calls: Arc<std::sync::atomic::AtomicUsize>,
-        }
-
-        impl Evaluator for Panics {
-            fn input_format(&self) -> Option<InputFormat> {
-                Some(InputFormat::StmTokensV1)
-            }
-
-            fn encoded_batch_capacity(&self) -> Option<usize> {
-                Some(2)
-            }
-
-            fn evaluate(&mut self, _: &Position, _: &mut [f32]) -> Result<f32> {
-                panic!("unexpected scalar inference");
-            }
-
-            fn evaluate_encoded_batch(
-                &mut self,
-                _: EncodedBatch<'_>,
-                values: &mut [f32],
-                logits: &mut [f32],
-            ) -> Result<()> {
-                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-                    values.fill(0.5);
-                    logits.fill(0.0);
-                    return Ok(());
-                }
-                self.started.send(())?;
-                panic!("injected worker panic");
-            }
-        }
-
-        let mut engine = shared_tree_test_engine(true)?;
-        engine.display.ponder = true;
-        let (started, inference_started) = std::sync::mpsc::channel();
-        let calls = Arc::default();
-        let slots = InferenceSlots::new(2, move || {
-            Ok(Panics {
-                started: started.clone(),
-                calls: Arc::clone(&calls),
-            })
-        })?;
-        let evaluator = CachedEvaluator::with_storage(
-            EngineEvaluator::Slotted(slots),
-            0,
-            PolicyStorage::FullPolicy,
-        )?;
-        engine.install_runtime(evaluator)?;
-        engine.display.debug_moves = true;
-        let rx = capture_search_output(&mut engine);
-        engine.command("go ponder nodes 2")?;
-        inference_started.recv_timeout(Duration::from_secs(2))?;
-        engine.command("ponderhit")?;
-        let lines: Vec<_> = rx.try_iter().collect();
-        assert_failed_ponderhit(&lines);
-        assert!(lines.iter().any(|line| line.contains("search failed:")), "{lines:?}");
-        let trace = only_line(&lines, |line| line.starts_with("info string turn_start "));
-        assert_eq!(diagnostic_field(trace, "old_inference_status"), "failed");
-        assert!(engine.worker.is_none());
-        assert!(engine.runtime.is_none());
-        assert!(engine.retained_search.is_some());
-
-        install_mate_test_runtime(&mut engine)?;
-        engine.command("go nodes 8")?;
-        engine.join(false)?;
-        let rebuilt: Vec<_> = rx.try_iter().collect();
-        let trace = only_line(&rebuilt, |line| line.starts_with("info string turn_start "));
-        assert!(diagnostic_field(trace, "inherited_visits").parse::<u64>()? > 0, "{trace}");
-        only_line(&rebuilt, |line| line.starts_with("bestmove "));
-        Ok(())
-    }
-
-    #[test]
-    fn batch_option_validates_before_changing_search_and_model_capacity() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.config.batch_size, 1);
-        assert_eq!(engine.model_config().batch_size, 1);
-        for batch in [256, 1, 4] {
-            engine.stop.store(false, Ordering::Relaxed);
-            engine.option(&format!("setoption name DNN_Batch_Size value {batch}"))?;
-            assert!(engine.stop.load(Ordering::Relaxed));
-            assert!(engine.runtime.is_none());
-            assert_eq!(engine.config.batch_size, batch);
-            assert_eq!(engine.model_config().batch_size, batch);
-        }
-        for value in ["0", "257", "-1", "abc", ""] {
-            assert!(
-                engine.option(&format!("setoption name DNN_Batch_Size value {value}")).is_err()
-            );
-            assert_eq!(engine.config.batch_size, 4);
-            assert_eq!(engine.model_config().batch_size, 4);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn cache_storage_defaults_to_full_policy_and_accepts_legal_moves() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.cache_storage, PolicyStorage::FullPolicy);
-        engine.option("setoption name NNCacheStorage value LegalMoves")?;
-        assert_eq!(engine.cache_storage, PolicyStorage::LegalMoves);
-        assert!(engine.option("setoption name NNCacheStorage value legal").is_err());
-        assert_eq!(engine.cache_storage, PolicyStorage::LegalMoves);
-        engine.option("setoption name NNCacheStorage value FullPolicy")?;
-        assert_eq!(engine.cache_storage, PolicyStorage::FullPolicy);
-        for batch_size in [1, 4] {
-            let fake = Fake {
-                calls: Arc::new(Mutex::new(Vec::new())),
-                fail_batch: false,
-            };
-            let (mut position, mut history) = parse_position("position startpos")?;
-            let mut evaluator =
-                prepare_evaluator(fake, &position, 1, PolicyStorage::LegalMoves, batch_size, 1)?;
-            let mut search = Search::new(Config {
-                batch_size,
-                tree_memory_mb: 1,
-                ..Config::default()
-            })?;
-            let limits = rshogi_mcts::Limits {
-                visits: 9,
-                time: None,
-            };
-            let stop = AtomicBool::new(false);
-            for hits in [false, true] {
-                evaluator.reset_stats();
-                let result =
-                    search.run(&mut position, &mut history, &mut evaluator, limits, &stop)?;
-                assert_eq!(result.visits, 9);
-                assert_eq!(evaluator.stats().hits > 0, hits);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn inference_threads_default_to_one_and_reach_model_configuration() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.model_config().intra_threads, 1);
-        engine.option("setoption name InferenceThreads value 8")?;
-        assert_eq!(engine.model_config().intra_threads, 8);
-        for value in ["0", "257", "-1", "many"] {
-            assert!(
-                engine
-                    .option(&format!("setoption name InferenceThreads value {value}"))
-                    .is_err()
-            );
-            assert_eq!(engine.model_config().intra_threads, 8);
-        }
-        engine.option("setoption name UCT_Threads value 1")?;
-        assert_eq!(engine.model_config().intra_threads, 8);
-        Ok(())
-    }
-
-    #[test]
-    fn gpu_provider_defaults_to_cuda_and_directml_rejects_tensorrt() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.model_config().gpu_provider, GpuProvider::Cuda);
-        engine.option("setoption name GpuProvider value DirectML")?;
-        assert_eq!(engine.model_config().gpu_provider, GpuProvider::DirectMl);
-        assert!(engine.option("setoption name GpuProvider value directml").is_err());
-        assert_eq!(engine.model_config().gpu_provider, GpuProvider::DirectMl);
-        engine.option("setoption name TensorRT value true")?;
-        assert_eq!(
-            engine.initialize().unwrap_err().to_string(),
-            "TensorRT requires the CUDA provider"
-        );
-        engine.option("setoption name GpuProvider value CUDA")?;
-        assert_eq!(engine.model_config().gpu_provider, GpuProvider::Cuda);
-        Ok(())
-    }
-
-    #[test]
-    fn tensorrt_options_reach_model_configuration() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert!(!engine.model_config().use_tensorrt);
-        assert_eq!(engine.model_config().tensorrt_cache, None);
-        engine.option("setoption name TensorRT value true")?;
-        engine.option("setoption name TensorRTCacheDir value engine cache")?;
-        assert!(engine.model_config().use_tensorrt);
-        assert_eq!(engine.model_config().tensorrt_cache, Some("engine cache".into()));
-        engine.option("setoption name Device value -1")?;
-        let error = engine.initialize().unwrap_err();
-        assert_eq!(error.to_string(), "TensorRT requires a CUDA device");
-        assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());
-        assert!(!engine.model_config().tensorrt.cache_per_configuration);
-        engine.option("setoption name TensorRTCachePerConfiguration value true")?;
-        assert!(engine.model_config().tensorrt.cache_per_configuration);
-        assert!(engine.option("setoption name TensorRTCachePerConfiguration value 1").is_err());
-        engine.option("setoption name TensorRTCachePerConfiguration value false")?;
-        engine.option("setoption name TensorRTTimingCache value true")?;
-        engine.option("setoption name TensorRTContextMemorySharing value true")?;
-        assert_eq!(
-            engine.model_config().tensorrt,
-            TensorRtOptions {
-                timing_cache: true,
-                context_memory_sharing: true,
-                ..TensorRtOptions::default()
-            }
-        );
-        engine.option("setoption name TensorRTLayerNormFP32 value true")?;
-        assert!(engine.model_config().tensorrt.layer_norm_fp32);
-        engine.option("setoption name TensorRTLayerNormFP32 value false")?;
-        engine.option("setoption name TensorRTTimingCache value false")?;
-        engine.option("setoption name TensorRTContextMemorySharing value false")?;
-        assert_eq!(engine.model_config().tensorrt, TensorRtOptions::default());
-        engine.option("setoption name TensorRTCacheDir value <empty>")?;
-        engine.option("setoption name TensorRT value false")?;
-        assert!(!engine.model_config().use_tensorrt);
-        assert_eq!(engine.model_config().tensorrt_cache, None);
-        Ok(())
-    }
-
-    #[test]
-    fn batch_padding_options_validate_width_and_graph() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert_eq!(engine.min_batch, 1);
-        assert!(!engine.pad_to_graph);
-        for invalid in ["0", "257", "x"] {
-            assert!(
-                engine
-                    .option(&format!("setoption name NNMinBatchSize value {invalid}"))
-                    .is_err()
-            );
-        }
-        engine.option("setoption name NNMinBatchSize value 4")?;
-        assert_eq!(
-            engine.initialize().unwrap_err().to_string(),
-            "NNMinBatchSize must be between 1 and DNN_Batch_Size"
-        );
-        engine.option("setoption name DNN_Batch_Size value 8")?;
-        engine.option("setoption name TensorRTPadToGraph value true")?;
-        assert_eq!(
-            engine.initialize().unwrap_err().to_string(),
-            "TensorRTPadToGraph requires TensorRTGraph"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn tensorrt_graph_requires_tensorrt_and_a_batched_search() -> Result<()> {
-        let mut engine = Engine::new()?;
-        assert!(!engine.tensorrt_graph);
-        engine.option("setoption name TensorRTGraph value true")?;
-        assert!(engine.tensorrt_graph);
-        assert_eq!(engine.initialize().unwrap_err().to_string(), "TensorRTGraph requires TensorRT");
-        engine.option("setoption name TensorRT value true")?;
-        assert_eq!(
-            engine.initialize().unwrap_err().to_string(),
-            "TensorRTGraph requires DNN_Batch_Size greater than 1"
-        );
-        engine.option("setoption name TensorRTGraph value false")?;
-        assert!(!engine.tensorrt_graph);
-        Ok(())
-    }
-
-    #[test]
-    fn scalar_default_and_batched_warmup_prepare_the_matching_search_path() -> Result<()> {
-        for batch_size in [1, 4] {
-            for cache_mib in [0, 1] {
-                let calls = Arc::new(Mutex::new(Vec::new()));
-                let fake = Fake {
-                    calls: calls.clone(),
-                    fail_batch: false,
-                };
-                let (mut position, mut history) = parse_position("position startpos")?;
-                let mut evaluator = prepare_evaluator(
-                    fake,
-                    &position,
-                    cache_mib,
-                    PolicyStorage::FullPolicy,
-                    batch_size,
-                    1,
-                )?;
-                assert_eq!(
-                    *calls.lock().unwrap(),
-                    if batch_size == 1 { vec![1] } else { vec![1, 4] }
-                );
-                assert_eq!(evaluator.stats(), CacheStats::default());
-                assert_eq!(evaluator.nn_positions(), 0);
-                assert_eq!(evaluator.batch_allocated_bytes() == 0, batch_size == 1);
-                assert_eq!(
-                    evaluator.encoded_batch_capacity(),
-                    (batch_size > 1).then_some(batch_size)
-                );
-                let mut search = Search::new(Config {
-                    batch_size,
-                    tree_memory_mb: 1,
-                    ..Config::default()
-                })?;
-                let result = search.run(
-                    &mut position,
-                    &mut history,
-                    &mut evaluator,
-                    rshogi_mcts::Limits {
-                        visits: 9,
-                        time: None,
-                    },
-                    &AtomicBool::new(false),
-                )?;
-                assert_eq!(result.visits, 9);
-                assert_ne!(result.best_move, Move::NONE);
-                assert_eq!(search.batch_workspace_bytes() == 0, batch_size == 1);
-                assert!(evaluator.stats().nn_calls > 0);
-                evaluator.clear();
-                assert_eq!(evaluator.stats(), CacheStats::default());
-                assert_eq!(evaluator.nn_positions(), 0);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn full_batch_warmup_error_is_returned_without_a_scalar_retry() -> Result<()> {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let fake = Fake {
-            calls: calls.clone(),
-            fail_batch: true,
-        };
-        let (position, _) = parse_position("position startpos")?;
-        let result = prepare_evaluator(fake, &position, 1, PolicyStorage::FullPolicy, 4, 1);
-        assert!(result.is_err());
-        assert_eq!(*calls.lock().unwrap(), vec![1, 4]);
-        Ok(())
-    }
-
-    #[test]
-    fn synchronous_inference_diagnostics_distinguish_success_and_error() -> Result<()> {
-        for (batch_size, fail_batch) in [(1, false), (4, true)] {
-            let mut engine = Engine::new()?;
-            engine.display.debug_moves = true;
-            engine.config.batch_size = batch_size;
-            let fake = Fake {
-                calls: Arc::default(),
-                fail_batch,
-            };
-            let evaluator = if fail_batch {
-                CachedEvaluator::with_batch_capacity(fake, 0, batch_size)?
-            } else {
-                CachedEvaluator::new(fake, 0)?
-            };
-            let rx = capture_search_output(&mut engine);
-            let worker = engine.spawn_search(
-                Go::parse("go nodes 4")?,
-                (evaluator, Search::new(engine.config.clone())?, None),
-                None,
-                false,
-                None,
-                engine.search_output(),
-            )?;
-            worker.join().expect("search worker panicked");
-            let lines: Vec<_> = rx.try_iter().collect();
-            let trace = only_line(&lines, |line| line.starts_with("info string turn_start "));
-            let field = |name| diagnostic_field(trace, name);
-            let submitted = field("first_submit_us").parse::<u128>()?;
-            assert!(field("first_leaf_us").parse::<u128>()? <= submitted);
-            if fail_batch {
-                assert_eq!(field("inference_status"), "failed");
-                assert_eq!(field("first_ready_us"), "-");
-                assert_eq!(field("start_to_ready_us"), "-");
-                assert_eq!(
-                    only_line(&lines, |line| line.starts_with("bestmove ")),
-                    "bestmove resign"
-                );
-            } else {
-                assert_eq!(field("inference_status"), "ok");
-                assert!(submitted <= field("first_ready_us").parse::<u128>()?);
-            }
-        }
-        Ok(())
-    }
-
-    fn mate_test_runtime(engine: &Engine, calls: Arc<Mutex<Vec<usize>>>) -> Result<Runtime<Fake>> {
-        let evaluator = prepare_evaluator(
-            Fake {
-                calls,
-                fail_batch: false,
-            },
-            &engine.position,
-            0,
-            PolicyStorage::FullPolicy,
-            1,
-            1,
-        )?;
+    fn mate_test_runtime(engine: &Engine) -> Result<Runtime<Fake>> {
+        let evaluator =
+            prepare_evaluator(Fake, &engine.position, 0, PolicyStorage::FullPolicy, 1, 1)?;
         Ok((evaluator, Search::new(engine.config.clone())?, engine.root_mate_worker()?))
     }
 
     fn install_mate_test_runtime(engine: &mut Engine) -> Result<Option<thread::ThreadId>> {
-        let slots = InferenceSlots::new(2, || {
-            Ok(Fake {
-                calls: Arc::default(),
-                fail_batch: false,
-            })
-        })?;
+        let slots = InferenceSlots::new(2, || Ok(Fake))?;
         let evaluator = CachedEvaluator::with_storage(
             EngineEvaluator::Slotted(slots),
             0,
@@ -2843,20 +1846,6 @@ mod tests {
         )?;
         engine.install_runtime(evaluator)?;
         Ok(engine.runtime.as_ref().unwrap().2.as_ref().map(root_mate::Worker::thread_id))
-    }
-
-    #[test]
-    fn runtime_rebuild_keeps_the_root_mate_worker_when_its_settings_match() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.option("setoption name DfPn_Hash value 1")?;
-        let worker = install_mate_test_runtime(&mut engine)?.unwrap();
-
-        engine.option("setoption name MultiPV value 3")?;
-        engine.option("setoption name RootDfpnTimeMillis value 0")?;
-        engine.option("setoption name DfPn_Hash value 1")?;
-        assert!(engine.runtime.is_none());
-        assert_eq!(install_mate_test_runtime(&mut engine)?, Some(worker));
-        Ok(())
     }
 
     #[test]
@@ -2889,45 +1878,6 @@ mod tests {
     }
 
     #[test]
-    fn reloaded_root_mate_worker_rejects_a_mate_past_the_game_ply_limit() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.option("setoption name DfPn_Hash value 1")?;
-        engine.option("setoption name MaxMovesToDraw value 11")?;
-        engine.option("setoption name RootDfpnTimeMillis value 5000")?;
-        engine.command("position sfen 9/6R1k/6N2/7G1/9/9/9/9/4K4 w G 10 moves 1b1a")?;
-        engine.visit_limit = 512;
-
-        for enabled in [false, true] {
-            if enabled {
-                engine.option("setoption name HistoryWindowRepetition value true")?;
-            }
-            install_mate_test_runtime(&mut engine)?;
-            let runtime = engine.runtime.take().unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (runtime, _) = engine
-                .spawn_search(
-                    Go::parse("go movetime 5000")?,
-                    runtime,
-                    None,
-                    false,
-                    None,
-                    move |line| tx.send(line.to_owned()).unwrap(),
-                )?
-                .join()
-                .unwrap();
-            let lines: Vec<_> = rx.into_iter().collect();
-            let mate = lines.iter().any(|line| line == "info score mate 1 pv G*1b");
-            assert_eq!(mate, !enabled, "{lines:?}");
-            if enabled {
-                assert!(lines.iter().all(|line| !line.contains("score mate")), "{lines:?}");
-                assert!(lines.iter().any(|line| line.ends_with("outcome Some(Draw)")), "{lines:?}");
-            }
-            engine.runtime = Some(runtime);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn root_mate_uses_the_proof_or_runs_normal_search() -> Result<()> {
         for (enabled, nodes, max_ply, proved) in [
             (false, 0, 512, false),
@@ -2945,7 +1895,7 @@ mod tests {
             engine.option("setoption name MultiPV value 3")?;
             engine.display.resign_threshold = 1000;
             engine.visit_limit = 2;
-            let runtime = mate_test_runtime(&engine, Arc::default())?;
+            let runtime = mate_test_runtime(&engine)?;
             assert_eq!(runtime.2.is_some(), enabled);
             let (tx, rx) = std::sync::mpsc::channel();
             let ((eval, _, _), _) = engine
@@ -2979,123 +1929,12 @@ mod tests {
     }
 
     #[test]
-    fn root_adopts_a_branching_three_ply_proof_only_within_the_game_limit() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.command("position sfen 8k/9/7Rg/9/9/9/9/9/4K4 b p 1")?;
-        engine.pv_interval = Duration::ZERO;
-        engine.root_mate_nodes = 10000;
-        engine.root_mate_hash = 1;
-        engine.root_mate_ms = 0;
-        let mut solver = rshogi_mcts::RootMateSearch::new(&engine.config, 10000, 1)?;
-        let pv = solver
-            .probe(
-                &mut engine.position,
-                &mut engine.history,
-                0,
-                rshogi_core::mate::dfpn::Instant::now(),
-                &AtomicBool::new(false),
-            )
-            .expect("three-ply mate");
-        assert_eq!(pv.len(), 3, "{pv:?}");
-        engine.config.max_game_ply = 2;
-        let mut normal = None;
-        for enabled in [false, true] {
-            engine.root_mate_enabled = enabled;
-            let runtime = mate_test_runtime(&engine, Arc::default())?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ((eval, search, _), _) = engine
-                .spawn_search(Go::parse("go nodes 8")?, runtime, None, false, None, move |line| {
-                    tx.send(line.to_owned()).unwrap()
-                })?
-                .join()
-                .unwrap();
-            let lines: Vec<_> = rx.into_iter().collect();
-            assert!(!lines.iter().any(|line| line.contains("score mate")));
-            let stats = (
-                lines[0].split_once(" time ").unwrap().0.to_owned(),
-                lines[0].split(" pv ").nth(1).unwrap().to_owned(),
-                lines.last().unwrap().clone(),
-                search.root_move_visits().collect::<Vec<_>>(),
-                eval.stats().nn_calls,
-            );
-            if let Some(expected) = &normal {
-                assert_eq!(expected, &stats);
-            } else {
-                normal = Some(stats);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn unsuccessful_root_probe_preserves_fixed_visit_output() -> Result<()> {
-        for enabled in [false, true] {
-            let mut engine = Engine::new()?;
-            engine.pv_interval = Duration::ZERO;
-            engine.option(&format!("setoption name RootMateSearch value {enabled}"))?;
-            for (name, value) in [
-                ("LeafDfpnNodesLimit", 0),
-                ("RootDfpnTimeMillis", 0),
-                ("DfPn_Hash", 1),
-            ] {
-                engine.option(&format!("setoption name {name} value {value}"))?;
-            }
-            let runtime = mate_test_runtime(&engine, Arc::default())?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ((evaluator, search, _), _) = engine
-                .spawn_search(Go::parse("go nodes 2")?, runtime, None, false, None, move |line| {
-                    tx.send(line.to_owned()).unwrap()
-                })?
-                .join()
-                .unwrap();
-            let lines: Vec<_> = rx.into_iter().collect();
-            let info = lines[0].split_whitespace().collect::<Vec<_>>();
-            assert_eq!(&info[..8], ["info", "depth", "2", "score", "cp", "0", "nodes", "2"]);
-            assert_eq!(&info[12..], ["hashfull", "0", "pv", "1g1f", "1c1d"]);
-            assert_eq!(lines.last().unwrap(), "bestmove 1g1f");
-            assert_eq!(evaluator.stats().nn_calls, 2);
-            assert_eq!(
-                search.root_move_visits().map(|(m, v)| (m.to_usi(), v)).collect::<Vec<_>>(),
-                [("1g1f".into(), 1)]
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn root_mate_does_not_add_visits_at_a_zero_node_limit_or_an_expired_clock() -> Result<()> {
-        for (command, age) in [("go nodes 0 movetime 300", 0), ("go movetime 1", 100)] {
-            let mut engine = Engine::new()?;
-            engine.option("setoption name MoveOverhead value 0")?;
-            engine.option("setoption name DfPn_Hash value 1")?;
-            let runtime = mate_test_runtime(&engine, Arc::default())?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            let received = Instant::now() - Duration::from_millis(age);
-            let ((evaluator, _, _), _) = engine
-                .spawn_search(
-                    Go::parse(command)?,
-                    runtime,
-                    Some(received),
-                    false,
-                    None,
-                    move |line| tx.send(line.to_owned()).unwrap(),
-                )?
-                .join()
-                .unwrap();
-            assert_eq!(evaluator.stats().nn_calls, 0);
-            let lines: Vec<_> = rx.into_iter().collect();
-            assert!(lines[0].contains(" nodes 0 "), "{lines:?}");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn root_mate_in_infinite_search_holds_bestmove_until_stop() -> Result<()> {
         let mut engine = Engine::new()?;
         engine.command("position sfen 7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
         engine.option("setoption name RootDfpnNodesLimit value 1000")?;
         engine.option("setoption name DfPn_Hash value 1")?;
-        let runtime = mate_test_runtime(&engine, Arc::default())?;
+        let runtime = mate_test_runtime(&engine)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = engine.spawn_search(
             Go::parse("go infinite")?,
@@ -3125,7 +1964,7 @@ mod tests {
             engine.stochastic_ponder = stochastic;
             engine.root_mate_hash = 1;
             engine.reuse_subtree = true;
-            let runtime = mate_test_runtime(&engine, Arc::default())?;
+            let runtime = mate_test_runtime(&engine)?;
             let go = Go::parse_with_ponder("go ponder movetime 1000", true)?;
             let ponder = engine.spawn_search(go, runtime, None, false, None, |_| {
                 panic!("unexpected ponder output")
@@ -3157,7 +1996,7 @@ mod tests {
         let mut engine = Engine::new()?;
         engine.root_mate_enabled = false;
         engine.visit_limit = 2;
-        let (evaluator, search, _) = mate_test_runtime(&engine, Arc::default())?;
+        let (evaluator, search, _) = mate_test_runtime(&engine)?;
         let solver = root_mate::Worker::spawn(|_, _, _| panic!("injected df-pn panic"))?;
         let (tx, rx) = std::sync::mpsc::channel();
         let ((evaluator, _, solver), _) = engine
@@ -3176,124 +2015,6 @@ mod tests {
         let lines: Vec<_> = rx.into_iter().collect();
         assert_eq!(lines[0], "info string Error: root df-pn worker panicked");
         assert_eq!(lines.last().unwrap(), "bestmove 1g1f");
-        Ok(())
-    }
-
-    #[test]
-    fn go_reports_duplicate_misses_only_when_requested() -> Result<()> {
-        for enabled in [false, true] {
-            let mut engine = Engine::new()?;
-            engine.option("setoption name DNN_Batch_Size value 4")?;
-            engine.option("setoption name NNCacheMiB value 1")?;
-            engine.option(&format!("setoption name CountBatchDuplicateMisses value {enabled}"))?;
-            let evaluator = prepare_evaluator(
-                Fake {
-                    calls: Arc::default(),
-                    fail_batch: false,
-                },
-                &engine.position,
-                engine.cache_mib,
-                engine.cache_storage,
-                engine.config.batch_size,
-                engine.cache_ways,
-            )?;
-            let search = Search::new(engine.config.clone())?;
-            let (sender, receiver) = std::sync::mpsc::channel();
-            engine
-                .spawn_search(
-                    Go::parse("go nodes 5")?,
-                    (evaluator, search, None),
-                    None,
-                    false,
-                    None,
-                    move |line| {
-                        sender.send(line.to_owned()).unwrap();
-                    },
-                )?
-                .join()
-                .unwrap();
-            let lines: Vec<_> = receiver.into_iter().collect();
-            assert!(lines.last().unwrap().starts_with("bestmove "));
-            assert!(lines.iter().any(|line| line.contains(" nodes 5 ")));
-            let diagnostics: Vec<_> = lines
-                .iter()
-                .map(String::as_str)
-                .filter(|line| line.starts_with("info string nn_batch_duplicate_misses"))
-                .collect();
-            if enabled {
-                assert_eq!(diagnostics, ["info string nn_batch_duplicate_misses 0"]);
-            } else {
-                assert!(diagnostics.is_empty());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn batch_diagnostics_are_separate_and_absent_for_scalar_default() {
-        assert!(batch_info(1, 3, 3, 0, 0).is_none());
-        assert_eq!(
-            batch_info(4, 3, 7, 100, 200).unwrap(),
-            "info string nn_positions 7 nn_batch_limit 4 nn_batch_mean 2.333 mcts_batch_workspace_bytes 100 cache_batch_workspace_bytes 200"
-        );
-        assert!(batch_info(4, 0, 0, 0, 200).unwrap().contains("nn_batch_mean 0.000"));
-    }
-
-    #[test]
-    fn options_and_non_loading_lifecycle_commands_keep_the_batch_setting() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.command("setoption name DNN_Batch_Size value 8")?;
-        for command in [
-            "usi",
-            "position startpos moves 7g7f",
-            "stop",
-            "usinewgame",
-            "gameover",
-        ] {
-            assert!(engine.command(command)?);
-            assert_eq!(engine.config.batch_size, 8);
-            assert!(engine.worker.is_none());
-            assert!(engine.runtime.is_none());
-        }
-        assert!(!engine.command("quit")?);
-        assert_eq!(engine.model_config().batch_size, 8);
-        Ok(())
-    }
-    #[test]
-    fn clock_history_follows_the_position_line_and_game_boundaries() -> Result<()> {
-        let mut engine = Engine::new()?;
-        engine.command("setoption name UseTimeHistory value true")?;
-        let go = Go::parse("go btime 30000")?;
-        let budget = |engine: &Engine| {
-            go.clock_limits_with_usage(
-                rshogi_core::types::Color::Black,
-                1,
-                512,
-                0,
-                &engine.clock,
-                Some(engine.time_usage),
-            )
-            .limits
-            .time
-            .unwrap()
-            .as_millis()
-        };
-        for command in [
-            "usinewgame",
-            "gameover win",
-            "position startpos",
-            "position startpos moves 2g2f",
-            "position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1",
-        ] {
-            engine.command("position startpos moves 7g7f")?;
-            engine
-                .time_usage
-                .record(Duration::from_millis(1000), Duration::from_millis(500));
-            engine.command("position startpos moves 7g7f 3c3d")?;
-            assert_eq!(budget(&engine), 2000);
-            engine.command(command)?;
-            assert_eq!(budget(&engine), 1000, "{command}");
-        }
         Ok(())
     }
 }

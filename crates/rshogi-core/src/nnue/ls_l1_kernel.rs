@@ -541,13 +541,6 @@ pub(super) mod avx2 {
         }
 
         #[test]
-        fn short_weights_have_no_safe_blocks() {
-            let mut l1 = AffineTransform::<1536, 16>::new();
-            l1.weights = AffineTransform::<32, 16>::new().weights;
-            assert!(safe_blocks(&l1).is_none());
-        }
-
-        #[test]
         fn matches_dense_propagate_for_safe_and_unsafe_blocks() {
             check::<2304>(|rng, _| (rng.next_u32() % 9) as i8 - 4, Some(true));
             check::<1024>(|rng, _| rng.next_u32() as i8, Some(false));

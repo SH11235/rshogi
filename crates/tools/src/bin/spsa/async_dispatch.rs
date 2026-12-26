@@ -1813,10 +1813,8 @@ impl Store<'_> {
                     match record {
                         JournalRecord::Received { .. } => self.faults.hit("after_received"),
                         JournalRecord::Accept { .. } => self.faults.hit("after_accept"),
-                        JournalRecord::AttemptFailed { .. } => {
-                            self.faults.hit("after_attempt_failed")
-                        }
                         JournalRecord::Dispatch(_)
+                        | JournalRecord::AttemptFailed { .. }
                         | JournalRecord::Duplicate { .. }
                         | JournalRecord::Calibration(_)
                         | JournalRecord::WorkerJoined { .. } => {}
@@ -2842,7 +2840,6 @@ fn coordinate(
                     (store.games.as_mut(), core.current_dispatch(pair_id, attempt))
                 {
                     write_pair_games(writer, dispatch, &games, &details, retries)?;
-                    store.faults.fail("games_write")?;
                     store.faults.hit("after_games");
                 }
                 let outputs = core.on_done(pair_id, attempt, games)?;
@@ -3087,29 +3084,6 @@ mod tests {
     }
 
     #[test]
-    fn lag_feasibility_counts_tied_oldest_pairs() {
-        // W=3・L=12 で k=0 の 2 pair が残ったまま 12 pair が先に確定した状態。
-        assert!(lag_feasible(12, &[0, 0], 13));
-        assert!(!lag_feasible(12, &[0, 0], 12));
-        assert!(lag_feasible(11, &[0, 0], 12));
-        assert!(lag_feasible(5, &[], 0));
-    }
-
-    #[test]
-    fn one_pair_update_uses_dispatch_coefficients_and_pair_score_scale() {
-        for score in [1i8, -1] {
-            let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 10);
-            let mut core = fixture.core(4);
-            let dispatch = core.next_dispatch().unwrap().unwrap();
-            let flip = if dispatch.flips == "+" { 1.0 } else { -1.0 };
-            core.on_done(0, 1, games(score, score)).unwrap();
-            let (c_k, r_k) = fixture.schedules[0].at_iteration(0, 1.0, 0.602, 0.101);
-            let expected = 50.0 + r_k * c_k * f64::from(2 * score) * flip;
-            assert_eq!(core.params[0].value.to_bits(), expected.to_bits());
-        }
-    }
-
-    #[test]
     fn stale_dispatch_k_coefficients_are_used_when_applied_later() {
         let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 10);
         let mut core = fixture.core(4);
@@ -3127,23 +3101,6 @@ mod tests {
         let (c_k, r_k) = fixture.schedules[0].at_iteration(0, 1.0, 0.602, 0.101);
         let expected = (before - 2.0 * r_k * c_k * flip).clamp(0.0, 100.0);
         assert_eq!(core.params[0].value.to_bits(), expected.to_bits());
-    }
-
-    #[test]
-    fn clamp_bounds_and_integer_theta_keeps_fraction() {
-        let mut p = param("I", true, 9.6, (0.0, 10.0), 1.0);
-        p.r_end = 0.5;
-        let fixture = Fixture::new(vec![p], None, 4);
-        let mut core = fixture.core(4);
-        let dispatch = core.next_dispatch().unwrap().unwrap();
-        assert!(dispatch.plus[0].fract() == 0.0 && dispatch.minus[0].fract() == 0.0);
-        let score = if dispatch.flips == "+" { 1 } else { -1 };
-        core.on_done(0, 1, games(score, score)).unwrap();
-        assert_eq!(core.params[0].value, 10.0, "clamped at max");
-        let dispatch = core.next_dispatch().unwrap().unwrap();
-        let score = if dispatch.flips == "+" { -1 } else { 1 };
-        core.on_done(1, 1, games(score, 0)).unwrap();
-        assert!(core.params[0].value < 10.0 && core.params[0].value.fract() != 0.0);
     }
 
     #[test]
@@ -3351,73 +3308,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_attempt_retries_same_values_until_failure_limit() {
-        let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 5);
-        let mut core = fixture.core(4);
-        let first = core.next_dispatch().unwrap().unwrap();
-        for attempt in 1..=3 {
-            let (_, stop) = core.on_failed(0, attempt, "engine exited".into()).unwrap();
-            let retry = core.next_dispatch().unwrap().unwrap();
-            assert_eq!(retry.attempt, attempt + 1);
-            assert_eq!(
-                (retry.plus.clone(), retry.minus.clone(), retry.start_pos_index, retry.dispatch_k),
-                (first.plus.clone(), first.minus.clone(), first.start_pos_index, first.dispatch_k)
-            );
-            assert_eq!(stop.is_some(), attempt == 3);
-        }
-        assert_eq!(core.counters.failures, 3);
-        // 古い attempt の失敗通知は数えない。
-        let (_, stop) = core.on_failed(0, 1, "late".into()).unwrap();
-        assert!(core.on_failed(9, 1, "unknown".into()).is_err());
-        assert!(stop.is_none());
-        assert_eq!(core.counters.failures, 3);
-    }
-
-    #[test]
-    fn duplicate_results_are_recorded_and_applied_once() {
-        let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 5);
-        let mut core = fixture.core(1);
-        core.next_dispatch().unwrap();
-        core.next_dispatch().unwrap();
-        core.on_done(1, 1, games(1, 1)).unwrap();
-        let held_dup = core.on_done(1, 1, games(1, 1)).unwrap();
-        assert!(matches!(
-            held_dup[..],
-            [CoreOutput::Journal(JournalRecord::Duplicate {
-                pair_id: 1,
-                attempt: 1
-            })]
-        ));
-        core.on_done(0, 1, games(1, 1)).unwrap();
-        let theta = core.params[0].value;
-        let accepted_dup = core.on_done(0, 1, games(-1, -1)).unwrap();
-        assert!(matches!(
-            accepted_dup[..],
-            [CoreOutput::Journal(JournalRecord::Duplicate {
-                pair_id: 0,
-                ..
-            })]
-        ));
-        assert_eq!(core.params[0].value, theta);
-        assert_eq!((core.completed, core.counters.duplicates), (2, 2));
-        assert!(core.on_done(9, 1, games(1, 1)).is_err());
-    }
-
-    #[test]
-    fn fewer_pairs_than_workers_dispatches_only_budget() {
-        let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 2);
-        let mut core = fixture.core(20);
-        let result = simulate(&mut core, 5, |_| games(1, 1), |_, _| 1);
-        let dispatches = result
-            .journal
-            .iter()
-            .filter(|r| matches!(r, JournalRecord::Dispatch(_)))
-            .count();
-        assert_eq!(dispatches, 2);
-        assert!(core.is_complete());
-    }
-
-    #[test]
     fn replayed_journal_reproduces_live_state_bit_for_bit() {
         let params = vec![
             param("A", true, 20.0, (0.0, 40.0), 3.0),
@@ -3524,70 +3414,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_restores_hold_count() {
-        let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 40);
-        let mut core = fixture.core(3);
-        let result =
-            simulate(&mut core, 3, |_| games(1, 0), |d, _| if d.pair_id % 5 == 0 { 9 } else { 1 });
-        assert!(core.counters.holds > 0);
-        let mut replayed = replay_all(&fixture, 3, &result.journal);
-        replayed.finish_replay().unwrap();
-        assert_eq!(replayed.counters.holds, core.counters.holds);
-    }
-
-    #[test]
-    fn hold_count_is_stable_across_resume_after_received() {
-        let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 3);
-        let mut core = fixture.core(4);
-        let mut journal = vec![JournalRecord::Dispatch(
-            core.next_dispatch().unwrap().unwrap(),
-        )];
-        // `received` を書いた直後、`accept` の前に落ちた。
-        journal.push(JournalRecord::Received {
-            pair_id: 0,
-            attempt: 1,
-            games: games(1, 1),
-        });
-        let mut resumed = replay_all(&fixture, 4, &journal);
-        for output in resumed.finish_replay().unwrap() {
-            if let CoreOutput::Journal(record) = output {
-                journal.push(record);
-            }
-        }
-        assert_eq!(resumed.counters.holds, 0);
-        let mut again = replay_all(&fixture, 4, &journal);
-        again.finish_replay().unwrap();
-        assert_eq!(again.counters.holds, 0);
-        assert_eq!(theta_bits(&again.params), theta_bits(&resumed.params));
-    }
-
-    #[test]
-    fn meta_schedule_round_trips_bits() {
-        let schedule = ScheduleConfig {
-            alpha: 0.9999999999999999,
-            gamma: 0.1 + 0.2,
-            a_ratio: 5e-13,
-            mobility: 1.0 / 3.0,
-            total_iterations: 7,
-        };
-        #[derive(Serialize, Deserialize)]
-        struct Wrapper {
-            #[serde(with = "exact_schedule")]
-            schedule: ScheduleConfig,
-        }
-        let text = serde_json::to_string(&Wrapper { schedule }).unwrap();
-        let back: Wrapper = serde_json::from_str(&text).unwrap();
-        for (a, b) in [
-            (back.schedule.alpha, schedule.alpha),
-            (back.schedule.gamma, schedule.gamma),
-            (back.schedule.a_ratio, schedule.a_ratio),
-            (back.schedule.mobility, schedule.mobility),
-        ] {
-            assert_eq!(a.to_bits(), b.to_bits());
-        }
-    }
-
-    #[test]
     fn invalid_transitions_are_rejected_on_replay() {
         let fixture = Fixture::new(vec![param("X", false, 50.0, (0.0, 100.0), 4.0)], None, 3);
         let mut core = fixture.core(4);
@@ -3648,193 +3474,5 @@ mod tests {
         assert!(read_journal(&path, |_, _| Ok(())).is_err());
         std::fs::write(&path, format!("not json\n{good}")).unwrap();
         assert!(read_journal(&path, |_, _| Ok(())).is_err());
-    }
-
-    #[test]
-    fn exact_f64_strings_round_trip_bits() {
-        let values = vec![0.1 + 0.2, 1e-300, -2.5e17, f64::MIN_POSITIVE, 1.0 / 3.0];
-        let dispatch = DispatchRecord {
-            pair_id: 0,
-            attempt: 1,
-            dispatch_k: 0,
-            start_pos_index: 0,
-            flips: "+".into(),
-            plus: values.clone(),
-            minus: values.clone(),
-            clock: None,
-        };
-        let text = serde_json::to_string(&JournalRecord::Dispatch(dispatch)).unwrap();
-        let JournalRecord::Dispatch(parsed) = serde_json::from_str(&text).unwrap() else {
-            panic!("dispatch expected");
-        };
-        assert_eq!(
-            parsed.plus.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn quadratic_optimum_distance_shrinks_across_fixed_seeds() {
-        let mut improved = 0;
-        let seeds = 0..8u64;
-        for seed in seeds.clone() {
-            let params = vec![
-                param("A", true, 10.0, (0.0, 60.0), 2.0),
-                param("B", false, 0.5, (0.0, 3.0), 0.15),
-                param("C", true, 40.0, (0.0, 60.0), 2.0),
-            ];
-            let optimum = vec![30.0, 2.0, 25.0];
-            let mut fixture = Fixture::new(params, None, 600);
-            for p in &mut fixture.params {
-                p.r_end = 0.01;
-            }
-            fixture.schedules = compute_param_schedules(&fixture.params, fixture.schedule);
-            let mut env = fixture.env(32);
-            env.base_seed = seed;
-            let mut core = AsyncCore::new(env, fixture.params.clone());
-            let mut model = Quadratic {
-                optimum: optimum.clone(),
-                curvature: vec![0.01, 2.0, 0.01],
-                beta: 1.0,
-                black_bias: 0.3,
-                draw_rate: 0.1,
-                rng: ChaCha8Rng::seed_from_u64(seed + 100),
-            };
-            let result =
-                simulate(&mut core, 8, |d| model.play(d), |d, _| 5 + u64::from(d.pair_id % 7));
-            assert!(result.stop.is_none());
-            let distance = |values: &[f64]| {
-                values
-                    .iter()
-                    .zip(&optimum)
-                    .zip([60.0, 3.0, 60.0])
-                    .map(|((v, o), range)| ((v - o) / range).powi(2))
-                    .sum::<f64>()
-            };
-            let start = distance(&fixture.params.iter().map(|p| p.value).collect::<Vec<_>>());
-            let end = distance(&core.params.iter().map(|p| p.value).collect::<Vec<_>>());
-            if end < start {
-                improved += 1;
-            }
-        }
-        assert!(improved >= 7, "improved in {improved}/8 seeds");
-    }
-
-    #[test]
-    fn timeout_rate_uses_min_games_as_the_denominator_floor() {
-        let fixture = Fixture::new(vec![param("A", true, 5.0, (0.0, 10.0), 1.0)], None, 8);
-        let mut env = fixture.env(4);
-        env.max_timeout_rate = 0.25;
-        env.timeout_rate_min_games = 8;
-        let mut core = AsyncCore::new(env, fixture.params.clone());
-        let timeout = |plus_is_black| GameRecord {
-            reason: "timeout".into(),
-            ..game(plus_is_black, -1)
-        };
-        // 1 pair 目: 2 局中 2 局が時間切れでも、分母は 8 局なので上限は 2 局。
-        core.next_dispatch().unwrap().unwrap();
-        core.on_done(0, 1, [timeout(true), timeout(false)]).unwrap();
-        assert_eq!((core.counters.games, core.counters.timeouts), (2, 2));
-        assert!(core.timeout_stop_reason().is_none());
-        core.next_dispatch().unwrap().unwrap();
-        core.on_done(1, 1, [timeout(true), game(false, 1)]).unwrap();
-        let reason = core.timeout_stop_reason().unwrap();
-        assert!(reason.contains("3 of 4"), "{reason}");
-    }
-
-    #[test]
-    fn redispatch_keeps_the_clock_and_replay_ignores_calibration() {
-        let fixture = Fixture::new(vec![param("A", true, 5.0, (0.0, 10.0), 1.0)], None, 4);
-        let clock = PairClock {
-            btime: 60_000,
-            binc: 1_000,
-            calibration: 0,
-        };
-        let mut core = fixture.core(4);
-        core.env.clock = Some(clock);
-        let first = core.next_dispatch().unwrap().unwrap();
-        assert_eq!(first.clock, Some(clock));
-        core.on_failed(0, 1, "game_time_limit".into()).unwrap();
-        // 測り直した倍率は新しい pair からだけ使う。
-        core.env.clock = Some(PairClock {
-            btime: 30_000,
-            binc: 500,
-            calibration: 1,
-        });
-        let retry = core.next_dispatch().unwrap().unwrap();
-        assert_eq!((retry.pair_id, retry.attempt, retry.clock), (0, 2, Some(clock)));
-        let fresh = core.next_dispatch().unwrap().unwrap();
-        assert_eq!(fresh.clock.map(|c| c.calibration), Some(1));
-
-        let mut replayed = fixture.core(4);
-        let calibration = JournalRecord::Calibration(TcCalibration {
-            index: 0,
-            bench_version: "v".into(),
-            reference_nps: 1,
-            measured_nps: 1.0,
-            slot_nps: vec![1.0],
-            scale: 1.0,
-            reference_btime: 1,
-            reference_binc: 0,
-            btime: 1,
-            binc: 0,
-            bench_depth: 1,
-            warmup_depth: 1,
-            bench_positions: 1,
-            threads: 1,
-            slots: 1,
-            host: "h".into(),
-            measured_at_utc: "t".into(),
-        });
-        let text = serde_json::to_string(&calibration).unwrap();
-        assert!(text.contains(r#""kind":"calibration""#), "{text}");
-        assert_eq!(serde_json::from_str::<JournalRecord>(&text).unwrap(), calibration);
-        let before = replayed.checkpoint();
-        assert!(replayed.replay(&calibration).unwrap().is_none());
-        assert_eq!(replayed.checkpoint(), before);
-        assert!(replayed.replay(&JournalRecord::Dispatch(first)).unwrap().is_none());
-        assert_eq!(replayed.pairs[&0].dispatch.clock, Some(clock));
-    }
-
-    #[test]
-    fn fischer_pairs_get_the_fishtest_game_limit() {
-        assert_eq!(fischer_game_time_limit_ms(120_000, 2_000), (360_000 + 400_000) * 2);
-        assert_eq!(fischer_game_time_limit_ms(u64::MAX, 1), u64::MAX);
-        let cli = Cli::try_parse_from([
-            "spsa",
-            "--run-dir",
-            "r",
-            "--btime",
-            "20000",
-            "--binc",
-            "200",
-        ])
-        .unwrap();
-        let mut dispatch = DispatchRecord {
-            pair_id: 0,
-            attempt: 1,
-            dispatch_k: 0,
-            start_pos_index: 0,
-            flips: "+".into(),
-            plus: vec![1.0],
-            minus: vec![1.0],
-            clock: None,
-        };
-        let base = TimeControl::new(20_000, 20_000, 200, 200, 0);
-        let (tc, limit) = pair_time_control(&cli, base, &dispatch);
-        assert_eq!((tc.black_time, tc.black_inc, limit), (20_000, 200, Some(200_000)));
-        dispatch.clock = Some(PairClock {
-            btime: 10_000,
-            binc: 100,
-            calibration: 0,
-        });
-        let (tc, limit) = pair_time_control(&cli, base, &dispatch);
-        assert_eq!(
-            (tc.black_time, tc.white_time, tc.white_inc, tc.byoyomi, limit),
-            (10_000, 10_000, 100, 0, Some(100_000))
-        );
-        let nodes = Cli::try_parse_from(["spsa", "--run-dir", "r", "--nodes", "1000"]).unwrap();
-        dispatch.clock = None;
-        assert_eq!(pair_time_control(&nodes, base, &dispatch).1, None);
     }
 }

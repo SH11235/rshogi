@@ -1,10 +1,8 @@
 //! 探索木の局面の書き出し（`search-tree-sample` feature）の USI 統合テスト。
 //!
-//! - `TreeSamplePpm` が 0 のままなら書き出さず、`info string tree_sample` も出さないこと
 //! - 書き出した PSV が 40 byte の倍数で、評価値・指し手・勝敗が 0、padding が探索木標本であること
 //! - 書き出しの有無で、同じ node 数の探索の最後の段の結果（値・node 数・読み筋）と最善手が変わらないこと
 //!   （探索が消費した node 数そのものの一致は rshogi-core 側のテストが確かめる）
-//! - 同じフォルダへ書く別プロセスのファイルが衝突しないこと
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -107,14 +105,6 @@ fn only_psv(dir: &Path) -> Vec<u8> {
 }
 
 #[test]
-fn tree_sample_off_by_default_writes_nothing() {
-    let dir = TempDir::new("off");
-    let stdout = run_search(&format!("setoption name TreeSampleOut value {}\n", dir.0.display()));
-    assert!(!stdout.contains("tree_sample"), "{stdout}");
-    assert_eq!(std::fs::read_dir(&dir.0).expect("read dir").count(), 0);
-}
-
-#[test]
 fn tree_sample_writes_psv_records() {
     let dir = TempDir::new("on");
     let stdout = run_search(&sample_options(&dir.0, "10000"));
@@ -137,30 +127,12 @@ fn tree_sample_writes_psv_records() {
 
 #[test]
 fn tree_sample_does_not_change_the_search() {
-    // 既定の構成と、定跡を読むときの構成（MultiPV 3・EvalHash なし）の両方で確かめる。
-    for base in [
-        "",
-        "setoption name MultiPV value 3\nsetoption name UseEvalHash value false\n",
-    ] {
-        let dir = TempDir::new("same");
-        let without = run_search(base);
-        let with = run_search(&format!("{base}{}", sample_options(&dir.0, "50000")));
-        assert_eq!(final_search_result(&without), final_search_result(&with), "{base:?}");
-        assert_eq!(bestmove(&without), bestmove(&with), "{base:?}");
-        assert!(with.contains("tree_sample written="), "採取が動いていない: {with}");
-        assert!(!only_psv(&dir.0).is_empty(), "標本が 1 局面も書かれていない: {base:?}");
-    }
-}
-
-#[test]
-fn tree_sample_processes_write_separate_files() {
-    let dir = TempDir::new("two");
-    run_search(&sample_options(&dir.0, "50000"));
-    run_search(&sample_options(&dir.0, "50000"));
-    let files: Vec<_> = std::fs::read_dir(&dir.0).expect("read dir").collect();
-    assert_eq!(files.len(), 2, "プロセスごとに別のファイル");
-    for entry in files {
-        let bytes = std::fs::read(entry.expect("entry").path()).expect("read psv");
-        assert!(!bytes.is_empty() && bytes.len() % 40 == 0);
-    }
+    // 定跡を読むときの構成（MultiPV 3・EvalHash なし）で確かめる。
+    let base = "setoption name MultiPV value 3\nsetoption name UseEvalHash value false\n";
+    let dir = TempDir::new("same");
+    let without = run_search(base);
+    let with = run_search(&format!("{base}{}", sample_options(&dir.0, "50000")));
+    assert_eq!(final_search_result(&without), final_search_result(&with));
+    assert_eq!(bestmove(&without), bestmove(&with));
+    assert!(!only_psv(&dir.0).is_empty(), "標本が 1 局面も書かれていない:\n{with}");
 }

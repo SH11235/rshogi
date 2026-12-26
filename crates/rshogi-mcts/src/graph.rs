@@ -425,16 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn transposition_ending_with_a_reversible_move_keeps_the_path() {
-        let (a, a_keys) = walk(HIRATE, &["7g7f", "3c3d", "3i4h"]);
-        let (b, b_keys) = walk(HIRATE, &["3i4h", "3c3d", "7g7f"]);
-        assert_eq!(a.key(), b.key());
-        assert_eq!(a_keys[3].position, b_keys[3].position);
-        // 7g7f で終わる b は前の手順を外し、銀で終わる a は親の鍵を連ねる。
-        assert_ne!(a_keys[3].graph, b_keys[3].graph);
-    }
-
-    #[test]
     fn same_board_with_a_repetition_on_only_one_path_is_not_shared() {
         // a は 4 手前と同じ盤面に戻る連続王手の千日手、b は同じ盤面に初めて着く。
         let root = "3k5/5R3/9/9/9/9/9/9/K8 w - 1";

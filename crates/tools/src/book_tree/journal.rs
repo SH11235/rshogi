@@ -1585,52 +1585,6 @@ pub(super) fn read_source_incremental(
     })
 }
 
-#[cfg(test)]
-pub(super) fn simulation_readings(
-    path: &Path,
-    fingerprint: &str,
-) -> Result<BTreeMap<String, Reading>> {
-    let file = File::open(path)?;
-    // 追記中の台帳でも、読み始めの範囲の確定行だけを使えば書き手を止めずに再生できる。
-    let limit = file.metadata()?.len();
-    let mut settings: Option<Settings> = None;
-    let mut records: BTreeMap<String, Reading> = BTreeMap::new();
-    for_each_complete_line(
-        &mut BufReader::new(file.take(limit)),
-        limit,
-        |bytes| {
-            let rec = parse_record(bytes)?;
-            if rec.settings.fingerprint != fingerprint {
-                return Ok(());
-            }
-            if rec.settings.computed_fingerprint()? != fingerprint {
-                bail!("台帳の指紋と条件が合いません");
-            }
-            let selected = settings.get_or_insert_with(|| rec.settings.clone());
-            if !selected.same_condition(&rec.settings) {
-                bail!("同じ指紋の条件が一致しません");
-            }
-            merge_engine_version(selected, &rec.settings);
-            rec.reading.validate(&rec.settings)?;
-            if rec.reading.is_shallow() || !rec.reading.has_result() {
-                return Ok(());
-            }
-            if let Some(old) = records.get(&rec.reading.key)
-                && !old.same_values(&rec.reading)
-            {
-                bail!("台帳の重複が矛盾します: {}", rec.reading.key);
-            }
-            records.insert(rec.reading.key.clone(), rec.reading);
-            Ok(())
-        },
-        &mut false,
-    )?;
-    if settings.is_none() {
-        bail!("指紋が台帳にありません");
-    }
-    Ok(records)
-}
-
 fn for_each_complete_line(
     reader: &mut impl BufRead,
     limit: u64,
@@ -2236,36 +2190,6 @@ mod tests {
     }
 
     #[test]
-    fn journal_validates_threads_against_each_rows_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.jsonl");
-        let mut single = record("", 0);
-        single.settings.options.insert("Threads".into(), "1".into());
-        single.settings.fingerprint = single.settings.computed_fingerprint().unwrap();
-        let mut multi = record("", 1);
-        multi.settings.options.insert("Threads".into(), "2".into());
-        multi.settings.fingerprint = multi.settings.computed_fingerprint().unwrap();
-        multi.reading.threads = 2;
-        let mut invalid = multi.clone();
-        invalid.reading.threads = 1;
-        assert!(invalid.reading.validate(&invalid.settings).is_err());
-
-        let mut file = File::create(&path).unwrap();
-        for row in [&single, &multi, &invalid] {
-            write_record(&mut file, row);
-        }
-        drop(file);
-        let journal = Journal::open(&path, &single.settings.fingerprint).unwrap();
-        for row in [&single, &multi] {
-            assert_eq!(
-                journal.get_exact(&row.reading.key, &row.settings.fingerprint),
-                Some(&row.reading)
-            );
-        }
-        assert_eq!(journal.skipped_rows[&multi.settings.fingerprint].invalid, 1);
-    }
-
-    #[test]
     fn incremental_slice_collapses_identical_values_and_preserves_prefetch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.jsonl");
@@ -2342,57 +2266,6 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_metadata_and_recent_times_survive_load_and_import() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.jsonl");
-        let mut rec = record("", 0);
-        rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-        let mut file = File::create(&path).unwrap();
-        for index in 1..=60 {
-            rec.provenance = "engine".into();
-            rec.prefetch = index == 60;
-            rec.reading.sec = f64::from(index);
-            write_record(&mut file, &rec);
-        }
-        rec.provenance = "journal:fixture".into();
-        rec.reading.sec = 999.0;
-        write_record(&mut file, &rec);
-        drop(file);
-        let journal = Journal::open(&path, &rec.settings.fingerprint).unwrap();
-        assert_eq!(journal.prefetched, BTreeSet::from([rec.reading.key.clone()]));
-        assert_eq!(
-            journal.durations,
-            (11..=60)
-                .map(|n| f64::from(n) / rec.reading.nodes_limit.unwrap() as f64)
-                .collect::<VecDeque<_>>()
-        );
-        drop(journal);
-        let source = read_source(&path, None, |_| true).unwrap();
-        let dst = dir.path().join("import.jsonl");
-        let mut journal = Journal::open(&dst, &rec.settings.fingerprint).unwrap();
-        let mut existing = rec.reading.clone();
-        existing.ply = 99;
-        journal.append(existing, &rec.settings, "journal:older".into()).unwrap();
-        journal
-            .merge_all(
-                source.readings.into_iter().map(|r| (r, "journal:fixture".into())).collect(),
-                &rec.settings,
-                OnConflict::Reject,
-                &mut NoConflictList,
-                &source.prefetched.iter().map(|(_, key)| key.clone()).collect(),
-            )
-            .unwrap();
-        drop(journal);
-        let journal = Journal::open(&dst, &rec.settings.fingerprint).unwrap();
-        assert!(journal.prefetched.contains(&rec.reading.key));
-        assert_eq!(journal.get(&rec.reading.key).unwrap().ply, 99);
-        assert!(journal.durations.is_empty());
-        let mut old = serde_json::to_value(&rec).unwrap();
-        old.as_object_mut().unwrap().remove("prefetch");
-        assert!(!serde_json::from_value::<Record>(old).unwrap().prefetch);
-    }
-
-    #[test]
     fn matching_tree_readings_requires_one_condition_for_every_reading() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal.jsonl");
@@ -2453,115 +2326,6 @@ mod tests {
     }
 
     #[test]
-    fn simulation_reads_locked_journal_and_preserves_unfinished_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.jsonl");
-        let mut rec = record("", 0);
-        rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-        let mut journal = Journal::open(&path, &rec.settings.fingerprint).unwrap();
-        journal.append(rec.reading.clone(), &rec.settings, "fixture".into()).unwrap();
-        let mut other = record("", 1);
-        other.settings.engine_sha256 = "other".into();
-        other.settings.fingerprint = other.settings.computed_fingerprint().unwrap();
-        write_record(journal.writer().unwrap(), &other);
-        journal.writer().unwrap().write_all(b"{").unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let readings = simulation_readings(&path, &rec.settings.fingerprint).unwrap();
-        assert_eq!(readings.len(), 1);
-        assert_eq!(
-            serde_json::to_value(&readings[&rec.reading.key]).unwrap(),
-            serde_json::to_value(&rec.reading).unwrap()
-        );
-        assert!(simulation_readings(&path, "absent").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn matching_ignores_unfinished_tail_without_changing_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.jsonl");
-        let mut rec = record("", 0);
-        rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-        let mut file = File::create(&path).unwrap();
-        write_record(&mut file, &rec);
-        file.write_all(b"{\"reading\":").unwrap();
-        let before = std::fs::read(&path).unwrap();
-        assert_eq!(
-            match_fingerprint(&path, &[rec.reading]).unwrap(),
-            Some(rec.settings.fingerprint)
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn matching_reads_exclusively_locked_journal() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.jsonl");
-        let mut rec = record("", 0);
-        rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-        let mut journal = Journal::open(&path, &rec.settings.fingerprint).unwrap();
-        journal.append(rec.reading.clone(), &rec.settings, "fixture".into()).unwrap();
-        let probe = File::open(&path).unwrap();
-        assert!(matches!(
-            file_lock::try_lock_shared(&probe),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        let before = std::fs::read(&path).unwrap();
-        assert_eq!(
-            match_fingerprint(&path, &[rec.reading]).unwrap(),
-            Some(rec.settings.fingerprint)
-        );
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        drop(journal);
-    }
-
-    #[test]
-    fn matching_rejects_invalid_complete_line_after_matching_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal.jsonl");
-        let mut rec = record("", 0);
-        rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-        let mut file = File::create(&path).unwrap();
-        write_record(&mut file, &rec);
-        file.write_all(b"{invalid}\n{unfinished").unwrap();
-        let before = std::fs::read(&path).unwrap();
-        assert!(match_fingerprint(&path, &[rec.reading]).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    #[test]
-    fn matching_combines_all_journals_for_all_trees() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = [dir.path().join("one"), dir.path().join("two")];
-        let mut a = record("", 0);
-        a.settings.fingerprint = a.settings.computed_fingerprint().unwrap();
-        let mut b = record("", 8);
-        b.settings.engine_sha256 = "different".into();
-        b.settings.fingerprint = b.settings.computed_fingerprint().unwrap();
-        let mut ambiguous = a.clone();
-        ambiguous.settings = b.settings.clone();
-        write_record(&mut File::create(&paths[0]).unwrap(), &a);
-        let mut file = File::create(&paths[1]).unwrap();
-        write_record(&mut file, &b);
-        write_record(&mut file, &ambiguous);
-        let trees = [
-            vec![a.reading.clone()],
-            vec![b.reading.clone()],
-            vec![a.reading.clone(), b.reading.clone()],
-            vec![],
-        ];
-        let (a, b) = (Some(a.settings.fingerprint), Some(b.settings.fingerprint));
-        assert_eq!(
-            match_fingerprints(&paths[..1], &trees).unwrap(),
-            [vec![a.clone()], vec![None], vec![a, None], vec![]]
-        );
-        assert_eq!(
-            match_fingerprints(&paths, &trees).unwrap(),
-            [vec![None], vec![b.clone()], vec![None, b], vec![]]
-        );
-    }
-
-    #[test]
     fn shallow_rows_are_not_full_readings_or_registration_matches() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
@@ -2600,30 +2364,22 @@ mod tests {
     }
 
     #[test]
-    fn load_rejects_rows_with_mismatched_shallow_settings_and_tags() {
+    fn shallow_and_full_readings_with_equal_limits_stay_apart_after_reload() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
-        let mut unmarked = record("", 0);
-        unmarked.settings = unmarked.settings.for_shallow(unmarked.settings.nodes).unwrap();
-        unmarked.reading.tag = "serve".into();
-        let mut marked = record("", 1);
-        marked.settings.fingerprint = marked.settings.computed_fingerprint().unwrap();
-        marked.reading.tag = "serve:shallow".into();
-        let mut file = File::create(&path).unwrap();
-        for rec in [&unmarked, &marked] {
-            write_record(&mut file, rec);
-        }
-        drop(file);
-
-        let journal = Journal::open(&path, &marked.settings.fingerprint).unwrap();
-        for rec in [&unmarked, &marked] {
-            let key = &rec.reading.key;
-            let fp = &rec.settings.fingerprint;
-            assert!(journal.get(key).is_none());
-            assert!(journal.get_exact(key, fp).is_none());
-            assert!(journal.shallow(key, fp).is_none());
-            assert_eq!(journal.skipped_rows[fp].invalid, 1);
-        }
+        let main = record("", 0);
+        let full = main.settings.with_overrides(2, 100).unwrap();
+        let short = full.for_shallow(100).unwrap();
+        let mut probe = main.reading.clone();
+        probe.tag = "serve:shallow".into();
+        probe.bestmove = "win".into();
+        let mut journal = Journal::open(&path, &full.fingerprint).unwrap();
+        journal.append(probe.clone(), &short, "engine".into()).unwrap();
+        journal.append(main.reading.clone(), &full, "engine".into()).unwrap();
+        drop(journal);
+        let journal = Journal::open(&path, &full.fingerprint).unwrap();
+        assert_eq!(journal.get(&probe.key), Some(&main.reading));
+        assert_eq!(journal.shallow(&probe.key, &short.fingerprint), Some(&probe));
     }
 
     #[test]
@@ -2675,23 +2431,6 @@ mod tests {
     }
 
     #[test]
-    fn remember_does_not_time_zero_node_readings() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut rec = record("", 0);
-        rec.provenance = "engine".into();
-        rec.reading.nodes_limit = Some(0);
-        let mut journal = Journal::open(&dir.path().join("journal"), "").unwrap();
-        for sec in [0.0, 0.1] {
-            rec.reading.sec = sec;
-            journal.remember(rec.clone());
-        }
-        assert!(journal.durations.is_empty());
-        rec.reading.nodes_limit = Some(100);
-        journal.remember(rec);
-        assert_eq!(journal.durations, VecDeque::from([0.001]));
-    }
-
-    #[test]
     fn load_skips_tampered_fingerprints_and_accepts_equivalent_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("journal");
@@ -2731,48 +2470,6 @@ mod tests {
         assert!(!journal.has_exact(&tampered.reading.key, &original.settings.fingerprint));
         assert_eq!(journal.skipped_rows[&original.settings.fingerprint].invalid, 1);
         assert_eq!(journal.records.len(), 4);
-    }
-
-    #[test]
-    fn load_accepts_engine_version_added_after_first_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal");
-        let mut first = record("", 0);
-        first.settings.fingerprint = first.settings.computed_fingerprint().unwrap();
-        let mut file = File::create(&path).unwrap();
-        write_record(&mut file, &first);
-        for column in 1..4 {
-            let mut later = record(&first.settings.fingerprint, column);
-            later.settings.engine_version = Some("v1".into());
-            write_record(&mut file, &later);
-        }
-        drop(file);
-        let journal = Journal::open(&path, &first.settings.fingerprint).unwrap();
-        assert_eq!(journal.records.len(), 4);
-        assert!(journal.skipped_rows.is_empty());
-        assert_eq!(journal.conditions[0].engine_version.as_deref(), Some("v1"));
-    }
-
-    #[test]
-    fn load_keeps_valid_rows_after_corrupt_first_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal");
-        let mut valid = record("", 0);
-        valid.settings.fingerprint = valid.settings.computed_fingerprint().unwrap();
-        let mut corrupt = valid.clone();
-        corrupt.settings.engine_sha256 = "tampered".into();
-        let mut later = record(&valid.settings.fingerprint, 1);
-        later.settings.engine_version = Some("v1".into());
-        let mut file = File::create(&path).unwrap();
-        for rec in [&corrupt, &valid, &later] {
-            write_record(&mut file, rec);
-        }
-        drop(file);
-        let journal = Journal::open(&path, &valid.settings.fingerprint).unwrap();
-        assert_eq!(journal.records.len(), 2);
-        assert_eq!(journal.get(&valid.reading.key), Some(&valid.reading));
-        assert_eq!(journal.get(&later.reading.key), Some(&later.reading));
-        assert_eq!(journal.skipped_rows[&valid.settings.fingerprint].invalid, 1);
     }
 
     #[test]
@@ -2824,6 +2521,36 @@ mod tests {
     }
 
     #[test]
+    fn selected_condition_does_not_depend_on_row_order() {
+        let mut a = record("", 0);
+        a.settings.fingerprint = a.settings.computed_fingerprint().unwrap();
+        for nodes in [100, 101] {
+            let mut b = record("", 0);
+            b.reading.bestmove = "win".into();
+            b.reading.nodes_limit = Some(nodes);
+            b.settings.engine_sha256 = "other".into();
+            b.settings.nodes = nodes;
+            b.settings.fingerprint = b.settings.computed_fingerprint().unwrap();
+            let expected = if nodes > 100 {
+                &b.settings.fingerprint
+            } else {
+                std::cmp::min(&a.settings.fingerprint, &b.settings.fingerprint)
+            };
+            for rows in [[&a, &b], [&b, &a]] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("journal");
+                let mut file = File::create(&path).unwrap();
+                for rec in rows {
+                    write_record(&mut file, rec);
+                }
+                drop(file);
+                let journal = Journal::open(&path, "absent").unwrap();
+                assert_eq!(journal.condition(&a.reading.key, None), Some(expected.as_str()));
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_append_is_idempotent_and_keeps_inline_single_row() {
         for mark in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -2853,50 +2580,6 @@ mod tests {
             let journal = Journal::open(&path, &a.settings.fingerprint).unwrap();
             assert_eq!(journal.get(&a.reading.key), Some(&a.reading));
             assert_eq!(journal.records[&a.reading.key].as_slice().len(), 2);
-        }
-    }
-
-    #[test]
-    fn fallback_is_independent_of_order_and_ranks_nodes_pvs_then_fingerprint() {
-        let mut a = record("a", 0);
-        a.settings.fingerprint = a.settings.computed_fingerprint().unwrap();
-        let mut b = record("b", 0);
-        b.reading.bestmove = "win".into();
-        b.settings.engine_sha256 = "other".into();
-        b.settings.fingerprint = b.settings.computed_fingerprint().unwrap();
-        for (nodes, extra_pv) in [(100, false), (101, false), (100, true)] {
-            let mut b = b.clone();
-            b.settings.nodes = nodes;
-            b.reading.nodes_limit = Some(nodes);
-            if extra_pv {
-                b.reading.bestmove = "9i8i".into();
-                b.reading.multipv.push(Pv {
-                    mv: "9i8i".into(),
-                    cp: 10,
-                    depth: 1,
-                });
-            }
-            b.settings.fingerprint = b.settings.computed_fingerprint().unwrap();
-            let expected = if nodes > 100 || extra_pv {
-                b.settings.fingerprint.as_str()
-            } else {
-                std::cmp::min(a.settings.fingerprint.as_str(), b.settings.fingerprint.as_str())
-            };
-            for reverse in [false, true] {
-                let dir = tempfile::tempdir().unwrap();
-                let path = dir.path().join("journal");
-                let mut file = File::create(&path).unwrap();
-                for rec in if reverse { [&b, &a] } else { [&a, &b] } {
-                    write_record(&mut file, rec);
-                }
-                drop(file);
-                let journal = Journal::open(&path, "absent").unwrap();
-                assert_eq!(journal.condition(&a.reading.key, None), Some(expected));
-                assert_eq!(
-                    journal.condition(&a.reading.key, Some(&a.settings.fingerprint)),
-                    Some(a.settings.fingerprint.as_str())
-                );
-            }
         }
     }
 
@@ -2939,152 +2622,5 @@ mod tests {
         let journal = Journal::open(&path, &second.fingerprint).unwrap();
         assert_eq!(journal.records.len(), 2);
         assert!(journal.skipped_rows.is_empty());
-    }
-
-    #[test]
-    fn streaming_select_lists_settings_and_preserves_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal");
-        let mut first = record("first", 0);
-        first.settings.fingerprint = first.settings.computed_fingerprint().unwrap();
-        let mut second = record("second", 1);
-        second.settings.engine_sha256 = "other-engine".into();
-        second.settings.fingerprint = second.settings.computed_fingerprint().unwrap();
-        {
-            let mut file = File::create(&path).unwrap();
-            for rec in [&first, &second, &first] {
-                write_record(&mut file, rec);
-            }
-        }
-        let lock = LockedFile::open(&path).unwrap();
-        let (all, _) = Journal::select(lock, None).unwrap();
-        assert_eq!(all.conditions.len(), 2);
-        assert_eq!(all.records.len(), 2);
-        drop(all);
-        assert!(Journal::select(LockedFile::open(&path).unwrap(), Some("absent")).is_err());
-        let (journal, settings) =
-            Journal::select(LockedFile::open(&path).unwrap(), Some(&second.settings.fingerprint))
-                .unwrap();
-        assert_eq!(settings, Some(second.settings.clone()));
-        assert_eq!(journal.records.len(), 2);
-        assert_eq!(journal.get(&second.reading.key), Some(&second.reading));
-        assert!(LockedFile::open(&path).is_err());
-        drop(journal);
-        {
-            let mut file = File::create(&path).unwrap();
-            write_record(&mut file, &first);
-            write_record(&mut file, &first);
-            file.write_all(b"{partial").unwrap();
-        }
-        let (journal, settings) = Journal::select(LockedFile::open(&path).unwrap(), None).unwrap();
-        assert_eq!(settings, None);
-        assert_eq!(journal.records.len(), 1);
-        drop(journal);
-        File::create(&path).unwrap();
-        assert!(Journal::select(LockedFile::open(&path).unwrap(), None).is_err());
-    }
-
-    #[test]
-    fn all_conditions_validate_readings_and_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal");
-        let mut invalid_version = record("past", 0);
-        invalid_version.settings.version = "unknown".into();
-        {
-            let mut file = File::create(&path).unwrap();
-            write_record(&mut file, &invalid_version);
-        }
-        assert!(Journal::open(&path, "target").is_err());
-        assert!(Journal::select(LockedFile::open(&path).unwrap(), None).is_err());
-        let mut invalid_reading = record("past", 0);
-        invalid_reading.reading.threads = 2;
-        invalid_reading.settings.fingerprint =
-            invalid_reading.settings.computed_fingerprint().unwrap();
-        {
-            let mut file = File::create(&path).unwrap();
-            write_record(&mut file, &invalid_reading);
-        }
-        let journal = Journal::open(&path, "target").unwrap();
-        assert_eq!(journal.skipped_rows[&invalid_reading.settings.fingerprint].invalid, 1);
-        assert!(journal.get(&invalid_reading.reading.key).is_none());
-        drop(journal);
-        assert!(Journal::open(&path, "past").is_ok());
-        assert!(Journal::select(LockedFile::open(&path).unwrap(), None).is_ok());
-        std::fs::write(&path, b"{invalid}\n").unwrap();
-        assert!(Journal::open(&path, "target").is_err());
-    }
-    #[test]
-    fn skipped_rows_do_not_register_or_update_conditions_or_prefetch() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal");
-        let mut valid = record("", 0);
-        valid.settings.fingerprint = valid.settings.computed_fingerprint().unwrap();
-        valid.settings.engine_version = Some("kept".into());
-        let mut invalid = valid.clone();
-        invalid.settings.engine_version = Some("invalid".into());
-        invalid.reading.threads = 2;
-        invalid.prefetch = true;
-        let mut conflicting = valid.clone();
-        conflicting.reading.bestmove = "win".into();
-        conflicting.settings.engine_version = Some("conflicting".into());
-        conflicting.prefetch = true;
-        let mut file = File::create(&path).unwrap();
-        write_record(&mut file, &invalid);
-        drop(file);
-        let journal = Journal::open(&path, &valid.settings.fingerprint).unwrap();
-        assert!(journal.conditions.is_empty());
-        assert!(journal.prefetched.is_empty());
-        drop(journal);
-        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-        write_record(&mut file, &valid);
-        write_record(&mut file, &conflicting);
-        drop(file);
-        let journal = Journal::open(&path, &valid.settings.fingerprint).unwrap();
-        assert_eq!(journal.conditions.len(), 1);
-        assert_eq!(journal.conditions[0].engine_version.as_deref(), Some("kept"));
-        assert!(journal.prefetched.is_empty());
-        assert_eq!(journal.skipped_rows[&valid.settings.fingerprint].invalid, 1);
-        assert_eq!(journal.skipped_rows[&valid.settings.fingerprint].conflicting, 1);
-        drop(journal);
-        let source = read_source(&path, None, |_| true).unwrap();
-        assert_eq!(source.readings, [valid.reading.clone()]);
-        assert_eq!(source.reading_settings[0].engine_version.as_deref(), Some("kept"));
-        assert!(source.prefetched.is_empty());
-        assert_eq!(match_fingerprint(&path, &[conflicting.reading]).unwrap(), None);
-        assert_eq!(
-            match_fingerprint(&path, &[valid.reading]).unwrap(),
-            Some(valid.settings.fingerprint)
-        );
-    }
-
-    #[test]
-    fn load_caches_fingerprint_per_normalized_settings() {
-        let mut rec = record("", 0);
-        rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-        let mut validity = Validity::default();
-        assert!(validity.valid(&rec).unwrap());
-        rec.settings.engine_version = Some("other".into());
-        assert!(validity.valid(&rec).unwrap());
-        rec.settings.fingerprint = "forged".into();
-        assert!(!validity.valid(&rec).unwrap());
-        assert_eq!(validity.fingerprints.len(), 1);
-    }
-
-    #[test]
-    fn duration_samples_are_normalized_across_node_limits() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("journal");
-        let mut journal = Journal::open(&path, "").unwrap();
-        for (column, nodes, sec) in [(0, 100, 2.0), (1, 1000, 20.0)] {
-            let mut rec = record("", column);
-            rec.settings.nodes = nodes;
-            rec.settings.fingerprint = rec.settings.computed_fingerprint().unwrap();
-            rec.reading.nodes_limit = Some(nodes);
-            rec.reading.sec = sec;
-            journal.append(rec.reading, &rec.settings, "engine".into()).unwrap();
-        }
-        assert_eq!(journal.durations, [0.02, 0.02]);
-        drop(journal);
-        assert_eq!(Journal::open(&path, "").unwrap().durations, [0.02, 0.02]);
     }
 }

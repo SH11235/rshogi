@@ -229,12 +229,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn per_thread_nps_divides_by_seconds_and_threads() {
-        assert_eq!(per_thread_nps(7_000_000, 2_500, 8).unwrap(), 350_000.0);
-        assert!(per_thread_nps(1, 0, 8).is_err());
-    }
-
-    #[test]
     fn clock_scaling_rounds_and_keeps_nonzero_values() {
         // 速い機械 (実測 700k) では基準 350k の時計が半分になる。
         let scale = 350_000.0 / 700_000.0;
@@ -243,25 +237,5 @@ mod tests {
         assert_eq!(scale_clock(0, scale), 0);
         assert_eq!(scale_clock(1, 0.001), 1);
         assert_eq!(scale_clock(1_001, 0.5), 501);
-    }
-
-    #[test]
-    fn floor_rejects_machines_below_ratio() {
-        let result = BenchResult {
-            slot_nps: vec![170_000.0],
-            nps: 170_000.0,
-            depth: BENCH_DEPTH,
-            warmup_depth: WARMUP_DEPTH,
-            positions: 4,
-        };
-        assert!(result.ensure_above_floor(350_000, 0.5).is_err());
-        assert!(result.ensure_above_floor(340_000, 0.5).is_ok());
-    }
-
-    #[test]
-    fn threads_option_is_detected_case_insensitively() {
-        let options = ["USI_Hash=256".to_owned(), " threads = 4".to_owned()];
-        assert!(sets_threads_option(&options));
-        assert!(!sets_threads_option(&options[..1]));
     }
 }

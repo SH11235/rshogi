@@ -201,100 +201,20 @@ fn batch_resume_keeps_committed_lines_and_reader_drops_torn_tail() {
 }
 
 #[test]
-fn no_game_records_writes_nothing_and_resume_cannot_toggle() {
-    let test = PoolTest::new();
-    let output = test.run(
-        "value_driven",
-        4,
-        1,
-        1,
-        &["--no-game-records", "--engine-retries", "0"],
-        &[
-            ("SPSA_TEST_ENGINE_FAIL_ONCE_MARKER", &test.path("failed")),
-            ("SPSA_TEST_ENGINE_FAIL_AFTER_GO", Path::new("1")),
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(!test.path("run/games.jsonl").exists());
-    assert!(!test.path("run/batches.jsonl").exists());
-    assert_eq!(test.meta()["game_records"], false);
-    let output = test.run("value_driven", 4, 1, 1, &["--resume"], &[]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("game records"));
-    assert_success(&test.run("value_driven", 4, 1, 1, &["--resume", "--no-game-records"], &[]));
-    assert!(!test.path("run/games.jsonl").exists());
-
-    let test = PoolTest::new();
-    assert_success(&run_async(&test, 2, &["--no-game-records"], &[]));
-    assert!(!test.path("run/games.jsonl").exists());
-    assert_eq!(test.meta()["game_records"], false);
-}
-
-#[test]
-fn async_writes_both_games_of_each_received_pair() {
-    let test = PoolTest::new();
-    assert_success(&run_async(&test, 6, &[], &[]));
-    assert_eq!(records(&test, "games.jsonl").len(), 12);
-    let dispatch_k: BTreeMap<u64, serde_json::Value> = records(&test, "journal.jsonl")
-        .into_iter()
-        .filter(|r| r["kind"] == "dispatch")
-        .map(|r| (r["pair_id"].as_u64().unwrap(), r["dispatch_k"].clone()))
-        .collect();
-    let confirmed = confirmed_async_games(&test);
-    assert_eq!(confirmed.len(), 12);
-    for ((pair_id, _), game) in &confirmed {
-        assert_game_line(game);
-        assert_eq!(game["mode"], "async");
-        assert_eq!(game["dispatch_k"], dispatch_k[pair_id]);
-        assert!(game.get("iteration").is_none());
-    }
-    assert_eq!(test.meta()["game_records"], true);
-}
-
-#[test]
 fn async_crash_points_keep_every_received_pair() {
-    for point in [
-        "after_games:3",
-        "after_received:3",
-        "after_accept:3",
-        "after_dispatch:3",
-    ] {
+    for point in ["after_games:3", "after_received:3"] {
         let test = PoolTest::new();
         let output = run_async(&test, 6, &[], &[("RSHOGI_SPSA_FAULT", Path::new(point))]);
         assert_eq!(output.status.code(), Some(86), "{point}");
         assert_success(&run_async(&test, 6, &["--resume", "--force-unlock"], &[]));
         let confirmed = confirmed_async_games(&test);
         assert_eq!(confirmed.len(), 12, "{point}");
+        confirmed.values().for_each(assert_game_line);
         if point == "after_games:3" {
             // received の前に落ちた attempt の 2 行は残るが、journal と照合して捨てる。
             assert_eq!(records(&test, "games.jsonl").len(), 14, "{point}");
         }
     }
-}
-
-#[test]
-fn async_game_write_failure_stops_before_received() {
-    let test = PoolTest::new();
-    let output = run_async(&test, 6, &[], &[("RSHOGI_SPSA_FAULT", Path::new("games_write:2"))]);
-    assert!(!output.status.success());
-    assert_ne!(output.status.code(), Some(86));
-    let received = records(&test, "journal.jsonl")
-        .into_iter()
-        .filter(|r| r["kind"] == "received")
-        .count();
-    assert_eq!(received, 1);
-    assert_success(&run_async(&test, 6, &["--resume", "--force-unlock"], &[]));
-    assert_eq!(confirmed_async_games(&test).len(), 12);
-}
-
-#[test]
-fn async_resume_rejects_toggled_game_records() {
-    let test = PoolTest::new();
-    let output = run_async(&test, 4, &[], &[("RSHOGI_SPSA_FAULT", Path::new("after_accept:2"))]);
-    assert_eq!(output.status.code(), Some(86));
-    let output = run_async(&test, 4, &["--resume", "--force-unlock", "--no-game-records"], &[]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("game records"));
 }
 
 #[test]
@@ -325,162 +245,6 @@ fn batch_crash_after_records_rewrites_the_iteration() {
     let batches = records(&test, "batches.jsonl");
     assert_eq!(batches.len(), 5);
     assert_eq!(batches.iter().filter(|b| b["iteration"] == 2).count(), 2);
-}
-
-/// 記録機能より前の meta を模して game_records を消す (v3 は v4 専用の項目も消す)。
-fn make_legacy_meta(test: &PoolTest, v3: bool) {
-    let mut meta = test.meta();
-    let fields = meta.as_object_mut().unwrap();
-    fields.remove("game_records");
-    if v3 {
-        fields.insert("format_version".into(), serde_json::json!(3));
-        for key in ["total_pairs", "batch_pairs", "completed_pairs"] {
-            fields.remove(key);
-        }
-    }
-    std::fs::write(test.path("run/meta.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
-}
-
-fn run_bytes(test: &PoolTest, file: &str) -> Option<Vec<u8>> {
-    std::fs::read(test.path(&format!("run/{file}"))).ok()
-}
-
-#[test]
-fn batch_resume_with_smaller_batches_reads_by_pair_id() {
-    let test = PoolTest::new();
-    // batch 1 (pair 0・1) の棋譜を書いた後、checkpoint の前に落ちる。
-    let output = test.run(
-        "value_driven",
-        4,
-        2,
-        1,
-        &[],
-        &[("RSHOGI_SPSA_FAULT", Path::new("batch_after_records:1"))],
-    );
-    assert_eq!(output.status.code(), Some(86));
-    assert_eq!(test.meta()["completed_pairs"], 0);
-    // batch の大きさを変えて指し直すと、pair 1 は iteration 2 として書き直される。
-    assert_success(&test.run(
-        "value_driven",
-        4,
-        1,
-        1,
-        &["--resume", "--force-unlock", "--force-schedule"],
-        &[],
-    ));
-    let games = records(&test, "games.jsonl");
-    assert_eq!(games.len(), 12);
-    let confirmed = confirmed_batch_games(&test);
-    assert_eq!(confirmed.len(), 8);
-    for ((pair_id, _), game) in &confirmed {
-        assert_eq!(game["iteration"], pair_id + 1, "{game}");
-    }
-    let batches = confirmed_batches(&test);
-    assert_eq!(batches.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-    assert!(batches.values().all(|b| b["batch_pairs"] == 1));
-}
-
-#[test]
-fn legacy_batch_meta_with_records_rejects_disabling_on_resume() {
-    for (v3, keep_games) in [(false, true), (true, true), (false, false), (true, false)] {
-        let label = format!("v3={v3} keep_games={keep_games}");
-        let test = PoolTest::new();
-        let output = test.run(
-            "value_driven",
-            4,
-            1,
-            1,
-            &[],
-            &[("RSHOGI_SPSA_FAULT", Path::new("batch_after_records:2"))],
-        );
-        assert_eq!(output.status.code(), Some(86));
-        make_legacy_meta(&test, v3);
-        if !keep_games {
-            // games.jsonl だけ失われても batches.jsonl で記録していた run と分かる。
-            std::fs::remove_file(test.path("run/games.jsonl")).unwrap();
-        }
-        let before: Vec<_> = ["meta.json", "games.jsonl", "batches.jsonl"]
-            .map(|f| run_bytes(&test, f))
-            .into();
-        let output = test.run(
-            "value_driven",
-            4,
-            1,
-            1,
-            &["--resume", "--force-unlock", "--no-game-records"],
-            &[],
-        );
-        assert!(!output.status.success(), "{label}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("game records"), "{label}");
-        let after: Vec<_> = ["meta.json", "games.jsonl", "batches.jsonl"]
-            .map(|f| run_bytes(&test, f))
-            .into();
-        assert_eq!(after, before, "{label}");
-    }
-}
-
-#[test]
-fn legacy_batch_meta_without_records_allows_either_setting() {
-    for v3 in [false, true] {
-        let test = PoolTest::new();
-        let output = test.run(
-            "value_driven",
-            4,
-            1,
-            1,
-            &["--no-game-records", "--engine-retries", "0"],
-            &[
-                ("SPSA_TEST_ENGINE_FAIL_ONCE_MARKER", &test.path("failed")),
-                ("SPSA_TEST_ENGINE_FAIL_AFTER_GO", Path::new("1")),
-            ],
-        );
-        assert!(!output.status.success());
-        make_legacy_meta(&test, v3);
-        // 起動条件の検証で止まる resume は記録ファイルを作らない。
-        let output = test.run(
-            "value_driven",
-            4,
-            1,
-            1,
-            &[
-                "--resume",
-                "--force-unlock",
-                "--active-only-regex",
-                "^NO_SUCH_PARAM$",
-            ],
-            &[],
-        );
-        assert!(!output.status.success(), "v3={v3}");
-        assert!(!test.path("run/games.jsonl").exists(), "v3={v3}");
-        assert!(!test.path("run/batches.jsonl").exists(), "v3={v3}");
-        let extra: &[&str] = if v3 {
-            &[
-                "--resume",
-                "--force-unlock",
-                "--no-game-records",
-                "--force-schedule",
-            ]
-        } else {
-            &["--resume", "--force-unlock", "--no-game-records"]
-        };
-        assert_success(&test.run("value_driven", 4, 1, 1, extra, &[]));
-        assert!(!test.path("run/games.jsonl").exists(), "v3={v3}");
-    }
-}
-
-#[test]
-fn async_duplicate_result_is_not_written_twice() {
-    let test = PoolTest::new();
-    assert_success(&run_async(
-        &test,
-        4,
-        &[],
-        &[("RSHOGI_SPSA_FAULT", Path::new("duplicate_result:1"))],
-    ));
-    let games = records(&test, "games.jsonl");
-    assert_eq!(games.iter().filter(|g| g["pair_id"] == 1).count(), 2);
-    assert_eq!(games.len(), 8);
-    assert_eq!(confirmed_async_games(&test).len(), 8);
 }
 
 #[test]

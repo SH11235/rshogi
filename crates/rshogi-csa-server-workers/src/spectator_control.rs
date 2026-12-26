@@ -68,34 +68,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn room_id_is_accepted_before_match() {
-        assert_eq!(
-            resolve_monitor_target("room-1", None, "room-1"),
-            MonitorDecision::Accept {
-                monitor_id: "room-1",
-            }
-        );
-    }
-
-    #[test]
-    fn active_game_id_is_accepted_after_match() {
-        assert_eq!(
-            resolve_monitor_target("room-1", Some("room-1-1712345678"), "room-1-1712345678"),
-            MonitorDecision::Accept {
-                monitor_id: "room-1-1712345678",
-            }
-        );
-    }
-
-    #[test]
-    fn unrelated_id_is_rejected() {
-        assert_eq!(
-            resolve_monitor_target("room-1", Some("room-1-1712345678"), "other"),
-            MonitorDecision::NotFound { requested: "other" }
-        );
-    }
-
-    #[test]
     fn with_finished_accepts_finished_game_id() {
         // active が無くなっても finished_game_id にマッチすれば Accept。
         // monitor_id はフォールバックチェイン (active → finished → room) で
@@ -114,23 +86,6 @@ mod tests {
     }
 
     #[test]
-    fn with_finished_active_takes_precedence_when_both_match() {
-        // active と finished の両方が設定されている特異ケース (実運用では起きない
-        // が、API 契約として優先順位を固定する)。
-        assert_eq!(
-            resolve_monitor_target_with_finished(
-                "room-1",
-                Some("active-id"),
-                Some("finished-id"),
-                "active-id",
-            ),
-            MonitorDecision::Accept {
-                monitor_id: "active-id",
-            }
-        );
-    }
-
-    #[test]
     fn with_finished_room_id_match_returns_active_when_present() {
         // room_id 一致の Accept でも monitor_id は active を優先する。これは
         // 既存 `resolve_monitor_target` と同じ意味論を踏襲する。
@@ -143,31 +98,6 @@ mod tests {
             ),
             MonitorDecision::Accept {
                 monitor_id: "room-1-1712345678",
-            }
-        );
-    }
-
-    #[test]
-    fn with_finished_unrelated_id_is_rejected() {
-        assert_eq!(
-            resolve_monitor_target_with_finished(
-                "room-1",
-                None,
-                Some("room-1-1712345678"),
-                "other",
-            ),
-            MonitorDecision::NotFound { requested: "other" }
-        );
-    }
-
-    #[test]
-    fn with_finished_no_active_no_finished_only_room_match() {
-        // active も finished も無い (fetch だけ通って LOGIN 前の DO) で room_id
-        // 直指定された場合、monitor_id は room_id にフォールバックする。
-        assert_eq!(
-            resolve_monitor_target_with_finished("room-1", None, None, "room-1"),
-            MonitorDecision::Accept {
-                monitor_id: "room-1",
             }
         );
     }

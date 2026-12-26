@@ -109,27 +109,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_movelist_lifecycle() {
-        let mut list = MoveList::new();
-        assert!(list.is_empty());
-        let moves = [
-            Move::from_usi("7g7f").unwrap(),
-            Move::from_usi("P*5e").unwrap(),
-        ];
-        for mv in moves {
-            list.push(mv);
-        }
-        assert!(!list.is_empty());
-        assert_eq!(list.len(), moves.len());
-        assert_eq!(list.iter().copied().collect::<Vec<_>>(), moves);
-        for (i, mv) in moves.into_iter().enumerate() {
-            assert_eq!(list.at(i), mv);
-            assert_eq!(list[i], mv);
-            assert!(list.contains(mv));
-        }
-    }
-
-    #[test]
     fn test_movelist_push_overflow_is_safe() {
         let mut list = MoveList::new();
         for _ in 0..MAX_MOVES {

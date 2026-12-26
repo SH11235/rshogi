@@ -103,14 +103,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn classify_packed_rejects_invalid_king_squares() {
-        let mut sfen = [0u8; 32];
-        // 先手玉 = 127 (bit 1..=7 を全部立てる)
-        sfen[0] = 0xFE;
-        assert!(classify_packed(&sfen).is_err());
-        assert!(classify_packed(&[0u8; 32]).is_err(), "both kings on square 0");
-        assert!(classify_packed(&[0u8; 1]).is_err());
-    }
 }

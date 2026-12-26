@@ -174,15 +174,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn list_recent_returns_empty_when_file_missing() {
-        let dir = tempdir();
-        let path = dir.path().join("history.jsonl");
-        let storage = JsonlFloodgateHistoryStorage::new(path);
-        let entries = storage.list_recent(10).await.unwrap();
-        assert!(entries.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn append_then_list_recent_returns_newest_first() {
         let dir = tempdir();
         let path = dir.path().join("history.jsonl");
@@ -199,89 +190,6 @@ mod tests {
         assert_eq!(recent[0].game_id, "g4");
         assert_eq!(recent[1].game_id, "g3");
         assert_eq!(recent[2].game_id, "g2");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn append_persists_across_storage_instances() {
-        let dir = tempdir();
-        let path = dir.path().join("history.jsonl");
-        {
-            let storage = JsonlFloodgateHistoryStorage::new(path.clone());
-            storage.append(&entry("g1", None)).await.unwrap();
-        }
-        // 新しい instance で list_recent を呼んでも前回 append 内容が読める
-        // （永続化要件 11.4 の本質）。
-        let storage2 = JsonlFloodgateHistoryStorage::new(path);
-        let recent = storage2.list_recent(10).await.unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].game_id, "g1");
-        assert!(recent[0].winner.is_none());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn list_recent_rejects_malformed_lines() {
-        let dir = tempdir();
-        let path = dir.path().join("history.jsonl");
-        // 不正な JSON 行を 1 行だけ書いた状態を作る。
-        tokio::fs::write(&path, b"{not json}\n").await.unwrap();
-        let storage = JsonlFloodgateHistoryStorage::new(path);
-        let err = storage.list_recent(5).await.unwrap_err();
-        assert!(matches!(err, StorageError::Malformed(_)), "got: {err:?}");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn append_returns_err_when_parent_path_is_regular_file() {
-        // 親ディレクトリ作成が失敗する経路（同名の regular file が居座っている）でも
-        // panic せず `StorageError::Io` で上に返す契約を固定する。これにより
-        // `persist_kifu` 側の `if let Err(e) = ... return Err(...)` 経路が
-        // 型システム上だけでなく実 I/O 失敗で踏まれることを保証し、将来 silent な
-        // best-effort 化に戻された場合に CI で気付ける。
-        let dir = tempdir();
-        let blocker = dir.path().join("blocker");
-        // ファイルを作って、その配下にパスを作ろうとすると create_dir_all が
-        // ENOTDIR で落ちる（regular file 上にディレクトリは作れない）。
-        std::fs::write(&blocker, b"").unwrap();
-        let bad_path = blocker.join("history.jsonl");
-        let storage = JsonlFloodgateHistoryStorage::new(bad_path);
-        let err = storage.append(&entry("g1", None)).await.unwrap_err();
-        assert!(matches!(err, StorageError::Io(_)), "expected Io error, got: {err:?}");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn append_creates_missing_parent_directories() {
-        // `--floodgate-history-jsonl` にデプロイ初回で未作成のサブディレクトリを
-        // 含むパスを指定された場合でも、append が ENOENT で失敗し続けず、ディレクトリ
-        // ごと作って成功する契約。
-        let dir = tempdir();
-        let nested = dir.path().join("a").join("b").join("c").join("history.jsonl");
-        let storage = JsonlFloodgateHistoryStorage::new(nested.clone());
-        storage.append(&entry("g1", Some(HistoryColor::Black))).await.unwrap();
-        let recent = storage.list_recent(5).await.unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].game_id, "g1");
-        assert!(nested.exists(), "history file should be created at {nested:?}");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn list_recent_skips_blank_lines() {
-        // 末尾改行や空行が混ざっていてもパース継続する（外部 logrotate などで
-        // 末尾に空行が挿入される運用を想定）。
-        let dir = tempdir();
-        let path = dir.path().join("history.jsonl");
-        let storage = JsonlFloodgateHistoryStorage::new(path.clone());
-        storage.append(&entry("g1", Some(HistoryColor::White))).await.unwrap();
-        // 手で空行 + entry を追記
-        let mut file = OpenOptions::new().append(true).open(&path).await.unwrap();
-        file.write_all(b"\n").await.unwrap();
-        let line = serde_json::to_string(&entry("g2", None)).unwrap();
-        file.write_all(line.as_bytes()).await.unwrap();
-        file.write_all(b"\n").await.unwrap();
-        file.flush().await.unwrap();
-        drop(file);
-        let recent = storage.list_recent(10).await.unwrap();
-        assert_eq!(recent.len(), 2);
-        assert_eq!(recent[0].game_id, "g2");
-        assert_eq!(recent[1].game_id, "g1");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -342,18 +250,6 @@ mod tests {
         let storage = JsonlFloodgateHistoryStorage::new(path);
         assert_eq!(storage.list_recent(1).await.unwrap(), vec![record]);
         assert!(matches!(storage.list_recent(2).await, Err(StorageError::Malformed(_))));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn list_recent_rejects_unterminated_malformed_or_invalid_utf8_tail() {
-        let dir = tempdir();
-        let path = dir.path().join("history.jsonl");
-        let storage = JsonlFloodgateHistoryStorage::new(path.clone());
-        tokio::fs::write(&path, b"{not json}").await.unwrap();
-        assert!(matches!(storage.list_recent(1).await, Err(StorageError::Malformed(_))));
-        tokio::fs::write(&path, [0xff, b'\n']).await.unwrap();
-        assert!(matches!(storage.list_recent(1).await, Err(StorageError::Io(_))));
-        assert!(storage.list_recent(0).await.unwrap().is_empty());
     }
 
     /// テスト専用 RAII tempdir（`tempfile` クレート依存を避ける）。

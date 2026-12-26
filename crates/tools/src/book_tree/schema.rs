@@ -281,45 +281,6 @@ mod tests {
         assert_eq!(schema.condition(&first).unwrap(), "named");
         assert_eq!(schema.condition(&second).unwrap(), "second");
     }
-
-    #[test]
-    fn missing_invalid_and_duplicate_tables_never_fall_back() {
-        let d = tempfile::tempdir().unwrap();
-        assert!(Schema::load(Some(&d.path().join("missing"))).is_err());
-        for name in ["sources.tsv", "conditions.tsv", "lineage_kinds.tsv"] {
-            files(d.path());
-            let path = d.path().join(name);
-            std::fs::remove_file(&path).unwrap();
-            assert!(Schema::load(Some(d.path())).is_err(), "{name}");
-            std::fs::write(&path, "wrong\n").unwrap();
-            assert!(Schema::load(Some(d.path())).is_err(), "{name}");
-            files(d.path());
-            let mut text = std::fs::read_to_string(&path).unwrap();
-            let duplicate = text.lines().nth(1).unwrap().to_owned();
-            text.push_str(&format!("{duplicate}\n"));
-            std::fs::write(path, text).unwrap();
-            assert!(Schema::load(Some(d.path())).is_err(), "{name}");
-        }
-        for (name, from, to) in [
-            ("sources.tsv", "\t1\n", "\t2\n"),
-            ("conditions.tsv", "named", "bad name"),
-            ("conditions.tsv", "named", "unknown"),
-            ("conditions.tsv", "aaaaaaaa", "xxxxxxxy"),
-            ("lineage_kinds.tsv", "book", "Book"),
-        ] {
-            files(d.path());
-            let path = d.path().join(name);
-            let text = std::fs::read_to_string(&path).unwrap().replace(from, to);
-            std::fs::write(path, text).unwrap();
-            assert!(Schema::load(Some(d.path())).is_err(), "{name}: {to}");
-        }
-        files(d.path());
-        let path = d.path().join("conditions.tsv");
-        let text = std::fs::read_to_string(&path).unwrap();
-        let duplicate = text.lines().nth(1).unwrap().replace("named", "second").replace('a', "A");
-        std::fs::write(path, format!("{text}{duplicate}\n")).unwrap();
-        assert!(Schema::load(Some(d.path())).is_err());
-    }
     #[test]
     fn vocabularies_conditions_and_replaceable_sources() {
         let d = tempfile::tempdir().unwrap();

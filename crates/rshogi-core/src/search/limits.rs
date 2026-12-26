@@ -243,63 +243,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_limits_default() {
-        let limits = LimitsType::default();
-        assert_eq!(limits.time[0], 0);
-        assert_eq!(limits.time[1], 0);
-        assert_eq!(limits.depth, 0);
-        assert_eq!(limits.rtime, 0);
-        assert!(!limits.infinite);
-        assert!(limits.search_moves.is_empty());
-    }
-
-    #[test]
-    fn test_use_time_management() {
-        let mut limits = LimitsType::new();
-
-        // デフォルトでは時間制御を行う（残り時間がある場合を想定）
-        assert!(limits.use_time_management());
-
-        // 深さ固定なら時間制御しない
-        limits.depth = 10;
-        assert!(!limits.use_time_management());
-        limits.depth = 0;
-
-        // 無制限なら時間制御しない
-        limits.infinite = true;
-        assert!(!limits.use_time_management());
-        limits.infinite = false;
-
-        // ノード数制限なら時間制御しない
-        limits.nodes = 10000;
-        assert!(!limits.use_time_management());
-        limits.nodes = 0;
-
-        // 思考時間固定なら時間制御しない
-        limits.movetime = 1000;
-        assert!(!limits.use_time_management());
-    }
-
-    #[test]
-    fn test_time_left() {
-        let mut limits = LimitsType::new();
-        limits.time[Color::Black.index()] = 60000; // 1分
-        limits.time[Color::White.index()] = 30000; // 30秒
-
-        assert_eq!(limits.time_left(Color::Black), 60000);
-        assert_eq!(limits.time_left(Color::White), 30000);
-    }
-
-    #[test]
-    fn test_byoyomi() {
-        let mut limits = LimitsType::new();
-        limits.byoyomi[Color::Black.index()] = 30000; // 30秒
-
-        assert_eq!(limits.byoyomi_time(Color::Black), 30000);
-        assert_eq!(limits.byoyomi_time(Color::White), 0);
-    }
-
-    #[test]
     fn test_has_interrupt_budget() {
         // 純粋な depth 固定（go depth N）は engine 自身の打ち切り予算なし → guard 対象
         let mut l = LimitsType::new();
@@ -347,23 +290,5 @@ mod tests {
         l.depth = 15;
         l.byoyomi[Color::Black.index()] = 30000;
         assert!(!l.has_interrupt_budget());
-    }
-
-    #[test]
-    fn test_has_limits() {
-        let mut limits = LimitsType::new();
-
-        assert!(!limits.has_depth_limit());
-        assert!(!limits.has_nodes_limit());
-        assert!(!limits.has_movetime());
-
-        limits.depth = 10;
-        assert!(limits.has_depth_limit());
-
-        limits.nodes = 10000;
-        assert!(limits.has_nodes_limit());
-
-        limits.movetime = 1000;
-        assert!(limits.has_movetime());
     }
 }

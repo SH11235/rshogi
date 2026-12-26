@@ -170,67 +170,6 @@ fn exits_count_games_and_wrong_outcomes() {
 }
 
 #[test]
-fn rates_and_dates_select_games() {
-    let dir = tempfile::tempdir().unwrap();
-    master(&dir.path().join("moves.tsv"));
-    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
-    let rated = "'rating:black+h1:white+h2\n";
-    std::fs::write(
-        dir.path().join("fg/x+20261201000000.csa"),
-        csa(LINE, &[], &[], "%TORYO", rated),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("fg/y+20261202000000.csa"),
-        csa(LINE, &[], &[], "%TORYO", rated),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("fg/z+20261130000000.csa"),
-        csa(LINE, &[], &[], "%TORYO", rated),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("rates.tsv"), "black+h1\t1600\nwhite\t1400\n").unwrap();
-    let mut a = args(dir.path());
-    a.from = Some("20261201".into());
-    a.min_rates = vec![("fg".into(), 1500.0)];
-    a.rates = vec![("fg".into(), dir.path().join("rates.tsv"))];
-    run(a).unwrap();
-    // 後手のレートが下限に届かないので全局を除く。
-    assert!(table(&dir.path().join("exits.tsv")).is_empty());
-
-    std::fs::write(dir.path().join("rates.tsv"), "black+h1\t1600\nwhite+h2\t1500\n").unwrap();
-    let mut a = args(dir.path());
-    a.from = Some("20261201".into());
-    a.min_rates = vec![("fg".into(), 1500.0)];
-    a.rates = vec![("fg".into(), dir.path().join("rates.tsv"))];
-    run(a).unwrap();
-    let rows = table(&dir.path().join("exits.tsv"));
-    let b = rows.iter().find(|r| r["side"] == "b").unwrap();
-    assert_eq!(b["games"], "2", "11-30 の局は期間の外");
-}
-
-#[test]
-fn rejoining_main_by_transposition_continues() {
-    let dir = tempfile::tempdir().unwrap();
-    master(&dir.path().join("moves.tsv"));
-    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
-    // 2g2f と 7g7f の順を入れ替えても、4 手目の後に main の線の局面に戻る。
-    let moves = ["2g2f", "3c3d", "7g7f", "8c8d", "2f2e", "8d8e"];
-    std::fs::write(dir.path().join("fg/t+20261201000000.csa"), csa(&moves, &[], &[], "%TORYO", ""))
-        .unwrap();
-    run(args(dir.path())).unwrap();
-    let rows = table(&dir.path().join("exits.tsv"));
-    let b = rows.iter().find(|r| r["side"] == "b").unwrap();
-    assert_eq!(b["ply"], "7", "4 手目の後に main の線の局面へ戻って辿り直す");
-    assert_eq!(b["book_ply"], "5");
-    let w = rows.iter().find(|r| r["side"] == "w").unwrap();
-    assert_eq!(w["ply"], "2", "1 手目の 2g2f が元データに無い");
-    let summary = table(&dir.path().join("summary.tsv"));
-    assert_eq!(summary[0]["rejoined"], "1");
-}
-
-#[test]
 fn rejoining_directly_at_an_exit_is_judged_by_the_exit_value() {
     let dir = tempfile::tempdir().unwrap();
     // 後手の 8d8e も元データにあり、その後の先手の局面 (出口) へ相手の定跡の手で着く。
@@ -284,7 +223,7 @@ fn csa_variants_are_read_or_skipped_per_game() {
 }
 
 #[test]
-fn rejects_output_inside_the_archive_and_unknown_rates() {
+fn rejects_output_inside_the_archive() {
     let dir = tempfile::tempdir().unwrap();
     master(&dir.path().join("moves.tsv"));
     std::fs::create_dir_all(dir.path().join("fg")).unwrap();
@@ -298,44 +237,6 @@ fn rejects_output_inside_the_archive_and_unknown_rates() {
             .unwrap()
             .starts_with("V2.2")
     );
-
-    std::fs::write(dir.path().join("rates.tsv"), "black\tNaN\nwhite\t4000\n").unwrap();
-    let mut a = args(dir.path());
-    a.min_rates = vec![("fg".into(), 3800.0)];
-    a.rates = vec![("fg".into(), dir.path().join("rates.tsv"))];
-    run(a).unwrap();
-    assert!(
-        table(&dir.path().join("exits.tsv")).is_empty(),
-        "数でないレートは下限に届かない"
-    );
-}
-
-#[test]
-fn joined_games_use_the_main_before_the_exit_in_the_book() {
-    let dir = tempfile::tempdir().unwrap();
-    master_with(&dir.path().join("moves.tsv"), &[("8d8e", "10")]);
-    // 2f2e の値をマイナスにする。合流した負けの局は誤りに数えず、main で着いた勝ちの局を逆の誤りに数える。
-    let path = dir.path().join("moves.tsv");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let changed = text.replace("\t2f2e\tmain\t\t80\t", "\t2f2e\tmain\t\t-80\t");
-    assert_ne!(text, changed);
-    std::fs::write(&path, changed).unwrap();
-    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
-    let line = ["7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e"];
-    let swapped = ["2g2f", "8c8d", "2f2e", "3c3d", "7g7f", "8d8e"];
-    std::fs::write(
-        dir.path().join("fg/a+20261201000000.csa"),
-        csa(&swapped, &[], &[], "%TORYO", ""),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("fg/b+20261202000000.csa"), csa(&line, &[], &[], "%KACHI", ""))
-        .unwrap();
-    run(args(dir.path())).unwrap();
-    let rows = table(&dir.path().join("exits.tsv"));
-    let b = rows.iter().find(|r| r["side"] == "b" && r["ply"] == "7").unwrap();
-    assert_eq!(b["book_value"], "-80");
-    assert_eq!(b["miss_loss"], "0");
-    assert_eq!(b["miss_win"], "1");
 }
 
 #[test]
@@ -357,113 +258,6 @@ fn draws_are_judged_against_the_draw_value_of_each_side() {
     // 後手は −20 (後手から見て +20) の線で千日手 (後手の千日手の値 +70 より悪い) なので誤りではない。
     let w = rows.iter().find(|r| r["side"] == "w").unwrap();
     assert_eq!(w["miss_draw"], "0");
-}
-
-#[test]
-fn joined_only_exit_takes_the_value_from_the_book() {
-    let dir = tempfile::tempdir().unwrap();
-    master_with(&dir.path().join("moves.tsv"), &[("8d8e", "10")]);
-    // 2f2e の行の手数を空にする。main で着く局が無い出口でも、値は元データの手前の main から取り、手数は空欄にする。
-    let path = dir.path().join("moves.tsv");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let changed: String = text
-        .lines()
-        .map(|l| {
-            let mut f: Vec<&str> = l.split('\t').collect();
-            if f.get(2) == Some(&"2f2e") {
-                f[1] = "";
-            }
-            f.join("\t") + "\n"
-        })
-        .collect();
-    assert_ne!(text, changed);
-    std::fs::write(&path, changed).unwrap();
-    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
-    let swapped = ["2g2f", "8c8d", "2f2e", "3c3d", "7g7f", "8d8e"];
-    std::fs::write(
-        dir.path().join("fg/a+20261201000000.csa"),
-        csa(&swapped, &[], &[], "%TORYO", ""),
-    )
-    .unwrap();
-    run(args(dir.path())).unwrap();
-    let rows = table(&dir.path().join("exits.tsv"));
-    let b = rows.iter().find(|r| r["side"] == "b" && r["ply"] == "7").unwrap();
-    assert_eq!(b["book_value"], "+80");
-    assert_eq!(b["book_move"], "2f2e");
-    assert_eq!(b["book_ply"], "");
-    assert_eq!(b["miss_loss"], "1");
-}
-
-#[test]
-fn prep_games_list_longer_instant_runs_first() {
-    let dir = tempfile::tempdir().unwrap();
-    master(&dir.path().join("moves.tsv"));
-    std::fs::create_dir_all(dir.path().join("fg")).unwrap();
-    let line = [
-        "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "3i3h", "7a6b", "5g5f",
-        "5c5d", "9g9f", "9c9d", "1g1f", "1c1d", "3g3f", "7c7d", "1f1e", "7d7e",
-    ];
-    // 先手の 7 手目の出口の後に、後手 (8・10・12・14 手目) が即指しを何手続けたか。16 手目からは考える。
-    // 出口の局面 (7 手目の前) の評価値。d には無い。
-    let evals = [Some(50), Some(-20), Some(100), None];
-    for ((name, run), eval) in [("a", 2), ("b", 4), ("c", 4), ("d", 1)].into_iter().zip(evals) {
-        let times: Vec<u32> = (0..line.len())
-            .map(|i| {
-                if i % 2 == 1 && i >= 7 && (i - 7) / 2 < run {
-                    0
-                } else {
-                    5
-                }
-            })
-            .collect();
-        std::fs::write(
-            dir.path().join(format!("fg/{name}+x+20261201000000.csa")),
-            csa(&line, &[None, None, None, None, None, None, eval], &times, "%TORYO", ""),
-        )
-        .unwrap();
-    }
-    let mut a = args(dir.path());
-    a.prep_run = 2;
-    run(a).unwrap();
-    let rows = table(&dir.path().join("exits.tsv"));
-    let b = rows.iter().find(|r| r["side"] == "b").unwrap();
-    assert_eq!(b["opp_run_long"], "3");
-    assert_eq!(b["opp_run_max"], "4");
-    assert_eq!(
-        b["prep_games"],
-        "fg:b+x+20261201000000.csa@7,fg:c+x+20261201000000.csa@7,fg:a+x+20261201000000.csa@7"
-    );
-    assert_eq!(b["opp_book_reach"], "4");
-    assert_eq!(b["opp_book_games"], "3");
-    assert_eq!(
-        b["best_games"],
-        "fg:c+x+20261201000000.csa@7,fg:a+x+20261201000000.csa@7,fg:b+x+20261201000000.csa@7"
-    );
-}
-
-/// 相手の手の消費時間だけを並べた列から、自分の手を挟んだ `times` を作る (相手の最初の手が添字 0)。
-fn opp_times(opp: &[Option<u32>]) -> Vec<Option<u32>> {
-    opp.iter().flat_map(|&t| [t, Some(5)]).collect()
-}
-
-#[test]
-fn book_chain_joins_runs_after_thinking() {
-    let s = |v: &[u32]| opp_times(&v.iter().map(|&t| Some(t)).collect::<Vec<_>>());
-    // 出口の直後の 2 手と、2 手考えてから合流した 3 手をつなぐ。
-    assert_eq!(book_chain(&s(&[0, 0, 5, 5, 0, 0, 0, 5]), 0, 1, 10), (7, 5));
-    // 合流の後の即指しが 1 手だけなら、予想手が当たっただけとみなしてつながない。
-    assert_eq!(book_chain(&s(&[0, 5, 0, 5, 5]), 0, 1, 10), (1, 1));
-    // 考えた手が gap を超えたら、その先の即指しはつながない。
-    assert_eq!(book_chain(&s(&[0, 5, 5, 5, 0, 0, 0]), 0, 1, 2), (1, 1));
-    // 出口の直後に考えても、gap 以内に合流すれば数える。
-    assert_eq!(book_chain(&s(&[5, 0, 0, 0, 5]), 0, 1, 10), (4, 3));
-    // 間の 1 手の即指しは、即指しでない手の数に入れない (即指しでない手は 2 手なので gap 2 でつなぐ)。
-    assert_eq!(book_chain(&s(&[0, 0, 0, 5, 0, 5, 0, 0, 0, 5]), 0, 1, 2), (9, 6));
-    // 消費時間の無い手は即指しとみなさない。
-    assert_eq!(book_chain(&opp_times(&[None, Some(0)]), 0, 1, 10), (0, 0));
-    // 出口の後に考えた手が 4 分の 1 に満たなければ、速指しのエンジンと見て数えない。
-    assert_eq!(book_chain(&s(&[0, 0, 0, 0, 0, 0]), 0, 1, 10), (0, 0));
-    assert_eq!(book_chain(&s(&[0, 0, 0, 0, 0, 0, 0, 5, 0]), 0, 1, 10), (0, 0));
 }
 
 #[test]

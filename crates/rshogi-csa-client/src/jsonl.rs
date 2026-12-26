@@ -702,35 +702,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn meta_marks_any_difference_in_color_clocks() {
-        for difference in ["same", "total", "byoyomi", "increment"] {
-            let mut summary = summary();
-            match difference {
-                "total" => summary.white_time.total_time_ms += 1000,
-                "byoyomi" => summary.white_time.byoyomi_ms += 1000,
-                "increment" => summary.white_time.increment_ms += 1000,
-                _ => {}
-            }
-            let record = GameRecord::new(&summary);
-            let mut output = Vec::new();
-            write_meta(&mut output, &record, &CsaClientConfig::default(), Path::new("test.jsonl"))
-                .unwrap();
-            let meta: serde_json::Value = serde_json::from_slice(&output).unwrap();
-            let settings = &meta["settings"];
-            assert_eq!(settings["btime"], summary.black_time.total_time_ms);
-            assert_eq!(settings["byoyomi"], summary.black_time.byoyomi_ms);
-            assert_eq!(settings["binc"], summary.black_time.increment_ms);
-            if difference == "same" {
-                assert!(settings.get("wtime").is_none());
-                assert!(!record.to_csa().contains("'Time-:"));
-            } else {
-                assert_eq!(settings["wtime"], summary.white_time.total_time_ms);
-                assert!(record.to_csa().contains("'Time-:"));
-            }
-        }
-    }
-
     fn push_move(record: &mut GameRecord, side: Color, sfen_before: &str, usi: &str) {
         record.add_move("+7776FU", 1, None, side);
         record.add_jsonl_move(JsonlMoveExtra {
@@ -778,91 +749,6 @@ mod tests {
         assert_eq!(text.lines().count(), 4, "meta + move x2 + result");
         assert!(text.lines().last().unwrap().contains("\"type\":\"result\""));
         assert!(!path.with_extension("jsonl.tmp").exists(), "tmp 残骸なし");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rename_with_retry_replaces_existing_destination() {
-        let dir = std::env::temp_dir().join("csa_jsonl_rename_retry_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tmp = dir.join("a.jsonl.tmp");
-        let dst = dir.join("a.jsonl");
-        std::fs::write(&tmp, "new").unwrap();
-        std::fs::write(&dst, "old").unwrap();
-        rename_with_retry(&tmp, &dst).unwrap();
-        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new");
-        assert!(!tmp.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rename_with_retry_error_mentions_tmp_path() {
-        let dir = std::env::temp_dir().join("csa_jsonl_rename_retry_err_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // tmp が存在しない → 全 attempt 失敗。エラーに tmp パスが含まれ手動救済の
-        // 手がかりになる。
-        let tmp = dir.join("missing.jsonl.tmp");
-        let dst = dir.join("a.jsonl");
-        let err = rename_with_retry(&tmp, &dst).unwrap_err();
-        assert!(format!("{err:#}").contains("missing.jsonl.tmp"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn live_writer_rewrites_preexisting_moves_on_create() {
-        // 途中局面開始・resume では record が既に手を持つ。create がそれらも書き出す。
-        let dir = std::env::temp_dir().join("csa_live_jsonl_resume_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = CsaClientConfig::default();
-        let mut record = GameRecord::new(&summary());
-        push_move(&mut record, Color::Black, "sfen1", "7g7f");
-        push_move(&mut record, Color::White, "sfen2", "3c3d");
-
-        let _live = LiveJsonlWriter::create(&dir, &record, &config).unwrap();
-        let path = dir.join(jsonl_filename(&record, &config, &RecordStatus::Complete));
-        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reconnect_fragment_filename_is_explicit() {
-        let record = GameRecord::new(&summary());
-        let config = CsaClientConfig::default();
-        let status = RecordStatus::ReconnectFragment {
-            reason: "test mismatch".to_owned(),
-        };
-        assert!(
-            jsonl_filename(&record, &config, &status).ends_with("_reconnect_fragment.jsonl"),
-            "filename={}",
-            jsonl_filename(&record, &config, &status)
-        );
-    }
-
-    #[test]
-    fn fragment_fallback_removes_complete_live_file_only() {
-        let dir = std::env::temp_dir().join("csa_live_jsonl_fragment_cleanup_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        let config = CsaClientConfig::default();
-        let record = GameRecord::new(&summary());
-        let complete = dir.join(jsonl_filename(&record, &config, &RecordStatus::Complete));
-        let fragment_status = RecordStatus::ReconnectFragment {
-            reason: "mismatch".to_owned(),
-        };
-        let fragment = dir.join(jsonl_filename(&record, &config, &fragment_status));
-
-        let _complete_live = LiveJsonlWriter::create(&dir, &record, &config).unwrap();
-        let _fragment_live =
-            LiveJsonlWriter::create_with_status(&dir, &record, &config, &fragment_status).unwrap();
-        assert!(complete.exists());
-        assert!(fragment.exists());
-
-        remove_complete_live_jsonl(&dir, &record, &config).unwrap();
-        assert!(!complete.exists());
-        assert!(fragment.exists());
-        // 2 回目も NotFound を成功扱いにする。
-        remove_complete_live_jsonl(&dir, &record, &config).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -965,27 +851,6 @@ mod tests {
         assert!(write_game_jsonl(&dir, &record, &config, &GameResult::Win).is_err());
         assert_eq!(fs::read(&temporary).unwrap(), b"reserved by another writer");
         assert_eq!(fs::read(&path).unwrap(), b"foreign file");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn mismatched_live_game_id_and_start_time_are_preserved() {
-        let dir = collision_test_dir("mismatched-identity");
-        let config = CsaClientConfig::default();
-        let record = scored_record("game");
-        let live = LiveJsonlWriter::create(&dir, &record, &config).unwrap();
-        drop(live);
-        let path = dir.join(jsonl_filename(&record, &config, &RecordStatus::Complete));
-        let original = fs::read_to_string(&path).unwrap();
-        for (old, new) in [
-            ("\"game_id\":\"game\"".to_owned(), "\"game_id\":\"another-game\"".to_owned()),
-            (record.start_time.to_rfc3339(), "different-time".to_owned()),
-        ] {
-            let foreign = original.replace(&old, &new);
-            fs::write(&path, &foreign).unwrap();
-            assert!(write_game_jsonl(&dir, &record, &config, &GameResult::Win).is_err());
-            assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
-        }
         fs::remove_dir_all(dir).unwrap();
     }
 

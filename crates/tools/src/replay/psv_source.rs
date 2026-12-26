@@ -284,18 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn build_index_handles_draw() {
-        let records = [
-            record(Color::Black, 1, 0, 1, 0),
-            record(Color::White, 2, 0, 0, 0),
-        ];
-        let f = write_psv(&records);
-        let index = PsvSource::new(f.path()).build_index().expect("build_index");
-        assert_eq!(index.entries.len(), 1);
-        assert_eq!(index.entries[0].outcome, Some(GameOutcomeView::Draw));
-    }
-
-    #[test]
     fn load_game_reads_only_requested_range() {
         let records = [
             record(Color::Black, 1, 10, 1, 0),
@@ -314,15 +302,5 @@ mod tests {
 
         let game2 = source.load_game(&index, &index.entries[1]).expect("load_game");
         assert_eq!(game2.moves.len(), 1);
-    }
-
-    #[test]
-    fn warns_on_implausibly_short_average_game_length() {
-        // 全レコードが ply=1 (常にリセット扱い) = 1局1レコードのシャッフル済みプール相当。
-        let records: Vec<[u8; 40]> = (0..20).map(|_| record(Color::Black, 1, 0, 1, 0)).collect();
-        let f = write_psv(&records);
-        let index = PsvSource::new(f.path()).build_index().expect("build_index");
-        assert_eq!(index.entries.len(), 20);
-        assert!(!index.warnings.is_empty(), "shuffled pool であることが警告されるべき");
     }
 }

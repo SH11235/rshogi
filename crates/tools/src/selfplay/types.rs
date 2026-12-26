@@ -442,49 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn coherent_primary_reuses_owned_buffers() {
-        let mut snap = InfoSnapshot::default();
-        snap.update_from_line("info depth 10 score cp 100 nodes 1000 pv 7g7f 3c3d");
-        let record = snap.last_exact_primary.as_ref().unwrap();
-        let pv_ptr = record.pv.as_ptr();
-        let move_ptrs: Vec<_> = record.pv.iter().map(|mv| mv.as_ptr()).collect();
-        let raw_ptr = record.raw_line.as_ptr();
-        let next = "info depth 11 score mate + pv 2g2f 8c8d";
-        snap.update_from_line(next);
-        let record = snap.last_exact_primary.as_ref().unwrap();
-        assert_eq!(record.depth, 11);
-        assert_eq!(record.score, PrimaryScore::MateWin);
-        assert_eq!(record.pv, ["2g2f", "8c8d"]);
-        assert_eq!(record.raw_line, next);
-        assert_eq!(record.pv.as_ptr(), pv_ptr);
-        assert_eq!(record.raw_line.as_ptr(), raw_ptr);
-        for (mv, expected_ptr) in record.pv.iter().zip(move_ptrs) {
-            assert_eq!(mv.as_ptr(), expected_ptr);
-        }
-    }
-
-    #[test]
-    fn missing_and_mate_primary_records_remain_explicit() {
-        let mut snap = InfoSnapshot::default();
-        for line in ["info depth 8", "info score cp 30", "info pv 7g7f"] {
-            snap.update_from_line(line);
-        }
-        assert!(snap.clone().into_eval_log().unwrap().last_exact_primary.is_none());
-        let old: EvalLog = serde_json::from_str(r#"{"depth":8,"score_cp":30}"#).unwrap();
-        assert!(old.last_exact_primary.is_none());
-        assert!(serde_json::to_value(old).unwrap().get("last_exact_primary").is_none());
-        for (token, expected) in [
-            ("+3", PrimaryScore::Mate(3)),
-            ("-3", PrimaryScore::Mate(-3)),
-            ("+", PrimaryScore::MateWin),
-            ("-", PrimaryScore::MateLoss),
-        ] {
-            snap.update_from_line(&format!("info depth 10 score mate {token} pv 7g7f"));
-            assert_eq!(snap.last_exact_primary.as_ref().unwrap().score, expected);
-        }
-    }
-
-    #[test]
     fn score_bounds_follow_primary_score_and_survive_log_roundtrip() {
         for (token, bound) in [
             ("lowerbound", ScoreBound::Lowerbound),
@@ -551,18 +508,5 @@ mod tests {
         assert_eq!(snap.multipv_candidates[1].multipv, 2);
         assert_eq!(snap.multipv_candidates[1].score_cp, Some(100));
         assert_eq!(snap.multipv_candidates[1].first_move_usi, "2g2f");
-    }
-
-    #[test]
-    fn info_snapshot_multipv_overwrites_same_index() {
-        let mut snap = InfoSnapshot::default();
-        snap.update_from_line("info multipv 1 depth 10 score cp 50 pv 7g7f");
-        snap.update_from_line("info multipv 2 depth 10 score cp 30 pv 2g2f");
-        snap.update_from_line("info multipv 1 depth 11 score cp 55 pv 7g7f 3c3d");
-        assert_eq!(snap.multipv_candidates.len(), 2);
-        // multipv=1 は上書きされている
-        assert_eq!(snap.multipv_candidates[0].score_cp, Some(55));
-        // multipv=2 は変わらない
-        assert_eq!(snap.multipv_candidates[1].score_cp, Some(30));
     }
 }

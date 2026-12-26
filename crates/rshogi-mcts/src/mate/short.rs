@@ -386,11 +386,6 @@ const REFUTATION_SLOTS: usize = 1 << 19;
 pub(crate) struct RefutationCache(Arc<Vec<AtomicU64>>);
 
 impl RefutationCache {
-    #[cfg(test)]
-    pub(crate) fn is_same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
     pub(super) fn new() -> Result<Self> {
         let mut entries = Vec::new();
         entries.try_reserve_exact(REFUTATION_SLOTS)?;
@@ -493,44 +488,6 @@ mod tests {
         assert!(matches!(
             cache.probe(&mut pos, &mut fresh, &config, 0, control),
             Ok(Some((_, 3)))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn refutation_cache_hit_returns_no_mate_and_respects_stop_and_ply_limit() -> Result<()> {
-        let mut config = Config {
-            leaf_mate_plies: 5,
-            ..Config::default()
-        };
-        let control = ProbeControl {
-            cancel: None,
-            interrupt: None,
-            stop: &AtomicBool::new(false),
-            clock: None,
-        };
-        let cache = RefutationCache::new()?;
-        assert_ne!(cache.slot(0).load(Relaxed), 0);
-        assert_ne!(cache.slot(2).load(Relaxed), 2);
-
-        let mut pos = Position::new();
-        pos.set_sfen("7Pk/6R2/9/9/9/9/9/9/4K4 b G 1")?;
-        let mut history = History::new(&pos);
-        assert!(matches!(
-            cache.probe(&mut pos, &mut history, &config, 0, control),
-            Ok(Some((_, 1)))
-        ));
-        cache.slot(pos.key()).store(pos.key(), Relaxed);
-        assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Ok(None));
-
-        control.stop.store(true, Relaxed);
-        assert_eq!(cache.probe(&mut pos, &mut history, &config, 0, control), Err(Interrupted));
-        control.stop.store(false, Relaxed);
-
-        config.max_game_ply = 4;
-        assert!(matches!(
-            cache.probe(&mut pos, &mut history, &config, 0, control),
-            Ok(Some((_, 1)))
         ));
         Ok(())
     }

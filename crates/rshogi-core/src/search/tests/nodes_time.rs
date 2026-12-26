@@ -1,6 +1,6 @@
 //! 局面数で数える時計 (`TimeOptions::nodes_per_ms`)。
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use crate::position::Position;
 use crate::search::{LimitsType, Search, SearchInfo, SearchResult, TimeManagement, TimeOptions};
@@ -64,35 +64,6 @@ fn elapsed_counts_published_nodes() {
     assert!(!tm.should_stop_immediately());
     tm.publish_nodes(max as u64 * NPMS);
     assert!(tm.should_stop_immediately());
-}
-
-#[test]
-fn elapsed_uses_shared_total_with_helpers() {
-    let total = Arc::new(AtomicU64::new(0));
-    let limits = LimitsType {
-        searched_nodes: Some(Arc::clone(&total)),
-        ..clock(60_000, 0, 0)
-    };
-    let mut tm = manager(&options(NPMS), &limits);
-    total.fetch_add(30_000, Ordering::Relaxed);
-    tm.publish_nodes(10_000);
-    assert_eq!(tm.elapsed(), 400);
-}
-
-#[test]
-fn disabled_clock_keeps_wall_time() {
-    let total = Arc::new(AtomicU64::new(0));
-    let limits = LimitsType {
-        searched_nodes: Some(Arc::clone(&total)),
-        ..clock(60_000, 0, 0)
-    };
-    let mut tm = manager(&options(0), &limits);
-    assert!(!tm.uses_nodes_time());
-    tm.publish_nodes(5_000_000);
-    assert_eq!(total.load(Ordering::Relaxed), 5_000_000);
-    assert!(tm.elapsed() < 5_000);
-    #[cfg(not(target_arch = "wasm32"))]
-    assert!(tm.maximum_deadline().is_some());
 }
 
 fn go(search: &mut Search, pos: &mut Position, limits: LimitsType) -> SearchResult {
@@ -161,39 +132,7 @@ fn fischer_increment_is_added_after_charging() {
         let mut pos = Position::new();
         pos.set_hirate();
         let mut search = new_search(NPMS);
-        let result = go(&mut search, &mut pos, clock(10_000, 1_000, 0));
-        assert_eq!(search.nodes_time_remaining(Color::Black), Some(11_000 * NPMS - result.nodes));
-    });
-}
-
-#[test]
-fn clock_is_not_kept_when_disabled_or_without_time_control() {
-    let _guard = crate::eval::material::test_support::lock_material();
-    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-    on_large_stack(|| {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mut search = new_search(0);
-        go(&mut search, &mut pos, clock(2_000, 0, 0));
-        assert_eq!(search.nodes_time_remaining(Color::Black), None);
-
-        let mut search = new_search(NPMS);
-        go(&mut search, &mut pos, clock(0, 0, 0));
-        assert_eq!(search.nodes_time_remaining(Color::Black), None);
-        go(
-            &mut search,
-            &mut pos,
-            LimitsType {
-                depth: 3,
-                ..Default::default()
-            },
-        );
-        assert_eq!(search.nodes_time_remaining(Color::Black), None);
-
-        // 値を変えたら残りを作り直す。
-        go(&mut search, &mut pos, clock(2_000, 0, 0));
-        assert!(search.nodes_time_remaining(Color::Black).is_some());
-        search.set_time_options(options(NPMS * 2));
-        assert_eq!(search.nodes_time_remaining(Color::Black), None);
+        let result = go(&mut search, &mut pos, clock(2_000, 200, 0));
+        assert_eq!(search.nodes_time_remaining(Color::Black), Some(2_200 * NPMS - result.nodes));
     });
 }

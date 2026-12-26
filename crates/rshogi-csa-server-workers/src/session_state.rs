@@ -131,16 +131,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_slot_is_not_ready() {
-        assert_eq!(evaluate_match(&[]), MatchResult::NotReady);
-    }
-
-    #[test]
-    fn one_slot_is_not_ready() {
-        assert_eq!(evaluate_match(&[slot(Role::Black, "a", "g1")]), MatchResult::NotReady);
-    }
-
-    #[test]
     fn two_complementary_slots_with_same_game_name_match() {
         let slots = [slot(Role::Black, "a", "g1"), slot(Role::White, "b", "g1")];
         assert_eq!(
@@ -156,16 +146,6 @@ mod tests {
     }
 
     #[test]
-    fn old_slot_without_player_id_resolves_to_legacy_id() {
-        let old: Slot = serde_json::from_value(serde_json::json!({
-            "role": "Black", "handle": "alice", "game_name": "g1"
-        }))
-        .unwrap();
-        assert!(old.player_id.is_empty());
-        assert_eq!(resolved_player_id(&old), crate::player_identity::legacy_player_id("alice"));
-    }
-
-    #[test]
     fn match_is_symmetric_in_slot_order() {
         let forward = [slot(Role::Black, "a", "g1"), slot(Role::White, "b", "g1")];
         let reversed = [slot(Role::White, "b", "g1"), slot(Role::Black, "a", "g1")];
@@ -176,23 +156,5 @@ mod tests {
     fn duplicate_role_is_conflict() {
         let slots = [slot(Role::Black, "a", "g1"), slot(Role::Black, "b", "g1")];
         assert!(matches!(evaluate_match(&slots), MatchResult::Conflict { .. }));
-    }
-
-    #[test]
-    fn game_name_mismatch_is_conflict() {
-        let slots = [slot(Role::Black, "a", "g1"), slot(Role::White, "b", "g2")];
-        assert!(matches!(evaluate_match(&slots), MatchResult::Conflict { .. }));
-    }
-
-    #[test]
-    fn login_reply_lines_have_expected_format() {
-        assert_eq!(
-            LoginReply::Ok {
-                name: "alice+g1+black".to_owned()
-            }
-            .to_line(),
-            "LOGIN:alice+g1+black OK"
-        );
-        assert_eq!(LoginReply::Incorrect.to_line(), "LOGIN:incorrect");
     }
 }

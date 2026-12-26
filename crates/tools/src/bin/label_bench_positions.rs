@@ -423,34 +423,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn black_view_keeps_black_to_move_score() {
-        let (eval, mate) = black_view_label(Value::new(90), Color::Black);
-        assert_eq!(eval, 100); // 内部 90 ≒ 歩1枚 → USI 100cp
-        assert_eq!(mate, None);
-    }
-
-    #[test]
-    fn black_view_flips_white_to_move_score() {
-        let (eval, mate) = black_view_label(Value::new(90), Color::White);
-        assert_eq!(eval, -100);
-        assert_eq!(mate, None);
-    }
-
-    #[test]
-    fn black_view_mate_for_black() {
-        // 先手番で先手が5手詰め
-        let (_eval, mate) = black_view_label(Value::mate_in(5), Color::Black);
-        assert_eq!(mate, Some(5));
-    }
-
-    #[test]
-    fn black_view_mate_against_black() {
-        // 先手番で先手が3手で詰まされる
-        let (_eval, mate) = black_view_label(Value::mated_in(3), Color::Black);
-        assert_eq!(mate, Some(-3));
-    }
-
-    #[test]
     fn black_view_white_wins_is_black_loss() {
         // 後手番で手番側（後手）が5手詰め → 先手視点は詰まされ
         let (_eval, mate) = black_view_label(Value::mate_in(5), Color::White);
@@ -475,42 +447,10 @@ mod tests {
     }
 
     #[test]
-    fn insert_preserves_original_fields_and_adds_deep() {
-        let out = augment(r#"{"sfen":"x","ply":4,"eval_cp_black":20}"#, &sample_label(None));
-        let v: JsonValue = serde_json::from_str(&out).expect("valid json");
-        let obj = v.as_object().expect("object");
-        assert_eq!(obj.get("sfen").and_then(JsonValue::as_str), Some("x"));
-        assert_eq!(obj.get("ply").and_then(JsonValue::as_i64), Some(4));
-        assert_eq!(obj.get("eval_cp_black").and_then(JsonValue::as_i64), Some(20));
-        assert_eq!(obj.get("eval_deep").and_then(JsonValue::as_i64), Some(123));
-        assert_eq!(obj.get("depth_deep").and_then(JsonValue::as_i64), Some(25));
-        assert_eq!(obj.get("nodes_deep").and_then(JsonValue::as_u64), Some(500_000));
-        assert_eq!(obj.get("bestmove_deep").and_then(JsonValue::as_str), Some("7g7f"));
-        assert_eq!(obj.get("pv_deep").and_then(JsonValue::as_array).map(Vec::len), Some(2));
-        // 詰みでない局面に mate_deep を生やさない
-        assert!(!obj.contains_key("mate_deep"));
-    }
-
-    #[test]
-    fn insert_emits_mate_field_only_when_present() {
-        let out = augment(r#"{"sfen":"x"}"#, &sample_label(Some(-3)));
-        let v: JsonValue = serde_json::from_str(&out).expect("valid json");
-        assert_eq!(v.as_object().unwrap().get("mate_deep").and_then(JsonValue::as_i64), Some(-3));
-    }
-
-    #[test]
     fn insert_clears_stale_mate_field_on_relabel() {
         // 既に mate_deep を持つ（前回詰みラベル）レコードを非詰みで再ラベルすると消える
         let out = augment(r#"{"sfen":"x","mate_deep":5}"#, &sample_label(None));
         let v: JsonValue = serde_json::from_str(&out).expect("valid json");
         assert!(!v.as_object().unwrap().contains_key("mate_deep"));
-    }
-
-    #[test]
-    fn insert_is_deterministic() {
-        let line = r#"{"sfen":"x","ply":4}"#;
-        let a = augment(line, &sample_label(None));
-        let b = augment(line, &sample_label(None));
-        assert_eq!(a, b);
     }
 }

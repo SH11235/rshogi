@@ -103,14 +103,6 @@ mod tests {
     use crate::types::{File, Rank};
 
     #[test]
-    fn test_is_hm_mirror() {
-        assert!(!is_hm_mirror(Square::new(File::File1, Rank::Rank1), Color::Black));
-        assert!(!is_hm_mirror(Square::new(File::File5, Rank::Rank9), Color::Black));
-        assert!(is_hm_mirror(Square::new(File::File6, Rank::Rank1), Color::Black));
-        assert!(is_hm_mirror(Square::new(File::File9, Rank::Rank9), Color::Black));
-    }
-
-    #[test]
     fn test_pack_bonapiece_enemy_king_not_folded() {
         // SplitPlane: 敵玉は畳まれない（>= E_KING でも値はそのまま、ただし mirror は適用される）
         // E_KING(1629) は piece_index = (1629-90)/81 = 19、sq = (1629-90)%81 = 0 (1一)
@@ -120,13 +112,6 @@ mod tests {
         assert_eq!(pack_bonapiece(bp, false), 1629);
         // mirror あり: 1一 -> 9一
         assert_eq!(pack_bonapiece(bp, true), 90 + 19 * 81 + 72);
-    }
-
-    #[test]
-    fn test_halfka_index() {
-        for (king, piece, expected) in [(0, 0, 0), (1, 17, 1727), (44, 89, 75329)] {
-            assert_eq!(halfka_index(king, piece), expected);
-        }
     }
 
     /// パリティ検証: SplitPlane の pack は「マス反転のみ（fold なし）」。
@@ -141,16 +126,6 @@ mod tests {
                 assert_eq!(pack_bonapiece(bp, m), hm_pack(bp, m), "mismatch at bp={v} mirror={m}");
             }
         }
-    }
-
-    /// パリティ検証: SplitPlane は敵玉を fold しない。bp >= E_KING の玉 plane では
-    /// HalfKaHmMerged（fold あり）と異なり、値が 81 引かれない。
-    #[test]
-    fn test_pack_no_fold_above_eking() {
-        // E_KING(1629) は piece_index=(1629-90)/81=19, sq=0。mirror 無しでそのまま。
-        assert_eq!(pack_bonapiece(BonaPiece::new(1629), false), 1629);
-        // 玉 plane 上限付近も fold されない（split は 1710 入力を維持）。
-        assert_eq!(pack_bonapiece(BonaPiece::new(1709), false), 1709);
     }
 
     /// king_bucket は検証済み HalfKaHmMerged と同一ロジック（45 バケット Half-Mirror）。

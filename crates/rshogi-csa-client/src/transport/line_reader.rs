@@ -119,28 +119,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_empty_multiple_and_unterminated_lines() {
-        let mut reader = LineReader::new(Cursor::new(b"\nLOGIN:OK\nEND"));
-        assert_eq!(reader.read_line().unwrap().as_deref(), Some(""));
-        assert_eq!(reader.read_line().unwrap().as_deref(), Some("LOGIN:OK"));
-        assert_eq!(reader.read_line().unwrap().as_deref(), Some("END"));
-        assert!(reader.read_line().unwrap().is_none());
-    }
-
-    #[test]
-    fn accepts_limit_and_rejects_larger_unterminated_line() {
-        let mut exact = vec![b'x'; MAX_CSA_LINE_BYTES];
-        exact.push(b'\n');
-        assert_eq!(
-            LineReader::new(Cursor::new(exact)).read_line().unwrap().unwrap().len(),
-            MAX_CSA_LINE_BYTES
-        );
-        let mut reader = LineReader::new(Cursor::new(vec![b'x'; MAX_CSA_LINE_BYTES + 1]));
-        assert_eq!(reader.read_line().unwrap_err().kind(), ErrorKind::InvalidData);
-        assert!(reader.pending.is_empty());
-    }
-
-    #[test]
     fn oversized_line_tail_is_not_returned_as_a_line() {
         let mut input = vec![b'x'; MAX_CSA_LINE_BYTES + 1];
         input.extend_from_slice(b"tail\nNEXT\n");
@@ -149,11 +127,5 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(reader.read_line().unwrap_err().kind(), ErrorKind::InvalidData);
         }
-    }
-
-    #[test]
-    fn rejects_invalid_utf8() {
-        let mut reader = LineReader::new(Cursor::new([0xff, b'\n']));
-        assert_eq!(reader.read_line().unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

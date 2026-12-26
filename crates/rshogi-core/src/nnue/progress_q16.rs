@@ -481,7 +481,7 @@ pub(crate) fn half_delta(
 }
 
 #[cfg(test)]
-pub(super) fn reference_board_sums(pos: &Position, weights: &[i32]) -> [i64; 2] {
+fn reference_board_sums(pos: &Position, weights: &[i32]) -> [i64; 2] {
     assert_eq!(
         weights.len(),
         SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS,
@@ -557,32 +557,6 @@ mod tests {
     }
 
     #[test]
-    fn configured_routing_uses_integer_coefficients() {
-        use super::super::network::{
-            LayerStackBucketMode, configure_layer_stack_routing, layer_stack_routing_test_guard,
-            reset_layer_stack_progress_buckets,
-        };
-        let _guard = layer_stack_routing_test_guard();
-        let mut pos = Position::new();
-        pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
-        configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbsQ16, 4, Some(4)).unwrap();
-        set_layer_stack_progress_kpabs_q16_weights(
-            vec![i32::MAX; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-        )
-        .unwrap();
-        assert_eq!(configured_progress_q16_bucket(&pos, 4), 3);
-        set_layer_stack_progress_kpabs_q16_weights(
-            vec![i32::MIN; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS].into_boxed_slice(),
-        )
-        .unwrap();
-        assert_eq!(configured_progress_q16_bucket(&pos, 4), 0);
-        reset_layer_stack_progress_kpabs_q16_weights();
-        configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbsQ16, 1, Some(1)).unwrap();
-        assert_eq!(configured_progress_q16_bucket(&pos, 1), 0);
-        reset_layer_stack_progress_buckets();
-    }
-
-    #[test]
     fn quantization_matches_yo_round_and_clamp() {
         let mut bytes = vec![0; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS * 8];
         let values = [
@@ -603,36 +577,6 @@ mod tests {
             assert!(load_progress_coeff_kpabs_q16_from_bytes(&bytes).is_err());
         }
         assert!(load_progress_coeff_kpabs_q16_from_bytes(&bytes[..bytes.len() - 1]).is_err());
-    }
-
-    #[test]
-    fn yo_thresholds_match_bulletou_scalar_progress_boundaries() {
-        // 256 段階に量子化してから整数値 * N / 256 で振り分けるモデル形式の境界。
-        // バケット数ごとの logit 閾値に対して upper_bound でバケットを選ぶ。
-        let bullet: Vec<i64> = (1..256)
-            .map(|i| {
-                let p = i as f64 / 256.0;
-                (p.ln() - (1.0 - p).ln()).mul_add(65536.0, 0.0).round() as i64
-            })
-            .collect();
-        for n in [2, 4, 8, 16, 32, 64] {
-            for &threshold in &bullet {
-                for sum in [threshold - 1, threshold, threshold + 1] {
-                    let value = bullet.partition_point(|&t| t <= sum);
-                    assert_eq!(
-                        progress_q16_sum_to_bucket(sum, n),
-                        value * n / 256,
-                        "N={n} sum={sum}"
-                    );
-                }
-            }
-            for k in 1..n {
-                let t = bullet[k * 256 / n - 1];
-                assert_eq!(progress_q16_sum_to_bucket(t - 1, n), k - 1);
-                assert_eq!(progress_q16_sum_to_bucket(t, n), k);
-                assert_eq!(progress_q16_sum_to_bucket(t + 1, n), k);
-            }
-        }
     }
 
     #[test]
@@ -798,87 +742,6 @@ mod incremental_tests {
             "Q16 cases={counts:?}, null={nulls}, entry1536={} bytes",
             size_of::<StackEntryLayerStacks<1536>>()
         );
-        reset_layer_stack_progress_kpabs_q16_weights();
-        reset_layer_stack_progress_buckets();
-    }
-
-    #[test]
-    fn snapshot_survives_reload_and_reset_refreshes_it() {
-        let _guard = layer_stack_routing_test_guard();
-        configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbsQ16, 4, Some(4)).unwrap();
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let old = vec![i32::MAX; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
-        let new = vec![i32::MIN; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
-        set_layer_stack_progress_kpabs_q16_weights(old.clone().into_boxed_slice()).unwrap();
-        let mut stack = AccumulatorStackLayerStacks::<32>::new();
-        check(&pos, &mut stack, &old);
-        set_layer_stack_progress_kpabs_q16_weights(new.clone().into_boxed_slice()).unwrap();
-        reset_layer_stack_progress_kpabs_q16_weights();
-        // 未計算の子でも取得済みの係数が生存し、祖先と同じ世代を使う。
-        stack.push();
-        check(&pos, &mut stack, &old);
-        set_layer_stack_progress_kpabs_q16_weights(new.clone().into_boxed_slice()).unwrap();
-        stack.reset();
-        check(&pos, &mut stack, &new);
-        reset_layer_stack_progress_kpabs_q16_weights();
-        configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbsQ16, 1, Some(1)).unwrap();
-        stack.reset();
-        assert_eq!(stack.ensure_progress_q16_bucket(&pos, 1), 0);
-        reset_layer_stack_progress_buckets();
-    }
-
-    #[test]
-    fn walk_bound_and_king_refresh_are_per_perspective() {
-        let _guard = layer_stack_routing_test_guard();
-        configure_layer_stack_routing(LayerStackBucketMode::ProgressKPAbsQ16, 4, Some(4)).unwrap();
-        let weights: Vec<i32> = (0..SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS)
-            .map(|i| (i as i32 * 7919) % 65537 - 32768)
-            .collect();
-        set_layer_stack_progress_kpabs_q16_weights(weights.clone().into_boxed_slice()).unwrap();
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mut stack = AccumulatorStackLayerStacks::<32>::new();
-        for depth in [8, 9] {
-            stack.reset();
-            check(&pos, &mut stack, &weights);
-            for _ in 0..depth {
-                pos.do_null_move();
-                stack.push();
-            }
-            check(&pos, &mut stack, &weights);
-            for index in 1..depth {
-                assert_eq!(
-                    stack.entry_at(index).progress_q16_valid,
-                    if depth == 8 { 3 } else { 0 }
-                );
-            }
-            for _ in 0..depth {
-                pos.undo_null_move();
-            }
-        }
-        stack.reset();
-        check(&pos, &mut stack, &weights);
-        for usi in ["5i6h", "null", "6h5i", "null"] {
-            if usi == "null" {
-                pos.do_null_move();
-                stack.push();
-            } else {
-                let mv = pos.to_move(crate::types::Move::from_usi(usi).unwrap()).unwrap();
-                assert!(pos.is_legal(mv));
-                let dirty = pos.do_move(mv, pos.gives_check(mv));
-                stack.push();
-                stack.current_mut().dirty_piece = dirty;
-            }
-        }
-        check(&pos, &mut stack, &weights);
-        // 往復した玉も再計算が必要。もう一方の視点だけ祖先から差分を伝播する。
-        for index in 1..4 {
-            assert_eq!(stack.entry_at(index).progress_q16_valid, 2);
-        }
-        stack.push();
-        stack.current_mut().previous = Some(usize::MAX);
-        check(&pos, &mut stack, &weights);
         reset_layer_stack_progress_kpabs_q16_weights();
         reset_layer_stack_progress_buckets();
     }

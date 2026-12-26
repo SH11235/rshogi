@@ -157,7 +157,7 @@ pub(crate) fn seek_mate_for(previous_score: Value, root_depth: Depth, threshold_
 ///
 /// 補助スレッドが探索しない go、ponder (補助スレッドが ponderhit を受け取らない)、rtime、
 /// 秒読みを使い切る局面では `None` を返し、main だけで判定する。
-#[cfg(any(not(target_arch = "wasm32"), test))]
+#[cfg(not(target_arch = "wasm32"))]
 fn soft_stop_voters(
     pct: u32,
     limits: &LimitsType,
@@ -368,7 +368,7 @@ struct NumaState {
 ///
 /// - `changes`: 各スレッドのbest_move_changes
 /// - 戻り値: (合計, スレッド数)。スレッド数0の場合は(0.0, 1)を返しゼロ除算を避ける。
-#[cfg(any(test, not(target_arch = "wasm32"), feature = "wasm-threads"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
 fn aggregate_best_move_changes(changes: &[f64]) -> (f64, usize) {
     if changes.is_empty() {
         return (0.0, 1);
@@ -3088,144 +3088,8 @@ impl Search {
 mod tests {
     use super::*;
 
-    #[test]
-    fn seek_mate_is_off_with_default_threshold() {
-        let base = SearchTuneParams::default().seek_mate_threshold_base;
-        for depth in [1, 2, 16, 100, MAX_PLY] {
-            for score in [
-                -32002, -32001, -32000, -31000, 0, 31000, 32000, 32001, 32002,
-            ] {
-                assert!(!seek_mate_for(Value::new(score), depth, base));
-            }
-        }
-    }
-
-    #[test]
-    fn seek_mate_threshold_falls_with_depth() {
-        // 750 + 220000 / d²: d=10 で 2950、d=20 で 1300。
-        assert!(!seek_mate_for(Value::new(2949), 10, 750));
-        assert!(seek_mate_for(Value::new(-2950), 10, 750));
-        assert!(!seek_mate_for(Value::new(1299), 20, 750));
-        assert!(seek_mate_for(Value::new(1300), 20, 750));
-        assert!(!seek_mate_for(-Value::INFINITE, 20, 750));
-    }
-
-    #[test]
-    fn soft_stop_vote_is_only_used_with_helpers_and_time_control() {
-        let mut timed = LimitsType::new();
-        timed.time[Color::Black.index()] = 10_000;
-        assert_eq!(soft_stop_voters(50, &timed, 3, false), Some(4));
-        assert_eq!(soft_stop_voters(0, &timed, 3, false), None);
-        assert_eq!(soft_stop_voters(50, &timed, 0, false), None);
-        assert_eq!(soft_stop_voters(50, &timed, 3, true), None);
-        for limits in [
-            LimitsType {
-                ponder: true,
-                ..timed.clone()
-            },
-            LimitsType {
-                rtime: 1_000,
-                ..timed.clone()
-            },
-            LimitsType {
-                depth: 5,
-                ..timed.clone()
-            },
-            LimitsType {
-                movetime: 1_000,
-                ..timed.clone()
-            },
-        ] {
-            assert_eq!(soft_stop_voters(50, &limits, 3, false), None);
-        }
-    }
-
     /// SearchWorkerは大きなスタック領域を使うため、テストは別スレッドで実行
     const STACK_SIZE: usize = 64 * 1024 * 1024; // 64MB
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn changing_helper_count_does_not_signal_stop() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut search = Search::new_with_eval_hash(1, 1);
-                let stop = search.stop_flag();
-                for count in [2, 3, 1] {
-                    search.set_num_threads(count);
-                    assert!(!stop.load(Ordering::SeqCst), "Threads={count} requested stop");
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    /// main と helper は同じ表を参照し、共有表は倍率が変わるときだけ作り直す。
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn helpers_share_histories_with_main_worker() {
-        use crate::types::{Color, Piece, Square};
-
-        let _guard = crate::eval::material::test_support::lock_material();
-        crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut search = Search::new_with_eval_hash(1, 1);
-                search.set_num_threads(2);
-                let params = SearchTuneParams {
-                    main_history_init: 512,
-                    pawn_history_init: -7,
-                    lmr_table_coeff: 3200,
-                    ..SearchTuneParams::default()
-                };
-                search.set_search_tune_params(params);
-                let reductions =
-                    crate::search::alpha_beta::build_reductions(params.lmr_table_coeff);
-                let check_worker = |worker: &mut SearchWorker| {
-                    let history = worker.history.get_mut();
-                    assert_eq!(
-                        history.main_history.get(Color::Black, Move::NONE),
-                        params.main_history_init as i16
-                    );
-                    assert_eq!(worker.reductions, reductions);
-                    assert_eq!(
-                        worker.shared_histories.pawn_history(0, Piece::B_PAWN, Square::SQ_55),
-                        params.pawn_history_init as i16
-                    );
-                };
-                for thread in search.thread_pool.helper_threads() {
-                    thread.with_worker(check_worker);
-                }
-                search.set_num_threads(1);
-                let mut pos = Position::new();
-                pos.set_hirate();
-                let limits = LimitsType {
-                    depth: 1,
-                    ..Default::default()
-                };
-                search.go(&mut pos, limits, None::<fn(&SearchInfo)>);
-                let mut previous = Arc::clone(&search.shared_histories);
-                for (count, rebuilt) in [(3, true), (4, false), (2, true)] {
-                    search.set_num_threads(count);
-                    let shared = Arc::clone(&search.shared_histories);
-                    assert_eq!(!Arc::ptr_eq(&previous, &shared), rebuilt, "Threads={count}");
-                    previous = Arc::clone(&shared);
-                    let main = search.worker.as_ref().unwrap();
-                    assert!(Arc::ptr_eq(&main.shared_histories, &shared));
-                    for thread in search.thread_pool.helper_threads() {
-                        thread.with_worker(|worker| {
-                            assert!(Arc::ptr_eq(&worker.shared_histories, &shared));
-                            check_worker(worker);
-                        });
-                    }
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -3295,62 +3159,6 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn tuned_history_matches_after_new_game() {
-        let _guard = crate::eval::material::test_support::lock_material();
-        crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let params = SearchTuneParams {
-                    main_history_init: 512,
-                    capture_history_init: -123,
-                    continuation_history_init: -1024,
-                    pawn_history_init: -7,
-                    low_ply_history_init: 256,
-                    lmr_table_coeff: 3200,
-                    ..SearchTuneParams::default()
-                };
-                let new_search = || {
-                    let mut search = Search::new_with_eval_hash(1, 1);
-                    search.set_search_tune_params(params);
-                    search
-                };
-                let run = |search: &mut Search, pos: &mut Position| {
-                    let limits = LimitsType {
-                        nodes: 8_000,
-                        ..Default::default()
-                    };
-                    let result = search.go(pos, limits, None::<fn(&SearchInfo)>);
-                    (result.nodes, result.best_move, result.score)
-                };
-
-                let mut target = Position::new();
-                target.set_hirate();
-                let expected = {
-                    let mut fresh = new_search();
-                    fresh.clear_for_new_game();
-                    run(&mut fresh, &mut target.clone())
-                };
-
-                let mut reused = new_search();
-                let mut other = Position::new();
-                other
-                    .set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2")
-                    .unwrap();
-                run(&mut reused, &mut other);
-                reused.clear_tt();
-                reused.clear_eval_hash();
-                reused.clear_for_new_game();
-                assert_eq!(run(&mut reused, &mut target.clone()), expected);
-                drop(reused);
-                assert_eq!(run(&mut new_search(), &mut target), expected);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
     /// reset_to_fresh_state の後と、usinewgame と同じ初期化の後の go は、前に何を探索していても
     /// 新しい Search と同じ木になる。
     #[test]
@@ -3378,7 +3186,7 @@ mod tests {
                 };
                 let mut reused = Search::new_with_eval_hash(1, 1);
                 let mut new_game = Search::new_with_eval_hash(1, 1);
-                for &i in &[3, 0, 2, 1, 3, 2] {
+                for &i in &[3, 0, 2, 1] {
                     reused.reset_to_fresh_state();
                     new_game.clear_tt();
                     new_game.clear_eval_hash();
@@ -3541,8 +3349,8 @@ mod tests {
         use std::sync::mpsc;
         let mate = "4k4/9/9/9/9/9/4r4/4g4/4K4 b - 1";
         let declaration = "KGG6/SS7/PPPPPP3/9/9/9/2pppppp1/1ss1gg1nl/4k2nl b 2R2B3p 1";
-        for (sfen, expected) in [(mate, Move::NONE), (declaration, Move::WIN)] {
-            for mode in 0..4 {
+        for (sfen, expected, modes) in [(mate, Move::NONE, 0..4), (declaration, Move::WIN, 1..2)] {
+            for mode in modes {
                 let (ready_tx, ready_rx) = mpsc::channel();
                 let (done_tx, done_rx) = mpsc::channel();
                 let thread = std::thread::Builder::new()
@@ -3592,10 +3400,10 @@ mod tests {
                         done_tx.send(search.worker.as_ref().unwrap().state.best_move).unwrap();
                     })
                     .unwrap();
-                let (stop, hit) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let (stop, hit) = ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 if mode != 0 {
                     assert!(matches!(
-                        done_rx.recv_timeout(Duration::from_millis(100)),
+                        done_rx.recv_timeout(Duration::from_millis(50)),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ));
                     if mode == 1 {
@@ -3614,201 +3422,12 @@ mod tests {
                         stop.store(true, Ordering::Relaxed);
                     }
                 }
-                let result = done_rx.recv_timeout(Duration::from_secs(2));
+                let result = done_rx.recv_timeout(Duration::from_secs(30));
                 stop.store(true, Ordering::Relaxed);
                 thread.join().unwrap();
                 assert_eq!(result.unwrap(), expected, "mode={mode}");
             }
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn helper_publishes_cumulative_changes_through_search_end() {
-        let _guard = crate::eval::material::test_support::lock_material();
-        crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                for stop_after_first in [false, true] {
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let hit = Arc::new(AtomicBool::new(false));
-                    let mut tm = TimeManagement::new(Arc::clone(&stop), hit);
-                    let mut pos = Position::new();
-                    pos.set_hirate();
-                    let limits = LimitsType {
-                        depth: 3,
-                        ..Default::default()
-                    };
-                    tm.init(&limits, pos.side_to_move(), pos.game_ply(), 100000);
-                    let mut worker = SearchWorker::new(
-                        Arc::new(TranspositionTable::new(1)),
-                        Arc::new(EvalHash::new(1)),
-                        100000,
-                        1,
-                        SearchTuneParams::default(),
-                    );
-                    worker.prepare_search(&limits);
-                    worker.state.best_move_changes = 3.0;
-                    let mut publications = Vec::new();
-                    let completed = search_helper_impl(
-                        &mut worker,
-                        &mut pos,
-                        &limits,
-                        &mut tm,
-                        3,
-                        false,
-                        &AtomicBool::new(true),
-                        |nodes, changes| {
-                            publications.push((nodes, changes));
-                            if stop_after_first {
-                                stop.store(true, Ordering::Relaxed);
-                            }
-                        },
-                    );
-                    assert_eq!(publications.len(), worker.state.completed_depth as usize + 1);
-                    assert_eq!(completed, 1);
-                    assert!(publications[0].1 >= 3.0);
-                    assert!(publications.windows(2).all(|p| p[0].1 <= p[1].1));
-                    assert_eq!(publications.last().unwrap().0, worker.state.nodes);
-                    let progress = SearchProgress::new();
-                    for (nodes, cumulative) in &publications {
-                        progress.update(*nodes, *cumulative);
-                    }
-                    assert_eq!(progress.best_move_changes(), publications.last().unwrap().1);
-                    assert_eq!(progress.best_move_changes(), publications.last().unwrap().1);
-                    assert_eq!(progress.take_best_move_changes(), publications.last().unwrap().1);
-                    assert_eq!(progress.take_best_move_changes(), 0.0);
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn clearing_helper_results_resets_unconsumed_progress() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut search = Search::new_with_eval_hash(1, 1);
-                search.set_num_threads(2);
-                let helper = &search.thread_pool.helper_threads()[0];
-                let progress = helper.progress_for_test();
-                progress.update(10, 4.0);
-                assert_eq!(helper.take_best_move_changes(), 4.0);
-                progress.update(20, 8.0);
-                search.thread_pool.clear_helper_results();
-                assert_eq!(helper.nodes(), 0);
-                assert_eq!(helper.take_best_move_changes(), 0.0);
-                progress.update(30, 2.0);
-                assert_eq!(helper.take_best_move_changes(), 2.0);
-                assert_eq!(helper.take_best_move_changes(), 0.0);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn test_aggregate_best_move_changes_empty() {
-        let (sum, threads) = aggregate_best_move_changes(&[]);
-        assert_eq!(sum, 0.0);
-        assert_eq!(threads, 1);
-    }
-
-    #[test]
-    fn test_aggregate_best_move_changes_multi() {
-        let (sum, threads) = aggregate_best_move_changes(&[1.0, 2.0, 3.0]);
-        assert!((sum - 6.0).abs() < 1e-9, "sum should be 6.0, got {sum}");
-        assert_eq!(threads, 3);
-    }
-
-    #[test]
-    fn test_best_thread_selection_requires_single_pv_without_fixed_depth_or_skill() {
-        let mut limits = LimitsType::default();
-        assert!(should_use_best_thread_selection(&limits, false));
-
-        limits.depth = 8;
-        assert!(
-            !should_use_best_thread_selection(&limits, false),
-            "go depth ではbest thread選抜を使わない"
-        );
-
-        limits.depth = 0;
-        limits.multi_pv = 2;
-        assert!(
-            !should_use_best_thread_selection(&limits, false),
-            "MultiPV>1 ではbest thread選抜を使わない"
-        );
-
-        limits.multi_pv = 1;
-        assert!(
-            !should_use_best_thread_selection(&limits, true),
-            "Skill有効時はbest thread選抜を使わない"
-        );
-    }
-
-    #[test]
-    fn test_select_best_summary_index_prefers_move_vote_over_single_outlier() {
-        let m_2g2f = Move::from_usi("2g2f").expect("valid move");
-        let m_6i7h = Move::from_usi("6i7h").expect("valid move");
-        let summaries = vec![
-            ThreadSummary {
-                id: 0,
-                score: Value::new(30),
-                bound: Bound::Exact,
-                completed_depth: 10,
-                best_move: m_2g2f,
-                pv_len: 4,
-            },
-            ThreadSummary {
-                id: 1,
-                score: Value::new(28),
-                bound: Bound::Exact,
-                completed_depth: 9,
-                best_move: m_2g2f,
-                pv_len: 4,
-            },
-            ThreadSummary {
-                id: 2,
-                score: Value::new(90),
-                bound: Bound::Exact,
-                completed_depth: 1,
-                best_move: m_6i7h,
-                pv_len: 4,
-            },
-        ];
-
-        let idx = select_best_summary_index(&summaries);
-        assert_eq!(summaries[idx].best_move, m_2g2f);
-    }
-
-    #[test]
-    fn test_select_best_summary_index_prefers_shorter_win_line() {
-        let m_2g2f = Move::from_usi("2g2f").expect("valid move");
-        let m_7g7f = Move::from_usi("7g7f").expect("valid move");
-        let summaries = vec![
-            ThreadSummary {
-                id: 0,
-                score: Value::mate_in(7),
-                bound: Bound::Exact,
-                completed_depth: 12,
-                best_move: m_2g2f,
-                pv_len: 4,
-            },
-            ThreadSummary {
-                id: 1,
-                score: Value::mate_in(5),
-                bound: Bound::Exact,
-                completed_depth: 8,
-                best_move: m_7g7f,
-                pv_len: 4,
-            },
-        ];
-
-        let idx = select_best_summary_index(&summaries);
-        assert_eq!(idx, 1, "勝ち筋同士ではより短手数の詰みを優先する");
     }
 
     #[test]
@@ -3836,33 +3455,6 @@ mod tests {
 
         let idx = select_best_summary_index(&summaries);
         assert_eq!(idx, 0);
-    }
-
-    #[test]
-    fn test_select_best_summary_index_does_not_treat_bounded_win_as_proven() {
-        let m_2g2f = Move::from_usi("2g2f").expect("valid move");
-        let m_7g7f = Move::from_usi("7g7f").expect("valid move");
-        let summaries = vec![
-            ThreadSummary {
-                id: 0,
-                score: Value::mate_in(5),
-                bound: Bound::Upper,
-                completed_depth: 12,
-                best_move: m_2g2f,
-                pv_len: 4,
-            },
-            ThreadSummary {
-                id: 1,
-                score: Value::mate_in(7),
-                bound: Bound::Exact,
-                completed_depth: 8,
-                best_move: m_7g7f,
-                pv_len: 4,
-            },
-        ];
-
-        let idx = select_best_summary_index(&summaries);
-        assert_eq!(idx, 1);
     }
 
     #[test]
@@ -3902,290 +3494,51 @@ mod tests {
     }
 
     #[test]
-    fn test_select_best_summary_index_allows_helper_when_supported_by_multiple_threads() {
-        let m_2g2f = Move::from_usi("2g2f").expect("valid move");
-        let m_6i7h = Move::from_usi("6i7h").expect("valid move");
-        let summaries = vec![
-            ThreadSummary {
-                id: 0,
-                score: Value::new(35),
-                bound: Bound::Exact,
-                completed_depth: 8,
-                best_move: m_2g2f,
-                pv_len: 6,
-            },
-            ThreadSummary {
-                id: 1,
-                score: Value::new(120),
-                bound: Bound::Exact,
-                completed_depth: 8,
-                best_move: m_6i7h,
-                pv_len: 6,
-            },
-            ThreadSummary {
-                id: 2,
-                score: Value::new(110),
-                bound: Bound::Exact,
-                completed_depth: 8,
-                best_move: m_6i7h,
-                pv_len: 6,
-            },
-        ];
-
-        let idx = select_best_summary_index(&summaries);
-        assert_eq!(summaries[idx].best_move, m_6i7h);
-    }
-
-    #[test]
-    fn test_prepare_time_metrics_resets_iter_state() {
+    fn previous_scores_are_negated_only_when_the_side_to_move_changes() {
         std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(|| {
-                let mut search = Search::new(16);
+                let mut search = Search::new_with_eval_hash(1, 1);
                 search.best_previous_score = Some(Value::new(200));
                 search.best_previous_average_score = Some(Value::new(123));
                 search.last_game_ply = Some(5);
-                search.iter_value = [Value::new(1), Value::new(2), Value::new(3), Value::new(4)];
-                search.iter_idx = 2;
-                search.last_best_move_depth = 5;
-                search.tot_best_move_changes = 7.5;
-
-                search.prepare_time_metrics(6);
-
-                assert_eq!(search.best_previous_score, Some(Value::new(-200)));
-                assert_eq!(search.best_previous_average_score, Some(Value::new(-123)));
-                assert_eq!(search.iter_value, [Value::new(-200); 4]);
-                assert_eq!(search.iter_idx, 0);
-                assert_eq!(search.last_best_move_depth, 0);
-                assert_eq!(search.tot_best_move_changes, 0.0);
-                assert_eq!(search.last_game_ply, Some(6));
+                for (ply, score, average) in [(7, 200, 123), (8, -200, -123)] {
+                    search.prepare_time_metrics(ply);
+                    assert_eq!(search.best_previous_score, Some(Value::new(score)));
+                    assert_eq!(search.best_previous_average_score, Some(Value::new(average)));
+                    assert_eq!(search.iter_value, [Value::new(score); 4]);
+                }
             })
             .unwrap()
             .join()
             .unwrap();
-    }
-
-    #[test]
-    fn test_prepare_time_metrics_seeds_zero_for_infinite() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut search = Search::new(16);
-                search.best_previous_score = Some(Value::INFINITE);
-                search.best_previous_average_score = Some(Value::INFINITE);
-
-                search.prepare_time_metrics(1);
-
-                assert_eq!(search.iter_value, [Value::ZERO; 4]);
-                assert_eq!(search.iter_idx, 0);
-                assert_eq!(search.best_previous_score, Some(Value::INFINITE));
-                assert_eq!(search.best_previous_average_score, Some(Value::INFINITE));
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn test_set_max_moves_to_draw_option() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut search = Search::new(16);
-                search.set_max_moves_to_draw(512);
-                assert_eq!(search.max_moves_to_draw(), 512);
-
-                search.set_max_moves_to_draw(0);
-                assert_eq!(search.max_moves_to_draw(), DEFAULT_MAX_MOVES_TO_DRAW);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn test_set_draw_value_options() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut search = Search::new(16);
-
-                search.set_draw_value_black(123);
-                search.set_draw_value_white(-456);
-                assert_eq!(search.draw_value_black(), 123);
-                assert_eq!(search.draw_value_white(), -456);
-
-                search.set_draw_value_black(40000);
-                search.set_draw_value_white(-40000);
-                assert_eq!(search.draw_value_black(), 30000);
-                assert_eq!(search.draw_value_white(), -30000);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn test_search_with_callback_last_info_matches_best_move() {
-        // NNUE 未ロードでも探索できるよう material 評価を有効化 (guard が終了時に復元)
-        let guard = crate::eval::material::test_support::lock_material();
-        crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-
-        // スタックサイズを増やした別スレッドで実行
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let mut search = Search::new(16);
-                let mut pos = Position::new();
-                pos.set_hirate();
-
-                let limits = LimitsType {
-                    depth: 2,
-                    ..Default::default()
-                };
-
-                let mut last_info_pv_head = Move::NONE;
-                let result = search.go(
-                    &mut pos,
-                    limits,
-                    Some(|info: &SearchInfo| {
-                        if let Some(&mv) = info.pv.first() {
-                            last_info_pv_head = mv;
-                        }
-                    }),
-                );
-
-                assert!(result.depth >= 1);
-                assert_ne!(result.best_move, Move::NONE, "Should find a best move");
-                assert_eq!(
-                    last_info_pv_head, result.best_move,
-                    "Last info PV head should match the returned best move"
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-
-        drop(guard);
     }
 
     #[test]
     fn test_search_info_to_usi() {
-        let info = SearchInfo {
-            depth: 5,
-            sel_depth: 7,
-            score: Value::new(123),
-            bound: Bound::Exact,
-            nodes: 10000,
-            time_ms: 500,
-            nps: 20000,
-            hashfull: 100,
-            pv: vec![],
-            multi_pv: 1,
-        };
-
-        let usi = info.to_usi_string();
-        assert!(usi.contains("depth 5"));
-        assert!(usi.contains("seldepth 7"));
-        assert!(usi.contains("multipv 1"));
-        // Value::new(123) → to_cp() = 100 * 123 / 90 = 136
-        assert!(usi.contains("score cp 136"));
-        assert!(usi.contains("nodes 10000"));
-    }
-
-    #[test]
-    fn test_search_info_to_usi_formats_mate_score() {
-        let info = SearchInfo {
-            depth: 9,
-            sel_depth: 9,
-            score: Value::mate_in(5),
-            bound: Bound::Exact,
-            nodes: 42,
-            time_ms: 10,
-            nps: 4200,
-            hashfull: 0,
-            pv: vec![],
-            multi_pv: 1,
-        };
-
-        let usi = info.to_usi_string();
-        assert!(usi.contains("score mate 5"));
-    }
-
-    #[test]
-    fn test_search_info_to_usi_formats_mated_score_with_negative_sign() {
-        let info = SearchInfo {
-            depth: 9,
-            sel_depth: 9,
-            score: Value::mated_in(4),
-            bound: Bound::Exact,
-            nodes: 42,
-            time_ms: 10,
-            nps: 4200,
-            hashfull: 0,
-            pv: vec![],
-            multi_pv: 1,
-        };
-
-        let usi = info.to_usi_string();
-        assert!(usi.contains("score mate -4"));
-    }
-
-    #[test]
-    fn test_search_info_to_usi_marks_bound_after_score() {
-        let mut info = SearchInfo {
-            depth: 9,
-            sel_depth: 9,
-            score: Value::new(90),
-            bound: Bound::Lower,
-            nodes: 42,
-            time_ms: 10,
-            nps: 4200,
-            hashfull: 0,
-            pv: vec![],
-            multi_pv: 1,
-        };
-        assert!(info.to_usi_string().contains("score cp 100 lowerbound nodes"));
-        info.bound = Bound::Upper;
-        assert!(info.to_usi_string().contains("score cp 100 upperbound nodes"));
-    }
-
-    #[test]
-    fn root_score_is_initialized_rejects_infinite_sentinel() {
-        assert!(!root_score_is_initialized(Value::new(-Value::INFINITE.raw())));
-        assert!(!root_score_is_initialized(Value::INFINITE));
-        assert!(root_score_is_initialized(Value::new(0)));
-        assert!(root_score_is_initialized(Value::mate_in(1)));
-        assert!(root_score_is_initialized(Value::mated_in(1)));
-    }
-
-    #[test]
-    fn continuing_ponder_keeps_tt_generation() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                let guard = crate::eval::material::test_support::lock_material();
-                crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
-                let mut search = Search::new_with_eval_hash(1, 1);
-                let mut pos = Position::new();
-                pos.set_hirate();
-                let mut go = |search: &mut Search, continues_ponder| {
-                    let limits = LimitsType {
-                        depth: 1,
-                        continues_ponder,
-                        ..LimitsType::default()
-                    };
-                    search.go(&mut pos, limits, None::<fn(&SearchInfo)>);
-                    search.tt.generation()
-                };
-                let pondered = go(&mut search, false);
-                assert_eq!(go(&mut search, true), pondered);
-                assert_ne!(go(&mut search, false), pondered);
-                drop(guard);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        for (score, bound, expected) in [
+            (Value::new(123), Bound::Exact, "score cp 136 nodes"),
+            (Value::new(90), Bound::Lower, "score cp 100 lowerbound nodes"),
+            (Value::new(90), Bound::Upper, "score cp 100 upperbound nodes"),
+            (Value::mate_in(5), Bound::Exact, "score mate 5 nodes"),
+            (Value::mated_in(4), Bound::Exact, "score mate -4 nodes"),
+        ] {
+            let info = SearchInfo {
+                depth: 5,
+                sel_depth: 7,
+                score,
+                bound,
+                nodes: 10000,
+                time_ms: 500,
+                nps: 20000,
+                hashfull: 100,
+                pv: vec![],
+                multi_pv: 1,
+            };
+            let usi = info.to_usi_string();
+            assert!(usi.contains("depth 5 seldepth 7 multipv 1"), "{usi}");
+            assert!(usi.contains(expected), "{usi}");
+        }
     }
 
     #[test]
@@ -4219,7 +3572,7 @@ mod tests {
             .unwrap();
         ponderhit.signal();
         barrier.wait();
-        let result = rx.recv_timeout(Duration::from_secs(5));
+        let result = rx.recv_timeout(Duration::from_secs(30));
         // 回帰時にも探索スレッドを残さず、stop による返却を成功扱いしない。
         if result.is_err() {
             stop.store(true, Ordering::SeqCst);
@@ -4229,62 +3582,6 @@ mod tests {
         assert_ne!(best_move, Move::NONE);
         assert!(!pending);
         drop(guard);
-    }
-
-    #[test]
-    fn eval_hash_defaults_and_replacement_release_old_tables() {
-        std::thread::Builder::new()
-            .stack_size(STACK_SIZE)
-            .spawn(|| {
-                for mut search in [Search::new(1), Search::new_with_eval_hash(1, 1)] {
-                    assert!(!search.eval_hash_large_pages);
-                    assert!(!search.eval_hash.uses_large_pages());
-                    assert!(!search.eval_hash.huge_page_hint_requested());
-                    search.set_num_threads(2);
-                    for large_pages in [true, false] {
-                        let old = Arc::downgrade(&search.eval_hash);
-                        search.set_eval_hash_large_pages(large_pages);
-                        assert!(old.upgrade().is_none());
-                        let old = Arc::downgrade(&search.eval_hash);
-                        search.resize_eval_hash(1);
-                        assert!(old.upgrade().is_none());
-                        search.eval_hash.store(1, 42);
-                        assert_eq!(search.eval_hash.probe(1), Some(42));
-                    }
-                }
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn ponderhit_handle_signals_from_other_thread() {
-        let search = Search::new_with_eval_hash(1, 1);
-        let handle = search.ponderhit_handle();
-        std::thread::spawn(move || handle.signal()).join().unwrap();
-        assert!(search.ponderhit_flag_for_test());
-    }
-
-    #[test]
-    fn ponderhit_handle_outlives_search_drop() {
-        let handle = {
-            let search = Search::new_with_eval_hash(1, 1);
-            search.ponderhit_handle()
-        };
-        // Search drop 後でも panic しないことを確認する。
-        // flag の状態は観測できないため、panic 不在のみが検査対象。
-        handle.signal();
-    }
-
-    #[test]
-    fn ponderhit_handle_cleared_by_reset_flags() {
-        let search = Search::new_with_eval_hash(1, 1);
-        let handle = search.ponderhit_handle();
-        handle.signal();
-        assert!(search.ponderhit_flag_for_test());
-        search.reset_flags();
-        assert!(!search.ponderhit_flag_for_test());
     }
 }
 

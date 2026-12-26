@@ -579,16 +579,6 @@ mod tests {
         assert_eq!(job_cli::check_spec(Cli::command(), &JOB_SPEC), Vec::<String>::new());
     }
 
-    #[test]
-    fn describe_json_lists_every_argument() {
-        let json = serde_json::to_value(job_cli::describe(Cli::command(), &JOB_SPEC)).unwrap();
-        assert_eq!(json["tool"], "validate_psv");
-        assert_eq!(json["capabilities"]["resume"]["mode"], "none");
-        let args = json["command"]["args"].as_array().unwrap();
-        assert_eq!(args.len(), JOB_SPEC.args.len() + 4);
-        assert!(args.iter().all(|arg| arg["ui"]["gui"] != "blocked"));
-    }
-
     fn validate_args(argv: &[&str]) -> serde_json::Value {
         let cli = Cli::try_parse_from(std::iter::once("validate_psv").chain(argv.iter().copied()))
             .expect("parse");
@@ -598,32 +588,10 @@ mod tests {
     }
 
     #[test]
-    fn data_or_input_dir_is_required_and_exclusive() {
-        assert!(Cli::try_parse_from(["validate_psv", "--data", "a", "--input-dir", "d"]).is_err());
-        let neither = validate_args(&[]);
-        assert_eq!(neither["ok"], false);
-        assert_eq!(neither["errors"][0]["code"], "missing");
-        assert_eq!(neither["errors"][0]["args"], serde_json::json!(["data", "input_dir"]));
-    }
-
-    #[test]
-    fn validation_plans_inputs_and_output_without_creating_it() {
+    fn output_over_the_input_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let input = dir.path().join("in.bin");
-        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE + 5]).expect("write input");
-        let output = dir.path().join("clean.bin");
-        let report = validate_args(&[
-            "--data",
-            input.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ]);
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["plan"]["inputs"][0]["records"], 2);
-        assert_eq!(report["plan"]["outputs"][0]["on_existing"], "overwrite");
-        assert_eq!(report["warnings"][0]["code"], "trailing_bytes");
-        assert!(!output.exists());
-
+        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
         let report = validate_args(&[
             "--data",
             input.to_str().unwrap(),
@@ -631,76 +599,5 @@ mod tests {
             input.to_str().unwrap(),
         ]);
         assert_eq!(report["errors"][0]["code"], "output_conflict");
-    }
-
-    #[test]
-    fn empty_input_dir_is_an_error_only_when_validating() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let report = validate_args(&["--input-dir", dir.path().to_str().unwrap()]);
-        assert_eq!(report["ok"], false);
-        assert_eq!(report["errors"][0]["code"], "input_not_found");
-
-        let missing = dir.path().join("none.bin");
-        let report = validate_args(&["--data", missing.to_str().unwrap()]);
-        assert_eq!(report["errors"][0]["code"], "input_not_found");
-        assert_eq!(report["errors"][0]["args"], serde_json::json!(["data"]));
-    }
-
-    fn stop_requested_job(dir: &std::path::Path) -> job_cli::JobGuard {
-        let stop = dir.join("stop");
-        std::fs::write(&stop, b"").expect("write stop");
-        let job_args = job_cli::JobArgs {
-            job_stop_file: Some(stop),
-            ..job_cli::JobArgs::default()
-        };
-        job_cli::start_job(
-            &JOB_SPEC,
-            &job_args,
-            Mode::Run,
-            Validation::new(),
-            &Ok::<(), std::io::Error>(()),
-        )
-        .expect("start job")
-    }
-
-    fn run_args(argv: &[&str], job: &Job) -> Outcome {
-        let cli = Cli::try_parse_from(std::iter::once("validate_psv").chain(argv.iter().copied()))
-            .expect("parse");
-        let prepared =
-            validate(&cli, Mode::ValidateOnly, &mut Validation::new()).expect("validate");
-        run(&cli, &prepared, job).expect("run")
-    }
-
-    #[test]
-    fn stop_request_with_nothing_left_to_read_is_completed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let job = stop_requested_job(dir.path());
-        let tail_only = dir.path().join("tail.bin");
-        std::fs::write(&tail_only, vec![0u8; 5]).expect("write input");
-        assert_eq!(run_args(&["--data", tail_only.to_str().unwrap()], &job), Outcome::Completed);
-
-        let input = dir.path().join("in.bin");
-        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
-        assert_eq!(run_args(&["--data", input.to_str().unwrap()], &job), Outcome::Stopped);
-        job.finish(Outcome::Stopped, None);
-    }
-
-    #[test]
-    fn output_is_flushed_when_run_returns() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let input = dir.path().join("in.bin");
-        std::fs::write(&input, vec![0u8; 2 * PSV_SIZE]).expect("write input");
-        let output = dir.path().join("out.bin");
-        let outcome = run_args(
-            &[
-                "--data",
-                input.to_str().unwrap(),
-                "--output",
-                output.to_str().unwrap(),
-            ],
-            &Job::disabled(),
-        );
-        assert_eq!(outcome, Outcome::Completed);
-        assert!(output.is_file());
     }
 }

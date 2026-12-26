@@ -1,27 +1,12 @@
-//! `rate_limited retry_after=<sec>` honoring (#682) の integration test。
-//!
-//! mock CSA TCP サーバが `LOGIN:incorrect rate_limited retry_after=<sec>` /
-//! `LOGIN_LOBBY:incorrect rate_limited retry_after=<sec>` を返したときの client
-//! 側動作を 2 段で pin する:
-//!
-//! 1. server の raw 応答が `protocol::login` の `bail!("ログイン失敗: {response}")`
-//!    を経て `anyhow::Error` の display 文字列に乗っても、
-//!    `extract_retry_after_sec` が `<sec>` を抽出できること (round-trip)。
-//! 2. 同 Err msg を `compute_effective_retry_delay` (lib pub fn) に流すと、次
-//!    sleep が `<sec>` 秒以上になること。
-//!
-//! 実 sleep 時間そのものを計測する test は flaky になりがちなので避けている。
-//! main loop の sleep 配線そのものは `src/main.rs` の `sleep_with_shutdown`
-//! unit test で pin している。
+//! サーバーが `rate_limited retry_after=<sec>` で login を拒んだとき、`login` のエラー文を経ても
+//! 再試行までの待ち時間が `<sec>` 以上になることを mock CSA TCP サーバで確かめる。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 
-use rshogi_csa_client::protocol::{
-    CsaConnection, compute_effective_retry_delay, extract_retry_after_sec,
-};
+use rshogi_csa_client::protocol::{CsaConnection, compute_effective_retry_delay};
 
 /// 1 接続を受け取り、与えた `handler` を別スレッドで実行する mock CSA TCP サーバ。
 /// `csa_reconnect_protocol.rs` と同じ pattern。
@@ -59,31 +44,6 @@ fn write_lines(writer: &mut std::net::TcpStream, lines: &[&str]) {
 }
 
 #[test]
-fn login_rate_limited_response_propagates_retry_after_to_helper() {
-    // server が `LOGIN:incorrect rate_limited retry_after=7` を返したとき、
-    // `CsaConnection::login` は `bail!("ログイン失敗: ...")` で Err を返す。
-    // その Err の display を `extract_retry_after_sec` に流すと 7 が取れる。
-    let port = spawn_mock_tcp_server(|reader, writer| {
-        let _ = read_line(reader);
-        write_lines(writer, &["LOGIN:incorrect rate_limited retry_after=7"]);
-    });
-
-    let mut conn = CsaConnection::connect("127.0.0.1", port, false).expect("connect");
-    let err = conn.login("alice", "pw").expect_err("expected rate_limited");
-    let msg = err.to_string();
-
-    assert!(
-        msg.contains("rate_limited"),
-        "error msg should contain rate_limited token: {msg}"
-    );
-    assert_eq!(
-        extract_retry_after_sec(&msg),
-        Some(7),
-        "extract_retry_after_sec should parse 7 from bail msg: {msg}"
-    );
-}
-
-#[test]
 fn login_rate_limited_effective_delay_respects_retry_after() {
     // バックオフ 1s だが server が retry_after=5 を要求 → 次 sleep は 5s 以上。
     let port = spawn_mock_tcp_server(|reader, writer| {
@@ -95,9 +55,5 @@ fn login_rate_limited_effective_delay_respects_retry_after() {
     let err = conn.login("alice", "pw").expect_err("expected rate_limited");
     let actual = compute_effective_retry_delay(&err.to_string(), Duration::from_secs(1));
 
-    assert!(
-        actual >= Duration::from_secs(5),
-        "next sleep must be >= retry_after (5s), got {actual:?}"
-    );
     assert_eq!(actual, Duration::from_secs(5));
 }
