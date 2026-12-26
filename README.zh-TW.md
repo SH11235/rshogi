@@ -153,7 +153,7 @@ cargo build --release -p rshogi-csa-client
 
 ```toml
 [dependencies]
-rshogi-core = "0.10"
+rshogi-core = "0.11"
 ```
 
 最小搜尋範例與 NNUE 載入方式請參閱 [rshogi-core 的 README](crates/rshogi-core/README.zh-TW.md)，API 文件位於

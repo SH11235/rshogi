@@ -153,7 +153,7 @@ Add `rshogi-core` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-rshogi-core = "0.10"
+rshogi-core = "0.11"
 ```
 
 Minimal search examples and NNUE loading are in the [rshogi-core README](crates/rshogi-core/README.en.md), and the API reference is on

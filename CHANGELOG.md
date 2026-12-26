@@ -14,62 +14,78 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ## v1.18.0 — 2026-12-27
 
-探索の結果を変えずに、1 局面あたりの計算を減らしたリリース。盤の更新・指し手の生成と並べ替え・1 手詰め・NNUE の差分更新と順伝播を速くし、探索係数をコンパイル時の定数にするビルドを足した。あわせて、詰将棋の作品の検証、大きな定跡ファイルを部分だけ読む道具、重複を除いた Threat 特徴のモデルへの対応を含む。crates.io の `rshogi-core` は今回公開していない (0.10.1 のまま)。
+探索の高速化を中心としたリリース。探索アルゴリズムを保ったまま、1 局面あたりの計算量を削減した。盤面更新、指し手生成と並べ替え、1 手詰め、NNUE の差分更新と順伝播を高速化し、探索係数をコンパイル時の定数にするビルドを追加した。あわせて、詰将棋作品の検証機能、大きな定跡ファイルを部分的に読み込むツール、重複を除いた Threat 特徴モデルへの対応も含む。crates.io には `rshogi-core` 0.11.0 を公開する。v1.14.0〜v1.17.0 で公開を見送った core の変更もこれに含まれる。
 
 詳細は各 PR を参照。
 
 ### 高速化
 
-以下の NPS は、特に書かない限り Ryzen 9 9955HX・1 スレッドで、それぞれの変更を入れる直前の版と比べた値。測った時期と条件が違うので、足し合わせても v1.17.0 からの伸びにはならない。どの変更も、固定深さの探索木は変更前と一致した。
+以下の NPS は、特に断りのない限り Zen 5 の CPU (#1932 以降は Ryzen 9 9955HX)・1 スレッドで、各変更の導入直前の版と比較した値。計測時期や条件が異なるため、合算しても v1.17.0 からの伸びにはならない。固定深さで比較した局面では、ノード数・最善手・評価値が変更前と一致した。検証した条件は各 PR を参照。
 
-- 着手・王手の判定・合法性の検査で重なっていた計算を削った (#1924)。関数の配置を変えた 3 通りのビルドで +0.6〜1.1%。
-- 指し手の生成・静的駒交換・並べ替え・手のループの重複計算と、予測しにくい分岐を減らした (#1927)。AVX-512 の 3 通りのビルドで +2.3〜2.8%。
-- LayerStacks の Threat の差分を、重ならない 3 組に分けて列挙するようにした (#1932)。3 通りのビルドで、AVX-512 は +0.4〜3.4%、AVX2 は +0.7〜1.8%。
-- 飛・角の利きを AVX-512 で 1 度に求め、129 手以上の並べ替えから quicksort をなくした (#1933)。
-- 1 手詰めの候補を先に絞り込み、着手後のピンと利き、指し手の生成と採点の計算を減らした (#1941)。AVX-512、PGO + BOLT、LayerStacks の 1 構成の 2 組で +8.8〜9.0%。
-- AVX-512 の無い AVX2 のビルドで、LayerStacks-DenseConcat の順伝播を速くした (#1946)。FT 1536 の Threat つきモデルで、PGO + BOLT の 2 組の NPS は、変更ごとに +1.8〜2.0% と +1.1〜1.3% (部分幅の Threat)、合わせて +1.7〜1.8% (全幅の Threat)。
-- cargo feature `fixed-search-params` を足した (既定では無効)。`RSHOGI_EMBED_SPSA_PARAMS` で焼き込む探索係数を、探索中の読み取りも含めてコンパイル時の定数にする。同じ値なら探索の結果は変わらず、1 スレッドの NPS が約 3% 上がった (AVX-512、PGO + BOLT の 1 つの構成での計測)。起動後は係数を変えられず、違う値の指定は適用せずに知らせるので、調整には使えない。`docs/build.md` を参照 (#1940)。
-- Wasm の Relaxed SIMD を有効にしたビルドで、入力が 7 ビットに収まる層の内積を速くした。固定の次元と動的な次元の両方に効く (#1936, #1937)。
+- 着手・王手判定・合法性検査で重複していた計算を削減した (#1924)。関数配置を変えた 3 通りのビルドで +0.6〜1.1%。
+- 指し手生成・静的駒交換・並べ替え・指し手ループにおける重複計算と予測しにくい分岐を削減した (#1927)。AVX-512 の 3 通りのビルドで +2.3〜2.8%。
+- LayerStacks の Threat 差分を、重複しない 3 組に分けて列挙するようにした (#1932)。3 通りのビルドで、AVX-512 は +0.4〜3.4%、AVX2 は +0.7〜1.8%。
+- 飛・角の利きを AVX-512 で 1 度に求めるようにし、129 手以上の並べ替えから quicksort を取り除いた (#1933)。
+- 1 手詰めの候補を事前に絞り込み、着手後のピンや利き、指し手生成・採点にかかる計算を削減した (#1941)。AVX-512、PGO + BOLT、LayerStacks の 1 構成において、プロファイルの取得に使う局面を変えた 2 組のビルドで +8.8〜9.0%。
+- AVX-512 なしの AVX2 ビルドで、LayerStacks-DenseConcat の順伝播を高速化した (#1946)。FT 1536 のモデルで、PGO + BOLT のプロファイルの取得に使う局面を変えた 2 組のビルドを比較した。Threat が部分幅のモデルでは、FT 出力の変換と L1 の融合で +1.8〜2.0%、L1 より後の計算の高速化で +1.1〜1.3%。Threat が全幅のモデルでは、両方の変更を合わせて +1.7〜1.8%。
+- AVX-512 なしの AVX2 ビルドで、L1 の出力が 16、L2 の出力が 32 または 64 の固定次元の LayerStacks (FT 1536・2304・3072 など) にも同じ計算を適用した (#1948)。評価値は変わらない。NPS は計測していない。
+- cargo feature `fixed-search-params` を追加した (既定では無効)。`RSHOGI_EMBED_SPSA_PARAMS` で指定したファイルの探索係数を、コンパイル時の定数にする。ファイルを指定しないとビルドに失敗する。同じ値であれば探索結果は変わらず、1 スレッドの NPS が約 3% 向上した (AVX-512、PGO + BOLT の 1 構成での計測)。起動後は係数を変更できず、異なる値が指定されても適用せずに通知するため、探索係数の調整には使えない。評価関数の重みを補正する `SPSA_NET_*` は引き続き変更できる。詳細は `docs/build.md` を参照 (#1940)。
+- Wasm の Relaxed SIMD を有効にしたビルドで、入力が 7 ビットに収まる層の内積を高速化した。固定次元・動的次元の両方に効果がある (#1936, #1937)。
 
 ### 詰将棋
 
-- 詰将棋の作品を検証できるようにした。正解手順のほかに詰まし方 (余詰・迂回・手順前後・非限定・最終手余詰) と変同があるかを調べ、完全作かどうかを判定する。`mate_bench --shortest tsume --check-work <王手・応手ごとのノード数>` で使い、`rshogi-core` では `DfpnSolver::check_work` を呼ぶ。詰みを解く探索は変わらない (#1925)。
+- 詰将棋作品を検証できるようにした。作意とみなした手順上で、余詰・迂回・手順前後・非限定・最終手余詰・変同と、詰上りの駒余りを調べる。`mate_bench --shortest tsume --check-work <ノード数>` で完全作かどうかを判定する。指定したノード数は、王手・応手ごとに、詰みの判定や手順の復元などの各段階で使える。調べきれずに判定が確定しない場合は `undecided` を返す。変化の中の余詰と変長は検証の対象に含まれない。`rshogi-core` では、`ShortestMode::Tsume` で最短と証明した手順を `DfpnSolver::check_work` に渡す。詰み探索自体は変わらない (#1925)。
 
 ### NNUE
 
-- LayerStacks-DenseConcat の固定 edition に、FT 幅 1024 / 1536・Threat 512 の構成を足した。FT は HalfKaHmMerged のほか、HalfKaMerged も選べる。`tools` にも同じ名前の feature がある (#1926)。
-- Threat の利きの重複を除くモデルのうち、`ThreatProfile` が 5・6・7 のものを読めるようにした。モデルと同じ profile の固定 edition が要る。選び方は `docs/build.md` の「LayerStacks-DenseConcat」を参照 (#1926)。
-- 実行時に次元を決める LayerStacks の読み込みで、Threat の除外規則を選んだビルドが profile 0 の Threat モデルを受け付け、誤った評価値を返していたのを、読み込みエラーにした (#1926)。
-- ヘッダの `ThreatProfile` の ID と、Threat の重みの直前に書かれた ID が食い違うモデルは、読み込みエラーになるようにした。以前は、後者がエンジンと合えば、ヘッダの食い違いに気づかずに読み込んでいた (#1930)。
+- LayerStacks-DenseConcat の固定 edition に、FT 幅 1024・Threat 512 の構成を追加した。FT 幅 1024 と 1536 の両方で、`ThreatProfile` が、HalfKaHmMerged では 0・4・5・6・7、HalfKaMerged では 6・7 の構成を選択できる。`tools` にも同名の feature がある (#1926)。
+- Threat の利きの重複を除くモデルのうち、`ThreatProfile` が 5・6・7 のものを読み込めるようにした。モデルと同じ profile の固定 edition が必要。選び方は `docs/build.md` の「LayerStacks-DenseConcat」を参照 (#1926)。
+- 実行時に次元を決定する LayerStacks の読み込みで、Threat の除外規則を選択したビルドでは profile 0 の Threat モデルを読み込みエラーとするようにした。以前は受け入れてしまい、誤った評価値を返していた (#1926)。
+- ヘッダの `ThreatProfile` の ID と、Threat の重みの直前に書かれた ID が一致しないモデルは読み込みエラーとするようにした。以前は、後者がエンジン側と一致していればヘッダの不一致を検知せずに読み込んでいた (#1930)。
 
 ### USI エンジン (`rshogi-usi`)
 
-- `USI_Hash` の上限として知らせる値を 4096 MB から 33554432 MB に上げた。上限で値を切り詰める GUI や、`engine_options.txt` でも 4 GB を超える置換表を指定できる (#1919)。
-- `Stochastic_Ponder` が有効のとき、`ponderhit` の後の探索で置換表の世代を進めないようにした。先読みで書いた内容が、古い探索のものとして上書きされにくくなる (#1920)。
-- 探索定数の option を 3 つ足した。`SPSA_MAIN_HIST_SEARCH_DECAY` は、探索を始めるたびに静かな手の履歴 (main history) へ掛ける減衰 (/1024)。`SPSA_LMP_BASE` と `SPSA_LMP_DEPTH_SQ_NUM` は、静かな手を打ち切る手数の式の定数。既定値では探索は変わらない (#1921)。
+- `USI_Hash` の上限として通知する値を 4096 MB から 33554432 MB に引き上げた。上限で値を切り詰める GUI や `engine_options.txt` でも 4 GB を超える置換表を指定できる (#1919)。
+- `Stochastic_Ponder` が有効なとき、`ponderhit` 後の探索で置換表の世代を進めないようにした。先読みで書き込んだ内容が、古い探索のものとして上書きされにくくなる (#1920)。
+- 探索定数の option を 3 つ追加した。`SPSA_MAIN_HIST_SEARCH_DECAY` は新たな探索の開始時に静かな手の履歴 (main history) へ掛ける係数で、1024 が等倍。先読みから続く探索や、中断した探索の再開時には掛けない。`SPSA_LMP_BASE` と `SPSA_LMP_DEPTH_SQ_NUM` は静かな手を打ち切る手数を求める式の定数。既定値では探索は変わらない (#1921)。
 
 ### ツール
 
-- やねうら王形式の大きな定跡 (`.db`・`.ybb`) を、全体を読み込まずに扱う crate `rshogi-book-file` と、並べ替え済みの定跡に別の定跡の手を足して評価値を伝え直す `book_merge` を足した。使い方は `crates/tools/docs/book_merge.md` を参照 (#1943)。
-- `rescore_psv` に `--expand-links` を足した。`--expand-output-dir` で展開した子局面と同じ順に、親の行番号・手のラベル・確率を書き出す。子局面の評価値と合わせて、指し手ごとの値の教師を作れる。既定は無効で、出力は変わらない (#1918)。
+- やねうら王形式の大きな定跡 (`.db`・`.ybb`) の全体を読み込まずに扱える crate `rshogi-book-file` と、並べ替え済みの `.db` または `.ybb` にテキスト定跡の手を加え、評価値を伝播し直す `book_merge` を追加した。既定では、元の定跡が伝播済みかを抜き取りで調べ、影響を受ける局面だけを解き直すか、全体を解き直すかを選ぶ。使い方は `crates/tools/docs/book_merge.md` を参照 (#1943)。
+- `rescore_psv` に `--expand-links` を追加した。`--expand-output-dir` で展開した子局面と同じ順に、親の行番号・手のラベル・確率を書き出す。子局面の評価値と組み合わせることで、指し手ごとの値の教師データを作成できる。既定では無効で、出力は変わらない (#1918)。
 
 ### DL エンジン (`python/rshogi-dl`)
 
-- 一部の層で attention を省く `ffn_only_layers` と、持駒の token を自分と相手で別々にまとめる `hand_token_pool` を足した。どちらも既定では無効 (#1928)。
-- `--execution cuda-graph` などを指定した学習で、多くの更新が eager のまま進むとき、開始直後に警告するようにした (#1938)。
+- 一部の層で attention を省略する `ffn_only_layers` と、持駒の token を自分と相手で別々に集約する `hand_token_pool` を追加した。どちらも既定では無効 (#1928)。
+- `--execution cuda-graph` などを指定した学習で、開始・再開後の最初の 256 更新を終えた時点で、準備の 4 回を除く 252 回のうち CUDA graph で実行された更新が 126 回未満なら、警告を 1 度だけ出すようにした。学習はそのまま続く (#1938)。
 
-### `rshogi-core` の API
+### `rshogi-core` 0.11.0 / ライブラリ利用者の移行
 
-crates.io には未公開で、git の依存で使う場合に関係する。
+0.10.1 から互換性のない変更が含まれるため、minor バージョンを上げた。依存の指定を `rshogi-core = "0.11"` に書き換える。互換性のない変更は次のとおり。
 
-- `MovePicker` の公開 API を変えた。`new`・`new_evasions`・`new_probcut` から continuation history の引数をなくし、`next_move` に探索スタック (`&StackArray`) を渡す。採点には、`stack[ply - n].cont_hist_key` (静かな手は `n` = 1・2・3・4・6、王手回避手は `n` = 1) を読む。`ply` より前の段は、手が無いものとして扱う (#1941)。
-- 使われなくなった `Position::generate_quiets` と `Position::generate_evasions_ext` を削除した。`movegen::generate_with_type` を使う (#1941)。
-- `LimitsType` に `continues_ponder` (既定 `false`) を足した (#1920)。
-- `Search::set_search_tune_params` は適用したかを `bool` で返し、`SearchTuneSetResult` に `rejected` を足した。`fixed-search-params` を付けない build では、これまでどおりすべて適用する (#1940)。
+- `MovePicker` の公開 API を変更した。`new`・`new_evasions`・`new_probcut` から continuation history の引数を削除し、`next_move` に探索スタック (`&StackArray`) を渡すようにした。採点には `stack[ply - n].cont_hist_key` (静かな手は `n` = 1・2・3・4・6、王手回避手は `n` = 1) を参照する。`n` が `ply` より大きい場合や、参照先の `cont_hist_key` が `None` の場合は、手がないものとして扱う (#1941)。
+- 使われなくなった `Position::generate_quiets` と `Position::generate_evasions_ext` を削除した。代わりに `movegen::generate_with_type` に、それぞれ `GenType::Quiets`・`GenType::Evasions` を渡す。以前の `generate_quiets` と同じ動作にするには、王手が掛かっているときは生成せずに 0 を返し、それ以外では生成前後のバッファの長さの差を返す。`generate_with_type` の戻り値は、生成後のバッファ全体の長さ (#1941)。
+- `Search::set_search_tune_params` の戻り値を `()` から `bool` に変更した。探索定数を適用した場合は `true`、`fixed-search-params` が有効で、埋め込んだ値と異なる場合は `false` を返す (#1940)。
+- `movegen::is_legal_with_pass` は、パス以外の手について擬似合法性も検査するようにした。外部から受け取った手を `Position::is_legal` に直接渡す場合は、先に `pseudo_legal` で確認する (#1924)。
+- `LayerStackBucket` の `l2` を非公開にした。読み取りには `l2()`、書き換えには `edit_l2()` を使う (#1948)。
+- 次の構造体に公開フィールドを追加した。すべてのフィールドを明示して構築または分解しているコードは変更が必要: `MateLine` (`at`、#1909)、`TimeOptions` (`nodes_per_ms`・`soft_stop_vote_pct`、#1857, #1859)、`StateInfo` (`quiet_ply`、#1882)、`SearchTuneSetResult` (`rejected`、#1940)、`SearchTuneParams` (探索定数の追加)。
+- `nnue-threat` が有効なビルド (既定の `edition-universal` を含む) では、`AccumulatorLayerStacks` に非公開フィールドを追加した。構造体リテラルでは構築できないため、`new()` を使う (#1830)。
+
+必要な Rust のバージョンを 1.92 から 1.95 に上げた。
+
+既定の feature に、遅延評価の `use-lazy-evaluate` を加えた (#1888)。
+
+追加した主な API と feature は次のとおり。
+
+- 詰将棋作品を検証する `DfpnSolver::check_work` (#1925) と、`DfpnSolver::proven_at`・`DfpnSolver::set_recapturable_futile` (#1909, #1916)。
+- `LimitsType` の `continues_ponder` (既定値 `false`) (#1920)。
+- 盤面や適用済みの手の一覧を作らずに棋譜を検証し、適用できた手数とエラーを返す `Position::validate_moves_strict` (#1838)。
+- 盤面を変えずに手数だけを設定する `Position::set_game_ply` (#1810)。
+- cargo feature の `fixed-search-params` (#1940)・`threat-refresh` (#1883)・`king-features` (#1896)。LayerStacks-DenseConcat には、FT 幅 768・1024 の構成と、重複を除いた Threat の構成を追加した (#1879, #1926)。
 
 ### 開発環境
 
-- Rust を 1.101.0 に上げた (#1935)。
+- Rust を 1.101.0 に更新した (#1935)。
 
 ## v1.17.0 — 2026-12-24
 

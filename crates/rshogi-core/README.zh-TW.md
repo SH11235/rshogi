@@ -9,10 +9,10 @@
 
 ```toml
 [dependencies]
-rshogi-core = "0.10"
+rshogi-core = "0.11"
 ```
 
-需要 Rust 1.92 以上版本。若從 0.9 系列更新，請參閱 [CHANGELOG](https://github.com/SH11235/rshogi/blob/main/CHANGELOG.md) 中的「rshogi-core 0.10.0 / 函式庫使用者遷移」。
+需要 Rust 1.95 以上版本。若從 0.10 系列更新，請參閱 [CHANGELOG](https://github.com/SH11235/rshogi/blob/main/CHANGELOG.md) 中的「rshogi-core 0.11.0 / 函式庫使用者遷移」。
 
 ## 最小搜尋範例
 

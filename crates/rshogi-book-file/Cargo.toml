@@ -12,7 +12,7 @@ categories = ["games"]
 
 [dependencies]
 # 評価関数は使わないので edition は選ばず、単体でビルドするときの既定だけを下の default で足す。
-rshogi-core = { version = "0.10", path = "../rshogi-core", default-features = false }
+rshogi-core = { version = "0.11", path = "../rshogi-core", default-features = false }
 
 [features]
 default = ["rshogi-core/edition-universal"]
