@@ -23,5 +23,5 @@
     "wrangler": "^4.147.0",
     "ws": "^8.22.0"
   },
-  "packageManager": "pnpm@12.9.1"
+  "packageManager": "pnpm@12.30.1"
 }
