@@ -740,7 +740,7 @@ fn repeated_merges_match_batch_on_checking_books() {
             layers,
             draw,
         } = checking_book(seed);
-        let format = if seed % 2 == 0 { YBB } else { DB };
+        let format = if seed.is_multiple_of(2) { YBB } else { DB };
         let bytes = write_entries(Vec::new(), format, &mut base).unwrap();
         let mut all = Layer::new();
         for layer in &layers {
@@ -783,6 +783,9 @@ fn repeated_merges_match_batch_on_checking_books() {
                     .unwrap();
                 assert!(matches!(done, Outcome::Done(_)));
                 if i >= 2 {
+                    // 各行の補正と、選ばれた手をたどって値を保証できることも元値に照らす。
+                    certify(&bytes, &all, &next, draw, true)
+                        .unwrap_or_else(|e| panic!("seed={seed} {order:?} i={i}: {e}"));
                     assert_eq!(
                         first_difference(&values, &best_values(&next, draw)),
                         None,

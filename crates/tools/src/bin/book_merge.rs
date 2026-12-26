@@ -36,7 +36,7 @@ struct Args {
     /// 足す定跡 (.db)。複数指定可
     #[arg(long)]
     add: Vec<PathBuf>,
-    /// 出力先 (元と同じ形式)
+    /// 出力先 (元と同じ形式)。隣に元値の .rshogi-state も書く
     #[arg(long, required_unless_present = "dry_run")]
     out: Option<PathBuf>,
     /// 千日手の評価値。部分伝播では、元の定跡を伝播したときと同じ値にする
@@ -48,7 +48,7 @@ struct Args {
     /// 部分伝播で解き直す局面数の上限。auto は超えると全体を解き、省くと定跡の大きさから決める
     #[arg(long)]
     partial_limit: Option<usize>,
-    /// 見積もりと伝播済みかの抜き取りだけを行う
+    /// 元値の検証と見積もりだけを行う
     #[arg(long)]
     dry_run: bool,
 }
@@ -308,7 +308,8 @@ mod tests {
         run(changed).unwrap();
         let book = BookFile::open(FileSource::open(&next).unwrap()).unwrap();
         let raw = FileSource::open(state_path(&next)).unwrap();
-        let session = MergeSession::resume(&book, &raw, &mut |_| ControlFlow::Continue(())).unwrap();
+        let session =
+            MergeSession::resume(&book, &raw, &mut |_| ControlFlow::Continue(())).unwrap();
         assert_eq!(session.draw_value(), Some(1));
         assert_eq!(fs::read_to_string(&out).unwrap(), expected);
         let mut conflict = args();
