@@ -359,6 +359,17 @@ fn positions_out_of_order_are_reported() {
     }
 }
 
+/// 頭の `sfen ` が抜けた局面を、走査から黙って外さない。
+#[test]
+fn a_position_without_its_mark_is_not_skipped() {
+    let clean = String::from_utf8(to_bytes(&entries(37, 300), DB)).unwrap();
+    let (at, mark) = clean.match_indices("\nsfen ").nth(150).unwrap();
+    let broken = format!("{}\n{}", &clean[..at], &clean[at + mark.len()..]);
+    let book = BookFile::open_with(broken.into_bytes(), small_blocks(300)).unwrap();
+    let mut builder = CompactBuilder::new(Vec::new(), &book).unwrap();
+    assert!(matches!(builder.step(&book, u64::MAX), Err(Error::Format(_))));
+}
+
 #[test]
 fn an_empty_book_has_no_hits() {
     for_each_shelf(&[], |shelf, _, blocks| {

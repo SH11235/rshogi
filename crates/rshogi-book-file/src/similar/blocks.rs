@@ -175,10 +175,7 @@ pub(super) fn for_each_sfen(
     let mut pos = 0;
     while let Some(rest) = bytes.get(pos..).filter(|rest| !rest.is_empty()) {
         let end = find_newline(rest).unwrap_or(rest.len());
-        // 大半は手の行なので、まず 1 文字目で除く。
-        if rest[0] == b's'
-            && let Line::Sfen(sfen) = classify(&rest[..end])
-        {
+        if let Line::Sfen(sfen) = classify(&rest[..end]) {
             check_sfen_line(&rest[..end])?;
             let key = strip_ply(sfen);
             if key < last {
