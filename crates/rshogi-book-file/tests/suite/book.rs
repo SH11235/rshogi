@@ -409,7 +409,9 @@ fn moves_without_a_value_are_told_apart_from_zero() {
         (" none 30.5 2 1", None),
         (" none - 5", None),
         (" none 2147483648", None),
+        (" none # 7 1", None),
         (" none 0", Some(0)),
+        (" none 7 #3 1", Some(7)),
         (" none -0 3", Some(0)),
         (" none +7 3 1", Some(7)),
     ];
@@ -469,6 +471,8 @@ fn a_file_cut_right_after_the_sign_of_a_value_is_truncated() {
                 ("5i6h none - ", 3),
                 ("5i6h none +\t", 3),
                 ("5i6h none -\r", 3),
+                ("5i6h none - # 後 +", 3),
+                ("5i6h none # -", 3),
                 ("# 後 -", 2),
             ] {
                 let (book, text) = open(end);

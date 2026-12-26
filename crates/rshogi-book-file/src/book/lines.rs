@@ -102,10 +102,9 @@ pub(crate) fn strip_ply(sfen: &[u8]) -> &[u8] {
     }
 }
 
-/// 手の行の列。`#` で始まる所から後ろはコメントで、列に数えない。
+/// 手の行の列。
 pub(crate) fn columns(row: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let columns = row.split(u8::is_ascii_whitespace).filter(|column| !column.is_empty());
-    columns.take_while(|column| !column.starts_with(b"#"))
+    row.split(u8::is_ascii_whitespace).filter(|column| !column.is_empty())
 }
 
 /// ファイルの終わりまで続く `bytes` の最後の行が、手の値の符号だけを残して切れていないか。符号の後に空白があれば、
@@ -130,7 +129,8 @@ pub(crate) fn check_last_value(bytes: &[u8]) -> Result<()> {
 
 /// 手の行を読む。省いた列は value 0・depth 0・count 1、数字でない列は 0。
 pub(crate) fn parse_row(row: &[u8]) -> Row {
-    let mut columns = columns(row);
+    // `#` で始まる列から後ろはコメント。
+    let mut columns = columns(row).take_while(|column| !column.starts_with(b"#"));
     let mv = columns.next().map_or(BookMove::NONE, BookMove::parse);
     let mut numbers = columns.skip(1).map(parse_number);
     let mut small = || {
