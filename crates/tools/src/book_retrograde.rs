@@ -681,3 +681,6 @@ impl Front {
 pub(crate) fn solve(game: &impl Game) -> Result<Solution> {
     Solver::new(game)?.solve()
 }
+
+#[cfg(test)]
+mod book_file_solver;

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rshogi-book",
+    "crates/rshogi-book-file",
     "crates/rshogi-core",
     "crates/rshogi-dl",
     "crates/rshogi-mcts",

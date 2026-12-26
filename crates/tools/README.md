@@ -22,6 +22,7 @@
 | 詰将棋を解く時間を測る、作品の余詰・非限定・変同を調べる | [mate_bench](docs/mate_bench.md) |
 | DL の方策・価値の一致率や学習データとの重複を調べる | [dl_accuracy](docs/dl_accuracy.md) |
 | NNUE を診断・変換する | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
+| 定跡に手を足して評価値を伝え直す | [book_merge](docs/book_merge.md) |
 | 定跡の木を探索して登録する | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
 | 複数台で同じ局面の同時探索を減らす | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
 | 読み中の木のスナップショットと次に読む局面を出力する（`--memo-dir` で判定を再利用） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |

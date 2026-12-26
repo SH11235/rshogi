@@ -152,6 +152,7 @@
 | [`book_extend`](book_extend.md) | 定跡の各局面で USI エンジンの最善手が候補にないときだけ追加する |
 | [`book_rescore`](book_rescore.md) | 定跡の候補手を USI エンジンの探索または ONNX モデルの静的評価で再評価する |
 | [`book_backprop`](book_backprop.md) | 千日手を考慮しながら定跡の評価値を子局面から親局面へ伝える |
+| [`book_merge`](book_merge.md) | .db・.ybb に手を足し、全体または影響する範囲の評価値を伝え直す |
 | [`book_kachi_label`](book_kachi_label.md) | CSA 棋譜から定跡の候補手ごとに採択回数と入玉宣言勝ちで終わった回数を数える |
 | [`book_prepwalk`](book_prepwalk.md) | 自分の定跡が切れた後に相手の準備が何手残るかを棋譜から調べる |
 | [`book_option_check`](book_option_check.md) | 対局の設定で合法な定跡手を選べない局面や過去の局面に戻りうる局面を調べる。`BookMoves=0` なら初手から定跡無効と判定する |

@@ -108,7 +108,7 @@ jobs:
               - 'scripts/run_wasi.mjs'
               - *docs
             tools_lib: &tools_lib
-              - 'crates/{rshogi-core,rshogi-book,rshogi-csa,rshogi-csa-client,rshogi-csa-server,rshogi-dl,rshogi-mcts,rshogi-notation}/**'
+              - 'crates/{rshogi-core,rshogi-book,rshogi-book-file,rshogi-csa,rshogi-csa-client,rshogi-csa-server,rshogi-dl,rshogi-mcts,rshogi-notation}/**'
               - 'crates/tools/Cargo.toml'
               - 'crates/tools/src/*.rs'
               - 'crates/tools/src/!(bin)/**'

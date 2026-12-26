@@ -207,6 +207,7 @@ crates/
 ├── rshogi-core/                # エンジンのコアライブラリ (crates.io で公開)
 ├── rshogi-usi/                 # USI エンジンの実行バイナリ
 ├── rshogi-book/                # 定跡ファイルの読み込みと probe
+├── rshogi-book-file/           # 大きな定跡ファイルの部分的な読み込み・検索・切り出し・合流
 ├── rshogi-csa/                 # CSA 形式の棋譜の解析と USI への変換
 ├── rshogi-csa-client/          # USI エンジンを CSA サーバーへつなぐクライアント
 ├── rshogi-csa-server/          # CSA 対局サーバーの対局処理 (通信方式に依存しない部分)

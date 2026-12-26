@@ -208,6 +208,7 @@ crates/
 ├── rshogi-core/                # 引擎核心函式庫（發布於 crates.io）
 ├── rshogi-usi/                 # USI 引擎執行檔
 ├── rshogi-book/                # 開局庫檔案的讀取與 probe
+├── rshogi-book-file/           # 大型開局庫檔案的部分讀取、搜尋、擷取與合併
 ├── rshogi-csa/                 # CSA 格式棋譜解析與轉換為 USI
 ├── rshogi-csa-client/          # 將 USI 引擎連線至 CSA 伺服器的用戶端
 ├── rshogi-csa-server/          # CSA 對局伺服器的對局處理（與通訊方式無關的部分）
