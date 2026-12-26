@@ -3,7 +3,7 @@
 use rshogi_book_file::book::{BookFile, DbStyle, Entry, Format, Row};
 use rshogi_book_file::error::Error;
 use rshogi_book_file::key::{BookMove, Key};
-use rshogi_book_file::layer::Layer;
+use rshogi_book_file::layer::read_db;
 use rshogi_book_file::write::{DbWriter, YbbWriter, sort_db, write_entries};
 
 use crate::common::{DB, HIRATE, YBB, entry, key, read_all};
@@ -27,16 +27,8 @@ fn row(usi: &str, value: i32, depth: i32, count: u64) -> Row {
 /// 別の変換器が同じ `.db` から作った `.ybb` と、バイト単位で一致する。
 #[test]
 fn converting_db_gives_the_same_ybb_as_another_converter() {
-    // 局面が並んでいない `.db` なので、層として読む。
-    let layer = Layer::read_db(&SMALL_DB).unwrap();
-    let mut entries: Vec<Entry> = layer
-        .iter()
-        .map(|(key, entry)| Entry {
-            key: *key,
-            ply: entry.ply,
-            rows: entry.rows.clone(),
-        })
-        .collect();
+    // 局面が並んでいない `.db` なので、足す定跡として読む。
+    let mut entries = read_db(&SMALL_DB).unwrap();
     for (expected, depth) in [(SMALL_YBB, false), (SMALL_DEPTH_YBB, true)] {
         let bytes = write_entries(Vec::new(), Format::Ybb { depth }, &mut entries).unwrap();
         assert_eq!(bytes, expected, "depth {depth}");

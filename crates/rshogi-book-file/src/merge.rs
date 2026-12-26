@@ -191,7 +191,9 @@ impl Edits {
                 if let Layout::Ybb(layout) = book.layout() {
                     book.check_row_total(layout, kept)?;
                 }
-                entries.insert(original.key, original);
+                if entries.insert(original.key, original).is_some() {
+                    return Err(Error::Format("別の定跡に足した分は重ねられません".into()));
+                }
             } else {
                 new.push((book.locate(key)?.span.start, book.format().sort_key(key)?, *key));
                 added += extra.rows.len() as u64;
@@ -215,7 +217,7 @@ impl Edits {
                 report(obs, Phase::Read, 0, 0)?;
             }
             if !inserted.contains(key) {
-                let mut extra = layer.find_either(key)?.ok_or_else(inconsistent)?;
+                let mut extra = layer.find_either(book, key)?.ok_or_else(inconsistent)?;
                 fit(&mut extra.entry.rows);
                 let before = e.rows.len();
                 overlay.merge_rows(e, &extra.entry.rows)?;

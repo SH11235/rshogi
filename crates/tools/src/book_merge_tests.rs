@@ -30,7 +30,8 @@ const YBB: Format = Format::Ybb { depth: true };
 /// 玉と飛び駒を狭い範囲で動かし、王手と受けが行き来する定跡。
 struct CheckingBook {
     base: Vec<Entry>,
-    layers: Vec<Layer>,
+    /// 順に足していく分。
+    added: Vec<Vec<Entry>>,
     draw: i32,
 }
 
@@ -256,7 +257,7 @@ fn checking_book(seed: u64) -> CheckingBook {
     let [late_node, late_row, changed] =
         [0; 3].map(|_| *[0.0, 0.002, 0.01, 0.05].choose(&mut rng).unwrap());
     let mut base = Vec::new();
-    let mut layers = vec![Layer::new(); 3];
+    let mut added = vec![Vec::new(); 3];
     let empty = rng.random_range(0.0..=0.02);
     for (key, moves) in nodes {
         // 王手しかほとんど持たない側の、王手をやめる手は、後から足すことが多い。
@@ -295,7 +296,7 @@ fn checking_book(seed: u64) -> CheckingBook {
             if rng.random_bool(flip) {
                 e = e.flipped().unwrap();
             }
-            layers[rng.random_range(to)].add(&e.key, e.ply, &e.rows).unwrap();
+            added[rng.random_range(to)].push(e);
         };
         // 0 は元の定跡、i は i 番目に足す分。
         let home = if rng.random_bool(late_node) {
@@ -342,7 +343,42 @@ fn checking_book(seed: u64) -> CheckingBook {
             add(&mut rng, home - 1..home, kept);
         }
     }
-    CheckingBook { base, layers, draw }
+    add_turned(&mut ChaCha8Rng::seed_from_u64(!seed), &mut base, &mut added);
+    CheckingBook { base, added, draw }
+}
+
+/// 元の定跡の一部の局面を、手と値の違う反転した向きでも載せる。その一部には、両方の向きに別の値で手を足す。
+fn add_turned(rng: &mut ChaCha8Rng, base: &mut Vec<Entry>, added: &mut [Vec<Entry>]) {
+    let share = *[0.0, 0.1, 0.5].choose(rng).unwrap();
+    for i in 0..base.len() {
+        if base[i].rows.is_empty() || !rng.random_bool(share) {
+            continue;
+        }
+        let mut turned = base[i].clone().flipped().unwrap();
+        turned.rows.shuffle(rng);
+        for row in &mut turned.rows {
+            row.value += rng.random_range(-3..=3);
+        }
+        for added in &mut *added {
+            if !rng.random_bool(0.1) {
+                continue;
+            }
+            for side in [&base[i], &turned] {
+                let position = side.key.board().unwrap().position().unwrap();
+                let legal: Vec<_> =
+                    side.rows.iter().filter(|r| r.mv.legal(&position).is_some()).collect();
+                if let Some(&&row) = legal.choose(rng) {
+                    let value = row.value + rng.random_range(-30..=30);
+                    added.push(Entry {
+                        rows: vec![Row { value, ..row }],
+                        ..*side
+                    });
+                }
+            }
+        }
+        turned.rows.truncate(rng.random_range(1..=turned.rows.len()));
+        base.push(turned);
+    }
 }
 
 /// 双方が王手をかけ続ける循環を理由にした失敗は `None`。
@@ -565,6 +601,8 @@ struct Tally {
     mates: usize,
     /// 循環の上にある状態。
     cycles: usize,
+    /// 足す手が両方の向きにある局面。
+    both_ways: usize,
     /// 部分伝播の回数・解き直した局面・値の変わった局面。
     partial: usize,
     solved: usize,
@@ -586,7 +624,7 @@ fn first_difference(a: &BTreeMap<Key, i32>, b: &BTreeMap<Key, i32>) -> Option<St
 fn check_book(seed: u64, dir: &std::path::Path, tally: &mut Tally) -> Result<(), String> {
     let CheckingBook {
         mut base,
-        layers,
+        added,
         draw,
     } = checking_book(seed);
     let none = Layer::new();
@@ -645,7 +683,14 @@ fn check_book(seed: u64, dir: &std::path::Path, tally: &mut Tally) -> Result<(),
         bytes = expected;
         unique = false;
     }
-    for (i, layer) in layers.iter().enumerate() {
+    for (i, added) in added.iter().enumerate() {
+        let book = BookFile::open(bytes.as_slice()).unwrap();
+        let layer = &mut Layer::new();
+        for e in added {
+            layer.add(&book, &e.key, e.ply, &e.rows).unwrap();
+        }
+        let both = |key: &Key| layer.get(&key.flipped().unwrap()).is_some();
+        tally.both_ways += layer.iter().filter(|(key, _)| both(key)).count() / 2;
         let full = propagate(&bytes, layer, draw, Method::Full, seed.is_multiple_of(2));
         let method = Method::Partial { limit: usize::MAX };
         let partial = propagate(&bytes, layer, draw, method, seed.is_multiple_of(2));
@@ -671,7 +716,6 @@ fn check_book(seed: u64, dir: &std::path::Path, tally: &mut Tally) -> Result<(),
             tally.cycles += certify(&bytes, layer, result, draw, unique || name == "Full")
                 .map_err(|e| format!("{} 回目の {name}: {e}", i + 1))?;
         }
-        let book = BookFile::open(bytes.as_slice()).unwrap();
         let Outcome::Done(p) =
             preview(&book, layer, draw, usize::MAX, &mut |_| ControlFlow::Continue(())).unwrap()
         else {
@@ -722,7 +766,10 @@ fn values_match_backprop_and_survive_perpetual_checks() {
     }
     println!("{tally:?}");
     assert!(failures.is_empty(), "{} {failures:?}", failures.len());
-    // 足した手で連続王手の千日手の値が変わる定跡と、千日手の値が 0 でない定跡が含まれていること。
-    let enough = tally.perpetual_changed > 20 && (1..tally.books).contains(&tally.draws);
+    // 足した手で連続王手の千日手の値が変わる定跡、両方の向きに手を足した局面、千日手の値が 0 でない定跡が
+    // 含まれていること。
+    let enough = tally.perpetual_changed > 20
+        && tally.both_ways > 5
+        && (1..tally.books).contains(&tally.draws);
     assert!(range.is_some() || enough, "{tally:?}");
 }

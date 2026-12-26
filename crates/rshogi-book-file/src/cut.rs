@@ -222,7 +222,8 @@ impl<'a, S: ReadAt> Cutter<'a, S> {
                         if !self.flipped {
                             return self.retry.push(&board.flipped(), reached);
                         }
-                        let Some(added) = self.overlay.layer.find_either(&board.key()?)? else {
+                        let Overlay { book, layer, .. } = *self.overlay;
+                        let Some(added) = layer.find_either(book, &board.key()?)? else {
                             self.nodes[node].state = State::Outside;
                             self.outside += 1;
                             return Ok(());

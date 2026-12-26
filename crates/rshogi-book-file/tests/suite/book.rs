@@ -8,7 +8,7 @@ use rshogi_book::Book;
 use rshogi_book_file::book::{BookFile, DbStyle, Entry, Format, Layout};
 use rshogi_book_file::error::Error;
 use rshogi_book_file::key::Key;
-use rshogi_book_file::layer::Layer;
+use rshogi_book_file::layer::read_db;
 use rshogi_book_file::similar::CompactBuilder;
 use rshogi_book_file::source::ReadAt;
 use rshogi_book_file::write::{sort_db, sort_entries};
@@ -282,7 +282,7 @@ fn a_position_hidden_in_another_line_is_an_error() {
     ] {
         let opened = BookFile::open(text.as_bytes());
         assert!(opened.is_err() || opened.unwrap().build_index(&mut go_on).is_err(), "{text}");
-        assert!(Layer::read_db(&text.as_bytes()).is_err(), "{text}");
+        assert!(read_db(&text.as_bytes()).is_err(), "{text}");
         assert!(sort_db(text.as_bytes()).is_err(), "{text}");
     }
     // 手の後ろのコメントには何を書いてもよい。

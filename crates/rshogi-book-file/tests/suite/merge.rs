@@ -1,6 +1,6 @@
 //! 合流と伝播。全体を解いた結果・部分伝播・元のファイルの 3 つを突き合わせる。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 
@@ -19,8 +19,8 @@ use rshogi_book_file::write::sort_entries;
 use rshogi_core::types::{Color, Piece, PieceType};
 
 use crate::common::{
-    self, DB, Rng, Watched, YBB, go_on, key, legal_moves, options, read_all, row, to_bytes,
-    ybb_record,
+    self, DB, HIRATE, Rng, Watched, YBB, go_on, key, layer_on, legal_moves, options, read_all, row,
+    to_bytes, ybb_record,
 };
 
 const PARTIAL: Method = Method::Partial { limit: usize::MAX };
@@ -91,12 +91,13 @@ fn entry(sfen: &str, rows: &[Row]) -> Entry {
     common::entry(key(sfen), rows.to_vec())
 }
 
+/// 両方の向きで載っている局面の無い定跡に足す層。
 fn layer(entries: &[Entry]) -> Layer {
-    let mut layer = Layer::new();
-    for entry in entries {
-        layer.add(&entry.key, 3, &entry.rows).unwrap();
-    }
-    layer
+    let entries = entries.iter().map(|entry| Entry {
+        ply: 3,
+        ..entry.clone()
+    });
+    layer_on(b"", &entries.collect::<Vec<_>>())
 }
 
 const P: &str = "4k4/9/9/9/9/9/9/9/4K4 b - 1";
@@ -112,7 +113,8 @@ fn chain(p: i32, u: i32, v: i32) -> Vec<Entry> {
     ]
 }
 
-/// 玉だけの局面を密につないだ、`24 * whites` 局面の定跡。行き先の多くが定跡の中にある。
+/// 玉だけの局面を密につないだ、`24 * whites` 局面の定跡。行き先の多くが定跡の中にある。一部の局面は、手の違う
+/// 反転した向きでも載せる。
 fn kings(rng: &mut Rng, whites: usize) -> Vec<Entry> {
     let mut entries = Vec::new();
     for i in 0..24 * whites {
@@ -120,47 +122,79 @@ fn kings(rng: &mut Rng, whites: usize) -> Vec<Entry> {
         let mut board = Board::empty([Color::Black, Color::White][i % 2]);
         board.squares[black / 3 * 9 + 6 + black % 3] = Piece::new(Color::Black, PieceType::King);
         board.squares[white / 4 * 9 + white % 4] = Piece::new(Color::White, PieceType::King);
-        if rng.below(3) == 0 {
-            board = board.flipped();
+        let sides = match rng.below(6) {
+            0 => vec![board, board.flipped()],
+            1 | 2 => vec![board.flipped()],
+            _ => vec![board],
+        };
+        for board in sides {
+            let mut moves = legal_moves(&board.position().unwrap());
+            let mut rows = Vec::new();
+            for _ in 0..(2 + rng.below(4)).min(moves.len()) {
+                rows.push(Row {
+                    mv: moves.swap_remove(rng.below(moves.len())),
+                    depth: 7,
+                    ..row("", rng.below(9) as i32 * 10 - 40)
+                });
+            }
+            entries.push(common::entry(board.key().unwrap(), rows));
         }
-        let mut moves = legal_moves(&board.position().unwrap());
-        let mut rows = Vec::new();
-        for _ in 0..(2 + rng.below(4)).min(moves.len()) {
-            rows.push(Row {
-                mv: moves.swap_remove(rng.below(moves.len())),
-                depth: 7,
-                ..row("", rng.below(9) as i32 * 10 - 40)
-            });
-        }
-        entries.push(common::entry(board.key().unwrap(), rows));
     }
     entries
 }
 
-/// `entries` の一部を抜き、足す分にする。先頭・末尾・中ほどの続いた局面と、残した局面の手を含む。
-fn split(rng: &mut Rng, mut entries: Vec<Entry>, format: Format) -> (Vec<Entry>, Layer) {
+/// `entries` の一部を抜き、足す分にする。先頭・末尾・中ほどの続いた局面と、残した局面の手を含む。両方の向きで
+/// 載っている局面には、足す手を多くする。
+fn split(rng: &mut Rng, mut entries: Vec<Entry>, format: Format) -> (Vec<Entry>, Vec<Entry>) {
     sort_entries(&mut entries, format).unwrap();
+    let keys: BTreeSet<Key> = entries.iter().map(|entry| entry.key).collect();
     let n = entries.len();
     let middle = 5 + rng.below(n - 20);
-    let (mut base, mut layer) = (Vec::new(), Layer::new());
+    let (mut base, mut added) = (Vec::new(), Vec::new());
     for (i, mut entry) in entries.into_iter().enumerate() {
         if i < 3 || i + 3 >= n || (middle..middle + 4).contains(&i) || rng.below(40) == 0 {
-            layer.add(&entry.key, entry.ply, &entry.rows).unwrap();
+            added.push(entry);
             continue;
         }
-        let changed = Row {
-            value: 35,
-            depth: 99,
-            ..entry.rows[0]
+        let both_ways = keys.contains(&entry.key.flipped().unwrap());
+        let row = match rng.below(if both_ways { 3 } else { 20 }) {
+            0 => entry.rows.pop(),
+            1 => Some(Row {
+                value: 31 + rng.below(9) as i32,
+                depth: 99,
+                ..entry.rows[0]
+            }),
+            _ => None,
         };
-        match rng.below(20) {
-            0 => layer.add(&entry.key, 9, &[entry.rows.pop().unwrap()]).unwrap(),
-            1 => layer.add(&entry.key, 9, &[changed]).unwrap(),
-            _ => {}
-        }
+        added.extend(row.map(|row| Entry {
+            ply: 9,
+            rows: vec![row],
+            ..entry
+        }));
         base.push(entry);
     }
-    (base, layer)
+    (base, added)
+}
+
+/// `added` を 1 つずつ、向きの同じ局面か、無ければ反転した局面に重ねた定跡。
+fn joined(base: &[u8], added: &[Entry]) -> Vec<Entry> {
+    let mut joined = read(base);
+    for entry in added {
+        let mut entry = entry.clone();
+        let flipped = entry.key.flipped().unwrap();
+        if !joined.contains_key(&entry.key) && joined.contains_key(&flipped) {
+            entry = entry.flipped().unwrap();
+        }
+        let old = joined.entry(entry.key).or_insert(Entry {
+            rows: Vec::new(),
+            ..entry
+        });
+        for row in entry.rows {
+            old.rows.retain(|old| old.mv != row.mv);
+            old.rows.push(row);
+        }
+    }
+    joined.into_values().collect()
 }
 
 /// 空白・列の数・コメント・手数だけが違う `sfen` 行の揺れを混ぜたテキスト。
@@ -201,14 +235,19 @@ fn decorated(rng: &mut Rng, entries: &[Entry], eol: &str, last_newline: bool) ->
 }
 
 /// `text` の行から、足した局面と手を除き、残った手の値を伏せたもの。`base` は足す前の定跡。
-fn kept_lines(text: &str, base: &BTreeMap<Key, Entry>, layer: &Layer) -> Vec<String> {
+fn kept_lines(text: &str, base: &str, layer: &Layer) -> Vec<String> {
+    let book = BookFile::open(base.as_bytes()).unwrap();
+    let base = read(base.as_bytes());
     let mut lines = Vec::new();
     let (mut before, mut added) = (None, Vec::new());
     for line in text.lines() {
         if let Some(sfen) = line.strip_prefix("sfen ") {
             let key = key(sfen.trim());
             before = base.get(&key);
-            added = layer.find_either(&key).unwrap().map_or(Vec::new(), |found| found.entry.rows);
+            added = layer
+                .find_either(&book, &key)
+                .unwrap()
+                .map_or(Vec::new(), |found| found.entry.rows);
         }
         let mut columns = line.split_whitespace();
         let mv = columns.next().map(BookMove::from_usi);
@@ -238,11 +277,11 @@ fn kept_lines(text: &str, base: &BTreeMap<Key, Entry>, layer: &Layer) -> Vec<Str
 /// 触らない行はバイト単位で残り、部分伝播と全体の伝播が一致し、書いた値が行き先と合う。
 #[test]
 fn merged_text_keeps_untouched_lines_and_both_methods_agree() {
-    let (mut added_rows, mut changed_moves) = (0, 0);
+    let (mut added_rows, mut changed_moves, mut both_ways) = (0, 0, 0);
     for seed in 0..6 {
         let mut rng = Rng(seed);
         let entries = kings(&mut rng, 8);
-        let (base, layer) = split(&mut rng, entries, DB);
+        let (base, added) = split(&mut rng, entries, DB);
         let (eol, last_newline) = (["\n", "\r\n"][seed as usize % 2], seed % 4 < 2);
         let draw = [0, 25, 0, -25][seed as usize % 4];
         let text = decorated(&mut rng, &base, eol, last_newline);
@@ -258,8 +297,13 @@ fn merged_text_keeps_untouched_lines_and_both_methods_agree() {
         let expected = text.replace("# NOE:12345", &noe(base.len() as u64));
         let before = read(solved.as_bytes());
         let none = Layer::new();
-        assert_eq!(kept_lines(&solved, &before, &none), kept_lines(&expected, &before, &none));
+        assert_eq!(kept_lines(&solved, &solved, &none), kept_lines(&expected, &solved, &none));
 
+        let layer = layer_on(solved.as_bytes(), &added);
+        both_ways += layer
+            .iter()
+            .filter(|(key, _)| layer.get(&key.flipped().unwrap()).is_some())
+            .count();
         let outs = METHODS.map(|method| {
             let (mut summary, out) = run(solved.as_bytes(), &layer, draw, method).unwrap();
             let sample = sampled(&out, draw);
@@ -283,13 +327,17 @@ fn merged_text_keeps_untouched_lines_and_both_methods_agree() {
             let newlines = out.matches('\n').count();
             assert_eq!(out.matches("\r\n").count(), if eol == "\n" { 0 } else { newlines });
             let expected = solved.replace(&noe(base.len() as u64), &noe(summary.positions));
-            assert_eq!(kept_lines(&out, &before, &layer), kept_lines(&expected, &before, &layer));
+            assert_eq!(kept_lines(&out, &solved, &layer), kept_lines(&expected, &solved, &layer));
             (summary.method, summary.solved) = (Method::Full, 0);
             (summary, bests(out.as_bytes()))
         });
         assert!(outs[0] == outs[1], "{seed} {draw}");
+        let whole = to_bytes(&joined(solved.as_bytes(), &added), DB);
+        let expected = bests(&run(&whole, &Layer::new(), draw, Method::Full).unwrap().1);
+        assert!(outs[0].1 == expected, "{seed} {draw}");
     }
     assert!(added_rows > 100 && changed_moves > 20, "{added_rows} {changed_moves}");
+    assert!(both_ways > 20, "{both_ways}");
 }
 
 #[test]
@@ -350,9 +398,8 @@ fn only_the_changed_columns_are_rewritten() {
         count: 3,
         ..row(usi, value)
     };
-    let mut added = layer(&[entry(child, &[deep("5a4a", 20)])]);
-    let flipped = key(P).flipped().unwrap();
-    added.add(&flipped, 9, &[deep("5a4a", 4), deep("5a5b", 4)]).unwrap();
+    let flipped = common::entry(key(P).flipped().unwrap(), vec![deep("5a4a", 4), deep("5a5b", 4)]);
+    let added = layer(&[entry(child, &[deep("5a4a", 20)]), flipped]);
     let expected = format!(
         "#YANEURAOU-DB2016 1.00\r\n# NOE:3\r\n{unchanged}sfen {} 003\r\n5i4i  5a4a -20  9  87\r\n5i6i\tnone  4  12  91\r\nnone none 300 10 3\r\n5i5h none 3 12 3\r\nsfen {} 3\r\n5a4a none 20 12 3\r\n",
         &P[..P.len() - 2],
@@ -485,8 +532,9 @@ fn ybb_rows_may_be_out_of_order_with_gaps() {
     for (seed, draw) in [(0, 0), (1, -25), (2, 0)] {
         let mut rng = Rng(seed);
         let entries = kings(&mut rng, 8);
-        let (base, layer) = split(&mut rng, entries, YBB);
+        let (base, added) = split(&mut rng, entries, YBB);
         let solved = run(&to_bytes(&base, YBB), &Layer::new(), draw, Method::Full).unwrap().1;
+        let layer = layer_on(&solved, &added);
         let shuffled = shuffled_ybb(&mut rng, &solved);
         assert!(run(&shuffled, &Layer::new(), draw, PARTIAL).unwrap().1 == solved);
         let values = METHODS.map(|method| {
@@ -508,23 +556,23 @@ fn ybb_value_depth_and_row_limits() {
         depth: 70_000,
         ..row("5h4h", 40_000)
     };
-    let mut added = layer(&[entry(V, &[high])]);
+    let mut added = vec![entry(V, &[high])];
     let full = layer(&[entry(P, &[row("5i4i", 1)])]);
     // 葉を −32768 まで下げると、その親の 32768 が i16 に入らない。
     let low = layer(&[entry(V, &[row("5h4h", -40_000)])]);
     for method in METHODS {
         assert!(run(&base, &Layer::new(), 0, method).unwrap().1 == base);
-        let values = |added| {
+        let values = |added: &Layer| {
             let out = read(&run(&base, added, 0, method).unwrap().1);
             assert_eq!(out[&key(P)].rows.len(), 65_535);
             [P, U, V].map(|sfen| (out[&key(sfen)].rows[0].value, out[&key(sfen)].rows[0].depth))
         };
-        assert_eq!(values(&added), [(32767, 1), (-32767, 1), (32767, 65_535)]);
+        assert_eq!(values(&layer(&added)), [(32767, 1), (-32767, 1), (32767, 65_535)]);
         assert_eq!(values(&low), [(-32767, 1), (32767, 1), (-32767, 1)]);
         assert!(matches!(run(&base, &full, 0, method), Err(Error::OutOfRange(_))));
     }
-    added.add(&key(V), 3, &[row("5h4i", i32::MIN)]).unwrap();
-    assert!(run(&base, &added, 0, PARTIAL).is_ok());
+    added.push(entry(V, &[row("5h4i", i32::MIN)]));
+    assert!(run(&base, &layer(&added), 0, PARTIAL).is_ok());
     // 伝播していない定跡の −32768 から来る 32768 を、丸めて書かない。
     let lowest = to_bytes(&[entry(V, &[row("5h4h", -32768)])], YBB);
     for method in METHODS {
@@ -576,8 +624,9 @@ fn failures_and_cancellation_are_errors_and_the_book_stays_usable() {
     let mut rng = Rng(3);
     for (format, method) in [DB, YBB].into_iter().flat_map(|f| METHODS.map(|m| (f, m))) {
         let entries = kings(&mut rng, 3);
-        let (base, layer) = split(&mut rng, entries, format);
+        let (base, added) = split(&mut rng, entries, format);
         let solved = run(&to_bytes(&base, format), &Layer::new(), 0, Method::Full).unwrap().1;
+        let layer = layer_on(&solved, &added);
         let expected = run(&solved, &layer, 0, method).unwrap().1;
         let open =
             || BookFile::open_with(Watched::new(solved.as_slice()), options(4096, 1024)).unwrap();
@@ -630,8 +679,9 @@ fn damaged_books_never_panic() {
     let mut rng = Rng(8);
     for format in [DB, YBB] {
         let entries = kings(&mut rng, 2);
-        let (base, layer) = split(&mut rng, entries, format);
+        let (base, added) = split(&mut rng, entries, format);
         let solved = run(&to_bytes(&base, format), &Layer::new(), 0, Method::Full).unwrap().1;
+        let layer = layer_on(&solved, &added);
         let mut accepted = 0;
         for i in 0..100 {
             let mut bytes = solved.clone();
@@ -693,13 +743,55 @@ fn both_orientations_of_a_position_are_separate() {
     let turned = key(V).flipped().unwrap().sfen().unwrap();
     let mut entries = chain(100, -100, 100);
     entries.push(entry(&turned, &[row("5b6b", 30)]));
-    let added = layer(&[entry(&turned, &[row("5b4a", 500)])]);
+    let one = entry(&turned, &[row("5b4a", 500)]);
+    // `one` の手を反転した手。
+    let other = entry(V, &[row("5h6i", 200)]);
+    for (added, v, u) in [
+        (vec![one.clone()], 100, -100),
+        (vec![one, other], 200, -200),
+    ] {
+        for (format, draw) in [(DB, 0), (YBB, 0), (DB, 25), (YBB, 25)] {
+            let bytes = to_bytes(&entries, format);
+            let solved = run(&bytes, &Layer::new(), draw, Method::Full).unwrap().1;
+            let layer = layer_on(&solved, &added);
+            for method in METHODS {
+                let values = bests(&run(&solved, &layer, draw, method).unwrap().1);
+                let expected = [(P, v), (U, u), (V, v), (turned.as_str(), 500)];
+                assert_eq!(values, expected.map(|(sfen, x)| (key(sfen), Some(x))).into());
+            }
+        }
+    }
+}
+
+/// 元の定跡が両方の向きで載せている局面では、互いに反転した手の値も、向きごとに替わる。
+#[test]
+fn values_changed_on_both_sides_of_a_position_stay_apart() {
+    let turned = key(HIRATE).flipped().unwrap();
+    let changed = |value, other| {
+        [
+            entry(HIRATE, &[row("7g7f", value)]),
+            common::entry(turned, vec![row("3c3d", other)]),
+        ]
+    };
     for format in [DB, YBB] {
-        let solved = run(&to_bytes(&entries, format), &Layer::new(), 0, Method::Full).unwrap().1;
-        for method in METHODS {
-            let values = bests(&run(&solved, &added, 0, method).unwrap().1);
-            let expected = [(P, 100), (U, -100), (V, 100), (turned.as_str(), 500)];
-            assert_eq!(values, expected.map(|(sfen, x)| (key(sfen), Some(x))).into());
+        let base = to_bytes(&changed(30, 10), format);
+        for added in [
+            changed(80, 110).to_vec(),
+            changed(80, 110).into_iter().rev().collect(),
+        ] {
+            let layer = layer_on(&base, &added);
+            let expected = BTreeMap::from([(key(HIRATE), Some(80)), (turned, Some(110))]);
+            for method in METHODS {
+                assert_eq!(bests(&run(&base, &layer, 0, method).unwrap().1), expected);
+            }
+            let Outcome::Done(found) = previewed(&base, &layer, 0, usize::MAX) else {
+                panic!("上限超過");
+            };
+            assert_eq!(found.values, [(key(HIRATE), vec![80]), (turned, vec![110])].into());
+            // 片方の向きしか無い定跡に重ねても、もう片方の手を黙って落とさない。
+            let one_way = to_bytes(&changed(30, 10)[..1], format);
+            let failed = run(&one_way, &layer, 0, Method::Full);
+            assert!(matches!(failed, Err(Error::Format(_))));
         }
     }
 }
@@ -874,18 +966,15 @@ fn overlay_with_previewed_values_reads_like_the_written_book() {
     for (seed, format, draw) in [(3, DB, 0), (4, YBB, 0), (5, DB, 25), (6, YBB, -25)] {
         let mut rng = Rng(seed);
         let mut entries = kings(&mut rng, 8);
-        for i in (0..entries.len()).step_by(6) {
-            // 両方の向きで載っている局面と、反則の手。
-            let mut turned = entries[i].clone().flipped().unwrap();
-            turned.rows.truncate(1);
-            entries.push(turned);
-            entries[i].rows.push(row("5e5d", 900));
+        for entry in entries.iter_mut().step_by(6) {
+            entry.rows.push(row("5e5d", 900));
         }
-        let (base, mut layer) = split(&mut rng, entries, format);
+        let (base, mut added) = split(&mut rng, entries, format);
         for entry in base.iter().step_by(5) {
-            layer.add(&entry.key, 9, &[row("5e5d", 1)]).unwrap();
+            added.push(common::entry(entry.key, vec![row("5e5d", 1)]));
         }
         let base = run(&to_bytes(&base, format), &Layer::new(), draw, Method::Full).unwrap().1;
+        let layer = layer_on(&base, &added);
         let written = read(&run(&base, &layer, draw, PARTIAL).unwrap().1);
         let Outcome::Done(found) = previewed(&base, &layer, draw, usize::MAX) else {
             panic!("上限超過");
@@ -911,10 +1000,28 @@ fn overlay_with_previewed_values_reads_like_the_written_book() {
             let turned = key.flipped().unwrap();
             if written.contains_key(&turned) {
                 both_ways += 1;
+                let nearest = Conditions {
+                    max_plies: Some(0),
+                    ..Conditions::default()
+                };
+                let mut cutter = Cutter::new(&overlay, &[*key], nearest).unwrap();
+                cutter.run(&mut go_on).unwrap();
+                let mut cut = cutter.finish().entries;
+                assert!(cut.len() == 1 && cut[0].key == *key);
+                check(cut.remove(0), false);
             } else {
                 let found = overlay.find_either(&turned).unwrap().unwrap();
                 assert!(found.flipped);
                 check(found.entry, true);
+            }
+            assert!(overlay.contains_either(key).unwrap());
+            let board = key.board().unwrap();
+            for row in &written[key].rows {
+                let is_inside = board.play(row.mv).is_some_and(|child| {
+                    let has = |board: Board| written.contains_key(&board.key().unwrap());
+                    has(child) || draw == 0 && has(child.flipped())
+                });
+                assert_eq!(overlay.is_inside(&board, row.mv).unwrap(), is_inside);
             }
             if i % 4 == 0 {
                 for parent in parents(&overlay, key).unwrap() {
