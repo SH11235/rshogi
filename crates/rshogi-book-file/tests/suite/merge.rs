@@ -446,8 +446,9 @@ fn previewed_zeros_fill_moves_that_lead_into_the_book() {
 /// 値は揃う。
 #[test]
 fn zeros_that_lead_into_the_book_are_written_even_without_solving() {
-    let base =
-        format!("sfen {P}\n5i5h none none\n5i4i none 30\n5i6i none none\nsfen {U}\n5a6a none 0\n");
+    let base = format!(
+        "sfen {P}\n5i5h none  # {P}\n5i4i none 30\n5i6i none none\nsfen {U}\n5a6a none 0\n"
+    );
     let base = sort_db(base.as_bytes()).unwrap();
     let book = BookFile::open(&base).unwrap();
     for (value, solved) in [(10, 0), (40, 1)] {
@@ -583,6 +584,11 @@ fn tiny_text_books() {
             format!("sfen {P}\n5i4i none 7 1 9 # x"),
             format!("sfen {P}\n5i4i none 42 1 9 # x"),
         ),
+        (
+            format!("sfen {P}\n5i4i none 7 # 1 {P}"),
+            format!("sfen {P}\n5i4i none 42 1 # 1 {P}"),
+        ),
+        (format!("sfen {P}\n5i4i #{P} "), format!("sfen {P}\n5i4i none 42 1 #{P} ")),
         (format!("sfen {P}\n5i4i 5a5b"), format!("sfen {P}\n5i4i 5a5b 42 1")),
         (format!("sfen {P}\n5i4i"), format!("sfen {P}\n5i4i none 42 1")),
         (

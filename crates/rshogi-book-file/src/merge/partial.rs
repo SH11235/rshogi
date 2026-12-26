@@ -152,7 +152,7 @@ impl Region {
             let child = board.play(row.mv).ok_or_else(inconsistent)?;
             if !changed {
                 let inside = lookup(&child, draw, |k| {
-                    Ok((self.ids.contains_key(k) || book.find(k)?.is_some()).then_some(()))
+                    Ok((self.ids.contains_key(k) || book.contains(k)?).then_some(()))
                 })?;
                 row.scored = inside.is_some();
                 continue;
