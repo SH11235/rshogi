@@ -145,10 +145,18 @@ impl Region {
         let mut rows = e.rows.clone();
         for (i, row) in rows.iter_mut().enumerate() {
             let before = old.rows.get(i).map(|r| r.value);
-            if before == Some(row.value) || row.mv.legal(&pos).is_none() {
+            let changed = before != Some(row.value);
+            if (!changed && row.scored) || row.mv.legal(&pos).is_none() {
                 continue;
             }
             let child = board.play(row.mv).ok_or_else(inconsistent)?;
+            if !changed {
+                let inside = lookup(&child, draw, |k| {
+                    Ok((self.ids.contains_key(k) || book.find(k)?.is_some()).then_some(()))
+                })?;
+                row.scored = inside.is_some();
+                continue;
+            }
             let inside = lookup(&child, draw, |k| {
                 // 解き直しても値の変わらない行き先は後で書き直さないので、範囲の中でも元の値に合わせる。
                 let Some(child) = book.find(k)? else {
