@@ -51,7 +51,7 @@ cargo build --release
 cargo test
 ```
 
-CI の `test` job は [cargo-nextest](https://nexte.st/) でテストを実行する (`--release` 付き)。手元でも
+CI の `test` job は [cargo-nextest](https://nexte.st/) でテストを実行する (`ci-test` profile を使う)。手元でも
 同じ runner で実行できる。doctest は nextest の対象外なので別に実行する。
 
 ```bash

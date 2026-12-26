@@ -1,0 +1,33 @@
+name: Setup pinned Rust toolchain
+description: rust-toolchain.toml の channel だけを minimal profile で導入する
+
+inputs:
+  components:
+    description: 追加する component (空白区切り)
+    default: ''
+  targets:
+    description: 追加する target (空白区切り)
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # cargo は rust-toolchain.toml の channel を使うので、別に stable を入れても使われない。
+    # RUSTUP_TOOLCHAIN で channel を固定し、toml の components が job ごとに自動で入るのも避ける。
+    - shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+        test -n "$channel"
+        args=(--profile minimal --no-self-update)
+        for component in $COMPONENTS; do args+=(--component "$component"); done
+        for target in $TARGETS; do args+=(--target "$target"); done
+        rustup toolchain install "$channel" "${args[@]}"
+        echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+        # rust-cache は導入済みの全 toolchain の版を key に含める。runner image 同梱の stable は
+        # image の版ごとに変わり、key が揺れて cache miss になるので外す。
+        rustup toolchain uninstall stable
+        rustc "+$channel" --version --verbose

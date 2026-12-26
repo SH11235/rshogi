@@ -53,7 +53,7 @@ function main() {
             console.log(`Build: ${label}`);
             run("cargo", ["build", "--locked", "-p", "rshogi-usi", "--bin", "rshogi-usi",
                 "--target", target, "--target-dir", targetDir, "--no-default-features",
-                "--features", edition, "--jobs", "2"], {
+                "--features", edition, "--jobs", process.env.CARGO_BUILD_JOBS ?? "2"], {
                 env: { ...env, RUSTFLAGS: `-C target-feature=${simd ? "+" : "-"}simd128` },
                 stdio: "inherit",
                 timeout: 30 * 60 * 1000,

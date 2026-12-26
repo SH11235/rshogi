@@ -66,6 +66,23 @@ codegen-units = 4         # 並列ビルド
 panic = "unwind"
 strip = "symbols"
 
+# CI のテスト用。`tools` のバイナリごとにテストバイナリも作るので、ビルド時間の大半はそれらの
+# codegen とリンクにかかる。ThinLTO を外して並列に codegen し、workspace の crate は最適化しない。
+# 計算が重いのは rshogi-core (探索・評価) なので、そこだけは release と同じ opt-level を保つ。
+# overflow-checks などは release を引き継ぐ。
+[profile.ci-test]
+inherits = "release"
+opt-level = 0
+lto = "off"
+codegen-units = 16
+
+[profile.ci-test.package.rshogi-core]
+opt-level = 3
+
+# 外部 crate は CI の cache から復元されるので、最適化を外してもビルドはほとんど速くならない。
+[profile.ci-test.package."*"]
+opt-level = 3
+
 # Profiling build - perf 計測用（release + debug info）
 # 使用方法: cargo build --profile profiling
 [profile.profiling]

@@ -8,9 +8,10 @@
 # - 本 workflow は wrangler dev を spawn しない。Miniflare の API を直接利用し、
 #   テストプロセス内で worker を起動する経路で軽量化する
 #
-# `cargo check --target wasm32` の build 検査では wasm32 限定コードの論理バグを
-# 検知できない（codegen が通るだけ）。本 workflow が PR で実 worker 経路を通電
-# することで、論理回帰を merge 前に検出する。
+# host target の lint / test は `#[cfg(target_arch = "wasm32")]` 配下のコードを通らない。
+# 本 workflow が PR で deploy と同じ `worker-build --release` と実 worker 経路を通電
+# することで、wasm32 のビルド退行と論理回帰を merge 前に検出する。paths は Workers crate が
+# 依存する workspace crate、wasm32 の codegen を変える設定ファイル、テストが直接読む script を列挙する。
 name: Workers Smoke
 
 on:
@@ -25,6 +26,10 @@ on:
       - 'crates/rshogi-core/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'scripts/kifu-backup.mjs'
+      - '.github/actions/setup-rust/**'
       - '.github/workflows/workers-smoke.yml'
   pull_request:
     paths:
@@ -34,6 +39,10 @@ on:
       - 'crates/rshogi-core/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - 'scripts/kifu-backup.mjs'
+      - '.github/actions/setup-rust/**'
       - '.github/workflows/workers-smoke.yml'
   workflow_dispatch:
 
@@ -53,21 +62,15 @@ jobs:
       RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
-      - name: Add wasm32 target to pinned toolchain
-        run: |
-          CHANNEL=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          rustup target add --toolchain "$CHANNEL" wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # `rust-ci.yml` の `wasm-build` job、`deploy-workers.yml` と
-          # 同じ wasm32 sysroot キャッシュ namespace を共有する。
-          # `Swatinem/rust-cache` は `RUSTFLAGS` を cache key 構成要素に含めるため、
-          # 共有する 3 workflow すべてが job 直下で `RUSTFLAGS: ""` を立てる契約で
-          # 揃える必要がある。どれか 1 つで `RUSTFLAGS` が立つと cache miss / 汚染
-          # が発生する。本 job の `RUSTFLAGS: ""` は `env:` で明示済み (44-50 行)。
+          # `deploy-workers.yml` と cache を共有する。`Swatinem/rust-cache` は導入済みの
+          # toolchain と `RUST*` / `CARGO*` の環境変数を cache key に含めるので、両 workflow は
+          # toolchain を `setup-rust` で入れ、job 直下で `RUSTFLAGS: ""` を立てる契約で揃える。
+          # どちらかだけ変えると key が分かれて cache miss になる。
           shared-key: wasm32
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # `cargo install` の成果物 (`~/.cargo/bin/worker-build`) は `Swatinem/rust-cache`

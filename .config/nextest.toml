@@ -1,0 +1,23 @@
+# CI の Test job が使う設定 (`cargo nextest run --profile ci`)。
+[profile.ci]
+# 失敗を 1 回の run で全件把握する。
+fail-fast = false
+# runner は 4 CPU。CPU を使うテストは 1 件で 2 枠取らせて同時 4 件に保ち、エンジンの応答や期限を
+# 待つ時間が大半のテストだけを 8 件まで同時に走らせる。
+test-threads = 8
+
+# 2 スレッドで合計 8,000 ノードだけ探索するので、CPU が混むと主スレッドが深さ 1 を終える前に補助
+# スレッドがノード数を使い切り、深さ 0 の結果になって失敗する。最初に単独で走らせる。
+[[profile.ci.overrides]]
+filter = 'binary_id(=rshogi-core) and test(=search::tests::terminal_result::aspiration_abort_multipv_and_helpers_keep_valid_results)'
+priority = 100
+threads-required = "num-test-threads"
+
+# 1 件で数十秒待つテストを含むので、最後に残って CPU が空かないよう先に始める。
+[[profile.ci.overrides]]
+filter = 'binary_id(tools::integration) and test(/^(book_tree_serve|tournament_ponder)::/)'
+priority = 10
+
+[[profile.ci.overrides]]
+filter = 'not (binary_id(tools::integration) and test(/^(book_tree_serve|tournament_ponder)::/))'
+threads-required = 2

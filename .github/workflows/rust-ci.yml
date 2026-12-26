@@ -12,8 +12,12 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - 'clippy.toml'
       - '.cargo/**'
+      - '.config/**'
       - '.github/workflows/rust-ci.yml'
+      - '.github/actions/**'
       - 'scripts/check-feature-builds.sh'
       - 'scripts/check_fixed_wasm.mjs'
       - 'scripts/run_wasi.mjs'
@@ -47,58 +51,100 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
     outputs:
-      rust_code: ${{ steps.filter.outputs.rust_code }}
+      # 手動実行では、直前の commit が文書だけでも全 job を動かす。
+      rust_code: ${{ steps.filter.outputs.rust_code == 'true' || github.event_name == 'workflow_dispatch' }}
+      # 以下は job がビルドするものの依存に絞った判定。絞るのは PR だけで、main への push では
+      # Rust のコードの変更で必ず true にする (絞り込みの漏れを main で検出し、main だけが保存する
+      # cache も更新する)。
+      core: ${{ steps.filter.outputs.core == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      engine: ${{ steps.filter.outputs.engine == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      dl: ${{ steps.filter.outputs.dl == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      windows: ${{ steps.filter.outputs.windows == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
+      macos: ${{ steps.filter.outputs.macos == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          # 既定の some は `!docs/**` を「docs 以外のすべてに一致」と読むため、除外の行があると
+          # 文書だけの変更でも true になる。
+          predicate-quantifier: some-with-excludes
+          # crate の一覧は、job が cargo に渡す package の依存 (`cargo tree -p <package> -e all`) に
+          # 現れる workspace crate。依存を増やしたら、その crate をここにも足す。
+          # tools は bin が多いので、lib と、job がビルドする bin だけを数える。
           filters: |
-            rust_code:
+            workspace: &workspace
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
-              - 'crates/**'
-              - 'python/rshogi-dl/**'
+              - 'clippy.toml'
               - '.cargo/**'
               - '.github/workflows/rust-ci.yml'
+              - '.github/actions/**'
+            # rshogi-core の README.md は doctest として実行されるので除かない。
+            docs: &docs
+              - '!**/README.*.md'
+              - '!crates/!(rshogi-core)/README.md'
+              - '!crates/*/docs/**'
+              - '!python/**/*.md'
+            rust_code:
+              - *workspace
+              - 'rustfmt.toml'
+              - '.config/**'
+              - 'crates/**'
               - 'scripts/check-feature-builds.sh'
               - 'scripts/check_fixed_wasm.mjs'
               - 'scripts/run_wasi.mjs'
-              - '!docs/**'
-              - '!runs/**'
-              - '!logs/**'
-              - '!target/**'
-              - '!data/**'
-              - '!memo/**'
-              - '!**/*.md'
-              - '!**/*.mdx'
-
-  format:
-    name: Format Check
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-          components: rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+              - *docs
+            core:
+              - *workspace
+              - 'crates/rshogi-core/**'
+              - *docs
+            # rshogi-usi と、それをビルドする xtask と scripts。
+            engine:
+              - *workspace
+              - 'crates/{rshogi-core,rshogi-book,rshogi-usi,xtask}/**'
+              - 'scripts/check_fixed_wasm.mjs'
+              - 'scripts/run_wasi.mjs'
+              - *docs
+            tools_lib: &tools_lib
+              - 'crates/{rshogi-core,rshogi-book,rshogi-csa,rshogi-csa-client,rshogi-csa-server,rshogi-dl,rshogi-mcts,rshogi-notation}/**'
+              - 'crates/tools/Cargo.toml'
+              - 'crates/tools/src/*.rs'
+              - 'crates/tools/src/!(bin)/**'
+            dl:
+              - *workspace
+              - *tools_lib
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}.rs'
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}/**'
+              - 'crates/rshogi-dl-usi/**'
+              - 'python/rshogi-dl/**'
+              - *docs
+            windows:
+              - *workspace
+              - *tools_lib
+              # lib のテストが読む fixture。
+              - 'crates/tools/tests/{fixtures,golden}/**'
+              - 'crates/rshogi-dl-usi/**'
+              - *docs
+            macos:
+              - *workspace
+              - *tools_lib
+              - 'crates/tools/src/bin/{tournament,shuffle_psv}.rs'
+              - 'crates/tools/src/bin/{tournament,shuffle_psv}/**'
+              - 'crates/rshogi-usi/**'
+              - *docs
 
   lint:
-    name: Clippy Lint
+    name: Format & Clippy
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.rust_code == 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
-          components: clippy
+          components: rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         # rust-cacheの既定RUST prefixでvirtual workspaceのroot profile設定もhashする。
         env:
@@ -112,11 +158,17 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       # workspace clippy は default features (dlshogi-onnx 有効) で走るため、tools の
       # #[cfg(not(feature = "dlshogi-onnx"))] フォールバック経路を踏まない。ONNX 依存を
-      # 外した構成でも lint し、その分岐の warning を検出する。
-      - name: Run Clippy (tools, ONNX 依存無効)
-        run: cargo clippy -p tools --no-default-features --features nnue-arch --all-targets -- -D warnings
+      # 外した構成でも lint し、その分岐の warning を検出する。tools の全ターゲットを構成ごとに
+      # 検査すると時間がかかるので、search-tree-sample の有効側もこの構成で合わせて見る
+      # (無効側は上の workspace clippy が見る)。
+      - name: Run Clippy (tools, ONNX 依存無効 + search-tree-sample)
+        run: cargo clippy -p tools --no-default-features --features nnue-arch,search-tree-sample --all-targets -- -D warnings
       - name: Run Clippy (DL USI)
         run: cargo clippy -p rshogi-dl-usi --features onnx --all-targets -- -D warnings
+      - name: Check formatting
+        # clippy の指摘があっても、format の違反を同じ run で得る。
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all -- --check
 
   test:
     name: Test
@@ -124,15 +176,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust_code == 'true'
     timeout-minutes: 30
-    # cache actionとcargoが同じprofile overrideを見るようjob全体へ適用する。
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - name: Install cargo-nextest
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
@@ -144,23 +190,27 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run tests
-        # profile overrideはcacheにも見せるためjob envで指定する。
-        # `[profile.release]` の `lto = "thin"` はテストバイナリ (~90 個) 各々の
-        # リンクに適用され、Test job のビルド時間の大半を占める。テスト実行自体は
-        # ビルドより短いので、CI のテストビルドでは LTO を無効化し
-        # codegen-units を広げて並列コンパイルを優先する (フルビルド実測で 4.8 倍短縮)。
-        # overflow-checks 等の release 設定は維持される。本番配備物はそもそも
-        # `production` プロファイル (fat LTO) の別 codegen であり、本 job の目的は
-        # ロジック検証なので LTO の有無はカバレッジに影響しない。
+        # `ci-test` profile (Cargo.toml) は、テストバイナリ (~90 個) のビルド時間を抑えるために LTO を
+        # 外し、rshogi-core 以外の workspace crate を最適化しない release。overflow-checks 等の release 設定は維持される。
+        # 本番配備物はそもそも `production` プロファイル (fat LTO) の別 codegen であり、本 job の目的は
+        # ロジック検証なので、最適化の違いはカバレッジに影響しない。
         #
         # cargo-nextest はテストを 1 件ずつ別プロセスで、テストバイナリをまたいで並列に実行する。
         # `cargo test` はバイナリを 1 つずつ順に実行するため、バイナリ数の多いこの workspace では
-        # 実行時間に差が出る。失敗を 1 回の run で全件把握できるよう fail-fast は切る。
-        run: cargo nextest run --release --workspace --no-fail-fast
+        # 実行時間に差が出る。並列数と fail-fast は .config/nextest.toml の `ci` profile が決める。
+        #
+        # search-tree-sample (gensfen と USI の探索中の局面の書き出し) は opt-in だが、結合テストを
+        # 別構成で走らせると tools の全バイナリをもう一度ビルドすることになるので、ここで有効にする。
+        # 有効でも指定しない限り何も書き出さず、探索が変わらないことは rshogi-usi の結合テストが確かめる。
+        run: >-
+          cargo nextest run --cargo-profile ci-test --profile ci --workspace
+          --features tools/search-tree-sample,rshogi-usi/search-tree-sample
       - name: Run doctests
         # nextest は doctest を実行しない。テストが失敗した run でも doctest の結果を得る。
         if: ${{ !cancelled() }}
-        run: cargo test --release --workspace --doc
+        run: >-
+          cargo test --profile ci-test --workspace --doc
+          --features tools/search-tree-sample,rshogi-usi/search-tree-sample
 
   book-tree-windows:
     # 定跡の木の道具 (book_mine tree / master) は Windows でも動かす。パスの区切り・
@@ -168,24 +218,24 @@ jobs:
     name: Book tree tests (Windows)
     runs-on: windows-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.windows == 'true'
     timeout-minutes: 45
     env:
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # テストの成否に debuginfo は要らないので、生成と link の時間を省く。
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
           RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # 時間の大半は tools の codegen なので、tools だけ最適化を外す。探索などの重い処理は
+      # 依存 crate 側にあり、そちらは dev の最適化のまま使う。
       - name: Run book tree tests
-        run: cargo test --release -p tools --lib book_tree
+        run: cargo --config 'profile.dev.package.tools.opt-level=0' test -p tools --lib book_tree
       - name: Test DL contracts and MCTS
         run: cargo test -p rshogi-dl -p rshogi-mcts -p rshogi-dl-usi
       - name: Check DL USI
@@ -198,16 +248,16 @@ jobs:
     name: macOS aarch64 Build
     runs-on: macos-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.macos == 'true'
     timeout-minutes: 30
     env:
       # workflow 上位の `-C target-cpu=x86-64-v2` は aarch64 では無効な CPU 名になるため上書きする。
       RUSTFLAGS: ""
+      # build が通ることだけを見るので、debuginfo の生成と link の時間を省く。
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
           RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
@@ -217,76 +267,77 @@ jobs:
           shared-key: macos-aarch64
       - name: Build rshogi-core and rshogi-usi
         run: cargo build -p rshogi-core -p rshogi-usi
+      # aarch64 専用の経路を持つのは依存 crate 側なので、tools 自体は最適化を外して codegen を短くする。
       - name: Build tools (tournament, shuffle_psv)
-        run: cargo build -p tools --no-default-features --features nnue-arch --bin tournament --bin shuffle_psv
+        run: >-
+          cargo --config 'profile.dev.package.tools.opt-level=0' build -p tools --no-default-features
+          --features nnue-arch --bin tournament --bin shuffle_psv
 
   feature-builds:
     # workspace の clippy / test は既定 feature (edition-universal) しかコンパイルしない。
     # 配布に使う固定 edition と opt-in feature でだけ生きる cfg 経路の破損を検出するため、
-    # 各構成を `cargo check` し、opt-in feature の単体テストと結合テストも実行する
-    # (構成の一覧は scripts/check-feature-builds.sh を参照)。
-    # 構成ごとに rshogi-core を check し直すため、shard に分けて並列に実行する。
-    name: Feature Builds (${{ matrix.shard }})
+    # 各構成を `cargo check` する (構成の一覧は scripts/check-feature-builds.sh を参照)。
+    name: Feature Builds
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.rust_code == 'true'
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
     env:
       # 既定構成では到達しない cfg 経路の dead code / unused も破損として扱う。
       RUSTFLAGS: "-C target-cpu=x86-64-v2 -D warnings"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         env:
           RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
         with:
           cache-on-failure: true
-          shared-key: feature-builds-${{ matrix.shard }}
-          # 構成の数だけ rshogi-core の成果物が並ぶ。PR ごとに保存すると共有の cache 枠を
-          # 圧迫するため、保存は main だけにする。
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check editions and opt-in features
         env:
-          SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_TOTAL: 4
+          CHECK_JOBS: 4
         run: bash scripts/check-feature-builds.sh
+
+  feature-tests:
+    # opt-in feature でだけコンパイルされるコードのテスト。rshogi-core を構成ごとにビルドし直すのが
+    # 時間の大半なので、互いに独立な feature は 1 つの構成にまとめ、テストはその feature が
+    # 変えるコードを通る module に絞る。`mate::` は feature と無関係だが、release で走る `test` job と、
+    # SDE 上で走り詰み探索を除く `simd-runtime` のどちらも通らない debug_assert をここで有効にする。
+    # search-tree-sample は tools の結合テストも必要とするため、`test` job の構成に含める。
+    name: Feature Tests
+    runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.rust_code == 'true'
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v2 -D warnings"
+      # デバッグ情報はテスト結果に影響せず、コンパイルとリンクと cache を重くする。
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      OPT_IN_FEATURES: prepacked-nnue,allocation-stats,tt-write-stats,search-updates,search-pass-rules
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test rshogi-core with opt-in features
-        if: matrix.shard == 0
-        run: cargo test -p rshogi-core --lib --features prepacked-nnue,allocation-stats,tt-write-stats -- --test-threads=2
-      - name: Test search with pass rules
-        # 探索のパス権処理は opt-in なので、既定構成のテストでは一度もコンパイルされない。
-        if: matrix.shard == 2
-        run: cargo test -p rshogi-core --lib --features search-pass-rules -- --test-threads=2
-      - name: Test USI flow with pass rules
-        if: matrix.shard == 3
         run: >-
-          cargo test -p rshogi-usi --features search-pass-rules --test integration usi_flow::
-          -- --test-threads=2
-      - name: Test search tree sampling
-        # gensfen と USI の探索中の局面の書き出しは opt-in なので、既定構成のテストでは一度もコンパイルされない。
-        if: matrix.shard == 2
-        run: |
-          cargo test -p rshogi-core --lib --features search-tree-sample tree_sample -- --test-threads=2
-          cargo test -p tools --features search-tree-sample --lib --bin gensfen --test integration tree_sample -- --test-threads=2
-          cargo test -p rshogi-usi --features search-tree-sample --bin rshogi-usi --test integration tree_sample -- --test-threads=2
-      - name: Test search updates
-        # 段の途中の経過を渡す search-updates は opt-in なので、既定構成のテストでは一度もコンパイルされない。
-        if: matrix.shard == 1
+          cargo test -p rshogi-core --lib --features "$OPT_IN_FEATURES" -- nnue:: search:: tt:: mate::
+      - name: Test rshogi-usi with opt-in features
+        # ビルドしたエンジンを起動して、パス権の USI の流れを検証する。
+        if: ${{ !cancelled() }}
         run: >-
-          cargo test -p rshogi-core --lib --features search-updates
-          search::tests::search_updates:: -- --test-threads=2
+          cargo test -p rshogi-usi --features "$OPT_IN_FEATURES" --test integration usi_flow::
       - name: Test search without lazy evaluation
-        if: matrix.shard == 3
+        if: ${{ !cancelled() }}
         run: >-
           cargo test -p rshogi-core --lib --no-default-features --features edition-universal
-          search::tests:: -- --test-threads=2
+          search::tests::
 
   security:
     name: Security Audit
@@ -300,76 +351,16 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
       - name: Install cargo-audit
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
           tool: cargo-audit
       - name: Run security audit
-        run: cargo audit --deny warnings
-
-  wasm-build:
-    # Workers crate (`rshogi-csa-server-workers`) の wasm32-unknown-unknown ビルドを検査する。
-    #
-    # 既存 `lint` / `test` job は host target でしか動かないため、
-    # `#[cfg(target_arch = "wasm32")]` 配下のコード（`game_room.rs` / `router.rs` /
-    # `lib.rs` の本体）は merge 前に検証されない。本番 deploy 直前の
-    # `worker-build --release` で初めて wasm32 ビルド退行が発覚する運用を防ぐため、
-    # PR チェックで wasm32 ビルド検査を並走させる。
-    #
-    # `cargo check` ではなく `cargo build` を使う:
-    #   `cargo check` は MIR 生成までで止まり codegen 段の退行（wasm-bindgen の
-    #   symbol 衝突・`getrandom` の wasm_js feature 不足・lld link error 等）を
-    #   検知できない。本 job の目的は「`worker-build --release` で初めて発覚する
-    #   退行を PR で止める」なので codegen を通す build を使う。
-    #
-    # clippy を回さない:
-    #   clippy は host target の `lint` job で全 crate を網羅済み。本 job の責務は
-    #   「Workers crate の wasm32 ビルドが通ること」の回帰検知に限定し、
-    #   `rshogi-core` の wasm32 clippy 整理など別 crate 範囲の lint 課題は扱わない。
-    name: Workers wasm32 Build Check
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
-    timeout-minutes: 20
-    env:
-      # workflow 上位の `-C target-cpu=x86-64-v2` は x86 専用で wasm32 では
-      # `'x86-64-v2' is not a recognized processor for this target (ignoring processor)`
-      # 警告がコンパイル単位ごとに大量出力される。本 job では空文字で上書きし、
-      # wasm32 標準の codegen に任せる（host target 用の baseline 設定の意図とも整合）。
-      RUSTFLAGS: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-      - name: Add wasm32 target to pinned toolchain
-        # `rust-toolchain.toml` が channel を pin しているため、
-        # cargo は dtolnay/rust-toolchain が install した stable では
-        # なく rust-toolchain.toml の channel を使う（`rustup show active-toolchain` で
-        # 確認できる）。dtolnay action の `targets:` パラメータは default toolchain
-        # （= stable）にのみ wasm32 target を追加するため、cargo の実行時には反映
-        # されない（`E0463: can't find crate for core` でビルドが落ちる）。
-        # rust-toolchain.toml の channel から動的に値を取り、その toolchain に
-        # 明示的に wasm32 target を追加する。channel が変わったら自動追従する。
-        run: |
-          CHANNEL=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          echo "Adding wasm32-unknown-unknown to toolchain $CHANNEL"
-          rustup target add --toolchain "$CHANNEL" wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        # cargo-audit は crates.io の index を読むために `cargo -V` を呼び、それが失敗すると yank の検査を
+        # 警告だけで飛ばして成功する。runner 同梱の stable を使わせ、固定した toolchain の導入を待たない。
         env:
-          RUST_CACHE_WORKSPACE_MANIFEST: ${{ hashFiles('Cargo.toml') }}
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          # host target キャッシュ (`lint` / `test` job) と完全分離する。
-          # `shared-key` 指定で本 job 専用のキャッシュ namespace を確保し、
-          # 同 base key 配下に host target sysroot が混入しないようにする。
-          shared-key: wasm32
-      - name: Build wasm32
-        run: cargo build -p rshogi-csa-server-workers --target wasm32-unknown-unknown
+          RUSTUP_TOOLCHAIN: stable
+        run: cargo-audit audit --deny warnings
 
   simd-runtime:
     # NNUE の SIMD propagate 経路 (AVX2 / AVX-512 / AVX-512VNNI) を Intel SDE で
@@ -391,33 +382,18 @@ jobs:
     #   まま)。cargo の rustflags は単一ソースのみ採用し、`RUSTFLAGS` が set (空文字含む)
     #   だと `CARGO_TARGET_<triple>_RUSTFLAGS` が無視されるため、step 内で `RUSTFLAGS` を
     #   unset してから cargo を呼ぶ。
-    name: SIMD runtime (${{ matrix.label }})
-    env:
-      # cache actionにも実際のtarget-cpuを渡す。build時は下記stepでRUSTFLAGSをunsetする。
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C target-cpu=${{ matrix.cpu }}"
+    name: SIMD runtime
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.core == 'true'
     # 対象は探索系 2 module を除いた rshogi-core の単体テストのみで短時間。余裕を見た上限。
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: avx2
-            cpu: haswell
-            chip: hsw
-          - label: avx512
-            cpu: skylake-avx512
-            chip: skx
-          - label: avx512vnni
-            cpu: icelake-server
-            chip: icx
+    env:
+      # デバッグ情報はテスト結果に影響せず、コンパイルとリンクと cache を重くする。
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - name: Setup Intel SDE
         uses: petarpetrovt/setup-sde@6d2773bc0ef3005fd52e0ae0bb91782321793aec # v6.0
         with:
@@ -430,54 +406,72 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # host baseline (`lint` / `test`) や wasm32 とキャッシュ namespace を分離する。
           # target-cpu を明示するため成果物は CPU 非依存で、別 runner 実行でも SIGILL しない。
-          shared-key: simd-${{ matrix.label }}
+          shared-key: simd
       - name: Build & run rshogi-core tests under SDE
+        # ISA ごとに変わるのは rshogi-core のビルドとテストだけなので、1 job で順に実行して準備と
+        # runner の枠を共有する。失敗した ISA があっても残りを実行し、最後にまとめて失敗にする。
         run: |
           set -euo pipefail
           # SDE バイナリ配置を先に検証し、レイアウト相違時に原因を即特定する。
           test -x "$SDE_PATH/sde64" || { echo "sde64 not found under SDE_PATH=$SDE_PATH"; ls -la "$SDE_PATH" || true; exit 1; }
           # RUSTFLAGS が set だと CARGO_TARGET_<triple>_RUSTFLAGS が無視されるため unset。
           unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -${{ matrix.chip }} --"
-          # `search::tests` / `search::engine` / `mate::dfpn::` は module ごと除外する。実探索・詰み探索を
-          # 回すテストが集まり、SDE 下では実行時間の大半を占める一方、検証対象は ISA に依存しない
-          # 探索ロジックで、既定の `test` job が実行する。SIMD 経路の数値は nnue / bitboard / position などの
-          # 単体テストが各 ISA で検証する。`--skip` は部分一致なので、名前が `search` で終わる
-          # module 直下の `tests` も除外される。
-          cargo test -p rshogi-core --lib --target x86_64-unknown-linux-gnu -- --test-threads=2 \
-            --skip search::tests:: --skip search::engine:: --skip mate::dfpn::
+          failed=()
+          # target-cpu:エミュレートする chip
+          for isa in haswell:hsw skylake-avx512:skx icelake-server:icx; do
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=${isa%:*}"
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -${isa#*:} --"
+            echo "::group::$isa"
+            # `search::tests` / `search::engine` / `mate::dfpn::` は module ごと除外する。実探索・詰み探索を
+            # 回すテストが集まり、SDE 下では実行時間の大半を占める一方、検証対象は ISA に依存しない
+            # 探索ロジックで、既定の `test` job が実行する。SIMD 経路の数値は nnue / bitboard / position などの
+            # 単体テストが各 ISA で検証する。`--skip` は部分一致なので、名前が `search` で終わる
+            # module 直下の `tests` も除外される。
+            cargo test -p rshogi-core --lib --target x86_64-unknown-linux-gnu -- \
+              --skip search::tests:: --skip search::engine:: --skip mate::dfpn:: || failed+=("$isa")
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -ne 0 ]; then
+            echo "::error::失敗した ISA: ${failed[*]}"
+            exit 1
+          fi
 
-  nnue-wasm-runtime:
+  wasm-runtime:
+    # wasm32-wasip1 でしか通らない経路を実行して検証する。target と依存 crate を共有するので
+    # 1 job にまとめ、同じ target directory で順に build する。
+    # Workers crate の wasm32-unknown-unknown ビルドは workers-smoke.yml が
+    # `worker-build --release` で検査する。
+    #
     # rshogi-core の NNUE AffineTransform は重み格納レイアウトを target ごとに
     # 切り替える（x86 AVX2/SSSE3 はスクランブル形式、wasm SIMD / スカラーは行優先）。
     # host job (`test`) と simd-runtime job は x86 経路しか実行しないため、wasm SIMD128
-    # 経路と wasm スカラー fallback の数値正当性は CI で検証されない。affine_reference
+    # 経路と wasm スカラー fallback の数値正当性はここで検証する。affine_reference
     # テストは格納→読み出しを行優先参照と bit 一致で照合する target 非依存テストなので、
-    # wasm32-wasip1 + wasmtime で実行して wasm 経路のレイアウト整合を回帰検知する。
-    # SIMD128、Relaxed SIMD、スカラーの各経路を走らせる。
-    name: NNUE wasm32 Runtime Test
+    # wasmtime で実行して wasm 経路のレイアウト整合を回帰検知する。
+    name: Wasm Runtime Test
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.engine == 'true'
     timeout-minutes: 20
     env:
       # wasm32 では host 用 baseline (`-C target-cpu=x86-64-v2`) が無効なので空で上書きする。
-      # simd128 を有効化する step は個別に RUSTFLAGS を指定する。
+      # SIMD の有無は step ごとに指定する。
       RUSTFLAGS: ""
       # wasm32-wasip1 のテストバイナリは wasmtime 経由で実行する。
       CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+      # check_fixed_wasm.mjs の既定 (専用 directory) を使わず、全 step で依存 crate を共有する。
+      CARGO_TARGET_DIR: target
+      # 失敗時に見るのは assert の値で、debug 情報は使わない。省いて build とリンクを短くする。
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          toolchain: stable
-      - name: Add wasm32-wasip1 target to pinned toolchain
-        # rust-toolchain.toml が channel を pin しているため、その toolchain に
-        # wasm32-wasip1 target を明示的に追加する（wasm-build job と同じ理由）。
-        run: |
-          CHANNEL=$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)
-          echo "Adding wasm32-wasip1 to toolchain $CHANNEL"
-          rustup target add --toolchain "$CHANNEL" wasm32-wasip1
+          node-version: '24'
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-wasip1
       - name: Install wasmtime
         uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
@@ -490,52 +484,33 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # host / wasm32-unknown キャッシュと混在させないため専用 namespace を確保する。
           shared-key: wasm32-wasip1
+      # affine_reference は lib のテストだけにあるので `--lib` で integration test の build を省く。
+      # SIMD の指定は check_fixed_wasm.mjs と同じ文字列にする。依存 crate の build を共有できる。
+      - name: Run NNUE layout tests on wasm (scalar fallback)
+        run: cargo test -p rshogi-core --lib affine_reference --target wasm32-wasip1
+        env:
+          RUSTFLAGS: "-C target-feature=-simd128"
       - name: Run NNUE layout tests on wasm (SIMD128 path)
-        run: cargo test -p rshogi-core affine_reference --target wasm32-wasip1
+        run: cargo test -p rshogi-core --lib affine_reference --target wasm32-wasip1
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
       - name: Run NNUE layout tests on wasm (Relaxed SIMD 7-bit dot)
-        run: cargo test -p rshogi-core affine_reference --target wasm32-wasip1
+        run: cargo test -p rshogi-core --lib affine_reference --target wasm32-wasip1
         env:
           RUSTFLAGS: "-C target-feature=+simd128,+relaxed-simd"
-      - name: Run NNUE layout tests on wasm (scalar fallback)
-        run: cargo test -p rshogi-core affine_reference --target wasm32-wasip1
-
-  fixed-edition-wasm:
-    name: Fixed Edition WASI Startup
-    runs-on: ubuntu-latest
-    needs: changes
-    if: needs.changes.outputs.rust_code == 'true'
-    timeout-minutes: 20
-    env:
-      CARGO_BUILD_JOBS: 2
-      RUST_TEST_THREADS: 2
-      TOKIO_WORKER_THREADS: 2
-      RAYON_NUM_THREADS: 2
-      BINARYEN_CORES: 2
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-      - name: Add wasm32-wasip1 target
-        run: rustup target add wasm32-wasip1
       - name: Build and start fixed edition with SIMD128 enabled and disabled
         run: node scripts/check_fixed_wasm.mjs --ft halfka_hm_merged
-      - name: Build and start WASI artifacts through xtask
+      # fixed edition の起動は直前の step が確認するので、xtask 経由は universal だけを確認する。
+      - name: Build and start WASI artifact through xtask
         env:
-          RUSTFLAGS: ""
-          CARGO_TARGET_DIR: target/fixed-edition-wasm
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: "-C target-feature=+simd128"
         shell: bash
         run: |
-          cargo xtask build --edition universal,layerstacks-halfka_hm_merged-1536x15x32-none --target wasm32-wasip1 --profile dev
-          for edition in universal layerstacks-halfka_hm_merged-1536x15x32-none; do
-            output=$(printf 'usi\nsetoption name MaterialLevel value 1\nsetoption name USI_Hash value 1\nisready\nquit\n' | node scripts/run_wasi.mjs "engines/rshogi-usi-${edition}--wasm32-wasip1.wasm")
-            printf '%s\n' "$output"
-            grep -qx 'usiok' <<< "$output"
-            grep -qx 'readyok' <<< "$output"
-          done
+          cargo xtask build --edition universal --target wasm32-wasip1 --profile dev
+          output=$(printf 'usi\nsetoption name MaterialLevel value 1\nsetoption name USI_Hash value 1\nisready\nquit\n' | node scripts/run_wasi.mjs engines/rshogi-usi-universal--wasm32-wasip1.wasm)
+          printf '%s\n' "$output"
+          grep -qx 'usiok' <<< "$output"
+          grep -qx 'readyok' <<< "$output"
 
   abs-paths:
     # tracked file に machine 依存の絶対パスが混入していないか検査する
@@ -556,10 +531,11 @@ jobs:
     name: DL Transformer CPU
     needs: changes
     runs-on: ubuntu-latest
-    if: needs.changes.outputs.rust_code == 'true'
+    if: needs.changes.outputs.dl == 'true'
     timeout-minutes: 25
     env:
-      CARGO_BUILD_JOBS: 2
+      # テストの成否に debuginfo は要らないので、生成と link の時間を省く。
+      CARGO_PROFILE_DEV_DEBUG: "0"
       RSHOGI_DL_REQUIRE_INTEGRATION: "1"
       RSHOGI_ENCODE_BIN: ${{ github.workspace }}/target/debug/examples/encode
       OMP_NUM_THREADS: "1"
@@ -573,9 +549,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.11.15'
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -584,10 +560,13 @@ jobs:
           python -m pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r python/rshogi-dl/requirements.txt -r python/rshogi-dl/requirements-test.txt
           python -m pip install --no-deps -e python/rshogi-dl
+      # tools の統合テスト (--test) は全 bin のビルドを伴うので使わず、必要な bin だけをビルドして
+      # bin の単体テストから起動する。時間の大半は tools の codegen なので、tools だけ最適化を外す。
       - name: Build Rust encoding and model probes
         run: |
           cargo build -p rshogi-dl --features onnx --examples
           cargo test -p rshogi-dl --features onnx
+          cargo --config 'profile.dev.package.tools.opt-level=0' build -p tools --bin psv_to_hcpe3 --bin psv_to_hcpe3_policy --bin psv_to_dl_rows --bin hcpe3_to_dl_rows
       - name: Check Python model, Rust ONNX connection and PSV policy streams
         env:
           SHOGI_DATA: ${{ runner.temp }}/shogi-data
@@ -600,18 +579,14 @@ jobs:
           export RSHOGI_DL_REGENERATED_PACKED_ONNX="$temp_dir/basic-planes-packed.onnx"
           python python/rshogi-dl/scripts/compact_basic_onnx.py --packed crates/rshogi-dl/tests/fixtures/basic-planes.onnx "$RSHOGI_DL_REGENERATED_PACKED_ONNX"
           cargo test -p rshogi-dl --features onnx --test basic_inference -- --ignored
-          cargo test -p tools --test psv_to_hcpe3_policy -- --ignored
-          cargo test -p tools --bin psv_to_dl_rows -- --ignored
+          cargo --config 'profile.dev.package.tools.opt-level=0' test -p tools --bin psv_to_hcpe3_policy --bin psv_to_dl_rows -- --ignored
           python -m unittest discover -s python/rshogi-dl/tests -t python/rshogi-dl -v
-      - name: Check full-reduction policy validation
+      # opt-in feature は互いに独立した分岐を足すだけなので、単独で compile できることは clippy で見て、
+      # テストは全部を同時に有効にした 1 回で済ませる。
+      - name: Check opt-in inference features on CPU
         run: |
-          cargo clippy -p rshogi-dl --features onnx,policy-validation-reduction --all-targets -- -D warnings
           cargo clippy -p rshogi-dl --features onnx,inference-diagnostics --all-targets -- -D warnings
-          cargo clippy -p rshogi-dl-usi --features onnx,policy-validation-reduction --all-targets -- -D warnings
-          cargo test -p rshogi-dl --features onnx,policy-validation-reduction
-      - name: Check CUDA inference features on CPU
-        run: |
-          cargo clippy -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-pinned-output --all-targets -- -D warnings
-          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-pinned-output
-          cargo clippy -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-basic-single-row-session --all-targets -- -D warnings
-          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,cuda-basic-single-row-session,cuda-pinned-output
+          for feature in policy-validation-reduction cuda-pinned-output cuda-basic-single-row-session; do
+            cargo clippy -p rshogi-dl -p rshogi-dl-usi --features "onnx,$feature" --all-targets -- -D warnings
+          done
+          cargo test -p rshogi-dl -p rshogi-dl-usi --features onnx,policy-validation-reduction,cuda-pinned-output,cuda-basic-single-row-session

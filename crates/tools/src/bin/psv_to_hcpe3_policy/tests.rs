@@ -1,4 +1,5 @@
-#![cfg(feature = "dlshogi-onnx")]
+// tests/ に置くと、cargo はこのテストのために tools の全 bin をビルドする。必要な bin は 3 つなので、
+// bin の単体テストとして置き、先にビルドした実行ファイルを探して起動する。
 
 use std::fs;
 use std::io::Write;
@@ -27,6 +28,22 @@ use tools::{
 
 const TEMPERATURE: f64 = 8192.0;
 const K: usize = 16;
+
+/// 同じプロファイルで `cargo build -p tools --bin psv_to_hcpe3_policy --bin psv_to_dl_rows
+/// --bin hcpe3_to_dl_rows` を済ませておく。
+fn bin(name: &str) -> PathBuf {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    // テスト実行ファイルの深さは Cargo の版で変わるので、親をたどって bin を探す。
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!("{name} が見つからない。`cargo build -p tools --bin {name}` を先に実行する")
+        })
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -72,7 +89,7 @@ fn write_psv(path: &Path, rows: &[PackedSfenValue]) {
 }
 
 fn label(input: &Path, output: &Path, model: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_psv_to_hcpe3_policy"));
+    let mut command = Command::new(bin("psv_to_hcpe3_policy"));
     command
         .env("RAYON_NUM_THREADS", "2")
         .arg("--input")
@@ -120,7 +137,7 @@ fn metadata(output: &Path) -> Value {
 }
 
 #[test]
-#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24 and prebuilt bins"]
 fn routed_policy_and_value_match_direct_inference() {
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("source.psv");
@@ -156,7 +173,7 @@ fn check_round_trip(
     model_index: impl Fn(usize) -> usize,
 ) -> bool {
     let encoded = success(
-        Command::new(env!("CARGO_BIN_EXE_hcpe3_to_dl_rows"))
+        Command::new(bin("hcpe3_to_dl_rows"))
             .args([
                 "--value-eval-weight",
                 "1",
@@ -250,7 +267,7 @@ fn check_round_trip(
 }
 
 fn online(input: &Path, dump: &Path, model: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_psv_to_dl_rows"));
+    let mut command = Command::new(bin("psv_to_dl_rows"));
     command
         .env("RAYON_NUM_THREADS", "2")
         .args(["--score-label", "single", "--gpu-id", "-1", "--model"])
@@ -262,7 +279,7 @@ fn online(input: &Path, dump: &Path, model: &Path) -> Command {
 }
 
 #[test]
-#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+#[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24 and prebuilt bins"]
 fn online_policy_and_dump_match_offline_on_a_routed_slice() {
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("source.psv");
@@ -322,7 +339,7 @@ fn online_policy_and_dump_match_offline_on_a_routed_slice() {
     assert_eq!(stats["routes"][0]["rows"], 1);
 
     let replay = success(
-        Command::new(env!("CARGO_BIN_EXE_hcpe3_to_dl_rows"))
+        Command::new(bin("hcpe3_to_dl_rows"))
             .args([
                 "--value-eval-weight",
                 "1",
@@ -334,7 +351,7 @@ fn online_policy_and_dump_match_offline_on_a_routed_slice() {
             .unwrap(),
     );
     let value_only = success(
-        Command::new(env!("CARGO_BIN_EXE_psv_to_dl_rows"))
+        Command::new(bin("psv_to_dl_rows"))
             .args(["--score-label", "single", "--start-record", "1"])
             .arg(&input)
             .output()

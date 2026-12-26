@@ -36,7 +36,7 @@ cargo build --release
 cargo test
 ```
 
-CI 的 `test` job 會使用 [cargo-nextest](https://nexte.st/) 執行測試（加上 `--release`）。在本機也能使用相同的 runner 執行。由於 doctest 不在 nextest 的涵蓋範圍內，需另外執行。
+CI 的 `test` job 會使用 [cargo-nextest](https://nexte.st/) 執行測試（使用 `ci-test` profile）。在本機也能使用相同的 runner 執行。由於 doctest 不在 nextest 的涵蓋範圍內，需另外執行。
 
 ```bash
 cargo install cargo-nextest --locked

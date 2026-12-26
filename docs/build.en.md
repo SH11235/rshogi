@@ -52,7 +52,7 @@ cargo build --release
 cargo test
 ```
 
-The CI `test` job runs tests with [cargo-nextest](https://nexte.st/) (with `--release`). You can run
+The CI `test` job runs tests with [cargo-nextest](https://nexte.st/) (with the `ci-test` profile). You can run
 them locally with the same runner. Since doctests are not covered by nextest, run them separately.
 
 ```bash
