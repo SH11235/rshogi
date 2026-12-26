@@ -47,10 +47,10 @@ use super::pruning::{
 };
 use super::qsearch::qsearch;
 use super::search_helpers::{
-    apply_quiet_decay, check_abort, clear_cont_history_for_null, cont_history_keys,
-    cont_history_ptr, do_move_and_push, do_move_and_push_prefetched, move_order_hint,
-    nnue_evaluate, nnue_pop, prefetch_child, save_move_order_hint, set_cont_history_for_move,
-    take_prior_reduction, transposition_key,
+    apply_quiet_decay, check_abort, clear_cont_history_for_null, cont_history_ptr,
+    do_move_and_push, do_move_and_push_prefetched, move_order_hint, nnue_evaluate, nnue_pop,
+    prefetch_child, save_move_order_hint, set_cont_history_for_move, take_prior_reduction,
+    transposition_key,
 };
 #[cfg(feature = "tt-trace")]
 use super::tt_sanity::{TtWriteTrace, helper_tt_write_enabled_for_depth, maybe_trace_tt_write};
@@ -220,6 +220,43 @@ pub(crate) fn build_reductions(coeff: i32) -> Box<Reductions> {
     table
 }
 
+/// 縮約のうち手によらない項。深さか窓が変わったときだけ計算し直す。
+#[derive(Clone, Copy)]
+struct NodeReduction {
+    depth_factor: i32,
+    delta_term: i32,
+}
+
+impl NodeReduction {
+    const MAX_INDEX: i32 = crate::movegen::MAX_MOVES as i32 - 1;
+
+    #[inline(always)]
+    fn depth_factor(reductions: &Reductions, depth: i32) -> i32 {
+        reductions[depth.clamp(1, Self::MAX_INDEX) as usize]
+    }
+
+    #[inline(always)]
+    fn delta_term(tune_params: SearchTuneRef<'_>, delta: i32, root_delta: i32) -> i32 {
+        delta.max(0) * tune_params.lmr_reduction_delta_scale / root_delta.max(1)
+    }
+
+    /// `move_count` 手目の縮約。1024倍スケールで返す。ttPv加算は呼び出し側で行う。
+    #[inline(always)]
+    fn at(
+        self,
+        reductions: &Reductions,
+        tune_params: SearchTuneRef<'_>,
+        imp: bool,
+        move_count: i32,
+    ) -> i32 {
+        let scale = self.depth_factor * reductions[move_count.clamp(1, Self::MAX_INDEX) as usize];
+        scale - self.delta_term
+            + (!imp as i32) * scale * tune_params.lmr_reduction_non_improving_mult
+                / tune_params.lmr_reduction_non_improving_div.max(1)
+            + tune_params.lmr_reduction_base_offset
+    }
+}
+
 /// Reductionを取得
 #[inline]
 pub(crate) fn reduction(
@@ -234,19 +271,11 @@ pub(crate) fn reduction(
     if depth <= 0 || move_count <= 0 {
         return 0;
     }
-
-    let max_idx = (crate::movegen::MAX_MOVES as i32) - 1;
-    let d = depth.clamp(1, max_idx) as usize;
-    let mc = move_count.clamp(1, max_idx) as usize;
-    let reduction_scale = reductions[d] * reductions[mc];
-    let root_delta = root_delta.max(1);
-    let delta = delta.max(0);
-
-    // 1024倍スケールで返す。ttPv加算は呼び出し側で行う。
-    reduction_scale - delta * tune_params.lmr_reduction_delta_scale / root_delta
-        + (!imp as i32) * reduction_scale * tune_params.lmr_reduction_non_improving_mult
-            / tune_params.lmr_reduction_non_improving_div.max(1)
-        + tune_params.lmr_reduction_base_offset
+    NodeReduction {
+        depth_factor: NodeReduction::depth_factor(reductions, depth),
+        delta_term: NodeReduction::delta_term(tune_params, delta, root_delta),
+    }
+    .at(reductions, tune_params, imp, move_count)
 }
 
 // stats モジュールからマクロをインポート
@@ -1430,13 +1459,11 @@ impl SearchWorker {
         let mut captures_tried = SearchedMoveList::new();
         // MovePicker でムーブ反復順序を決定
         // ply=0 では全 continuation history が sentinel
-        let cont_tables = [ContHistKey::null_sentinel(); 6];
         let mut mp = MovePicker::new(
             pos,
             tt_move_root,
             depth,
             0,
-            cont_tables,
             self.generate_all_legal_moves || self.state.root_moves.has_supplemental_moves(),
         );
 
@@ -1445,7 +1472,7 @@ impl SearchWorker {
         loop {
             let mv = {
                 let h = unsafe { self.history.as_ref_unchecked() };
-                mp.next_move(pos, h, &self.shared_histories)
+                mp.next_move(pos, h, &self.shared_histories, &self.state.stack)
             };
             if mv == Move::NONE {
                 break;
@@ -3034,19 +3061,11 @@ impl SearchWorker {
         };
 
         // MovePickerを作成（lazy generation）
-        let cont_tables = cont_history_keys(st, ply);
         // contHist[0], contHist[1] の参照元はノード先頭で固定する。
         let cont_hist_ptr_1 = cont_history_ptr(st, ctx, ply, 1);
         let cont_hist_ptr_2 = cont_history_ptr(st, ctx, ply, 2);
         let picker_move = move_order_hint(ctx.tt, pos, ctx.tune_params, tt_move, false);
-        let mut mp = MovePicker::new(
-            pos,
-            picker_move,
-            depth,
-            ply,
-            cont_tables,
-            ctx.generate_all_legal_moves,
-        );
+        let mut mp = MovePicker::new(pos, picker_move, depth, ply, ctx.generate_all_legal_moves);
 
         // Singular Extension用の変数
         let tt_pv = st.stack[ply as usize].tt_pv;
@@ -3054,13 +3073,23 @@ impl SearchWorker {
 
         // LMPが発火したかどうか
         let mut lmp_triggered = false;
+        // 手によらない値はループの外で求め、深さか窓が変わったときだけ更新する。
+        let mut lmp_move_limit = lmp_limit(depth, improving, ctx.tune_params);
+        let mut node_reduction = NodeReduction {
+            depth_factor: NodeReduction::depth_factor(ctx.reductions, depth),
+            delta_term: NodeReduction::delta_term(
+                ctx.tune_params,
+                beta.raw() - alpha.raw(),
+                st.root_delta,
+            ),
+        };
 
         loop {
             // 次の手を取得（lazy generation）
             // SAFETY: 単一スレッド内で使用、可変参照と同時保持しない
             let mv = {
                 let h = unsafe { ctx.history.as_ref_unchecked() };
-                mp.next_move(pos, h, ctx.shared)
+                mp.next_move(pos, h, ctx.shared, &st.stack)
             };
             if mv == Move::NONE {
                 break;
@@ -3101,15 +3130,21 @@ impl SearchWorker {
             // =============================================================
             // Reduction計算（SE前に計算。SE内でtt_pvが上書きされる前の値を使う）
             // =============================================================
-            let delta = (beta.raw() - alpha.raw()).max(0);
-            let mut r = reduction(
-                ctx.reductions,
-                ctx.tune_params,
-                improving,
-                original_depth,
-                move_count,
-                delta,
-                st.root_delta.max(1),
+            let mut r = node_reduction.at(ctx.reductions, ctx.tune_params, improving, move_count);
+            debug_assert_eq!(
+                (r, lmp_move_limit),
+                (
+                    reduction(
+                        ctx.reductions,
+                        ctx.tune_params,
+                        improving,
+                        original_depth,
+                        move_count,
+                        beta.raw() - alpha.raw(),
+                        st.root_delta,
+                    ),
+                    lmp_limit(original_depth, improving, ctx.tune_params),
+                )
             );
 
             // ttPv時にreductionを増やす
@@ -3126,12 +3161,13 @@ impl SearchWorker {
             // SE内のsearch_nodeがtt_pvやstackを上書きする前にStep14の枝刈り判定を行う。
 
             // LMP: moveCount >= limitのとき、quiet手の生成をスキップ
-            if !root_node && !best_value.is_loss() {
-                let limit = lmp_limit(original_depth, improving, ctx.tune_params);
-                if i64::from(move_count) >= limit && !lmp_triggered {
-                    mp.skip_quiets();
-                    lmp_triggered = true;
-                }
+            if !root_node
+                && !best_value.is_loss()
+                && i64::from(move_count) >= lmp_move_limit
+                && !lmp_triggered
+            {
+                mp.skip_quiets();
+                lmp_triggered = true;
             }
 
             let step14_ctx = Step14Context {
@@ -3174,7 +3210,7 @@ impl SearchWorker {
             }
 
             // 枝刈りで捨てる手の子局面はキーを計算しない。
-            prefetch_child(pos, mv, ctx.tt, ctx.eval_hash);
+            let child_keys = prefetch_child(pos, mv, ctx.tt, ctx.eval_hash);
 
             // =============================================================
             // Singular Extension（Step14の後に実行）
@@ -3270,6 +3306,9 @@ impl SearchWorker {
 
                     // singular確定時にdepthを+1
                     depth += 1;
+                    lmp_move_limit = lmp_limit(depth, improving, ctx.tune_params);
+                    node_reduction.depth_factor =
+                        NodeReduction::depth_factor(ctx.reductions, depth);
                 } else if singular_value >= beta && !singular_value.is_mate_score() {
                     // Multi-Cut: 他の手もfail highする場合は枝刈り
                     // TTMoveHistoryを更新
@@ -3296,7 +3335,7 @@ impl SearchWorker {
             if prefetch_history {
                 super::search_helpers::prefetch_child_continuation(st, ply, mv);
             }
-            do_move_and_push_prefetched(st, pos, mv, gives_check, ctx.eval_hash);
+            do_move_and_push_prefetched(st, pos, mv, gives_check, child_keys, ctx.eval_hash);
             if prefetch_history {
                 ctx.shared.prefetch_child_history(pos, mv);
             }
@@ -3748,9 +3787,17 @@ impl SearchWorker {
                     // fail-high しなかったとき、後続手に対して探索深さをやや下げる。
                     if depth > 2 && depth < 14 && !value.is_mate_score() {
                         depth -= 2;
+                        lmp_move_limit = lmp_limit(depth, improving, ctx.tune_params);
+                        node_reduction.depth_factor =
+                            NodeReduction::depth_factor(ctx.reductions, depth);
                     }
                     // fail-high しなかった場合のみ alpha を更新する。
                     alpha = value;
+                    node_reduction.delta_term = NodeReduction::delta_term(
+                        ctx.tune_params,
+                        beta.raw() - alpha.raw(),
+                        st.root_delta,
+                    );
                 }
             }
 

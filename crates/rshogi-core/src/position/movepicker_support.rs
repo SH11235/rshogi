@@ -3,9 +3,11 @@
 //! MovePicker が必要とする Position のメソッドを実装する。
 
 use super::Position;
+use super::pos::STEP_ATTACKS;
 use crate::bitboard::{
-    Bitboard, Direct, between_bb, bishop_effect, direct_of, gold_effect, king_effect,
-    knight_effect, lance_effect, pawn_effect, ray_effect, rook_effect, silver_effect,
+    BISHOP_STEP, Bitboard, Direct, ROOK_STEP, RookBishopEffects, between_bb, bishop_effect,
+    direct_of, gold_effect, king_effect, knight_effect, lance_effect, lance_step_effect,
+    pawn_effect, ray_effect, rook_effect, silver_effect,
 };
 use crate::movegen::{ExtMoveBuffer, GenType, generate_evasions, generate_with_type};
 use crate::types::{Color, Move, Piece, PieceType, Rank, Square, Value};
@@ -308,37 +310,6 @@ impl Position {
         moves.len()
     }
 
-    /// 静かな手を生成（ExtMoveBufferに直接書き込み、既存の要素の後に追加）
-    ///
-    /// generate関数がExtMoveBufferに直接書き込むため、中間バッファ不要。
-    /// offset は互換性のために維持するが、moves.len() と等しい必要がある。
-    pub fn generate_quiets(&self, moves: &mut ExtMoveBuffer, offset: usize) -> usize {
-        if self.in_check() {
-            return 0;
-        }
-
-        debug_assert_eq!(
-            offset,
-            moves.len(),
-            "offset should equal buffer length: offset={offset}, len={}",
-            moves.len()
-        );
-
-        let start_len = moves.len();
-        // 成りも含む静かな手を生成する
-        generate_with_type(self, GenType::Quiets, moves, None);
-        moves.len() - start_len
-    }
-
-    /// 回避手を生成（ExtMoveBufferに直接書き込み）
-    ///
-    /// generate関数がExtMoveBufferに直接書き込むため、中間バッファ不要。
-    pub fn generate_evasions_ext(&self, moves: &mut ExtMoveBuffer) -> usize {
-        debug_assert!(self.in_check());
-        generate_with_type(self, GenType::Evasions, moves, None);
-        moves.len()
-    }
-
     // =========================================================================
     // SEE (Static Exchange Evaluation)
     // =========================================================================
@@ -397,7 +368,11 @@ impl Position {
             self.occupied() ^ Bitboard::from_square(m.from()) ^ Bitboard::from_square(to)
         };
         let mut stm = self.side_to_move();
-        let mut attackers = self.attackers_to_occ(to, occupied);
+        let mut attackers = match self.first_recapture(to, stm, swap, occupied) {
+            FirstRecapture::None => return true,
+            FirstRecapture::Winning => return false,
+            FirstRecapture::Unknown { attackers } => attackers,
+        };
         let mut res = 1i32;
 
         loop {
@@ -461,6 +436,73 @@ impl Position {
         }
 
         res != 0
+    }
+
+    /// `to` への最初の取り返しの結果を、遠方駒の利きを求めずに分かる範囲で先に調べる。
+    /// 分からなければ、両者の攻め駒を全部求めて返す。
+    ///
+    /// 相手は最も安い駒で取り返すので、`swap` より安い近接駒が 1 枚でもあれば、
+    /// 残りの攻め駒によらず相手の得で終わる。
+    #[inline(always)]
+    fn first_recapture(
+        &self,
+        to: Square,
+        us: Color,
+        swap: i32,
+        occupied: Bitboard,
+    ) -> FirstRecapture {
+        let them = !us;
+        let state = self.state();
+        let mut recapturers = self.pieces_c(them);
+        if (state.pinners[them.index()] & occupied).is_not_empty() {
+            recapturers &= !self.blockers_for_king(them);
+        }
+        let steps = &STEP_ATTACKS[us.index()][to.index()];
+        let pawns = steps.pawn & self.pieces_pt(PieceType::Pawn);
+        let knights = steps.knight & self.pieces_pt(PieceType::Knight);
+        let silvers = steps.silver & self.pieces_pt(PieceType::Silver);
+        let golds = steps.gold & self.golds();
+
+        // 駒種の値が swap より小さいときだけ全ビットを残す。
+        let cheaper = |bb: Bitboard, pt: PieceType| {
+            let mask = ((see_piece_value(pt) < swap) as u64).wrapping_neg();
+            Bitboard::new(bb.p0() & mask, bb.p1() & mask)
+        };
+        let cheap = cheaper(pawns, PieceType::Pawn)
+            | cheaper(knights, PieceType::Knight)
+            | cheaper(silvers, PieceType::Silver)
+            | cheaper(golds, PieceType::Gold);
+        if (cheap & recapturers).is_not_empty() {
+            return FirstRecapture::Winning;
+        }
+
+        let hdk = self.horse_dragon_king();
+        let near = pawns | knights | silvers | golds | ((steps.silver | steps.gold) & hdk);
+        let lances = self.pieces_pt(PieceType::Lance);
+        let their_lances = lance_step_effect(us, to) & lances;
+        let far = (BISHOP_STEP[to.index()] & self.bishop_horse())
+            | (ROOK_STEP[to.index()] & self.rook_dragon())
+            | their_lances;
+        if ((near | far) & recapturers).is_empty() {
+            return FirstRecapture::None;
+        }
+
+        // 近接駒の利きは求めた分を使い、自分の側と遠方駒だけを足して全部の攻め駒にする。
+        let our_steps = &STEP_ATTACKS[them.index()][to.index()];
+        let ours = self.pieces_c(us);
+        let our_near = (our_steps.pawn & self.pieces_pt(PieceType::Pawn))
+            | (our_steps.knight & self.pieces_pt(PieceType::Knight))
+            | (our_steps.silver & (self.pieces_pt(PieceType::Silver) | hdk))
+            | (our_steps.gold & (self.golds() | hdk));
+        let sliders = RookBishopEffects::new(to, occupied);
+        let straights = self.rook_dragon()
+            | (their_lances & self.pieces_c(them))
+            | (lance_step_effect(them, to) & lances & ours);
+        let attackers = (near & self.pieces_c(them))
+            | (our_near & ours)
+            | (sliders.bishop() & self.bishop_horse())
+            | (sliders.rook() & straights);
+        FirstRecapture::Unknown { attackers }
     }
 
     /// 最も価値の低い攻撃駒を探す（成りは考慮しない）。`attackers` は片方の手番の駒だけで、空でないこと。
@@ -530,6 +572,16 @@ impl Position {
             "least_valuable_attacker should always find an attacker when attackers is non-empty"
         );
     }
+}
+
+/// 静的駒交換で、相手が最初に取り返したときの結果
+enum FirstRecapture {
+    /// 取り返せる駒が無い
+    None,
+    /// 相手の得で終わる
+    Winning,
+    /// その先の取り合いまで調べる必要がある。`attackers` は両者の攻め駒の全部
+    Unknown { attackers: Bitboard },
 }
 
 // =============================================================================
@@ -678,6 +730,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 1 枚取るごとに利きを全部求め直す、近道の無い静的駒交換
+    fn see_ge_reference(pos: &Position, m: Move, threshold: i32) -> bool {
+        let to = m.to();
+        let (mut occupied, moved) = if m.is_drop() {
+            (pos.occupied(), m.drop_piece_type())
+        } else {
+            let from = Bitboard::from_square(m.from());
+            (pos.occupied() & !from, pos.piece_on(m.from()).piece_type())
+        };
+        let captured = pos.piece_on(to);
+        let gain = if captured.is_some() {
+            see_piece_value(captured.piece_type())
+        } else {
+            0
+        };
+        let mut swap = gain - threshold;
+        if swap < 0 {
+            return false;
+        }
+        swap = see_piece_value(moved) - swap;
+        if swap <= 0 {
+            return true;
+        }
+        occupied ^= Bitboard::from_square(to);
+        let mut stm = pos.side_to_move();
+        let mut res = 1;
+        loop {
+            stm = !stm;
+            let attackers = pos.attackers_to_occ(to, occupied) & occupied;
+            let mut mine = attackers & pos.pieces_c(stm);
+            if (pos.state().pinners[stm.index()] & occupied).is_not_empty() {
+                mine &= !pos.blockers_for_king(stm);
+            }
+            if mine.is_empty() {
+                return res != 0;
+            }
+            res ^= 1;
+            let (sq, value) = pos.least_valuable_attacker(mine);
+            swap = value - swap;
+            if swap < res {
+                return res != 0;
+            }
+            if value == see_piece_value(PieceType::King) {
+                let answered = (attackers & pos.pieces_c(!stm)).is_not_empty();
+                return (res != 0) != answered;
+            }
+            occupied ^= Bitboard::from_square(sq);
+        }
+    }
+
+    #[test]
+    fn see_ge_matches_reference_on_random_playouts() {
+        use crate::movegen::{MoveList, generate_legal_all};
+        use crate::position::playout_test_support::RandomPlayout;
+
+        let mut results = [0u32; 2];
+        for index in 0..40 {
+            let mut playout = RandomPlayout::new(0x5345_4521, index);
+            for _ in 0..200 {
+                let mut list = MoveList::new();
+                generate_legal_all(&playout.pos, &mut list);
+                for &mv in list.iter() {
+                    for threshold in [-1100, -541, -496, -406, -316, -75, 0, 1, 90, 450, 900] {
+                        let actual = playout.pos.see_ge(mv, Value::new(threshold));
+                        assert_eq!(
+                            actual,
+                            see_ge_reference(&playout.pos, mv, threshold),
+                            "{} {} {threshold}",
+                            playout.pos.to_sfen(),
+                            mv.to_usi()
+                        );
+                        results[usize::from(actual)] += 1;
+                    }
+                }
+                if playout.step().is_none() {
+                    break;
+                }
+            }
+        }
+        assert!(results.iter().all(|&count| count > 10_000), "{results:?}");
     }
 
     #[test]

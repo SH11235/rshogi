@@ -3,6 +3,7 @@
 pub mod dfpn;
 pub mod drop_mate;
 pub mod helpers;
+mod king_zone;
 pub mod move_mate;
 pub mod tables;
 
@@ -88,15 +89,16 @@ fn mate_1ply_impl<const LAZY: bool>(pos: &Position) -> Option<Move> {
     }
 
     let us = pos.side_to_move();
+    let targets = king_zone::MateTargets::new(pos, us);
     let pins = helpers::MatePins::<LAZY>::new(pos);
-    if let Some(mv) = drop_mate::check_drop_mate_with_pins(pos, us, &pins) {
+    if (targets.has_drops() || targets.sealed())
+        && let Some(mv) = drop_mate::check_drop_mate_with_pins(pos, us, &pins, targets)
+    {
         return Some(mv);
     }
-
-    if let Some(mv) = move_mate::check_move_mate_with_pins(pos, us, &pins) {
-        return Some(mv);
+    if targets.has_moves() || targets.sealed() {
+        return move_mate::check_move_mate_with_pins(pos, us, &pins, targets);
     }
-
     None
 }
 

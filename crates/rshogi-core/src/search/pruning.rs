@@ -20,7 +20,7 @@ use super::search_helpers::{
 use super::stats::{inc_stat, inc_stat_by_depth};
 #[cfg(feature = "tt-trace")]
 use super::tt_sanity::{TtWriteTrace, helper_tt_write_enabled_for_depth, maybe_trace_tt_write};
-use super::types::{ContHistKey, NodeType, value_to_tt};
+use super::types::{NodeType, value_to_tt};
 use super::{LimitsType, MovePicker, TimeManagement};
 
 /// Late move pruning で静かな手を打ち切る手数
@@ -283,8 +283,9 @@ pub(super) struct NullMoveOutcome {
 /// Null move pruning
 ///
 /// search_node を呼び出すため、コールバックとして受け取る。
+// 大半のノードは条件の判定だけで終わる。判定を呼び出し元に展開し、探索する場合だけ関数を呼ぶ。
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 pub(super) fn try_null_move_pruning<const NT: u8, F>(
     st: &mut SearchState,
     ctx: &SearchContext<'_>,
@@ -365,130 +366,25 @@ where
         && !prev_move.is_null()
         && !prev_is_pass
     {
-        inc_stat!(st, nmp_attempted);
-        let mut r = ctx.tune_params.nmp_reduction_base
-            + depth / ctx.tune_params.nmp_reduction_depth_div.max(1);
-        let eval_div = ctx.tune_params.nmp_eval_reduction_div;
-        if eval_div > 0 {
-            r += ((static_eval - beta).raw() / eval_div).clamp(0, ply / 2);
-        }
-        if st.seek_mate {
-            r -= r / 2;
-        }
-        // 置換表の下界が beta より低ければ、その値を超えるかを null move で確かめる。
-        // 負けの値を境界にすると、ほぼどんな null move の値でも打ち切ってしまうので除く。
-        let bound = if ctx.tune_params.nmp_tt_bound != 0
-            && tt_value != Value::NONE
-            && !tt_value.is_loss()
-            && tt_bound == Bound::Lower
-            && tt_value < beta
-            && depth - 2 <= tt_depth
-        {
-            tt_value
-        } else {
-            beta
+        let node = NullMoveNode {
+            depth,
+            beta,
+            ply,
+            static_eval,
+            tt_value,
+            tt_bound,
+            tt_depth,
         };
-
-        #[cfg(not(feature = "search-pass-rules"))]
-        let use_pass = false;
-        #[cfg(feature = "search-pass-rules")]
-        let use_pass = pos.is_pass_rights_enabled() && pos.can_pass();
-
-        if use_pass {
-            st.stack[ply as usize].current_move = Move::PASS;
-        } else {
-            st.stack[ply as usize].current_move = Move::NULL;
+        let (cutoff, reduce) =
+            search_null_move(st, ctx, pos, node, limits, time_manager, search_node);
+        if cutoff.is_some() {
+            return NullMoveOutcome {
+                cutoff,
+                improving,
+                reduce_depth: false,
+            };
         }
-        clear_cont_history_for_null(st, ctx, ply);
-
-        if use_pass {
-            pos.do_pass_move();
-        } else {
-            pos.do_null_move_with_prefetch(ctx.tt);
-        }
-        nnue_push(st, DirtyPiece::new());
-        let null_move = st.stack[ply as usize].current_move;
-        st.set_child_follow_pv(ply, null_move);
-        st.set_child_critical_ply(ply, false);
-        st.lmr_laterality[ply as usize] = 0;
-        let null_value = -search_node(
-            st,
-            ctx,
-            pos,
-            depth - r,
-            -bound,
-            -bound + Value::new(1),
-            ply + 1,
-            false,
-            limits,
-            time_manager,
-        );
-        nnue_pop(st);
-        if use_pass {
-            pos.undo_pass_move();
-        } else {
-            pos.undo_null_move();
-        }
-
-        if null_value >= bound && !null_value.is_win() {
-            if st.nmp_min_ply != 0 || depth < ctx.tune_params.nmp_verification_depth_threshold {
-                inc_stat!(st, nmp_cutoff);
-                inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
-                st.nmp_fail_high_count[ply as usize] += 1;
-                return NullMoveOutcome {
-                    cutoff: Some(null_value),
-                    improving,
-                    reduce_depth: false,
-                };
-            }
-
-            st.nmp_min_ply = ply
-                + ctx.tune_params.nmp_min_ply_update_num * (depth - r)
-                    / ctx.tune_params.nmp_min_ply_update_den.max(1);
-
-            // NMP verification search は同一 ply の depth-liveness 追跡フィールドを
-            // 浅い depth で上書きするため、外側の move path に戻る際に復元する。
-            // また verification 自体を実手 child と誤認させない (偽の非減少 edge
-            // カウントや verification depth への clamp を防ぐ)。マークは一回性なので、
-            // verification が qsearch へ直行して liveness 更新に到達しない depth では
-            // 立てない (残留すると次の実手 child が誤って追跡から外れる)。
-            let outer_depth_liveness = st.depth_liveness_snapshot(ply);
-            if depth - r > DEPTH_QS {
-                st.depth_liveness_mark_verification_root();
-            }
-            let v = search_node(
-                st,
-                ctx,
-                pos,
-                depth - r,
-                bound - Value::new(1),
-                bound,
-                ply,
-                false,
-                limits,
-                time_manager,
-            );
-            st.depth_liveness_restore(ply, outer_depth_liveness);
-
-            st.nmp_min_ply = 0;
-
-            if v >= bound {
-                inc_stat!(st, nmp_cutoff);
-                inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
-                st.nmp_fail_high_count[ply as usize] += 1;
-                return NullMoveOutcome {
-                    cutoff: Some(null_value),
-                    improving,
-                    reduce_depth: false,
-                };
-            }
-        } else {
-            let near_miss = ctx.tune_params.nmp_near_miss_margin;
-            reduce_depth = near_miss > 0
-                && null_value < beta
-                && null_value >= beta - Value::new(near_miss)
-                && depth >= 2;
-        }
+        reduce_depth = reduce;
     }
 
     // Step10直前の improving 再計算は VALUE_NONE を含めて評価する。
@@ -504,6 +400,171 @@ where
     }
 }
 
+/// null move を指すノードの値。
+struct NullMoveNode {
+    depth: Depth,
+    beta: Value,
+    ply: i32,
+    static_eval: Value,
+    tt_value: Value,
+    tt_bound: Bound,
+    tt_depth: Depth,
+}
+
+/// null move を指して探索する。枝刈りする値と、残りの深さを 1 減らすかを返す。
+#[inline(never)]
+fn search_null_move<F>(
+    st: &mut SearchState,
+    ctx: &SearchContext<'_>,
+    pos: &mut Position,
+    node: NullMoveNode,
+    limits: &LimitsType,
+    time_manager: &mut TimeManagement,
+    search_node: F,
+) -> (Option<Value>, bool)
+where
+    F: Fn(
+        &mut SearchState,
+        &SearchContext<'_>,
+        &mut Position,
+        Depth,
+        Value,
+        Value,
+        i32,
+        bool,
+        &LimitsType,
+        &mut TimeManagement,
+    ) -> Value,
+{
+    let NullMoveNode {
+        depth,
+        beta,
+        ply,
+        static_eval,
+        tt_value,
+        tt_bound,
+        tt_depth,
+    } = node;
+    inc_stat!(st, nmp_attempted);
+    let mut r =
+        ctx.tune_params.nmp_reduction_base + depth / ctx.tune_params.nmp_reduction_depth_div.max(1);
+    let eval_div = ctx.tune_params.nmp_eval_reduction_div;
+    if eval_div > 0 {
+        r += ((static_eval - beta).raw() / eval_div).clamp(0, ply / 2);
+    }
+    if st.seek_mate {
+        r -= r / 2;
+    }
+    // 置換表の下界が beta より低ければ、その値を超えるかを null move で確かめる。
+    // 負けの値を境界にすると、ほぼどんな null move の値でも打ち切ってしまうので除く。
+    let bound = if ctx.tune_params.nmp_tt_bound != 0
+        && tt_value != Value::NONE
+        && !tt_value.is_loss()
+        && tt_bound == Bound::Lower
+        && tt_value < beta
+        && depth - 2 <= tt_depth
+    {
+        tt_value
+    } else {
+        beta
+    };
+
+    #[cfg(not(feature = "search-pass-rules"))]
+    let use_pass = false;
+    #[cfg(feature = "search-pass-rules")]
+    let use_pass = pos.is_pass_rights_enabled() && pos.can_pass();
+
+    if use_pass {
+        st.stack[ply as usize].current_move = Move::PASS;
+    } else {
+        st.stack[ply as usize].current_move = Move::NULL;
+    }
+    clear_cont_history_for_null(st, ctx, ply);
+
+    if use_pass {
+        pos.do_pass_move();
+    } else {
+        pos.do_null_move_with_prefetch(ctx.tt);
+    }
+    nnue_push(st, DirtyPiece::new());
+    let null_move = st.stack[ply as usize].current_move;
+    st.set_child_follow_pv(ply, null_move);
+    st.set_child_critical_ply(ply, false);
+    st.lmr_laterality[ply as usize] = 0;
+    let null_value = -search_node(
+        st,
+        ctx,
+        pos,
+        depth - r,
+        -bound,
+        -bound + Value::new(1),
+        ply + 1,
+        false,
+        limits,
+        time_manager,
+    );
+    nnue_pop(st);
+    if use_pass {
+        pos.undo_pass_move();
+    } else {
+        pos.undo_null_move();
+    }
+
+    if null_value >= bound && !null_value.is_win() {
+        if st.nmp_min_ply != 0 || depth < ctx.tune_params.nmp_verification_depth_threshold {
+            inc_stat!(st, nmp_cutoff);
+            inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
+            st.nmp_fail_high_count[ply as usize] += 1;
+            return (Some(null_value), false);
+        }
+
+        st.nmp_min_ply = ply
+            + ctx.tune_params.nmp_min_ply_update_num * (depth - r)
+                / ctx.tune_params.nmp_min_ply_update_den.max(1);
+
+        // NMP verification search は同一 ply の depth-liveness 追跡フィールドを
+        // 浅い depth で上書きするため、外側の move path に戻る際に復元する。
+        // また verification 自体を実手 child と誤認させない (偽の非減少 edge
+        // カウントや verification depth への clamp を防ぐ)。マークは一回性なので、
+        // verification が qsearch へ直行して liveness 更新に到達しない depth では
+        // 立てない (残留すると次の実手 child が誤って追跡から外れる)。
+        let outer_depth_liveness = st.depth_liveness_snapshot(ply);
+        if depth - r > DEPTH_QS {
+            st.depth_liveness_mark_verification_root();
+        }
+        let v = search_node(
+            st,
+            ctx,
+            pos,
+            depth - r,
+            bound - Value::new(1),
+            bound,
+            ply,
+            false,
+            limits,
+            time_manager,
+        );
+        st.depth_liveness_restore(ply, outer_depth_liveness);
+
+        st.nmp_min_ply = 0;
+
+        if v >= bound {
+            inc_stat!(st, nmp_cutoff);
+            inc_stat_by_depth!(st, nmp_cutoff_by_depth, depth);
+            st.nmp_fail_high_count[ply as usize] += 1;
+            return (Some(null_value), false);
+        }
+        (None, false)
+    } else {
+        let near_miss = ctx.tune_params.nmp_near_miss_margin;
+        let reduce_depth = near_miss > 0
+            && null_value < beta
+            && null_value >= beta - Value::new(near_miss)
+            && depth >= 2;
+        (None, reduce_depth)
+    }
+}
+
 // =============================================================================
 // ProbCut
 // =============================================================================
@@ -511,8 +572,9 @@ where
 /// ProbCut
 ///
 /// search_node と qsearch を呼び出すため、search_node をコールバックとして受け取る。
+// 指し手を読まずに終わるノードが多いので、条件の判定だけを呼び出し元に展開する。
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 pub(super) fn try_probcut<F>(
     st: &mut SearchState,
     ctx: &SearchContext<'_>,
@@ -560,6 +622,69 @@ where
         return None;
     }
 
+    let node = ProbCutNode {
+        depth,
+        beta,
+        prob_beta,
+        tt_ctx,
+        ply,
+        static_eval,
+        unadjusted_static_eval,
+        cut_node,
+        excluded_move,
+    };
+    search_probcut(st, ctx, pos, node, limits, time_manager, search_node)
+}
+
+/// ProbCut の指し手を読むノードの値。
+struct ProbCutNode<'a> {
+    depth: Depth,
+    beta: Value,
+    prob_beta: Value,
+    tt_ctx: &'a TTContext<'a>,
+    ply: i32,
+    static_eval: Value,
+    unadjusted_static_eval: Value,
+    cut_node: bool,
+    excluded_move: Move,
+}
+
+/// ProbCut の指し手を読む。`prob_beta` を超える手があれば、枝刈りする値を返す。
+#[inline(never)]
+fn search_probcut<F>(
+    st: &mut SearchState,
+    ctx: &SearchContext<'_>,
+    pos: &mut Position,
+    node: ProbCutNode<'_>,
+    limits: &LimitsType,
+    time_manager: &mut TimeManagement,
+    search_node: F,
+) -> Option<Value>
+where
+    F: Fn(
+        &mut SearchState,
+        &SearchContext<'_>,
+        &mut Position,
+        Depth,
+        Value,
+        Value,
+        i32,
+        bool,
+        &LimitsType,
+        &mut TimeManagement,
+    ) -> Value,
+{
+    let ProbCutNode {
+        depth,
+        beta,
+        prob_beta,
+        tt_ctx,
+        ply,
+        static_eval,
+        unadjusted_static_eval,
+        cut_node,
+        excluded_move,
+    } = node;
     let threshold = prob_beta - static_eval;
 
     let dynamic_reduction =
@@ -570,16 +695,8 @@ where
 
     inc_stat!(st, probcut_attempted);
 
-    // ProbCut は capture だけを採点し、continuation history を引かない。
-    let cont_tables = [ContHistKey::null_sentinel(); 6];
-    let mut mp = MovePicker::new_probcut(
-        pos,
-        tt_ctx.mv,
-        threshold,
-        ply,
-        cont_tables,
-        ctx.generate_all_legal_moves,
-    );
+    let mut mp =
+        MovePicker::new_probcut(pos, tt_ctx.mv, threshold, ply, ctx.generate_all_legal_moves);
 
     // 逐次 next_move 方式（バッファ collect 禁止）。
     // TT手の探索で captureHistory が更新されるため、
@@ -588,7 +705,7 @@ where
         let mv = {
             // SAFETY: 単一スレッド内で使用、可変参照と同時保持しない
             let h = unsafe { ctx.history.as_ref_unchecked() };
-            mp.next_move(pos, h, ctx.shared)
+            mp.next_move(pos, h, ctx.shared, &st.stack)
         };
         if mv == Move::NONE {
             break;
@@ -614,15 +731,7 @@ where
         if prefetch_history {
             ctx.shared.prefetch_child_history(pos, mv);
         }
-        set_cont_history_for_move(
-            st,
-            ctx,
-            ply,
-            in_check,
-            is_capture,
-            cont_hist_piece,
-            cont_hist_to,
-        );
+        set_cont_history_for_move(st, ctx, ply, false, is_capture, cont_hist_piece, cont_hist_to);
         let mut value = -qsearch::<{ NodeType::NonPV as u8 }>(
             st,
             ctx,

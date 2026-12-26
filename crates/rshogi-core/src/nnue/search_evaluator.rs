@@ -333,6 +333,24 @@ impl SearchEvaluator {
         }
     }
 
+    /// 段を 1 つ積み、着手 `make_move` に評価の差分を書かせる。
+    ///
+    /// `make_move` には `DirtyPiece::new()` の状態の書き込み先を渡す。
+    /// 小さな欄に分けて書いた差分を直後に大きな単位で写すと store-to-load forwarding が
+    /// 効かずに待つので、LayerStacks では積んだ段へ直接書かせる。
+    #[inline(always)]
+    pub(crate) fn push_with(&mut self, make_move: impl FnOnce(&mut DirtyPiece)) {
+        #[cfg(feature = "layerstack-arch")]
+        if let Self::LayerStacks { stack, .. } = self {
+            stack.push();
+            make_move(stack.current_dirty_piece_mut());
+            return;
+        }
+        let mut dirty = DirtyPiece::new();
+        make_move(&mut dirty);
+        self.push(dirty);
+    }
+
     #[inline]
     pub(crate) fn push(&mut self, dirty: DirtyPiece) {
         match self {

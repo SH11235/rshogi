@@ -916,6 +916,13 @@ impl LayerStacksAccStack {
     pub fn set_current_dirty_piece(&mut self, dirty: DirtyPiece) {
         ls_match!(self, s => s.current_mut().dirty_piece = dirty);
     }
+
+    /// 現在のエントリの dirty_piece への可変参照。`push` の直後は `DirtyPiece::new()` の状態。
+    #[cfg(feature = "layerstack-arch")]
+    #[inline]
+    pub(crate) fn current_dirty_piece_mut(&mut self) -> &mut DirtyPiece {
+        ls_match!(self, s => &mut s.current_mut().dirty_piece)
+    }
 }
 
 // =============================================================================

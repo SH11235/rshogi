@@ -7,6 +7,7 @@ use crate::bitboard::{
     lance_effect, rook_effect, silver_effect,
 };
 use crate::mate::helpers::{MatePins, can_king_escape_with_from, can_piece_capture};
+use crate::mate::king_zone::MateTargets;
 use crate::mate::tables::{PieceTypeCheck, check_cand_bb};
 use crate::mate::{
     aligned, bishop_step_effect, can_promote, cross45_step_effect, lance_step_effect,
@@ -17,13 +18,19 @@ use crate::types::{Color, Move, PieceType, Rank, Square};
 
 /// 駒移動による1手詰めを判定（非打ち手のみ対象）
 pub fn check_move_mate(pos: &Position, us: Color) -> Option<Move> {
-    check_move_mate_with_pins(pos, us, &MatePins::<false>::new(pos))
+    check_move_mate_with_pins(
+        pos,
+        us,
+        &MatePins::<false>::new(pos),
+        MateTargets::unfiltered(pos, us),
+    )
 }
 
 pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
     pos: &Position,
     us: Color,
     pins: &MatePins<'_, LAZY>,
+    targets: MateTargets,
 ) -> Option<Move> {
     if pos.in_check() {
         return None;
@@ -41,19 +48,22 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
     let our_pinned = || pins.blockers(us);
     let our_king = pos.king_square(us);
 
-    // 移動可能先（自駒以外）
-    let bb_move = !pos.pieces_c(us);
-    let near_king = king_effect(sq_king);
+    // 玉に隣接する升のうち、詰みうる移動先（自駒以外）
+    let bb_move = targets.moves() & !pos.pieces_c(us);
+    let gold_targets = targets.gold_moves();
+    let silver_targets = targets.silver_moves();
 
     // DRAGON
     for from in pos.pieces(us, PieceType::Dragon).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = dragon_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = dragon_effect(from, slide) & bb_move;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
-            if !pos.has_attacker_except(us, to, slide, from) {
+            if !targets.covered_by(to, rook_step_effect(to) | king_effect(to))
+                || !pos.has_attacker_except(us, to, slide, from)
+            {
                 continue;
             }
             let bb_attacks = if cross45_step_effect(sq_king).contains(to) {
@@ -82,25 +92,27 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
     // ROOK
     for from in pos.pieces(us, PieceType::Rook).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = rook_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = rook_effect(from, slide) & bb_move;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
             let promote = can_promote(us, from, to);
-            if (!promote && !rook_step_effect(sq_king).contains(to))
+            let steps = if promote {
+                rook_step_effect(to) | king_effect(to)
+            } else {
+                rook_step_effect(to)
+            };
+            if !steps.contains(sq_king)
+                || !targets.covered_by(to, steps)
                 || !pos.has_attacker_except(us, to, slide, from)
             {
                 continue;
             }
-            let bb_attacks = if promote {
-                if cross45_step_effect(sq_king).contains(to) {
-                    dragon_effect(to, slide)
-                } else {
-                    rook_step_effect(to) | king_effect(to)
-                }
+            let bb_attacks = if promote && cross45_step_effect(sq_king).contains(to) {
+                dragon_effect(to, slide)
             } else {
-                rook_step_effect(to)
+                steps
             };
             if !bb_attacks.contains(sq_king) {
                 continue;
@@ -129,15 +141,16 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
     // HORSE
     for from in pos.pieces(us, PieceType::Horse).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = horse_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = horse_effect(from, slide) & bb_move;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
-            if !pos.has_attacker_except(us, to, slide, from) {
+            let bb_attacks = bishop_step_effect(to) | king_effect(to);
+            if !targets.covered_by(to, bb_attacks) || !pos.has_attacker_except(us, to, slide, from)
+            {
                 continue;
             }
-            let bb_attacks = bishop_step_effect(to) | king_effect(to);
             if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
                 || pos.discovered(from, to, our_king, our_pinned())
             {
@@ -162,23 +175,21 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
     // BISHOP
     for from in pos.pieces(us, PieceType::Bishop).iter() {
         let slide = occupied ^ Bitboard::from_square(from);
-        let mut bb_check = bishop_effect(from, slide) & bb_move & near_king;
+        let mut bb_check = bishop_effect(from, slide) & bb_move;
         let mut new_pin = None;
 
         while bb_check.is_not_empty() {
             let to = bb_check.pop();
             let promote = can_promote(us, from, to);
-            if (!promote && !bishop_step_effect(sq_king).contains(to))
-                || !pos.has_attacker_except(us, to, slide, from)
-            {
-                continue;
-            }
             let bb_attacks = if promote {
                 bishop_step_effect(to) | king_effect(to)
             } else {
                 bishop_step_effect(to)
             };
-            if !bb_attacks.contains(sq_king) {
+            if !bb_attacks.contains(sq_king)
+                || !targets.covered_by(to, bb_attacks)
+                || !pos.has_attacker_except(us, to, slide, from)
+            {
                 continue;
             }
             if can_king_escape_with_from(pos, them, from, to, bb_attacks, slide)
@@ -221,8 +232,8 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
             };
 
             // 成り（または不成り）の利きが王を含むか
-            if !bb_attacks.contains(sq_king) {
-                // 成りでは王手にならない場合、直接 LANCE_NO_PRO へ
+            if !bb_attacks.contains(sq_king) || !targets.covered_by(to, bb_attacks) {
+                // 王手にならないか逃げ場が残る場合、直接 LANCE_NO_PRO へ
             } else {
                 // toに味方の利きがfrom以外にない場合はスキップ
                 // （toの駒が取られると王手が残らない）
@@ -250,7 +261,7 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
                 || (us == Color::White && to.rank() == Rank::Rank7)
             {
                 let bb_skewer = lance_step_effect(us, to);
-                if !bb_skewer.contains(sq_king) {
+                if !bb_skewer.contains(sq_king) || !targets.covered_by(to, bb_skewer) {
                     continue;
                 }
                 let attackers_to_us =
@@ -277,7 +288,8 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
     let mut bb = check_cand_bb(us, PieceTypeCheck::Gold, sq_king) & gold_like;
     while bb.is_not_empty() {
         let from = bb.pop();
-        let mut bb_check = gold_effect(us, from) & gold_effect(them, sq_king) & bb_move; // 近接のみ
+        let mut bb_check =
+            gold_effect(us, from) & gold_effect(them, sq_king) & bb_move & gold_targets;
         if bb_check.is_empty() {
             continue;
         }
@@ -315,7 +327,7 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
         check_cand_bb(us, PieceTypeCheck::Silver, sq_king) & pos.pieces(us, PieceType::Silver);
     while bb.is_not_empty() {
         let from = bb.pop();
-        let mut bb_check = silver_effect(us, from) & bb_move & near_king;
+        let mut bb_check = silver_effect(us, from) & bb_move & (silver_targets | gold_targets);
         if bb_check.is_empty() {
             continue;
         }
@@ -326,6 +338,7 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
             let to = bb_check.pop();
             let bb_attacks_s = silver_effect(us, to);
             if bb_attacks_s.contains(sq_king)
+                && silver_targets.contains(to)
                 && pos.has_attacker_except(us, to, slide, from)
                 && !can_king_escape_with_from(pos, them, from, to, bb_attacks_s, slide)
                 && !pos.discovered(from, to, our_king, our_pinned())
@@ -344,6 +357,7 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
             if can_promote(us, from, to) {
                 let bb_attacks_g = gold_effect(us, to);
                 if bb_attacks_g.contains(sq_king)
+                    && gold_targets.contains(to)
                     && pos.has_attacker_except(us, to, slide, from)
                     && !can_king_escape_with_from(pos, them, from, to, bb_attacks_g, slide)
                     && !pos.discovered(from, to, our_king, our_pinned())
@@ -367,7 +381,13 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
         check_cand_bb(us, PieceTypeCheck::Knight, sq_king) & pos.pieces(us, PieceType::Knight);
     while bb.is_not_empty() {
         let from = bb.pop();
-        let mut bb_check = knight_effect(us, from) & bb_move; // 近接のみ
+        // 不成の王手は玉に隣接しない升に跳ぶ
+        let jumps = if targets.sealed() {
+            !pos.pieces_c(us)
+        } else {
+            bb_move
+        };
+        let mut bb_check = knight_effect(us, from) & jumps;
         if bb_check.is_empty() {
             continue;
         }
@@ -395,6 +415,7 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
             if can_promote(us, from, to) {
                 let bb_attacks_g = gold_effect(us, to);
                 if bb_attacks_g.contains(sq_king)
+                    && gold_targets.contains(to)
                     && pos.has_attacker_except(us, to, slide, from)
                     && !can_king_escape_with_from(pos, them, from, to, bb_attacks_g, slide)
                     && !pos.discovered(from, to, our_king, our_pinned())
@@ -423,8 +444,8 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
             Square::DELTA_U
         };
         if let Some(to) = sq_king.offset(delta_to) {
-            if pos.pieces_c(us).contains(to) {
-                // 味方駒がいる
+            if !bb_move.contains(to) {
+                // 味方駒がいるか、詰む見込みがない
             } else if let Some(from) = to.offset(delta_to) {
                 if !pos.pieces(us, PieceType::Pawn).contains(from) {
                     // 候補に歩がない
@@ -432,7 +453,8 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
                     // 成りでの判定に任せる
                 } else {
                     let slide = occupied ^ Bitboard::from_square(from);
-                    if pos.has_attacker_except(us, to, slide, from)
+                    if targets.covered_by(to, Bitboard::EMPTY)
+                        && pos.has_attacker_except(us, to, slide, from)
                         && !can_king_escape_with_from(pos, them, from, to, Bitboard::EMPTY, slide)
                         && !pos.discovered(from, to, our_king, our_pinned())
                         && !can_piece_capture(pos, them, to, pinned(), slide)
@@ -455,12 +477,12 @@ pub(super) fn check_move_mate_with_pins<const LAZY: bool>(
             Square::DELTA_D
         };
         if let Some(to) = from.offset(delta_to) {
-            if pos.pieces_c(us).contains(to) {
+            if !bb_move.contains(to) {
                 continue;
             }
 
             let bb_attacks = gold_effect(us, to);
-            if !bb_attacks.contains(sq_king) {
+            if !bb_attacks.contains(sq_king) || !gold_targets.contains(to) {
                 continue;
             }
             let slide = occupied ^ Bitboard::from_square(from);
