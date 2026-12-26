@@ -59,7 +59,7 @@ impl Layer {
             }
             let mut old = None;
             if row.mv.parts().is_some() {
-                old = entry.rows.iter_mut().find(|old| old.mv == row.mv);
+                old = entry.rows.iter_mut().find(|old| old.mv.is_same(row.mv));
             }
             match old {
                 Some(old) => *old = row,
@@ -157,8 +157,8 @@ impl Layer {
 /// 元の定跡に、足した分を重ねて引く。
 ///
 /// 値は伝え直さない。定跡の中へ進む手を足したときの値は、[`Overlay::with_values`] を使わなければ、足した
-/// 時点のもののままになる。足した手の深さと回数はそのまま見せる。`.ybb` に書き出すと、その形式に入らない
-/// 分は落ちる。
+/// 時点のもののままになる。足した手の深さと回数はそのまま見せる。`.ybb` や回数の列が無い `.db` に書き出すと、
+/// その形式に入らない分は落ちる。
 #[derive(Debug)]
 pub struct Overlay<'a, S> {
     pub(crate) book: &'a BookFile<S>,
@@ -235,11 +235,11 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         let board = entry.key.board()?;
         let position = board.position()?;
         for new in added {
-            if entry.rows.iter().all(|old| old.mv != new.mv) {
+            if !entry.rows.iter().any(|old| old.mv.is_same(new.mv)) {
                 entry.rows.push(*new);
             } else if new.mv.legal(&position).is_some() && !self.is_inside(&board, new.mv)? {
                 // 手数だけが違う局面を 1 つにまとめると、同じ手が何行もあることがある。
-                for old in entry.rows.iter_mut().filter(|old| old.mv == new.mv) {
+                for old in entry.rows.iter_mut().filter(|old| old.mv.is_same(new.mv)) {
                     old.value = new.value;
                     old.depth = new.depth;
                 }

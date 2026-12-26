@@ -1,6 +1,6 @@
 use super::*;
 use crate::book::lines::BOM;
-use crate::book::{Layout, check_written_entry};
+use crate::book::{Layout, WrittenEntries};
 use crate::write::{YbbWriter, patch_db_fields, patch_db_head, push_db_entry};
 
 fn header(
@@ -79,6 +79,7 @@ pub(super) fn write<S: ReadAt>(
     let mut rows = Vec::new();
     let mut last = None;
     let mut written = (0, 0);
+    let mut entries = WrittenEntries::default();
     let before = if binary.is_some() {
         summary.positions
     } else {
@@ -166,7 +167,7 @@ pub(super) fn write<S: ReadAt>(
                 );
             }
         }
-        check_written_entry(buf.len())?;
+        entries.check(&buf)?;
         newline = buf.ends_with(b"\n");
         text.as_mut().ok_or_else(inconsistent)?.write_all(&buf)?;
         Ok(())

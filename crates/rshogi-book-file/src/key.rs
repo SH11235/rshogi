@@ -897,6 +897,11 @@ impl BookMove {
         }
     }
 
+    /// 同じ手か。`.ybb` では打つ手に成りの印が付いていることがあり、印は手の中身に関わらない。
+    pub(crate) fn is_same(self, other: Self) -> bool {
+        self == other || self.parts().is_some_and(|parts| other.parts() == Some(parts))
+    }
+
     /// `position` で指せる手なら、進められる形にして返す。
     pub fn legal(self, position: &Position) -> Option<Move> {
         // 打つ手に成りの印が付いた値を、印の無い手に揃える。

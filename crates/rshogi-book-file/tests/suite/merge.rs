@@ -384,15 +384,35 @@ fn long_header_is_copied() {
 fn a_position_too_long_to_read_back_is_an_error() {
     let added = layer(&[entry(P, &[row("5i4i", 42)])]);
     let head = format!("sfen {P}\n5i5h none 1 1 1\n");
-    let next = format!("sfen {}\n4i5i none 1 1 1\n", P.replace("4K4", "5K3"));
-    // 次の sfen 行のために残す 512 バイトまでちょうど届く長さ。
-    let longest = (64 << 20) - 512 - head.len() - "#\n5i4i none 42 1 1\n".len();
-    for (comment, fits) in [(longest, true), (longest + 1, false)] {
-        let text = format!("{head}#{}\n{next}", "a".repeat(comment));
-        match run(text.as_bytes(), &added, 0, Method::Full) {
-            Ok((_, out)) => assert!(fits && read(&out).len() == 2),
-            Err(error) => assert!(!fits && matches!(error, Error::TooLarge(_)), "{error}"),
+    // 局面の終わりは次の sfen 行で決まるので、その行の後ろの空白まで長さに入る。
+    let line = format!("sfen {}{}\n", P.replace("4K4", "5K3"), " ".repeat(600));
+    for next in [line.as_str(), ""] {
+        let longest = (64 << 20) - next.len() - head.len() - "#\n5i4i none 42 1 1\n".len();
+        for (comment, fits) in [(longest, true), (longest + 1, false)] {
+            let text = format!("{head}#{}\n{next}", "a".repeat(comment));
+            match run(text.as_bytes(), &added, 0, Method::Full) {
+                Ok((_, out)) => assert!(fits && read(&out).contains_key(&key(P))),
+                Err(error) => assert!(!fits && matches!(error, Error::TooLarge(_)), "{error}"),
+            }
         }
+    }
+}
+
+/// `.ybb` では打つ手に成りの印が付いていることがある。印だけが違う手は同じ手。
+#[test]
+fn a_drop_marked_as_a_promotion_is_the_same_move() {
+    let sfen = "4k4/9/9/9/9/9/9/9/4K4 b P 1";
+    let marked = |value| Row {
+        mv: BookMove::from_raw(BookMove::from_usi("P*5e").raw() | 1 << 15),
+        ..row("P*5e", value)
+    };
+    let base = to_bytes(&[entry(sfen, &[marked(100)])], YBB);
+    let added = layer(&[entry(sfen, &[marked(50)]), entry(sfen, &[row("P*5e", 10)])]);
+    assert_eq!(added.iter().map(|(_, entry)| entry.rows.len()).sum::<usize>(), 1);
+    for method in METHODS {
+        let out = run(&base, &added, 0, method).unwrap().1;
+        assert_eq!(read(&out)[&key(sfen)].rows.len(), 1, "{method:?}");
+        assert_eq!(bests(&out)[&key(sfen)], Some(10), "{method:?}");
     }
 }
 

@@ -416,10 +416,14 @@ fn compact_index_of_another_book_or_a_broken_one_is_rejected() {
         let mut swapped = bytes.clone();
         swapped[start..end].rotate_left(middle - start);
         assert!(CompactIndex::open(swapped, &book).is_err());
-        // 目次の位置が壊れていても、その大きさのメモリは取らない。
+        // 目次の位置や、塊と局面の数が壊れていても、その大きさのメモリは取らない。
         let mut footer = *bytes.last_chunk::<41>().unwrap();
         footer[..8].copy_from_slice(&8u64.to_le_bytes());
         assert!(CompactIndex::open(Hollow(footer), &book).is_err());
+        for numbers in [8..16, 16..24] {
+            footer[numbers].copy_from_slice(&(1u64 << 24).to_le_bytes());
+            assert!(CompactIndex::open(Hollow(footer), &book).is_err());
+        }
         // どこが壊れても panic しない。
         let measure = Measure::new(&Query::of(&one[7].key.board().unwrap()), Metric::Weighted);
         for at in (0..bytes.len()).step_by(11) {

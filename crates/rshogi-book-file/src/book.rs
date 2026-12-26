@@ -808,10 +808,24 @@ pub(crate) fn entry_bytes(len: u64) -> Result<u64> {
     Ok(len)
 }
 
-/// `.db` の 1 局面を `len` バイトで書いてよいか。局面の終わりは次の `sfen` 行を読むまで決まらないので、
-/// その分も残す。
-pub(crate) fn check_written_entry(len: usize) -> Result<()> {
-    entry_bytes((len + MAX_SFEN_BYTES) as u64).map(drop)
+/// 続けて書く `.db` の局面が、読み直せる長さか。
+#[derive(Default, Debug)]
+pub(crate) struct WrittenEntries {
+    /// 前に書いた局面のバイト数。
+    last: usize,
+}
+
+impl WrittenEntries {
+    /// 次に `entry` を書いてよいか。前の局面の終わりは `entry` の `sfen` 行を読むまで決まらないので、
+    /// その行までが 1 局面の上限に収まるかも見る。
+    pub(crate) fn check(&mut self, entry: &[u8]) -> Result<()> {
+        // 前の局面が改行で終わっていないと、`sfen` 行の前に改行がある。
+        let start = lines::find_sfen(entry).unwrap_or(0);
+        let line = lines::find_newline(&entry[start..]).map_or(entry.len(), |end| start + end + 1);
+        entry_bytes((self.last + line) as u64)?;
+        self.last = entry.len() - start;
+        entry_bytes(self.last as u64).map(drop)
+    }
 }
 
 /// 1 局面が `len` バイトに収まらなかったとき、次に読む大きさ。

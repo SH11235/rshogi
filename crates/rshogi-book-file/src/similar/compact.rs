@@ -23,6 +23,8 @@ const MAGIC: &[u8; 8] = b"RSBKSCN1";
 const FOOTER_BYTES: u64 = 41;
 /// 目次の 1 件のうち、鍵を除いた分。塊の長さ u32、場所 u64、鍵の長さ u8。
 const EDGE_BYTES: usize = 13;
+/// 塊の中の 1 局面の最も短い書き方。`.ybb` の、前の鍵と同じ長さと、違う 1 バイト。
+const MIN_RECORD_BYTES: u64 = 2;
 /// 1 塊の局面数。`.ybb` から作ると 1 塊が 25 KB ほどになる。
 const BLOCK_POSITIONS: u32 = 1489;
 /// 1 塊は 1 度に読むので、大きくなりすぎないようにする。
@@ -294,11 +296,19 @@ impl<S: ReadAt> CompactIndex<S> {
         if (*kind, book_bytes) != (kind_of(book), book.size()) {
             return Err(other_book());
         }
-        let len = end.checked_sub(directory).filter(|_| directory >= MAGIC.len() as u64);
-        // 壊れた位置のとおりに大きなメモリを取らないよう、先に塊の数と照らし合わせる。
+        if book.positions().is_some_and(|in_book| in_book != positions) {
+            return Err(other_book());
+        }
+        // 壊れた数のとおりに大きなメモリを取らないよう、先に塊の並びの大きさと照らし合わせる。
+        let packed = directory.checked_sub(MAGIC.len() as u64).ok_or_else(broken)?;
         let most = blocks.saturating_mul((EDGE_BYTES + MAX_SFEN) as u64);
-        let len = len.filter(|&len| len <= most).and_then(|len| usize::try_from(len).ok());
-        let len = len.ok_or_else(broken)?;
+        let len = end
+            .checked_sub(directory)
+            .filter(|&len| {
+                blocks <= positions && positions <= packed / MIN_RECORD_BYTES && len <= most
+            })
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or_else(broken)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len)?;
         bytes.resize(len, 0);
@@ -339,9 +349,6 @@ impl<S: ReadAt> CompactIndex<S> {
     }
 
     fn check_samples<B: ReadAt>(&self, book: &BookFile<B>) -> Result<()> {
-        if book.positions().is_some_and(|positions| positions != self.positions) {
-            return Err(other_book());
-        }
         let samples = self.edges.len().min(OPEN_SAMPLES);
         for i in 0..samples {
             let block = i * (self.edges.len() - 1) / (samples - 1).max(1);
