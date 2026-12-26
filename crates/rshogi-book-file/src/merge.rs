@@ -412,6 +412,7 @@ impl Links {
                 Link::Leaf(x) => (x, LEAF),
                 Link::Edge(w, _) => {
                     edge += 1;
+                    row.scored = true;
                     (shift.checked_sub(sol.value[w as usize]).ok_or_else(inconsistent)?, edge - 1)
                 }
             };

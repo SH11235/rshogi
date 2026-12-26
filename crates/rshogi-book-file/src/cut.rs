@@ -230,7 +230,7 @@ impl<'a, S: ReadAt> Cutter<'a, S> {
                             return Ok(());
                         };
                         let mut entry = added.recorded()?;
-                        self.overlay.revalue(&mut entry)?;
+                        self.overlay.revalue(&mut entry);
                         entry
                     }
                 };

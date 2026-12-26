@@ -18,8 +18,12 @@ pub struct Change {
 pub struct Preview {
     /// 値が変わった局面と新しい局面。
     pub changes: Vec<Change>,
-    /// 手を足した局面と、行の値が元と違う局面の、全部の行の値。既存の行、足した行の順。
-    pub values: BTreeMap<Key, Vec<i32>>,
+    /// 手を足した局面と、行の値が元と違う局面の、全部の行の、値と、値があるか ([`Row::scored`])。既存の行、足した
+    /// 行の順。
+    ///
+    /// 値の書かれていない手は、行き先の局面から値を決めたときだけ、値がある。0 として計算した手は、同じ値の手が
+    /// 並んで 1 下がっても、値の無いまま。
+    pub values: BTreeMap<Key, Vec<(i32, bool)>>,
     /// 解き直した局面数。
     pub solved: usize,
 }
@@ -43,7 +47,7 @@ pub fn preview<S: ReadAt>(
     let values = p
         .rows
         .into_iter()
-        .map(|(key, rows)| (key, rows.into_iter().map(|r| r.value).collect()))
+        .map(|(key, rows)| (key, rows.into_iter().map(|r| (r.value, r.scored)).collect()))
         .collect();
     Ok(Outcome::Done(Preview {
         changes: p.changes,
@@ -55,7 +59,7 @@ pub fn preview<S: ReadAt>(
 pub(super) struct Partial {
     pub solved: usize,
     pub unscored: u64,
-    /// 手を足した局面と、値が元と違う局面の行。
+    /// 手を足した局面と、値か、値があるかが元と違う局面の行。
     pub rows: BTreeMap<Key, Vec<Row>>,
     changes: Vec<Change>,
 }
@@ -157,6 +161,7 @@ impl Region {
                     continue;
                 };
                 row.value = negate(value)?;
+                row.scored = true;
             } else {
                 unscored += u64::from(!row.scored);
             }
@@ -328,10 +333,12 @@ impl Region {
                 links,
                 exits,
             } = node;
-            let is_blank = |&&(row, ..): &&(u32, Key, bool)| !entry.rows[row as usize].scored;
-            unscored += links.unscored(&entry.rows) - exits.iter().filter(is_blank).count() as u64;
             let mut updated = Vec::new();
             links.apply(&entry, old.as_deref(), sol, v, draw, &mut updated)?;
+            for (row, ..) in exits {
+                updated[row as usize].scored = true;
+            }
+            unscored += links.unscored(&updated);
             let after =
                 sol.value[v].checked_add(offset(entry.key, draw)).ok_or_else(inconsistent)?;
             if self.before[v] != Some(after) {
@@ -365,7 +372,8 @@ impl Region {
                 }
             };
             for r in parent.iter_mut().filter(|r| r.mv.parts() == edge.mv.parts()) {
-                r.value = value
+                r.value = value;
+                r.scored = true;
             }
         }
         Ok(Partial {

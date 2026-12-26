@@ -131,7 +131,8 @@ impl Layer {
 
 /// 足す定跡の `.db` を全部読み、局面をファイルの順に返す。局面が並んでいなくてもよい。
 ///
-/// 向きも、同じ局面が何度も出るのもそのまま返す。1 つにまとめるのは [`Layer::add`]。
+/// 向きはそのまま返す。続けて出た同じ局面だけを、手数を先のものにして 1 つにまとめる。離れて出た同じ局面や、
+/// 反転した局面をまとめるのは [`Layer::add`]。
 pub fn read_db<S: ReadAt>(source: &S) -> Result<Vec<Entry>> {
     let len = usize::try_from(source.size())
         .map_err(|_| Error::TooLarge("足す定跡がメモリに収まりません".to_string()))?;
@@ -167,7 +168,7 @@ pub struct Overlay<'a, S> {
     pub(crate) book: &'a BookFile<S>,
     pub(crate) layer: &'a Layer,
     pub(crate) merge_flipped: bool,
-    values: Option<&'a BTreeMap<Key, Vec<i32>>>,
+    values: Option<&'a BTreeMap<Key, Vec<(i32, bool)>>>,
 }
 
 impl<'a, S: ReadAt> Overlay<'a, S> {
@@ -183,7 +184,7 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
     }
 
     /// 同じ足した分を伝え直した値 ([`Preview::values`](crate::merge::Preview::values)) も重ねる。
-    pub fn with_values(self, values: &'a BTreeMap<Key, Vec<i32>>) -> Self {
+    pub fn with_values(self, values: &'a BTreeMap<Key, Vec<(i32, bool)>>) -> Self {
         Self {
             values: Some(values),
             ..self
@@ -210,7 +211,7 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         // 行き先が反転でしか載っていないかは、元の定跡に書かれた向きで見る。
         let mut entry = found.recorded()?;
         if is_added {
-            self.revalue(&mut entry)?;
+            self.revalue(&mut entry);
         } else {
             self.add_rows(&mut entry)?;
         }
@@ -223,7 +224,8 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
         if let Some(added) = self.layer.find_either(self.book, &entry.key)? {
             self.merge_rows(entry, &added.entry.rows)?;
         }
-        self.revalue(entry)
+        self.revalue(entry);
+        Ok(())
     }
 
     /// 元の定跡の局面に、足す行 `added` を重ねる。
@@ -250,25 +252,13 @@ impl<'a, S: ReadAt> Overlay<'a, S> {
     }
 
     /// 足した手まで揃った、書かれた向きの局面に、伝え直した値を重ねる。
-    ///
-    /// 値の無い手には、行き先が定跡の中のときだけ値が付く。0 として計算した手は、同じ値の手が並んで 1 下がっても
-    /// 値の無いまま。
-    pub(crate) fn revalue(&self, entry: &mut Entry) -> Result<()> {
-        let Some(values) = self.values.and_then(|values| values.get(&entry.key)) else {
-            return Ok(());
-        };
-        for (row, &value) in entry.rows.iter_mut().zip(values) {
-            row.value = value;
+    pub(crate) fn revalue(&self, entry: &mut Entry) {
+        if let Some(values) = self.values.and_then(|values| values.get(&entry.key)) {
+            for (row, &(value, scored)) in entry.rows.iter_mut().zip(values) {
+                row.value = value;
+                row.scored = scored;
+            }
         }
-        if entry.rows.iter().all(|row| row.scored) {
-            return Ok(());
-        }
-        let board = entry.key.board()?;
-        let position = board.position()?;
-        for row in entry.rows.iter_mut().filter(|row| !row.scored) {
-            row.scored = row.mv.legal(&position).is_some() && self.is_inside(&board, row.mv)?;
-        }
-        Ok(())
     }
 
     /// 局面が元の定跡か足した分にあるか。

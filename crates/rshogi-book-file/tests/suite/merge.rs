@@ -64,6 +64,11 @@ fn previewed(base: &[u8], layer: &Layer, draw: i32, limit: usize) -> Outcome<Pre
     preview(&BookFile::open(base).unwrap(), layer, draw, limit, &mut go_on).unwrap()
 }
 
+fn previewed_values(found: Preview) -> BTreeMap<Key, Vec<i32>> {
+    let values = |rows: Vec<(i32, bool)>| rows.into_iter().map(|(value, _)| value).collect();
+    found.values.into_iter().map(|(key, rows)| (key, values(rows))).collect()
+}
+
 fn sampled(bytes: &[u8], draw: i32) -> Sample {
     sample(&BookFile::open(bytes).unwrap(), draw, 10_000, &mut go_on).unwrap()
 }
@@ -413,6 +418,26 @@ fn previewed_values_fill_only_moves_that_lead_into_the_book() {
     ] {
         assert_eq!(scored(&overlay, &key(sfen)), expected, "{sfen}");
         assert_eq!(scored(&overlay, &key(sfen).flipped().unwrap()), expected, "{sfen}");
+    }
+}
+
+/// 値の無い手の行き先を足したとき、行き先の値が 0 でも、値のある手になる。
+#[test]
+fn previewed_zeros_fill_moves_that_lead_into_the_book() {
+    let base = format!("sfen {P}\n5i5h none none\n5i4i none 30\n");
+    let book = BookFile::open(base.as_bytes()).unwrap();
+    let layer = layer(&[entry(U, &[row("5a6a", 0)])]);
+    for draw in [0, 25] {
+        let Outcome::Done(found) = previewed(base.as_bytes(), &layer, draw, usize::MAX) else {
+            panic!("上限超過");
+        };
+        let overlay = Overlay::new(&book, &layer, draw).with_values(&found.values);
+        let rows = overlay.find_either(&key(P)).unwrap().unwrap().entry.rows;
+        let shown: Vec<_> = rows.iter().map(|row| (row.value, row.scored)).collect();
+        assert_eq!(shown, [(0, true), (30, true)], "{draw}");
+        for method in METHODS {
+            assert_eq!(run(base.as_bytes(), &layer, draw, method).unwrap().0.unscored, 0);
+        }
     }
 }
 
@@ -905,7 +930,7 @@ fn an_added_move_takes_the_value_of_a_solved_position_that_does_not_change() {
     let Outcome::Done(found) = previewed(&base, &added, 0, usize::MAX) else {
         panic!("上限超過");
     };
-    assert_eq!(found.values, expected);
+    assert_eq!(previewed_values(found), expected);
 }
 
 /// 反転した局面も別に載っていれば、手はそのままの向きの局面へ進む。
@@ -958,7 +983,8 @@ fn values_changed_on_both_sides_of_a_position_stay_apart() {
             let Outcome::Done(found) = previewed(&base, &layer, 0, usize::MAX) else {
                 panic!("上限超過");
             };
-            assert_eq!(found.values, [(key(HIRATE), vec![80]), (turned, vec![110])].into());
+            let expected = [(key(HIRATE), vec![80]), (turned, vec![110])].into();
+            assert_eq!(previewed_values(found), expected);
             // 片方の向きしか無い定跡に重ねても、もう片方の手を黙って落とさない。
             let one_way = to_bytes(&changed(30, 10)[..1], format);
             let failed = run(&one_way, &layer, 0, Method::Full);
@@ -1102,7 +1128,7 @@ fn partial_solves_only_what_the_added_moves_can_change() {
             .iter()
             .map(|change| (change.key, change.before, change.after))
             .collect();
-        (changes, found.values)
+        (changes, previewed_values(found))
     };
     let base = || chain(100, -100, 100);
 
