@@ -25,6 +25,10 @@ pub fn for_each_model(include_l2_64: bool, mut check: impl FnMut(&str, Vec<u8>))
         if l3 == 64 && !include_l2_64 {
             continue;
         }
+        // 寸法を実行時に決める build では L1 の大きさで経路が変わらないので、l3=64 は最小の L1 だけにする。
+        if cfg!(feature = "nnue-runtime-dimensions") && l3 == 64 && l1 != 1024 {
+            continue;
+        }
         // 固定深さ探索の期待値は HalfKaHmMerged で採ったので、静的な HalfKaMerged は l3=64 だけで使う。
         if cfg!(feature = "nnue-runtime-dimensions")
             || (enabled

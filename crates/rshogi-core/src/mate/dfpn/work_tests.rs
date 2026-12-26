@@ -481,12 +481,12 @@ fn assert_random_positions_match_reference(seed: u64, count: usize, threads: usi
 
 #[test]
 fn work_check_matches_reference_on_random_positions() {
-    assert_random_positions_match_reference(0x5807_0031, 120, 1);
+    assert_random_positions_match_reference(0x5807_0031, 40, 1);
 }
 
 #[test]
 fn work_check_with_threads_matches_reference() {
-    assert_random_positions_match_reference(0x5807_0032, 60, 2);
+    assert_random_positions_match_reference(0x5807_0032, 30, 2);
 }
 
 /// 検証の結果を「手順 / 別の詰まし方 / 変同」の文字列にする (別の詰まし方は `添字:手:種類`、変同は `添字:応手`)

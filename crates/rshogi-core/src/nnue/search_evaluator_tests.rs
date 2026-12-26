@@ -944,6 +944,15 @@ fn check_loader_matrix() {
             if !shape_enabled && l1 != 128 && (l1, l2) != (1536, 16) {
                 continue;
             }
+            // 1 モデルの生成と読み込みに数秒かかるので、寸法を実行時に決める build では全 FT と全形状の
+            // 直積にしない。汎用側は形状によらず同じコードなので最小の形状だけを使い、静的側は FT と
+            // 形状を片方ずつ変えて、それぞれの型を 1 度は通す。
+            if cfg!(feature = "nnue-runtime-dimensions")
+                && l1 != 128
+                && !(shape_enabled && (name == "HalfKaHmMerged" || (l1, l2, l3) == (1536, 16, 32)))
+            {
+                continue;
+            }
             let model = nnue::net_delta::test_utils::build_synthetic_layer_stacks(
                 name, dimensions, l1, l2, l3, 4,
             );

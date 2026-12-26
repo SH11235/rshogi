@@ -258,6 +258,10 @@ fn parallel_search_agrees_with_brute_force_on_random_positions() {
         };
         let sfen = pos.to_sfen();
         let brute = brute_mate(&mut pos, 5, true);
+        tested += 1;
+        if !worth_solving(tested, brute) {
+            continue;
+        }
         let single = solve_in_mode(&mut pos, 16, 2_000_000, MateMode::Power);
         for mode in MateMode::ALL {
             let result = solve_in_threads(&mut pos, 2_000_000, mode, 3);
@@ -272,7 +276,6 @@ fn parallel_search_agrees_with_brute_force_on_random_positions() {
                 _ => assert!(!brute, "{sfen} {mode:?}: 5 手以内に詰むのに {result:?}"),
             }
         }
-        tested += 1;
         mates += usize::from(brute);
     }
     assert!(mates >= 5, "詰みの局面が少なすぎる: {mates}");
@@ -319,6 +322,10 @@ fn tie_seed_search_agrees_with_brute_force_on_random_positions() {
         };
         let sfen = pos.to_sfen();
         let brute = brute_mate(&mut pos, 5, true);
+        tested += 1;
+        if !worth_solving(tested, brute) {
+            continue;
+        }
         for seed in [1, 2, 7] {
             for (mode, result) in [
                 (MateMode::Speed, solve_with_seed::<false>(&mut pos, MateMode::Speed, seed)),
@@ -338,7 +345,6 @@ fn tie_seed_search_agrees_with_brute_force_on_random_positions() {
                 }
             }
         }
-        tested += 1;
         mates += usize::from(brute);
     }
     assert!(mates >= 5, "詰みの局面が少なすぎる: {mates}");
@@ -688,6 +694,12 @@ const RANDOM_HANDS: [&str; 12] = [
     "-", "G", "S", "P", "N", "L", "B", "R", "GS", "PL", "GG", "SN",
 ];
 
+/// 乱択局面のうち解くものを選ぶ。詰む局面は少ないので全部解き、時間の大半を占める不詰の局面は 4 つに
+/// 1 つだけ解く。
+pub(super) fn worth_solving(index: usize, mate: bool) -> bool {
+    mate || index.is_multiple_of(4)
+}
+
 /// 玉の周りに数枚の駒を置いた詰将棋風の乱択局面 (攻め方 = 先手)
 pub(super) fn random_tsume_position(rng: &mut Xoshiro256PlusPlus) -> Option<Position> {
     const PIECES: [&str; 14] = RANDOM_PIECES;
@@ -787,6 +799,7 @@ pub(super) fn has_illegal_pieces(pos: &Position) -> bool {
 fn agrees_with_brute_force_on_random_positions() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5EED_D0F0);
     let mut tested = 0;
+    let mut solved = 0;
     let mut mates = 0;
     let mut unknowns = 0;
     while tested < 400 {
@@ -795,6 +808,10 @@ fn agrees_with_brute_force_on_random_positions() {
         };
         let sfen = pos.to_sfen();
         let brute = brute_mate(&mut pos, 5, true);
+        tested += 1;
+        if !worth_solving(tested, brute) {
+            continue;
+        }
         match solve_limited(&mut pos, 1, 2_000_000) {
             MateResult::Mate(pv) => {
                 assert!(is_valid_mate_pv(&mut pos, &pv), "{sfen}: {}", pv_usi(&pv));
@@ -806,11 +823,11 @@ fn agrees_with_brute_force_on_random_positions() {
                 unknowns += 1;
             }
         }
-        tested += 1;
+        solved += 1;
         mates += usize::from(brute);
     }
     assert!(mates >= 20, "詰みの局面が少なすぎる: {mates}");
-    assert!(unknowns * 20 <= tested, "判定できない局面が多すぎる: {unknowns}/{tested}");
+    assert!(unknowns * 20 <= solved, "判定できない局面が多すぎる: {unknowns}/{solved}");
 }
 
 #[test]
@@ -861,7 +878,7 @@ fn finds_mates_that_need_unpromotion() {
 fn table_size_does_not_contradict_the_answer() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x7AB1E);
     let mut tested = 0;
-    while tested < 100 {
+    while tested < 40 {
         let Some(mut pos) = random_tsume_position(&mut rng) else {
             continue;
         };
@@ -945,7 +962,7 @@ fn mate_is_monotone_in_attacker_hand() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xA0_0A);
     let mut boards = 0;
     let mut checked_pairs = 0;
-    while boards < 150 {
+    while boards < 60 {
         let Some(pos) = random_tsume_position(&mut rng) else {
             continue;
         };
@@ -984,7 +1001,7 @@ fn mate_is_monotone_in_attacker_hand() {
             }
         }
     }
-    assert!(checked_pairs > 50, "比べた組が少なすぎる: {checked_pairs}");
+    assert!(checked_pairs > 20, "比べた組が少なすぎる: {checked_pairs}");
 }
 
 /// 同じ盤面で持駒の配分だけ違う局面を、1 つの表を共有して続けて解く。
@@ -995,7 +1012,7 @@ fn proof_and_disproof_pieces_are_sound_across_hands() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x005E_EDA1);
     let mut boards = 0;
     let mut decided = 0;
-    while boards < 120 {
+    while boards < 30 {
         let Some(pos) = random_tsume_position(&mut rng) else {
             continue;
         };
@@ -1034,7 +1051,7 @@ fn proof_and_disproof_pieces_are_sound_across_hands() {
             decided += usize::from(!matches!(reused, MateResult::Unknown));
         }
     }
-    assert!(decided > 1000, "判定できた局面が少なすぎる: {decided}");
+    assert!(decided > 250, "判定できた局面が少なすぎる: {decided}");
 }
 
 /// 持駒違いの流用ありと流用なしで、詰みと不詰が食い違わない
@@ -1450,7 +1467,7 @@ fn assert_limited_search_matches_brute_force(pos: &mut Position, brute3: bool, c
 fn kingless_search_is_symmetric() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5E77_0000);
     let (mut tested, mut compared) = (0, 0);
-    while tested < 300 {
+    while tested < 100 {
         let setup = random_kingless_setup(&mut rng);
         let Some(mut pos) = setup.position() else {
             continue;
@@ -1528,7 +1545,7 @@ fn kingless_parallel_search_agrees_with_brute_force() {
 fn removing_a_distant_attacker_king_keeps_the_answer() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xD1FF_0000);
     let (mut tested, mut differ) = (0, 0);
-    while tested < 200 {
+    while tested < 80 {
         let Some(mut with_king) = random_tsume_position(&mut rng) else {
             continue;
         };

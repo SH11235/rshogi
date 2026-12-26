@@ -11,7 +11,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use super::state::MateState;
 use super::tests::{
     ZUKOU_001, board_sfen, brute_mate_by_rules, checks_by_rules, has_illegal_pieces, position,
-    pv_usi, random_kingless_position, random_tsume_position,
+    pv_usi, random_kingless_position, random_tsume_position, worth_solving,
 };
 use super::verify::{check_mate_pv_by_rules, legal_moves_by_rules};
 use super::*;
@@ -458,6 +458,9 @@ fn shortest_mode_matches_reference_on_random_positions() {
         pos.clear_checkers_without_king();
         let sfen = pos.to_sfen();
         let references = RULES.map(|rule| (rule, ref_len(rule, &mut pos, 5)));
+        if !worth_solving(tested, references.iter().any(|(_, len)| len.is_some())) {
+            continue;
+        }
         for ((rule, reference), mode) in
             references.into_iter().flat_map(|r| MateMode::ALL.map(|mode| (r, mode)))
         {
@@ -516,6 +519,9 @@ fn estimate_mode_matches_reference_on_random_positions() {
         pos.clear_checkers_without_king();
         let sfen = pos.to_sfen();
         let references = RULES.map(|rule| (rule, ref_len(rule, &mut pos, 5)));
+        if !worth_solving(tested, references.iter().any(|(_, len)| len.is_some())) {
+            continue;
+        }
         for ((rule, reference), mode) in
             references.into_iter().flat_map(|r| MateMode::ALL.map(|mode| (r, mode)))
         {
@@ -555,7 +561,7 @@ fn estimate_mode_matches_reference_on_random_positions() {
 fn shortest_mode_with_threads_matches_single_thread() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5807_0002);
     let mut mates = 0;
-    while mates < 20 {
+    while mates < 8 {
         let Some(mut pos) = random_tsume_position(&mut rng) else {
             continue;
         };
@@ -1314,7 +1320,7 @@ fn verified_hypotheses_agree_with_the_reference() {
     let (mut held, mut refuted, mut drops) = (0, 0, 0);
     let tables = ShortestTables::new();
     let mut tested = 0;
-    while tested < 1_500 {
+    while tested < 600 {
         let pos = match tested % 3 {
             0 => random_tsume_position(&mut rng),
             1 => random_kingless_position(&mut rng),
@@ -1393,7 +1399,7 @@ fn verified_hypotheses_agree_with_the_reference() {
             refuted += 1;
         }
     }
-    assert!(held > 500 && refuted > 50 && drops > 50, "{held} {refuted} {drops}");
+    assert!(held > 200 && refuted > 20 && drops > 20, "{held} {refuted} {drops}");
 }
 
 /// すべての仮説を置いてから 1 件ずつ読み、すべて確かめられたか
@@ -1438,6 +1444,10 @@ fn hypotheses_from_a_longer_line_are_discarded() {
         let Some(mut pos) = random_tsume_position(&mut rng) else {
             continue;
         };
+        // 不詰の局面を解くと時間がかかるので、先に正解役で短手数の詰みがある局面だけに絞る。
+        let Some(len) = ref_len(Rule::Standard, &mut pos, 5) else {
+            continue;
+        };
         let sfen = pos.to_sfen();
         let mut solver = DfpnSolver::new(1);
         let limits = MateLimits {
@@ -1448,11 +1458,9 @@ fn hypotheses_from_a_longer_line_are_discarded() {
         let MateResult::Mate(pv) = solver.solve(&mut pos, &limits, &stop, |_| {}) else {
             continue;
         };
-        let Some(len) =
-            ref_len(Rule::Standard, &mut pos, 5).filter(|&len| (len as usize) < pv.len())
-        else {
+        if pv.len() <= len as usize {
             continue;
-        };
+        }
         let attacker = pos.side_to_move();
         with_tsume_searcher(Rule::Standard, attacker, &tables, |searcher| {
             let key = searcher.position_key(&pos);

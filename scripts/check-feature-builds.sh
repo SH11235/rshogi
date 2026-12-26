@@ -7,9 +7,9 @@
 # 検査できるのはコンパイルの成否だけで、各構成のテスト実行は含まない。
 #
 # 使い方:
-#   bash scripts/check-feature-builds.sh          # 全構成
-#   SHARD_INDEX=0 SHARD_TOTAL=4 bash scripts/check-feature-builds.sh
-#                                                 # 構成を 4 分割した 0 番目だけ (CI の並列化用)
+#   bash scripts/check-feature-builds.sh           # 1 構成ずつ順に検査
+#   CHECK_JOBS=4 bash scripts/check-feature-builds.sh
+#                                                  # rshogi-usi / rshogi-core の構成を 4 並列で検査
 # 失敗した構成は、表示された `cargo check ...` をそのまま実行すれば再現できる。
 # CI は RUSTFLAGS に `-D warnings` を足して実行するため、warning による失敗を
 # 再現するときは同じ指定を付ける。
@@ -17,25 +17,33 @@ set -u
 
 cd "$(dirname "$0")/.." || exit 1
 
-shard_index=${SHARD_INDEX:-0}
-shard_total=${SHARD_TOTAL:-1}
-config_index=0
-failed=()
+jobs=${CHECK_JOBS:-1}
+target_dir=${CARGO_TARGET_DIR:-target}
+engine_configs=()
+tools_configs=()
+work_dir=$(mktemp -d)
+trap 'rm -rf -- "${work_dir}"' EXIT
 
+# 検査する構成を登録する。tools は 1 構成の中でターゲットごとに並列化されるので分けておく。
 run() {
-  local mine=$((config_index % shard_total))
-  config_index=$((config_index + 1))
-  if [ "${mine}" -ne "${shard_index}" ]; then
-    return
-  fi
-  echo "::group::cargo check $*"
-  if cargo check "$@"; then
-    echo "::endgroup::"
+  if [ "$2" = tools ]; then
+    tools_configs+=("$*")
   else
-    echo "::endgroup::"
-    echo "::error::失敗: cargo check $*"
-    failed+=("cargo check $*")
+    engine_configs+=("$*")
   fi
+}
+
+# 1 構成を検査し、出力をまとめて表示する (並列に走る他の構成の出力と混ぜない)。
+# 成功した構成だけ印を残し、途中で止まった構成も失敗として数えられるようにする。
+check() {
+  local dir=$1 name=$2 config=$3 args output
+  read -ra args <<< "${config}"
+  if output=$(CARGO_TARGET_DIR=${dir} cargo check "${args[@]}" 2>&1); then
+    touch "${work_dir}/${name}.ok"
+  else
+    output+=$'\n'"::error::失敗: cargo check ${config}"
+  fi
+  printf '::group::cargo check %s\n%s\n::endgroup::\n' "${config}" "${output}"
 }
 
 # rshogi-usi の全 edition。一覧は Cargo.toml の [features] から取り、追加時の更新漏れを防ぐ。
@@ -75,11 +83,11 @@ run -p rshogi-usi --all-targets --no-default-features \
   --features edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256,threat-refresh
 run -p rshogi-usi --all-targets --no-default-features \
   --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features
-run -p tools --all-targets --features prepacked-nnue
-run -p tools --all-targets --features diagnostics
 run -p rshogi-core --all-targets --features search-tree-sample
-run -p tools --all-targets --features search-tree-sample
 run -p rshogi-usi --all-targets --features search-tree-sample
+# tools の opt-in feature は重なる cfg を持たないので 1 構成にまとめる。
+# search-tree-sample を有効にした tools は CI の clippy と test が検査する。
+run -p tools --all-targets --features prepacked-nnue,diagnostics
 # tools の単一構成 build。HalfKX だけの構成では静的 LayerStacks の診断ツールを外して build する。
 run -p tools --all-targets --no-default-features --features rshogi-core/edition-halfkp-crelu
 run -p tools --all-targets --no-default-features \
@@ -93,10 +101,33 @@ done
 # rshogi-usi にだけある opt-in feature。
 run -p rshogi-usi --all-targets --features mimalloc
 
+# rshogi-usi / rshogi-core の check は大半が 1 crate の型検査で、1 構成の中ではほとんど並列に進まない。
+# cargo は target directory を排他するので、同時に走らせる数だけ target directory を分ける。
+for ((worker = 0; worker < jobs; worker++)); do
+  dir=${target_dir}
+  if [ "${jobs}" -gt 1 ]; then
+    dir=${target_dir}/check-${worker}
+  fi
+  for ((i = worker; i < ${#engine_configs[@]}; i += jobs)); do
+    check "${dir}" "engine-${i}" "${engine_configs[i]}"
+  done &
+done
+wait
+for i in "${!tools_configs[@]}"; do
+  check "${target_dir}" "tools-${i}" "${tools_configs[i]}"
+done
+
+failed=()
+for i in "${!engine_configs[@]}"; do
+  [ -e "${work_dir}/engine-${i}.ok" ] || failed+=("${engine_configs[i]}")
+done
+for i in "${!tools_configs[@]}"; do
+  [ -e "${work_dir}/tools-${i}.ok" ] || failed+=("${tools_configs[i]}")
+done
 if [ ${#failed[@]} -ne 0 ]; then
   echo
   echo "失敗した構成 (${#failed[@]}):"
-  printf '  %s\n' "${failed[@]}"
+  printf '  cargo check %s\n' "${failed[@]}"
   exit 1
 fi
-echo "OK: shard ${shard_index}/${shard_total} の全構成で cargo check が成功"
+echo "OK: 全 $((${#engine_configs[@]} + ${#tools_configs[@]})) 構成で cargo check が成功"
