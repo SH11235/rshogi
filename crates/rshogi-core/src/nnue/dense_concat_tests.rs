@@ -154,12 +154,14 @@ fn dense_concat_threat_arch_counts_threat_dimensions_in_features() {
 
 #[cfg(ls_dense_concat)]
 mod scalar_reference {
-    #[cfg(ls_dense_concat_large)]
+    #[cfg(any(ls_dense_concat_large, feature = "nnue-threat"))]
     use rand::{Rng, SeedableRng};
-    #[cfg(ls_dense_concat_large)]
+    #[cfg(any(ls_dense_concat_large, feature = "nnue-threat"))]
     use rand_xoshiro::Xoshiro256PlusPlus;
 
-    #[cfg(ls_dense_concat_large)]
+    #[cfg(any(ls_dense_concat_large, feature = "nnue-threat"))]
+    use super::super::AccumulatorLayerStacks;
+    #[cfg(any(ls_dense_concat_large, feature = "nnue-threat"))]
     use super::super::dense_concat::DenseConcatBucket;
 
     pub(super) struct Affine {
@@ -251,6 +253,16 @@ mod scalar_reference {
             let transformed = super::super::layer_stacks::sqr_clipped_relu_new(&us, &them);
             assert_eq!(transformed.0.as_slice(), input, "FT={FT}");
             assert_eq!(bucket.propagate(&transformed.0), expected, "FT={FT}");
+            let mut acc = AccumulatorLayerStacks::<FT>::new();
+            acc.get_mut(0).copy_from_slice(&us);
+            acc.get_mut(1).copy_from_slice(&them);
+            let actual = bucket.evaluate_accumulators_quantized::<127, 7>(
+                &acc,
+                crate::types::Color::Black,
+                #[cfg(feature = "nnue-threat")]
+                false,
+            );
+            assert_eq!(actual, expected, "FT={FT}");
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -258,6 +270,45 @@ mod scalar_reference {
                 any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
             ))]
             assert_eq!(bucket.propagate_accumulators::<127, 7>(&us, &them), expected, "FT={FT}");
+        }
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    #[test]
+    fn dense_concat_evaluation_uses_the_piece_and_threat_values_of_each_side() {
+        use crate::types::Color;
+
+        const FT: usize = super::super::dense_concat::DENSE_CONCAT_FT;
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x7468_7265);
+        let mut bytes = Vec::new();
+        for (i, o) in [(FT, 16), (32, 64), (160, 1)] {
+            Affine::random(&mut rng, i, o).write(&mut bytes);
+        }
+        let bucket = DenseConcatBucket::<FT, 16, 64>::read(&mut bytes.as_slice()).unwrap();
+        let mut acc = AccumulatorLayerStacks::<FT>::new();
+        for perspective in 0..2 {
+            acc.get_mut(perspective).fill_with(|| rng.random_range(-32..160));
+            acc.get_threat_mut(perspective).fill_with(|| rng.random_range(-64..64));
+        }
+        let mut scores = Vec::new();
+        for side in [Color::Black, Color::White] {
+            for has_threat in [false, true] {
+                let expected = super::super::network_layer_stacks::with_combined_accumulators(
+                    &acc,
+                    side,
+                    has_threat,
+                    |us, them| {
+                        bucket.propagate(
+                            &super::super::layer_stacks::sqr_clipped_relu_new(us, them).0,
+                        )
+                    },
+                );
+                let actual =
+                    bucket.evaluate_accumulators_quantized::<127, 7>(&acc, side, has_threat);
+                assert_eq!(actual, expected, "{side:?}, has_threat={has_threat}");
+                assert!(!scores.contains(&actual), "{side:?}, has_threat={has_threat}");
+                scores.push(actual);
+            }
         }
     }
 

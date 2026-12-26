@@ -1,9 +1,15 @@
 use std::io::{self, Read};
 
-use super::accumulator::Aligned;
 use super::accumulator_layer_stacks::AccumulatorLayerStacks;
+use super::dense_concat_tail::{FC1_IN, FC2_IN, Tail};
 use super::layer_stacks::{LsSaturationCounts, read_layer_stack_buckets};
 use super::layers::AffineTransform;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512f")
+))]
+use super::ls_l1_kernel::avx2_fused;
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -34,15 +40,11 @@ pub(super) const fn is_supported_ft(width: usize) -> bool {
     matches!(width, 768 | 1024 | 1536 | 2304 | 4096 | 6144 | 8192 | 12288)
 }
 
-const FC1_IN: usize = 32;
-const FC2_IN: usize = 160;
-
 /// DenseConcat 後段の bucket。
 #[derive(Clone)]
 pub struct DenseConcatBucket<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize> {
     l1: AffineTransform<L1, FC0_OUT>,
-    l2: AffineTransform<FC1_IN, FC1_OUT>,
-    output: AffineTransform<FC2_IN, 1>,
+    tail: Tail<FC1_OUT>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -50,6 +52,12 @@ pub struct DenseConcatBucket<const L1: usize, const FC0_OUT: usize, const FC1_OU
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     fused_weights: Option<avx512::FusedWeights<L1>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512f")
+    ))]
+    fused_weights: Option<avx2_fused::FusedWeights<L1>>,
 }
 
 impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
@@ -69,9 +77,14 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
                 any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
             ))]
             fused_weights: avx512::reorder::<L1, FC0_OUT, FC1_OUT>(&l1),
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "avx512f")
+            ))]
+            fused_weights: avx2_fused::reorder(&l1),
             l1,
-            l2: AffineTransform::read(reader)?,
-            output: AffineTransform::read(reader)?,
+            tail: Tail::new(AffineTransform::read(reader)?, AffineTransform::read(reader)?),
         })
     }
 
@@ -108,6 +121,29 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
                 has_threat,
                 |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
             );
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        if let Some(weights) = &self.fused_weights {
+            let (us, them) = (side as usize, (!side) as usize);
+            #[cfg(feature = "nnue-threat")]
+            let threats: [&[i16]; 2] = if has_threat {
+                [acc.get_threat(us), acc.get_threat(them)]
+            } else {
+                [&[]; 2]
+            };
+            #[cfg(not(feature = "nnue-threat"))]
+            let threats: [&[i16]; 2] = [&[]; 2];
+            let fc0 = avx2_fused::propagate_l1::<L1, FC0_OUT, QA, SHIFT>(
+                [acc.get(us), acc.get(them)],
+                threats,
+                &self.l1,
+                weights,
+            );
+            return self.propagate_from_l1(&fc0, None).0;
         }
         let transformed = super::network_layer_stacks::transform_accumulators::<L1, QA, SHIFT>(
             acc,
@@ -198,36 +234,21 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         fc0: &[i32; FC0_OUT],
         counts: Option<&mut LsSaturationCounts>,
     ) -> (i32, i32) {
-        let mut concat = Aligned([0u8; FC2_IN]);
-        let (c0, c1) = concat.0.split_at_mut(FC1_IN);
-        pair_activations(fc0, c0);
-
-        let mut fc1 = [0; FC1_OUT];
-        self.l2.propagate_7bit(c0, &mut fc1);
-        pair_activations(&fc1, c1);
-        if let Some(counts) = counts {
+        let raw = if let Some(counts) = counts {
+            let mut concat = [0; FC2_IN];
+            let raw = self.tail.propagate(fc0, Some(&mut concat));
+            let (c0, c1) = concat.split_at(FC1_IN);
             counts.l1_act_sat += c0.iter().filter(|&&v| v == 127).count() as u64;
             counts.l1_act_total += c0.len() as u64;
             counts.l2_act_sat += c1.iter().filter(|&&v| v == 127).count() as u64;
             counts.l2_act_total += c1.len() as u64;
-        }
-
-        let mut fc2 = [0];
-        self.output.propagate_7bit(&concat.0, &mut fc2);
+            raw
+        } else {
+            self.tail.propagate(fc0, None)
+        };
         // 学習側の整数参照実装と同じく、i32 を超える極端な重みでは wrap させる。
         let skip = fc0[FC0_OUT - 2].wrapping_sub(fc0[FC0_OUT - 1]);
-        (fc2[0].wrapping_add(skip), skip)
-    }
-}
-
-#[inline]
-fn pair_activations(input: &[i32], output: &mut [u8]) {
-    let (squared, clipped) = output.split_at_mut(input.len());
-    for ((squared, clipped), &value) in squared.iter_mut().zip(clipped).zip(input) {
-        // 絶対値が 46340 を超えると、i32 では二乗がオーバーフローする。
-        let wide = i64::from(value);
-        *squared = ((wide * wide) >> 19).clamp(0, 127) as u8;
-        *clipped = (value >> 6).clamp(0, 127) as u8;
+        (raw.wrapping_add(skip), skip)
     }
 }
 

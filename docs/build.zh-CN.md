@@ -1,4 +1,4 @@
-<!-- i18n-source: f3920cfeaaacf76b346d0a5811eb671fb8278a23 -->
+<!-- i18n-source: e041ec2522cce76724714bfa8e3fe67c2e3d1a9e -->
 [日本語](build.md) | [English](build.en.md) | **简体中文** | [繁體中文](build.zh-TW.md)
 
 # 构建指南
@@ -437,7 +437,7 @@ FT 宽度为 4096 / 6144 / 8192 / 12288 的 xtask preset 名称为 `layerstacks-
 | 12288 | `none` | `threat` | — |
 
 对于部分宽度的 Threat，在每个视角下，会将 Threat 值加到 FT 前后两半的起始列，各占指定宽度的一半列数。
-部分宽度的 Threat 与 FT 的相加在启用 AVX-512 VNNI 的构建中由融合内核执行，在其他构建中则通过逐元素循环执行。
+在启用 AVX-512 VNNI 的构建，以及启用 AVX2 且未启用 AVX-512 的构建中，Threat 与 FT 的相加会在 FT 输出变换中以 SIMD 一并完成；在其他构建中，则在变换之前逐元素相加。
 对于 12288 全宽 Threat，每个搜索线程的累加器与缓存约为 28 MiB。
 12288 的棋子 FT 展开后最多占用约 1.8 GB，全宽 Threat 还会额外占用约 2.66 GB 的权重空间。
 12288 的全宽 Threat 需要 64-bit 环境。

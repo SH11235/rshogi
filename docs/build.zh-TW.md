@@ -1,4 +1,4 @@
-<!-- i18n-source: f3920cfeaaacf76b346d0a5811eb671fb8278a23 -->
+<!-- i18n-source: e041ec2522cce76724714bfa8e3fe67c2e3d1a9e -->
 [日本語](build.md) | [English](build.en.md) | [简体中文](build.zh-CN.md) | **繁體中文**
 
 # 建置指南
@@ -440,7 +440,7 @@ FT 寬度 4096 / 6144 / 8192 / 12288 的 xtask preset 為
 | 12288 | `none` | `threat` | — |
 
 對於部分寬度的 Threat，在每個視角下，將 Threat 值加到 FT 前後兩半的起始欄，各涵蓋指定寬度一半的欄數。
-部分寬度的 Threat 與 FT 的加總，在啟用 AVX-512 VNNI 的建置中會以融合 kernel 執行，其他建置則以逐元素迴圈處理。
+在啟用 AVX-512 VNNI 的建置，以及啟用 AVX2 且未啟用 AVX-512 的建置中，Threat 與 FT 的加總會在 FT 輸出轉換中以 SIMD 一併完成；其他建置則在轉換之前逐元素相加。
 在 12288 全寬 Threat 下，搜尋時每個執行緒的累加器與快取約為 28 MiB。
 12288 的棋子 FT 展開後最多佔用約 1.8 GB，全寬 Threat 則額外使用約 2.66 GB 的權重空間。
 12288 的全寬 Threat 需要 64-bit 環境。

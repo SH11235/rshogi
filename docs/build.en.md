@@ -1,4 +1,4 @@
-<!-- i18n-source: f3920cfeaaacf76b346d0a5811eb671fb8278a23 -->
+<!-- i18n-source: e041ec2522cce76724714bfa8e3fe67c2e3d1a9e -->
 [日本語](build.md) | **English** | [简体中文](build.zh-CN.md) | [繁體中文](build.zh-TW.md)
 
 # Build Guide
@@ -537,7 +537,7 @@ The xtask preset for FT widths 4096 / 6144 / 8192 / 12288 is
 | 12288 | `none` | `threat` | — |
 
 For each perspective, add partial-width Threat values to the leading columns of each FT half, using half the specified width per half.
-Combining partial-width Threat with the FT is performed in a fused kernel on builds with AVX-512 VNNI enabled, and uses an element-wise loop on other builds.
+Builds with AVX-512 VNNI enabled, and builds with AVX2 enabled and AVX-512 disabled, add Threat to the FT with SIMD as part of the FT output transform. Other builds add it element by element before the transform.
 The per-search-thread accumulator and cache take approximately 28 MiB for 12288 full-width Threat.
 The 12288 piece FT uses up to approximately 1.8 GB of weight storage after expansion, and full-width Threat uses an additional approximately 2.66 GB.
 12288 full-width Threat requires a 64-bit environment.

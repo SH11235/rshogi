@@ -24,6 +24,8 @@ mod bucket_spec;
 mod constants;
 #[cfg(ls_dense_concat)]
 mod dense_concat;
+#[cfg(ls_dense_concat)]
+mod dense_concat_tail;
 #[cfg(test)]
 mod dense_concat_tests;
 mod diff;

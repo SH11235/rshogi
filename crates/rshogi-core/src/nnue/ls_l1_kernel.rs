@@ -1,4 +1,13 @@
-//! LayerStacks の FT 出力変換と L1（出力16）を融合する AVX-512 カーネル。
+//! LayerStacks の FT 出力変換と L1（出力16）を融合する AVX-512・AVX2 カーネルと、L1 だけの AVX2 カーネル。
+
+/// 入力は 127 以下なので、i16 の 1 要素に足し込む重みの正の和・負の和がともにこの値以下なら飽和しない
+/// (127 * 258 = 32766)。
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512f")
+))]
+const MAX_SIDE_SUM: i32 = 258;
 
 #[cfg(all(
     target_arch = "x86_64",
@@ -400,11 +409,9 @@ pub(super) mod avx512 {
 ))]
 pub(super) mod avx2 {
     use super::super::layers::AffineTransform;
+    use super::MAX_SIDE_SUM;
     use std::arch::x86_64::*;
 
-    /// 入力は 127 以下なので、i16 の 1 要素に足し込む重みの正の和・負の和がともにこの値以下なら飽和しない
-    /// (127 * 258 = 32766)。
-    const MAX_SIDE_SUM: i32 = 258;
     /// 1 ブロックの入力 chunk（4 バイト）の数。
     const BLOCK_CHUNKS: usize = 8;
 
@@ -559,6 +566,385 @@ pub(super) mod avx2 {
                 },
                 None,
             );
+        }
+    }
+}
+
+/// DenseConcat の FT 出力変換と L1（出力16）を融合する AVX2 カーネル。
+#[cfg(all(
+    ls_dense_concat,
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512f")
+))]
+pub(super) mod avx2_fused {
+    use super::super::accumulator::{Aligned, AlignedBox};
+    use super::super::layers::AffineTransform;
+    use super::MAX_SIDE_SUM;
+    use std::arch::x86_64::*;
+
+    /// `packus` 後の各 128 bit lane に入る、32 列ブロック内の chunk (4 列) の番号。
+    const LANE_CHUNKS: [[usize; 4]; 2] = [[0, 1, 4, 5], [2, 3, 6, 7]];
+
+    /// 融合用の重みから外し、単独で積和する chunk。
+    #[derive(Clone, Copy)]
+    struct Residual {
+        /// 変換後の入力 (`packus` の並びのまま) を 4 バイト単位で数えた位置。
+        input: u16,
+        /// L1 の重みの chunk 番号。
+        chunk: u16,
+    }
+
+    /// `[INPUT / 32][出力 4 個の組][lane 内の chunk][32]` に並べ替えた L1 の重み。
+    ///
+    /// `reorder` だけが構築する。同じ lane の 4 chunk の `maddubs` の結果は i16 のまま足しても飽和しない。
+    /// そのために外した chunk は重みを 0 にして `residuals` に持つ。
+    #[derive(Clone)]
+    pub(crate) struct FusedWeights<const INPUT: usize> {
+        weights: AlignedBox<i8>,
+        residuals: Box<[Residual]>,
+    }
+
+    pub(crate) const fn supported<const INPUT: usize, const OUTPUT: usize>() -> bool {
+        #[cfg(feature = "nnue-threat")]
+        {
+            let threat = super::super::threat_width::width(INPUT);
+            if threat > INPUT || !threat.is_multiple_of(64) {
+                return false;
+            }
+        }
+        OUTPUT == 16 && INPUT.is_multiple_of(64) && INPUT / 4 <= 1 << 16
+    }
+
+    pub(crate) fn reorder<const INPUT: usize, const OUTPUT: usize>(
+        l1: &AffineTransform<INPUT, OUTPUT>,
+    ) -> Option<FusedWeights<INPUT>> {
+        if !supported::<INPUT, OUTPUT>() {
+            return None;
+        }
+        let mut weights = AlignedBox::new_zeroed(INPUT * OUTPUT);
+        let mut residuals = Vec::new();
+        for block in 0..INPUT / 32 {
+            for (lane, chunks) in LANE_CHUNKS.iter().enumerate() {
+                let rows = chunks.map(|chunk| &l1.weights[(block * 8 + chunk) * 64..][..64]);
+                let mut fused = [true; 4];
+                while let Some(j) = chunk_to_exclude(&rows, &fused) {
+                    fused[j] = false;
+                    residuals.push(Residual {
+                        input: (block * 8 + lane * 4 + j) as u16,
+                        chunk: (block * 8 + chunks[j]) as u16,
+                    });
+                }
+                for j in (0..4).filter(|&j| fused[j]) {
+                    for (group, row) in rows[j].as_chunks::<16>().0.iter().enumerate() {
+                        let start = ((block * 4 + group) * 4 + j) * 32 + lane * 16;
+                        weights[start..start + 16].copy_from_slice(row);
+                    }
+                }
+            }
+        }
+        Some(FusedWeights {
+            weights,
+            residuals: residuals.into_boxed_slice(),
+        })
+    }
+
+    /// 残っている chunk の和が飽和し得るとき、超過を最も減らす chunk を返す。
+    fn chunk_to_exclude(rows: &[&[i8]; 4], fused: &[bool; 4]) -> Option<usize> {
+        let mut relief = [0; 4];
+        for pair in 0..32 {
+            for sign in [1, -1] {
+                let side = |j: usize| -> i32 {
+                    let row = &rows[j][pair * 2..pair * 2 + 2];
+                    row.iter().map(|&weight| (sign * i32::from(weight)).max(0)).sum()
+                };
+                let sum: i32 = (0..4).filter(|&j| fused[j]).map(side).sum();
+                for j in (0..4).filter(|&j| fused[j]) {
+                    relief[j] += side(j).min((sum - MAX_SIDE_SUM).max(0));
+                }
+            }
+        }
+        (0..4).max_by_key(|&j| relief[j]).filter(|&j| relief[j] > 0)
+    }
+
+    /// `packus` の入力の範囲をコンパイラに見せず、後段の並べ替えとの合成で clamp が足されるのを防ぐ。
+    #[inline]
+    fn packus_register(a: __m256i, b: __m256i) -> __m256i {
+        let packed;
+        // SAFETY: モジュールの cfg が AVX2 を保証する。256bit register だけを読み書きし、
+        // メモリ・flags には触れない。
+        unsafe {
+            std::arch::asm!(
+                "vpackuswb {packed}, {a}, {b}",
+                packed = lateout(ymm_reg) packed,
+                a = in(ymm_reg) a,
+                b = in(ymm_reg) b,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        packed
+    }
+
+    /// 32 列を 0..=127 の u8 に変換する。並びは `packus` のまま ([`LANE_CHUNKS`])。
+    ///
+    /// # Safety
+    /// `acc` は `offset` と `half + offset` から、THREAT のとき `threat` は `offset` と
+    /// `threat_half + offset` から、それぞれ 32 個の i16 を読めること。
+    #[inline]
+    unsafe fn pack32<const THREAT: bool, const QA: i16, const SHIFT: i32>(
+        acc: *const i16,
+        half: usize,
+        threat: *const i16,
+        threat_half: usize,
+        offset: usize,
+    ) -> __m256i {
+        const { assert!(matches!((QA, SHIFT), (127, 7) | (255, 9))) };
+        // SAFETY: 読み取り範囲は呼び出し側が保証し、非整列 load を使う。
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let max = _mm256_set1_epi16(QA);
+            let load = |acc_index: usize, threat_index: usize| {
+                let x = _mm256_loadu_si256(acc.add(acc_index).cast());
+                if THREAT {
+                    _mm256_add_epi16(x, _mm256_loadu_si256(threat.add(threat_index).cast()))
+                } else {
+                    x
+                }
+            };
+            let product = |i: usize| {
+                let a = load(offset + i, offset + i);
+                let b = load(half + offset + i, threat_half + offset + i);
+                let a = _mm256_min_epi16(_mm256_max_epi16(a, zero), max);
+                let b = _mm256_min_epi16(b, max);
+                if QA == 255 {
+                    // (a << 7) * b の上位 16 bit は (a * b) >> 9。負の b では 0 以下になり、packus が 0 にする。
+                    _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(a), b)
+                } else {
+                    let b = _mm256_max_epi16(b, zero);
+                    _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a, b))
+                }
+            };
+            packus_register(product(0), product(16))
+        }
+    }
+
+    /// 駒 (と Threat) の accumulator から L1 の出力を求める。
+    ///
+    /// Threat が無いときは両方に空の slice を渡す。結果は FT 出力変換と
+    /// `AffineTransform::propagate_7bit` を順に適用した値と同じ。
+    #[inline]
+    pub(crate) fn propagate_l1<
+        const INPUT: usize,
+        const OUTPUT: usize,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
+        accumulators: [&[i16; INPUT]; 2],
+        threats: [&[i16]; 2],
+        l1: &AffineTransform<INPUT, OUTPUT>,
+        fused: &FusedWeights<INPUT>,
+    ) -> [i32; OUTPUT] {
+        assert!(supported::<INPUT, OUTPUT>());
+        assert!(threats[0].len() == threats[1].len());
+        assert!(threats[0].len() <= INPUT && threats[0].len().is_multiple_of(64));
+        assert!(l1.weights.len() >= INPUT * OUTPUT);
+        let half = INPUT / 2;
+        let threat_half = threats[0].len() / 2;
+        let mut input = std::mem::MaybeUninit::<Aligned<[u8; INPUT]>>::uninit();
+        let input = input.as_mut_ptr().cast::<u8>();
+        let mut output = [0; OUTPUT];
+        // SAFETY: cfg が AVX2 を保証する。
+        // - 各視点で half / 32 個のブロックを変換し、Threat は offset < threat_half のブロックだけで読む。
+        //   half と threat_half は 32 の倍数なので、どのブロックも境界をまたがない。
+        // - input は 64 バイト境界の INPUT バイトで、全ブロックを書き終えてから residuals の分を読む。
+        // - 重みは 1 ブロック 512 バイト、全体で INPUT * 16 バイト。64 バイト境界にある。
+        // - residuals の位置と chunk は INPUT / 4 未満 (`reorder` が構築)。l1.weights は 1 chunk 64 バイト。
+        // - bias と出力は 16 個の i32 で、非整列の load/store を使う。
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            let mut sums = [_mm256_setzero_si256(); 4];
+            let mut accumulate = |block: usize, x: __m256i| {
+                _mm256_store_si256(input.add(block * 32).cast(), x);
+                let chunks = [
+                    _mm256_shuffle_epi32::<0x00>(x),
+                    _mm256_shuffle_epi32::<0x55>(x),
+                    _mm256_shuffle_epi32::<0xaa>(x),
+                    _mm256_shuffle_epi32::<0xff>(x),
+                ];
+                let weights = fused.weights.as_ptr().add(block * 512).cast::<__m256i>();
+                for (group, sum) in sums.iter_mut().enumerate() {
+                    let product = |j: usize| {
+                        let weight = _mm256_load_si256(weights.add(group * 4 + j));
+                        _mm256_maddubs_epi16(chunks[j], weight)
+                    };
+                    let pairs = _mm256_add_epi16(
+                        _mm256_add_epi16(product(0), product(1)),
+                        _mm256_add_epi16(product(2), product(3)),
+                    );
+                    *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
+                }
+            };
+            for (side, (acc, threat)) in accumulators.into_iter().zip(threats).enumerate() {
+                let (acc, threat) = (acc.as_ptr(), threat.as_ptr());
+                let base = side * (half / 32);
+                for block in 0..threat_half / 32 {
+                    let x = pack32::<true, QA, SHIFT>(acc, half, threat, threat_half, block * 32);
+                    accumulate(base + block, x);
+                }
+                for block in threat_half / 32..half / 32 {
+                    let x = pack32::<false, QA, SHIFT>(acc, half, threat, threat_half, block * 32);
+                    accumulate(base + block, x);
+                }
+            }
+
+            // 2 つの lane は同じ出力の部分和なので、足し合わせて出力 8 個ずつに並べる。
+            let merge = |a: __m256i, b: __m256i| {
+                _mm256_add_epi32(
+                    _mm256_permute2x128_si256::<0x20>(a, b),
+                    _mm256_permute2x128_si256::<0x31>(a, b),
+                )
+            };
+            let mut outputs = [merge(sums[0], sums[1]), merge(sums[2], sums[3])];
+            for residual in &fused.residuals {
+                let x = input.cast::<i32>().add(usize::from(residual.input)).read();
+                let x = _mm256_set1_epi32(x);
+                let row = l1.weights.as_ptr().add(usize::from(residual.chunk) * 64);
+                for (i, sum) in outputs.iter_mut().enumerate() {
+                    let weight = _mm256_load_si256(row.cast::<__m256i>().add(i));
+                    let pairs = _mm256_maddubs_epi16(x, weight);
+                    *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
+                }
+            }
+            for (i, sum) in outputs.into_iter().enumerate() {
+                let bias = _mm256_loadu_si256(l1.biases.as_ptr().cast::<__m256i>().add(i));
+                let out = output.as_mut_ptr().cast::<__m256i>().add(i);
+                _mm256_storeu_si256(out, _mm256_add_epi32(sum, bias));
+            }
+        }
+        output
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::super::dense_concat::DENSE_CONCAT_FT;
+        use super::super::super::layer_stacks::sqr_clipped_relu_new_quantized;
+        use super::*;
+        use rand::{RngCore, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        const INPUT: usize = DENSE_CONCAT_FT;
+
+        fn layer(mut weight: impl FnMut(usize) -> i8) -> AffineTransform<INPUT, 16> {
+            let mut l1 = AffineTransform::<INPUT, 16>::new();
+            for (index, value) in l1.weights.make_mut().iter_mut().enumerate() {
+                *value = weight(index);
+            }
+            for (index, bias) in l1.biases.iter_mut().enumerate() {
+                *bias = index as i32 * 1234 - 7000;
+            }
+            l1
+        }
+
+        /// 飽和しない整数の積和。
+        fn reference(l1: &AffineTransform<INPUT, 16>, input: &[u8; INPUT]) -> [i32; 16] {
+            std::array::from_fn(|out| {
+                let sum: i32 = (0..INPUT)
+                    .map(|i| {
+                        i32::from(l1.weights[i / 4 * 64 + out * 4 + i % 4]) * i32::from(input[i])
+                    })
+                    .sum();
+                l1.biases[out] + sum
+            })
+        }
+
+        fn check<const QA: i16, const SHIFT: i32>(l1: &AffineTransform<INPUT, 16>) {
+            let fused = reorder(l1).unwrap();
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x1536);
+            let threat_lens = [0, 256, 512, 768, 2816, 3072, INPUT];
+            for threat_len in threat_lens.into_iter().filter(|&len| len <= INPUT) {
+                for pattern in 0..4 {
+                    let mut value = || match pattern {
+                        0 => QA,
+                        1 => [i16::MIN, i16::MAX, -1, 0, 1, QA - 1, QA, QA + 1]
+                            [rng.next_u32() as usize % 8],
+                        2 => (rng.next_u32() % 400) as i16 - 100,
+                        _ => (rng.next_u32() % 40000) as i16,
+                    };
+                    let acc: [[i16; INPUT]; 2] =
+                        std::array::from_fn(|_| std::array::from_fn(|_| value()));
+                    let threat: [Vec<i16>; 2] = std::array::from_fn(|_| {
+                        (0..threat_len).map(|_| (rng.next_u32() % 200) as i16 - 100).collect()
+                    });
+                    let combined: [[i16; INPUT]; 2] = std::array::from_fn(|side| {
+                        std::array::from_fn(|i| {
+                            let (local, threat_half) = (i % (INPUT / 2), threat_len / 2);
+                            let add = if local < threat_half {
+                                threat[side][i / (INPUT / 2) * threat_half + local]
+                            } else {
+                                0
+                            };
+                            acc[side][i].wrapping_add(add)
+                        })
+                    });
+                    let input = sqr_clipped_relu_new_quantized::<INPUT, QA, SHIFT>(
+                        &combined[0],
+                        &combined[1],
+                    );
+                    assert_eq!(
+                        propagate_l1::<INPUT, 16, QA, SHIFT>(
+                            [&acc[0], &acc[1]],
+                            [&threat[0], &threat[1]],
+                            l1,
+                            &fused,
+                        ),
+                        reference(l1, &input.0),
+                        "QA={QA} threat={threat_len} pattern={pattern}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn matches_integer_reference_around_saturation() {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x11_5e6);
+            let layers = [
+                layer(|_| rng.next_u32() as i8),
+                layer(|index| ((index * 7919) % 65) as i8 - 32),
+                layer(|_| 127),
+                layer(|_| -128),
+                layer(|index| if index % 4 < 2 { 127 } else { -128 }),
+                layer(|index| if index / 64 % 5 == 0 { 127 } else { 2 }),
+            ];
+            for l1 in &layers {
+                check::<127, 7>(l1);
+                check::<255, 9>(l1);
+            }
+        }
+
+        #[test]
+        fn excludes_chunks_only_beyond_the_i16_bound() {
+            // chunk 0, 1, 4, 5 の 8 個の重みの和が、同じ i16 の要素に入る。
+            let with_sum = |sum: i32| {
+                layer(move |index| {
+                    let (chunk, column) = (index / 64, index % 64);
+                    if !matches!(chunk, 0 | 1 | 4 | 5) || column >= 2 {
+                        return 0;
+                    }
+                    let base = sum / 8;
+                    (base
+                        + if chunk == 0 && column == 0 {
+                            sum - base * 8
+                        } else {
+                            0
+                        }) as i8
+                })
+            };
+            for (sum, excluded) in [(258, 0), (-258, 0), (259, 1), (-259, 1)] {
+                let l1 = with_sum(sum);
+                assert_eq!(reorder(&l1).unwrap().residuals.len(), excluded, "sum={sum}");
+                check::<127, 7>(&l1);
+                check::<255, 9>(&l1);
+            }
         }
     }
 }
