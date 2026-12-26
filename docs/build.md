@@ -541,7 +541,7 @@ FT 幅 4096 / 6144 / 8192 / 12288 の xtask preset は
 | 12288 | `none` | `threat` | — |
 
 部分幅の Threat は、各視点で FT の前半と後半の先頭の列に、指定幅の半分ずつを加算します。
-部分幅の Threat の FT との合算は、AVX-512 VNNI を有効にした build では融合カーネルで行い、それ以外の build では要素ごとのループになります。
+Threat と FT の合算は、AVX-512 VNNI を有効にした build と、AVX2 を有効にして AVX-512 を無効にした build では、FT 出力の変換と一緒に SIMD で行います。それ以外の build では、変換の前に要素ごとに足します。
 探索の thread ごとの accumulator と cache は、12288 の全幅 Threat で約 28 MiB です。
 12288 の駒 FT は展開後に最大約 1.8 GB、全幅の Threat は追加で約 2.66 GB の重み領域を使います。
 12288 の全幅 Threat には 64-bit 環境が必要です。

@@ -439,6 +439,14 @@ jobs:
               --skip search::tests:: --skip search::engine:: --skip mate::dfpn:: || failed+=("$isa")
             echo "::endgroup::"
           done
+          # DenseConcat の AVX2 専用カーネルは、この edition のビルドでしかコンパイルされない。
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=haswell"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -hsw --"
+          echo "::group::haswell DenseConcat"
+          cargo test -p rshogi-core --lib --target x86_64-unknown-linux-gnu --no-default-features \
+            --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512 -- \
+            nnue::dense_concat nnue::ls_l1_kernel:: || failed+=("haswell DenseConcat")
+          echo "::endgroup::"
           if [ ${#failed[@]} -ne 0 ]; then
             echo "::error::失敗した ISA: ${failed[*]}"
             exit 1

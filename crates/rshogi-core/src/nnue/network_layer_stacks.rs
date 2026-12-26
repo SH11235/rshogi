@@ -249,7 +249,7 @@ pub(super) fn with_combined_accumulators<const L1: usize, R>(
 
 /// 両視点の駒 (と Threat) の accumulator から、評価に使う L1 入力を作る。
 ///
-/// AVX-512 の融合カーネルを使わないときの評価経路で使う。AVX2 では Threat を合算した配列を
+/// FT の変換と L1 の積和を融合したカーネルを使わないときの評価経路で使う。AVX2 では Threat を合算した配列を
 /// 作らず、変換の中で足す。
 #[inline]
 pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT: i32>(

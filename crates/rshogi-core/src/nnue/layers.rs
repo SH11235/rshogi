@@ -217,7 +217,7 @@ pub(crate) const fn uses_scrambled_weights(output: usize) -> bool {
 /// compile-in する（_mm256 命令のみで avx512 ビルドでも利用可能）。
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline]
-unsafe fn hsum_i32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
+pub(crate) unsafe fn hsum_i32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
     // SAFETY: 呼び出し側が avx2 フィーチャを保証する
     unsafe {
         use std::arch::x86_64::*;
