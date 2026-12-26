@@ -2808,6 +2808,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn all_specs_support_min_max_clamp() {
         let defaults = SearchTuneParams::default();
         for spec in SearchTuneParams::option_specs() {

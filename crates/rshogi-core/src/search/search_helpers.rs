@@ -516,6 +516,7 @@ mod tests {
     use crate::search::SearchTuneParams;
 
     #[test]
+    #[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
     fn quiet_decay_shares_move_hint_but_not_bound_within_bucket() {
         let mut pos = Position::new();
         pos.set_hirate();

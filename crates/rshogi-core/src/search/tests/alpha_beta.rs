@@ -43,6 +43,7 @@ fn test_depth_liveness_update_depth_counts_runs_and_enforces_after_activation() 
 }
 
 #[test]
+#[cfg_attr(feature = "fixed-search-params", ignore = "探索係数を変えて確かめる")]
 fn test_nmp_verification_restores_depth_liveness_in_production_path() {
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
