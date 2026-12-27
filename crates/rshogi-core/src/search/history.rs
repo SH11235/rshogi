@@ -432,11 +432,7 @@ impl PieceToHistory {
 
     /// 指定した値で全エントリを埋める
     pub fn fill(&mut self, value: i16) {
-        for pc_table in &mut self.table {
-            for entry in pc_table.iter_mut() {
-                entry.set(value);
-            }
-        }
+        self.table.as_flattened_mut().fill(StatsEntry { value });
     }
 }
 
@@ -630,13 +626,11 @@ impl CorrectionHistory {
     }
 
     fn fill_initial_values(&mut self) {
-        for prev_pc in self.continuation.iter_mut() {
-            for prev_to in prev_pc.iter_mut() {
-                for entry in prev_to.iter_mut().flatten() {
-                    entry.set(8);
-                }
-            }
-        }
+        self.continuation
+            .as_flattened_mut()
+            .as_flattened_mut()
+            .as_flattened_mut()
+            .fill(StatsEntry { value: 8 });
     }
 
     #[inline]
