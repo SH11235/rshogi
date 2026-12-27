@@ -1262,8 +1262,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         added: &[IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
     ) {
         use std::arch::x86_64::*;
-        // SAFETY: cfg で AVX-512F/BW と幅 256 を保証。各行と累積値の 32 列を
-        // 非整列で 8 回読み書きし、全て 0..256 に収まる。
+        // SAFETY: cfg で AVX-512F/BW と幅 256 を保証。累積値は 32 列ずつ 8 回、行は 64 バイトずつ
+        // 4 回、非整列で読み書きし、全て 0..256 に収まる。
         unsafe {
             let mut sums = [[_mm512_setzero_si512(); 8]; 2];
             for (side, row) in sums.iter_mut().zip(source) {

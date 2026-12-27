@@ -238,22 +238,25 @@ fn dump_debug_first<
 
     let black_scalar = recompute_ft_scalar(network, pos, Color::Black);
     let white_scalar = recompute_ft_scalar(network, pos, Color::White);
+    // 累積値はエンジン内部の並びで持つことがあるので、列ごとの値に戻してから比べる。
+    let mut columns = acc.clone();
+    network.feature_transformer.unpair_accumulator(&mut columns);
     compare_i16_vs_i32(
         "FT acc black(simd vs scalar)",
-        acc.get(Color::Black as usize),
+        columns.get(Color::Black as usize),
         &black_scalar,
     );
     compare_i16_vs_i32(
         "FT acc white(simd vs scalar)",
-        acc.get(Color::White as usize),
+        columns.get(Color::White as usize),
         &white_scalar,
     );
 
     let side_to_move = pos.side_to_move();
     let (us_acc, them_acc) = if side_to_move == Color::Black {
-        (acc.get(Color::Black as usize), acc.get(Color::White as usize))
+        (columns.get(Color::Black as usize), columns.get(Color::White as usize))
     } else {
-        (acc.get(Color::White as usize), acc.get(Color::Black as usize))
+        (columns.get(Color::White as usize), columns.get(Color::Black as usize))
     };
     eprintln!("[debug] us_acc first16={:?}", &us_acc[..16]);
     eprintln!("[debug] them_acc first16={:?}", &them_acc[..16]);
