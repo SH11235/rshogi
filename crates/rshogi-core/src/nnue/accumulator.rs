@@ -291,7 +291,7 @@ pub const CACHE_LINE_SIZE: usize = 64;
 
 /// Transparent Huge Page のサイズ（x86_64 / aarch64 Linux の 2MiB）
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const HUGEPAGE_SIZE: usize = 2 * 1024 * 1024;
+pub(super) const HUGEPAGE_SIZE: usize = 2 * 1024 * 1024;
 
 /// `AlignedBox` のメモリ backing 種別
 enum AlignedBoxBacking {

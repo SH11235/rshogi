@@ -18,6 +18,10 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 - LayerStacks-DenseConcat の固定 edition に、FT 幅 1024 の Threat なしと全幅の構成を追加した。`tools` にも同名の feature がある。
 
+### 高速化
+
+- Linux で、プロセス間で共有する NNUE の重みを 2 MiB ページに載せるようにした。共有メモリの Huge Page が無効な設定 (`shmem_enabled` が `never`) でも効く。Linux 6.1 以降が対象で、使えない環境では従来の 4 KiB ページで動く。
+
 ### USI エンジン
 
 - 探索木の局面の書き出し (`search-tree-sample` feature) で、1 回の `go` で保持できる標本の上限を 65,536 から 524,288 局面に上げた。書き出すファイルは 256 MiB に達するたびに閉じ、新しいファイルに移る。長く動くプロセスでも、閉じたファイルから順に転送して消せる。
