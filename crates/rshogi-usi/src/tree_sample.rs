@@ -149,7 +149,7 @@ fn write_restoring(
 
 /// PSV ファイルへの書き出し。`ROTATE_BYTES` に達するたびに新しいファイルへ切り替える。
 ///
-/// 名前に pid と起動時刻を入れ、`create_new` で作る。複数の機械が同じ共有フォルダへ書いても、
+/// 名前に pid とファイルを作った時刻を入れ、`create_new` で作る。複数の機械が同じ共有フォルダへ書いても、
 /// pid が再利用されても、別のファイルの途中へ追記しない。書き込みに失敗したら、最後に成功した
 /// 位置まで切り詰めて 40 byte の境界を保つ。戻せないときは、以後書かない。
 #[derive(Debug)]
@@ -367,6 +367,7 @@ mod tests {
             .map(|entry| entry.expect("entry").metadata().expect("metadata").len())
             .collect();
         sizes.sort_unstable();
+        drop(sink);
         std::fs::remove_dir_all(&dir).expect("remove dir");
         let size = PSV_SIZE as u64;
         assert_eq!(sizes, [size, 2 * size, 3 * size], "1 探索の標本は 2 つのファイルに分けない");
