@@ -25,6 +25,8 @@
 //!   取れた（= 他に使う側が居ない）名前を unlink する。プロセスが落ちても lock は OS が
 //!   外すので、残った名前は次に起動したプロセスが消す。名前を消しても既存のマッピングは
 //!   有効なままなので、消し過ぎても失うのは共有だけ（評価値は変わらない）。
+//! - マッピングは 2 MiB 境界に置き、書き込んだ後に 2 MiB ページへまとめる。重み表は数百 MB あり、
+//!   4 KiB ページのままでは行を引くたびに TLB ミスが起きる。
 //! - Linux 専用。それ以外のターゲットでは `try_share` は no-op。
 
 use super::accumulator::AlignedBox;
@@ -79,6 +81,7 @@ pub(crate) fn try_share<T: Copy>(b: &mut AlignedBox<T>, label: &str) {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::super::accumulator::HUGEPAGE_SIZE;
     use super::{AlignedBox, ENV_KILL_SWITCH};
     use std::ffi::CString;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -112,6 +115,9 @@ mod linux {
     /// ヘッダ領域のサイズ。blob を 64 バイト境界に置くため `size_of::<ShmHeader>()` 以上の
     /// 64 の倍数とする。mmap base はページアラインのため blob は絶対 64 アラインになる。
     const HEADER_SIZE: usize = 64;
+
+    /// madvise(2) の `MADV_COLLAPSE` (Linux 6.1 以降)。libc は musl 向けに定義していない。
+    const MADV_COLLAPSE: libc::c_int = 25;
 
     const _: () = assert!(
         std::mem::size_of::<ShmHeader>() <= HEADER_SIZE,
@@ -506,6 +512,72 @@ mod linux {
         }
     }
 
+    /// 共有セグメントを、2 MiB ページで写せるように 2 MiB 境界から mmap する。
+    ///
+    /// 失敗時は `MAP_FAILED` を返す。
+    ///
+    /// # Safety
+    /// `fd` は有効で、先頭から `total` バイトが確保済みであること。
+    unsafe fn map_segment(fd: libc::c_int, total: usize, prot: libc::c_int) -> *mut libc::c_void {
+        // SAFETY: 境界合わせの余白を含む領域を予約し、その内側だけを MAP_FIXED で置き換えるので、
+        // ほかのマッピングには触れない。使わない前後の余白は返す。
+        unsafe {
+            let map =
+                |address, flags| libc::mmap(address, total, prot, libc::MAP_SHARED | flags, fd, 0);
+            let Some(reserved) = total.checked_add(HUGEPAGE_SIZE) else {
+                return libc::MAP_FAILED;
+            };
+            let start = libc::mmap(
+                std::ptr::null_mut(),
+                reserved,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            if start == libc::MAP_FAILED {
+                return map(std::ptr::null_mut(), 0);
+            }
+            let head = start.cast::<u8>().align_offset(HUGEPAGE_SIZE);
+            let base = map(start.byte_add(head), libc::MAP_FIXED);
+            if base == libc::MAP_FAILED {
+                libc::munmap(start, reserved);
+                return map(std::ptr::null_mut(), 0);
+            }
+            if head != 0 {
+                libc::munmap(start, head);
+            }
+            // mmap は長さをページ単位に切り上げるので、余白もページ境界から返す。
+            let page = usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).unwrap_or(HUGEPAGE_SIZE);
+            let end = head + total.next_multiple_of(page);
+            if end < reserved {
+                libc::munmap(start.byte_add(end), reserved - end);
+            }
+            base
+        }
+    }
+
+    /// 書き込み済みの共有セグメントを 2 MiB ページにまとめる。
+    ///
+    /// shmem の THP は多くの環境で `never` で、`MADV_HUGEPAGE` だけでは 4 KiB ページのままになる。
+    /// `MADV_COLLAPSE` はこの設定に左右されない。対応しない kernel や空きの 2 MiB ページが無い
+    /// ときは失敗し、4 KiB ページのまま使う。
+    ///
+    /// # Safety
+    /// `base` から `total` バイトは有効なマッピングであること。
+    unsafe fn collapse_to_huge_pages(base: *mut libc::c_void, total: usize) {
+        if total < HUGEPAGE_SIZE {
+            return;
+        }
+        // SAFETY: 領域は呼び出し側が保証する。ページの配置だけを変え、内容は変えない。
+        if unsafe { libc::madvise(base, total, MADV_COLLAPSE) } != 0 {
+            log::debug!(
+                "nnue shared weights: huge pages unavailable: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
     /// creator 経路: セグメントを作成し重みを書き込む。
     fn create_segment(
         fd: libc::c_int,
@@ -542,16 +614,7 @@ mod linux {
             return None;
         }
         // SAFETY: fd は有効で、fallocate が total バイト分を確保済み。
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                spec.total,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
+        let base = unsafe { map_segment(fd, spec.total, libc::PROT_READ | libc::PROT_WRITE) };
         if base == libc::MAP_FAILED {
             cleanup();
             return None;
@@ -587,6 +650,7 @@ mod linux {
         // SAFETY: base / total は上の mmap で得た領域そのもの。
         unsafe {
             libc::mprotect(base, spec.total, libc::PROT_READ);
+            collapse_to_huge_pages(base, spec.total);
         }
 
         // creator 経路でも、共有領域を採用する前に元データとバイト単位で照合する。
@@ -716,16 +780,7 @@ mod linux {
             }
 
             // SAFETY: fd は有効で、ready の公開前に全ページへの書込が済んでいる。
-            let base = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    spec.total,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    fd,
-                    0,
-                )
-            };
+            let base = unsafe { map_segment(fd, spec.total, libc::PROT_READ) };
             if base == libc::MAP_FAILED {
                 // SAFETY: fd 有効。
                 unsafe {
@@ -734,6 +789,8 @@ mod linux {
                 }
                 return AttachResult::Fallback;
             }
+            // SAFETY: base / total は上の mmap で得た領域そのもの。
+            unsafe { collapse_to_huge_pages(base, spec.total) };
 
             return finish_attach(fd, base, spec);
         }
@@ -885,6 +942,34 @@ mod linux {
             assert_eq!(&b[..], pattern.as_slice());
             drop(b);
             assert!(!segment_exists(&cseg), "最後の利用者が手放したら名前を消す");
+        }
+
+        #[test]
+        fn segment_mapping_starts_at_huge_page_boundary() {
+            let name =
+                CString::new(format!("/rshogi-nnue-test-map-{}", std::process::id())).unwrap();
+            let total = 2 * HUGEPAGE_SIZE + 5000;
+            let fd = make_test_segment(&name, total as libc::off_t);
+            // SAFETY: name は有効な C 文字列。fd の長さは total で、写した範囲だけを読み書きする。
+            unsafe {
+                libc::shm_unlink(name.as_ptr());
+                let writer = map_segment(fd, total, libc::PROT_READ | libc::PROT_WRITE);
+                let reader = map_segment(fd, total, libc::PROT_READ);
+                assert!(writer != libc::MAP_FAILED && reader != libc::MAP_FAILED);
+                assert_eq!(writer.align_offset(HUGEPAGE_SIZE), 0);
+                assert_eq!(reader.align_offset(HUGEPAGE_SIZE), 0);
+                let bytes = std::slice::from_raw_parts_mut(writer.cast::<u8>(), total);
+                for (i, byte) in bytes.iter_mut().enumerate() {
+                    *byte = (i % 251) as u8;
+                }
+                collapse_to_huge_pages(writer, total);
+                collapse_to_huge_pages(reader, total);
+                let bytes = std::slice::from_raw_parts(reader.cast::<u8>(), total);
+                assert!(bytes.iter().enumerate().all(|(i, &byte)| byte == (i % 251) as u8));
+                libc::munmap(reader, total);
+                libc::munmap(writer, total);
+                libc::close(fd);
+            }
         }
 
         #[test]
