@@ -318,7 +318,7 @@ cargo build --release -p tools --bin gensfen --features search-tree-sample
 | フィールド | 値 |
 |---|---|
 | sfen | 採取した局面の PackedSfen（32 byte） |
-| score | 採取時に NNUE で計算した静的評価値（手番側から見た内部の値。0 は値なしを表すので、ちょうど 0 の局面は 1） |
+| score | 採取時に使用中の評価関数で計算した静的評価値（手番側から見た内部の値。0 は値なしを表すので、ちょうど 0 の局面は 1） |
 | move16 | 0 |
 | game_ply | 探索の root の手数 + 探索の ply（null move も 1 手と数える。u16 の範囲に制限） |
 | game_result | 0 |

@@ -32,7 +32,7 @@ pub struct TreeSample {
     pub king_squares: [Square; 2],
     /// 局面の手数（root の手数 + 探索の ply）。
     pub game_ply: i32,
-    /// 手番側から見た NNUE の静的評価値（補正履歴を足す前）。
+    /// 手番側から見た静的評価値（使用中の評価関数の値。補正履歴を足す前）。
     pub static_eval: Value,
 }
 

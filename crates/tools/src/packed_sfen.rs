@@ -50,7 +50,7 @@
 use rshogi_core::position::{Position, StaticPosition};
 use rshogi_core::types::{Color, Hand, Move, Piece, PieceType, Square};
 
-/// PSV padding の bit 1: 探索木内の標本（score/result なし、学習は eval 項のみ）。
+/// PSV padding の bit 1: 探索木内の標本（score は静的評価値、result なし、学習は eval 項のみ）。
 /// bit 0 は dual-label PSV の識別に使う。
 pub const PSV_PADDING_TREE_SAMPLE: u8 = 1 << 1;
 
