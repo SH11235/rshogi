@@ -48,3 +48,26 @@ pub(crate) fn value<const L1: usize>(threat: &ThreatAccumulation<L1>, column: us
         0
     }
 }
+
+/// 評価に渡す累積値の Threat の有無と、列の持ち方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreatColumns {
+    /// Threat を使わない net。駒は列ごとの値。
+    Absent,
+    /// 駒と Threat をどちらも列ごとの値で持つ。
+    Separate,
+    /// 駒と Threat をどちらも 2 列ずつ組にして持つ (`ft_pair`)。
+    #[cfg(ls_paired_columns)]
+    Paired,
+}
+
+impl ThreatColumns {
+    #[inline]
+    pub(crate) fn separate(has_threat: bool) -> Self {
+        if has_threat {
+            Self::Separate
+        } else {
+            Self::Absent
+        }
+    }
+}

@@ -113,9 +113,16 @@ pub(super) mod avx512 {
     /// # Safety
     /// acc は N 個の i16 を指し、THREAT のとき threat は 2*threat_half 個を指す。
     /// offset は64の倍数で offset+64 <= N/2、THREAT 時は offset+64 <= threat_half。
+    /// PAIRED のときは、累積値が 64 列ごとの組 (`ft_pair`) であること。
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
-    unsafe fn pack64_impl<const N: usize, const THREAT: bool, const QA: i16, const SHIFT: i32>(
+    unsafe fn pack64_impl<
+        const N: usize,
+        const THREAT: bool,
+        const PAIRED: bool,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         acc: *const i16,
         threat: *const i16,
         offset: usize,
@@ -142,10 +149,20 @@ pub(super) mod avx512 {
                     x
                 }
             };
-            let a0 = _mm512_min_epi16(_mm512_max_epi16(load(offset), zero), max);
-            let a1 = _mm512_min_epi16(_mm512_max_epi16(load(offset + 32), zero), max);
-            let b0 = _mm512_min_epi16(_mm512_max_epi16(load(offset + N / 2), zero), max);
-            let b1 = _mm512_min_epi16(_mm512_max_epi16(load(offset + N / 2 + 32), zero), max);
+            let load_group = |index: usize| {
+                let (low, high) = (load(index), load(index + 32));
+                if PAIRED {
+                    (_mm512_sub_epi16(low, _mm512_slli_epi16::<8>(high)), high)
+                } else {
+                    (low, high)
+                }
+            };
+            let (a0, a1) = load_group(offset);
+            let (b0, b1) = load_group(offset + N / 2);
+            let a0 = _mm512_min_epi16(_mm512_max_epi16(a0, zero), max);
+            let a1 = _mm512_min_epi16(_mm512_max_epi16(a1, zero), max);
+            let b0 = _mm512_min_epi16(_mm512_max_epi16(b0, zero), max);
+            let b1 = _mm512_min_epi16(_mm512_max_epi16(b1, zero), max);
             let prod0 = _mm512_mullo_epi16(a0, b0);
             let prod1 = _mm512_mullo_epi16(a1, b1);
             let (p0, p1) = match SHIFT {
@@ -158,24 +175,28 @@ pub(super) mod avx512 {
     }
 
     #[inline]
-    unsafe fn pack64<const N: usize, const THREAT: bool, const QA: i16, const SHIFT: i32>(
+    unsafe fn pack64<const N: usize, const PAIRED: bool, const QA: i16, const SHIFT: i32>(
         acc: *const i16,
-        threat: *const i16,
         offset: usize,
     ) -> __m512i {
-        // SAFETY: 呼び出し側が N 要素と64要素ブロックの範囲を保証する。
-        unsafe { pack64_impl::<N, THREAT, QA, SHIFT>(acc, threat, offset, N / 2) }
+        // SAFETY: 呼び出し側が N 要素と64要素ブロックの範囲を保証する。THREAT=false は threat を読まない。
+        unsafe { pack64_impl::<N, false, PAIRED, QA, SHIFT>(acc, acc, offset, N / 2) }
     }
 
     #[inline]
-    unsafe fn pack64_partial<const N: usize, const QA: i16, const SHIFT: i32>(
+    unsafe fn pack64_partial<
+        const N: usize,
+        const PAIRED: bool,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         acc: *const i16,
         threat: *const i16,
         offset: usize,
         threat_half: usize,
     ) -> __m512i {
         // SAFETY: 呼び出し側が両半分に64要素の読み取り範囲を保証する。
-        unsafe { pack64_impl::<N, true, QA, SHIFT>(acc, threat, offset, threat_half) }
+        unsafe { pack64_impl::<N, true, PAIRED, QA, SHIFT>(acc, threat, offset, threat_half) }
     }
 
     // register を固定し、重みロードの load-op 化と spill を避ける。
@@ -241,7 +262,7 @@ pub(super) mod avx512 {
             for (acc, base) in [(us, 0), (them, N / 128)] {
                 for block in 0..N / 128 {
                     let block_index = base + block;
-                    let x = pack64::<N, false, QA, SHIFT>(acc.as_ptr(), acc.as_ptr(), block * 64);
+                    let x = pack64::<N, false, QA, SHIFT>(acc.as_ptr(), block * 64);
                     let x = _mm512_permutexvar_epi32(permutation, x);
                     _mm512_storeu_si512(values.as_mut_ptr().add(block_index * 16).cast(), x);
                     let mask = _mm512_test_epi32_mask(x, x);
@@ -295,14 +316,16 @@ pub(super) mod avx512 {
         weights: &FusedWeights<N>,
         biases: &[i32; OUT],
     ) -> [i32; OUT] {
-        fused_impl::<N, OUT, false, QA, SHIFT>(us, them, us, them, weights, biases)
+        fused_impl::<N, OUT, false, false, QA, SHIFT>(us, them, us, them, weights, biases)
     }
 
+    /// `PAIRED` は、駒と Threat の累積値がどちらも 2 列ずつの組 (`ft_pair`) かを表す。
     #[cfg(feature = "nnue-threat")]
     #[inline]
     pub(crate) fn fused_with_threat<
         const N: usize,
         const OUT: usize,
+        const PAIRED: bool,
         const QA: i16,
         const SHIFT: i32,
     >(
@@ -315,7 +338,14 @@ pub(super) mod avx512 {
     ) -> [i32; OUT] {
         assert_eq!(us_threat.len(), them_threat.len());
         assert!(us_threat.len() <= N && us_threat.len().is_multiple_of(128));
-        fused_impl::<N, OUT, true, QA, SHIFT>(us, them, us_threat, them_threat, weights, biases)
+        fused_impl::<N, OUT, true, PAIRED, QA, SHIFT>(
+            us,
+            them,
+            us_threat,
+            them_threat,
+            weights,
+            biases,
+        )
     }
 
     #[inline]
@@ -323,6 +353,7 @@ pub(super) mod avx512 {
         const N: usize,
         const OUT: usize,
         const THREAT: bool,
+        const PAIRED: bool,
         const QA: i16,
         const SHIFT: i32,
     >(
@@ -349,14 +380,14 @@ pub(super) mod avx512 {
             for (acc, threat, base) in [(us, us_threat, 0), (them, them_threat, N / 128)] {
                 for block in 0..N / 128 {
                     let x = if THREAT && block * 64 < threat.len() / 2 {
-                        pack64_partial::<N, QA, SHIFT>(
+                        pack64_partial::<N, PAIRED, QA, SHIFT>(
                             acc.as_ptr(),
                             threat.as_ptr(),
                             block * 64,
                             threat.len() / 2,
                         )
                     } else {
-                        pack64::<N, false, QA, SHIFT>(acc.as_ptr(), acc.as_ptr(), block * 64)
+                        pack64::<N, PAIRED, QA, SHIFT>(acc.as_ptr(), block * 64)
                     };
                     let broadcasts = [
                         _mm512_shuffle_epi32::<0x00>(x),
@@ -539,8 +570,9 @@ pub(super) mod avx2_fused {
     /// # Safety
     /// `acc` は `offset` と `half + offset` から、THREAT のとき `threat` は `offset` と
     /// `threat_half + offset` から、それぞれ 32 個の i16 を読めること。
+    /// PAIRED のときは、累積値が 32 列ごとの組 (`ft_pair`) であること。
     #[inline]
-    unsafe fn pack32<const THREAT: bool, const QA: i16, const SHIFT: i32>(
+    unsafe fn pack32<const THREAT: bool, const PAIRED: bool, const QA: i16, const SHIFT: i32>(
         acc: *const i16,
         half: usize,
         threat: *const i16,
@@ -560,9 +592,18 @@ pub(super) mod avx2_fused {
                     x
                 }
             };
-            let product = |i: usize| {
-                let a = load(offset + i, offset + i);
-                let b = load(half + offset + i, threat_half + offset + i);
+            let load_group = |acc_index: usize, threat_index: usize| {
+                let low = load(acc_index, threat_index);
+                let high = load(acc_index + 16, threat_index + 16);
+                if PAIRED {
+                    (_mm256_sub_epi16(low, _mm256_slli_epi16::<8>(high)), high)
+                } else {
+                    (low, high)
+                }
+            };
+            let (a0, a1) = load_group(offset, offset);
+            let (b0, b1) = load_group(half + offset, threat_half + offset);
+            let product = |a: __m256i, b: __m256i| {
                 let a = _mm256_min_epi16(_mm256_max_epi16(a, zero), max);
                 let b = _mm256_min_epi16(b, max);
                 if QA == 255 {
@@ -573,18 +614,40 @@ pub(super) mod avx2_fused {
                     _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a, b))
                 }
             };
-            packus_register(product(0), product(16))
+            packus_register(product(a0, b0), product(a1, b1))
         }
     }
 
     /// 駒 (と Threat) の accumulator から L1 の出力を求める。
     ///
+    /// `paired` は累積値が 2 列ずつの組 (`ft_pair`) かを表す。
     /// Threat が無いときは両方に空の slice を渡す。結果は FT 出力変換と
     /// `AffineTransform::propagate_7bit` を順に適用した値と同じ。
     #[inline]
     pub(crate) fn propagate_l1<
         const INPUT: usize,
         const OUTPUT: usize,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
+        accumulators: [&[i16; INPUT]; 2],
+        threats: [&[i16]; 2],
+        paired: bool,
+        l1: &AffineTransform<INPUT, OUTPUT>,
+        fused: &FusedWeights<INPUT>,
+    ) -> [i32; OUTPUT] {
+        if paired {
+            propagate_impl::<INPUT, OUTPUT, true, QA, SHIFT>(accumulators, threats, l1, fused)
+        } else {
+            propagate_impl::<INPUT, OUTPUT, false, QA, SHIFT>(accumulators, threats, l1, fused)
+        }
+    }
+
+    #[inline]
+    fn propagate_impl<
+        const INPUT: usize,
+        const OUTPUT: usize,
+        const PAIRED: bool,
         const QA: i16,
         const SHIFT: i32,
     >(
@@ -637,11 +700,23 @@ pub(super) mod avx2_fused {
                 let (acc, threat) = (acc.as_ptr(), threat.as_ptr());
                 let base = side * (half / 32);
                 for block in 0..threat_half / 32 {
-                    let x = pack32::<true, QA, SHIFT>(acc, half, threat, threat_half, block * 32);
+                    let x = pack32::<true, PAIRED, QA, SHIFT>(
+                        acc,
+                        half,
+                        threat,
+                        threat_half,
+                        block * 32,
+                    );
                     accumulate(base + block, x);
                 }
                 for block in threat_half / 32..half / 32 {
-                    let x = pack32::<false, QA, SHIFT>(acc, half, threat, threat_half, block * 32);
+                    let x = pack32::<false, PAIRED, QA, SHIFT>(
+                        acc,
+                        half,
+                        threat,
+                        threat_half,
+                        block * 32,
+                    );
                     accumulate(base + block, x);
                 }
             }
@@ -747,6 +822,7 @@ pub(super) mod avx2_fused {
                         propagate_l1::<INPUT, 16, QA, SHIFT>(
                             [&acc[0], &acc[1]],
                             [&threat[0], &threat[1]],
+                            false,
                             l1,
                             &fused,
                         ),

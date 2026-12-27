@@ -17,6 +17,8 @@ use super::ls_l1_kernel::avx2_fused;
     any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
 ))]
 use super::ls_l1_kernel::avx512;
+#[cfg(feature = "nnue-threat")]
+use super::threat_width::ThreatColumns;
 
 pub(super) const DENSE_CONCAT_FT: usize = if cfg!(feature = "layerstacks-dense-concat-768x16x64") {
     768
@@ -93,7 +95,7 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         &self,
         acc: &AccumulatorLayerStacks<L1>,
         side: crate::types::Color,
-        #[cfg(feature = "nnue-threat")] has_threat: bool,
+        #[cfg(feature = "nnue-threat")] threat: ThreatColumns,
     ) -> i32 {
         #[cfg(all(
             target_arch = "x86_64",
@@ -103,14 +105,18 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         ))]
         if avx512::supported::<L1, FC0_OUT, FC1_OUT>() {
             #[cfg(feature = "nnue-threat")]
-            if has_threat {
-                let (us, them) = (side as usize, (!side) as usize);
-                if let Some(score) = self.propagate_accumulators_with_threat::<QA, SHIFT>(
-                    acc.get(us),
-                    acc.get(them),
-                    acc.get_threat(us),
-                    acc.get_threat(them),
-                ) {
+            {
+                let score = match threat {
+                    ThreatColumns::Absent => None,
+                    ThreatColumns::Separate => {
+                        self.propagate_accumulators_with_threat::<false, QA, SHIFT>(acc, side)
+                    }
+                    #[cfg(ls_paired_columns)]
+                    ThreatColumns::Paired => {
+                        self.propagate_accumulators_with_threat::<true, QA, SHIFT>(acc, side)
+                    }
+                };
+                if let Some(score) = score {
                     return score;
                 }
             }
@@ -118,7 +124,7 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
                 acc,
                 side,
                 #[cfg(feature = "nnue-threat")]
-                has_threat,
+                threat,
                 |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
             );
         }
@@ -130,16 +136,21 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         if let Some(weights) = &self.fused_weights {
             let (us, them) = (side as usize, (!side) as usize);
             #[cfg(feature = "nnue-threat")]
-            let threats: [&[i16]; 2] = if has_threat {
+            let threats: [&[i16]; 2] = if threat != ThreatColumns::Absent {
                 [acc.get_threat(us), acc.get_threat(them)]
             } else {
                 [&[]; 2]
             };
             #[cfg(not(feature = "nnue-threat"))]
             let threats: [&[i16]; 2] = [&[]; 2];
+            #[cfg(ls_paired_columns)]
+            let paired = threat == ThreatColumns::Paired;
+            #[cfg(not(ls_paired_columns))]
+            let paired = false;
             let fc0 = avx2_fused::propagate_l1::<L1, FC0_OUT, QA, SHIFT>(
                 [acc.get(us), acc.get(them)],
                 threats,
+                paired,
                 &self.l1,
                 weights,
             );
@@ -149,7 +160,7 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
             acc,
             side,
             #[cfg(feature = "nnue-threat")]
-            has_threat,
+            threat,
         );
         self.propagate(&transformed.0)
     }
@@ -201,19 +212,22 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     #[inline]
-    pub(super) fn propagate_accumulators_with_threat<const QA: i16, const SHIFT: i32>(
+    pub(super) fn propagate_accumulators_with_threat<
+        const PAIRED: bool,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         &self,
-        us: &[i16; L1],
-        them: &[i16; L1],
-        us_threat: &super::threat_width::ThreatAccumulation<L1>,
-        them_threat: &super::threat_width::ThreatAccumulation<L1>,
+        acc: &AccumulatorLayerStacks<L1>,
+        side: crate::types::Color,
     ) -> Option<i32> {
+        let (us, them) = (side as usize, (!side) as usize);
         let weights = self.fused_weights.as_ref()?;
-        let fc0 = avx512::fused_with_threat::<L1, _, QA, SHIFT>(
-            us,
-            them,
-            us_threat,
-            them_threat,
+        let fc0 = avx512::fused_with_threat::<L1, _, PAIRED, QA, SHIFT>(
+            acc.get(us),
+            acc.get(them),
+            acc.get_threat(us),
+            acc.get_threat(them),
             weights,
             &self.l1.biases,
         );

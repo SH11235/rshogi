@@ -345,7 +345,8 @@ impl DynamicLayerStacksNetwork {
             AlignedBox::try_new_zeroed,
         )?
         .into();
-        let ft_weights = piece_weights::select(ft_weights, Some("FT weights"));
+        let mut ft_weights = piece_weights::select(ft_weights);
+        piece_weights::share(&mut ft_weights, "FT weights");
 
         let mut psqt_biases = AlignedBox::try_new_zeroed(if has_psqt { num_buckets } else { 0 })?;
         let psqt_count = if has_psqt {
@@ -1182,7 +1183,7 @@ impl DynamicLayerStacksNetwork {
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if let Some(rows) = W::packed(rows) {
-            super::ft_packed8::update(rows, None, accumulation, removed, added);
+            super::ft_packed8::update::<W, _, _>(rows, None, accumulation, removed, added);
             return;
         }
         let rows = W::unpacked(rows);
@@ -2329,7 +2330,7 @@ mod tests {
             if packed.piece_ft_storage() == "i16" {
                 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
                 if let PieceWeights::I16(weights) = packed.ft_weights {
-                    packed.ft_weights = piece_weights::select(weights, None);
+                    packed.ft_weights = piece_weights::select(weights);
                 }
             }
             assert_eq!(packed.piece_ft_storage(), "int8");

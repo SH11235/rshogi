@@ -70,14 +70,14 @@ use super::ls_feature_spec::HalfKaSplitSpec;
 use super::ls_feature_spec::HalfKpSpec;
 use super::ls_feature_spec::LsFeatureSpec;
 #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
-use super::net_delta::{
-    NetCoefficientId, NetTensorKind, NetTensorShape, add_i16_delta, add_i32_delta,
-};
+use super::net_delta::{NetCoefficientId, NetTensorKind, NetTensorShape, add_i32_delta};
 use super::network::{
     LayerStackBucketMode, compute_layer_stack_progresskpabs_bucket_index, get_fv_scale_override,
     get_layer_stack_bucket_mode, get_layer_stack_progress_buckets,
     get_layer_stack_progress_kpabs_weights, parse_fv_scale_from_arch,
 };
+#[cfg(feature = "nnue-threat")]
+use super::threat_width::ThreatColumns;
 #[cfg(feature = "nnue-effect-bucket")]
 use super::{EFFECT_BUCKET_KING_BUCKETED, EFFECT_BUCKET_NB};
 use crate::position::Position;
@@ -223,7 +223,7 @@ fn add_i16_segment(dst: &mut [i16], a: &[i16], b: &[i16]) {
 pub(super) fn with_combined_accumulators<const L1: usize, R>(
     acc: &AccumulatorLayerStacks<L1>,
     side_to_move: Color,
-    #[cfg(feature = "nnue-threat")] has_threat: bool,
+    #[cfg(feature = "nnue-threat")] threat: ThreatColumns,
     f: impl FnOnce(&[i16; L1], &[i16; L1]) -> R,
 ) -> R {
     let (us, them) = if side_to_move == Color::Black {
@@ -232,7 +232,7 @@ pub(super) fn with_combined_accumulators<const L1: usize, R>(
         (acc.get(1), acc.get(0))
     };
     #[cfg(feature = "nnue-threat")]
-    if has_threat {
+    if threat != ThreatColumns::Absent {
         let (us_threat, them_threat) = if side_to_move == Color::Black {
             (acc.get_threat(0), acc.get_threat(1))
         } else {
@@ -242,6 +242,11 @@ pub(super) fn with_combined_accumulators<const L1: usize, R>(
         let mut them_combined = Aligned([0i16; L1]);
         add_i16_arrays(&mut us_combined.0, us, us_threat);
         add_i16_arrays(&mut them_combined.0, them, them_threat);
+        #[cfg(ls_paired_columns)]
+        if threat == ThreatColumns::Paired {
+            super::ft_pair::unpair_columns(&mut us_combined.0);
+            super::ft_pair::unpair_columns(&mut them_combined.0);
+        }
         return f(&us_combined.0, &them_combined.0);
     }
     f(us, them)
@@ -255,7 +260,7 @@ pub(super) fn with_combined_accumulators<const L1: usize, R>(
 pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT: i32>(
     acc: &AccumulatorLayerStacks<L1>,
     side_to_move: Color,
-    #[cfg(feature = "nnue-threat")] has_threat: bool,
+    #[cfg(feature = "nnue-threat")] threat: ThreatColumns,
 ) -> Aligned<[u8; L1]> {
     #[cfg(all(
         feature = "nnue-threat",
@@ -263,9 +268,18 @@ pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT
         target_feature = "avx2",
         not(all(target_feature = "avx512f", target_feature = "avx512bw"))
     ))]
-    if has_threat && super::layer_stacks::threat_transform_supported::<L1>() {
+    if threat != ThreatColumns::Absent && super::layer_stacks::threat_transform_supported::<L1>() {
         let (us, them) = (side_to_move as usize, (!side_to_move) as usize);
-        return super::layer_stacks::sqr_clipped_relu_new_with_threat::<L1, QA, SHIFT>(
+        #[cfg(ls_paired_columns)]
+        if threat == ThreatColumns::Paired {
+            return super::layer_stacks::sqr_clipped_relu_new_with_threat::<L1, true, QA, SHIFT>(
+                acc.get(us),
+                acc.get(them),
+                acc.get_threat(us),
+                acc.get_threat(them),
+            );
+        }
+        return super::layer_stacks::sqr_clipped_relu_new_with_threat::<L1, false, QA, SHIFT>(
             acc.get(us),
             acc.get(them),
             acc.get_threat(us),
@@ -276,7 +290,7 @@ pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT
         acc,
         side_to_move,
         #[cfg(feature = "nnue-threat")]
-        has_threat,
+        threat,
         super::layer_stacks::sqr_clipped_relu_new_quantized::<L1, QA, SHIFT>,
     )
 }
@@ -568,14 +582,11 @@ impl<
         let _ft_hash = u32::from_le_bytes(buf4);
 
         // Feature Transformer を読み込み（圧縮形式を自動検出）
-        let feature_transformer = FeatureTransformerLayerStacks::read_with_source(
+        let mut feature_transformer = FeatureTransformerLayerStacks::read_with_source(
             reader,
-            Some("FT weights"),
             #[cfg(feature = "prepacked-nnue")]
             packed,
         )?;
-        #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
-        let mut feature_transformer = feature_transformer;
 
         // PSQT 読み込み:
         // - psqt_override == Some(true): USI オプションで PSQT 強制 ON（arch_str を無視）
@@ -723,8 +734,9 @@ impl<
             Self::log_load_diagnostics(&feature_transformer, &layer_stacks.buckets[0].l1().biases);
         }
 
-        #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
-        feature_transformer.share_auxiliary_weights();
+        #[cfg(ls_paired_columns)]
+        feature_transformer.pair_columns();
+        feature_transformer.share_weights();
 
         Ok(Self {
             feature_transformer,
@@ -825,12 +837,7 @@ impl<
                 *bias = value;
                 clamped
             }
-            NetTensorKind::FtBias => {
-                let bias = &mut self.feature_transformer.biases.0[id.index];
-                let (value, clamped) = add_i16_delta(*bias, delta);
-                *bias = value;
-                clamped
-            }
+            NetTensorKind::FtBias => self.feature_transformer.add_bias_delta(id.index, delta),
             NetTensorKind::L2Weight => self.layer_stacks.buckets
                 [id.bucket.expect("validated bucket")]
             .edit_l2(|l2| l2.apply_file_weight_delta(id.index, delta)),
@@ -879,7 +886,7 @@ impl<
             acc,
             side_to_move,
             #[cfg(feature = "nnue-threat")]
-            self.feature_transformer.has_threat,
+            self.feature_transformer.threat_columns(),
             |us, them| self.transform_for_diagnostics(us, them, output),
         );
     }
@@ -900,7 +907,7 @@ impl<
             acc,
             side_to_move,
             #[cfg(feature = "nnue-threat")]
-            self.feature_transformer.has_threat,
+            self.feature_transformer.threat_columns(),
             |us, them| {
                 let max_factor = self.ft_quantization.max_factor();
                 let ft_saturated =
@@ -946,19 +953,19 @@ impl<
         let side_to_move = pos.side_to_move();
         let bucket = &self.layer_stacks.buckets[bucket_index];
         #[cfg(feature = "nnue-threat")]
-        let has_threat = self.feature_transformer.has_threat;
+        let threat = self.feature_transformer.threat_columns();
         let evaluate_incremental = || match self.ft_quantization {
             FtQuantization::Qa127 => bucket.evaluate_accumulators_quantized::<127, 7>(
                 acc,
                 side_to_move,
                 #[cfg(feature = "nnue-threat")]
-                has_threat,
+                threat,
             ),
             FtQuantization::Qa255 => bucket.evaluate_accumulators_quantized::<255, 9>(
                 acc,
                 side_to_move,
                 #[cfg(feature = "nnue-threat")]
-                has_threat,
+                threat,
             ),
         };
         #[cfg(feature = "threat-refresh")]
@@ -1030,6 +1037,15 @@ impl<
         } else {
             acc
         };
+
+        #[cfg(ls_paired_columns)]
+        let unpaired = {
+            let mut unpaired = acc.clone();
+            self.feature_transformer.unpair_accumulator(&mut unpaired);
+            unpaired
+        };
+        #[cfg(ls_paired_columns)]
+        let acc = &unpaired;
 
         let side_to_move = pos.side_to_move();
 
@@ -3640,17 +3656,32 @@ mod tests {
             }
             for side in [Color::Black, Color::White] {
                 for has_threat in [false, true] {
+                    let threat = ThreatColumns::separate(has_threat);
                     let expected = with_combined_accumulators(
                         &acc,
                         side,
-                        has_threat,
+                        threat,
                         super::super::layer_stacks::sqr_clipped_relu_new_quantized::<N, QA, SHIFT>,
                     );
-                    let actual = transform_accumulators::<N, QA, SHIFT>(&acc, side, has_threat);
+                    let actual = transform_accumulators::<N, QA, SHIFT>(&acc, side, threat);
                     assert_eq!(
                         actual.0, expected.0,
                         "N={N} QA={QA} side={side:?} threat={has_threat}"
                     );
+                    #[cfg(ls_paired_columns)]
+                    if has_threat && super::super::ft_pair::supported::<N>() {
+                        let mut paired = acc.clone();
+                        for perspective in 0..2 {
+                            super::super::ft_pair::pair_columns(paired.get_mut(perspective));
+                            super::super::ft_pair::pair_columns(paired.get_threat_mut(perspective));
+                        }
+                        let actual = transform_accumulators::<N, QA, SHIFT>(
+                            &paired,
+                            side,
+                            ThreatColumns::Paired,
+                        );
+                        assert_eq!(actual.0, expected.0, "paired N={N} QA={QA} side={side:?}");
+                    }
                 }
             }
         }
@@ -3693,7 +3724,7 @@ mod tests {
             };
         }
         let mut reference_weights = weights.clone().into();
-        ft.weights = piece_weights::select(WeightBox::from(weights), None);
+        ft.weights = piece_weights::select(WeightBox::from(weights));
         assert_eq!(ft.piece_ft_storage(), "int8");
 
         #[cfg(feature = "nnue-psqt")]
@@ -3924,6 +3955,16 @@ mod tests {
             FtQuantization::Qa255 => 512,
         };
         let mut acc = AccumulatorLayerStacks::<N>::new();
+        #[cfg(ls_paired_columns)]
+        let paired = {
+            let mut paired = network.clone();
+            paired.feature_transformer.pair_columns();
+            assert_eq!(
+                paired.feature_transformer.threat_columns() == ThreatColumns::Paired,
+                use_threat && super::super::ft_pair::supported::<N>()
+            );
+            paired
+        };
         for _ in 0..8 {
             for perspective in 0..2 {
                 for i in 0..N {
@@ -4003,6 +4044,27 @@ mod tests {
                         (Value::new(expected), raw),
                         "side={side:?}, bucket={bucket}"
                     );
+                }
+                // 2 列ずつ組にした累積値でも、変換と評価が列ごとの形と一致する。
+                #[cfg(ls_paired_columns)]
+                if paired.feature_transformer.threat_columns() == ThreatColumns::Paired {
+                    let mut encoded = acc.clone();
+                    for perspective in 0..2 {
+                        super::super::ft_pair::pair_columns(encoded.get_mut(perspective));
+                        super::super::ft_pair::pair_columns(encoded.get_threat_mut(perspective));
+                    }
+                    paired.transform_for_l1(&encoded, side, &mut input);
+                    assert_eq!(input, transformed.0, "paired, side={side:?}");
+                    for bucket in 0..DEFAULT_NUM_BUCKETS {
+                        assert_eq!(
+                            paired.evaluate_with_bucket_and_raw(&pos, &encoded, bucket),
+                            network.evaluate_with_bucket_and_raw(&pos, &acc, bucket),
+                            "paired, side={side:?}, bucket={bucket}"
+                        );
+                    }
+                    paired.feature_transformer.unpair_accumulator(&mut encoded);
+                    assert_eq!(encoded.accumulation, acc.accumulation);
+                    assert_eq!(encoded.threat_accumulation, acc.threat_accumulation);
                 }
             }
         }

@@ -43,6 +43,8 @@ mod finny;
 mod finny_tests;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod ft_packed8;
+#[cfg(ls_paired_columns)]
+mod ft_pair;
 pub(crate) mod halfka_hm_merged;
 pub(crate) mod halfka_hm_split;
 pub(crate) mod halfka_merged;

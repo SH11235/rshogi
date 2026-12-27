@@ -12,6 +12,12 @@ pub(super) type PieceWeights = WeightBox<i16>;
 pub(super) enum PieceWeights {
     I16(WeightBox<i16>),
     I8(WeightBox<i8>),
+    /// 2 列ずつ組にした i16 (`ft_pair`)。
+    #[cfg(ls_paired_columns)]
+    PairedI16(WeightBox<i16>),
+    /// 2 列ずつ組にした i8 (`ft_pair`)。
+    #[cfg(ls_paired_columns)]
+    PairedI8(WeightBox<i8>),
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -31,7 +37,7 @@ impl PieceWeights {
     pub(super) fn make_mut(&mut self) -> &mut [i16] {
         match self {
             Self::I16(weights) => weights.make_mut(),
-            Self::I8(_) => panic!("test requires unpacked FT weights"),
+            _ => panic!("test requires unpacked FT weights"),
         }
     }
 }
@@ -50,7 +56,7 @@ fn can_pack(weights: &[i16]) -> bool {
 }
 
 #[inline]
-pub(super) fn select(mut weights: WeightBox<i16>, share_label: Option<&str>) -> PieceWeights {
+pub(super) fn select(weights: WeightBox<i16>) -> PieceWeights {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if can_pack(&weights)
         && let Ok(mut packed) = super::accumulator::AlignedBox::try_new_zeroed(weights.len())
@@ -58,26 +64,54 @@ pub(super) fn select(mut weights: WeightBox<i16>, share_label: Option<&str>) -> 
         for (dst, &src) in packed.iter_mut().zip(weights.iter()) {
             *dst = src as i8;
         }
-        // 共有領域へのコピー中に i16 の配列を残さない。
-        drop(weights);
-        let mut packed: WeightBox<i8> = packed.into();
-        if let Some(label) = share_label {
-            packed.share(&format!("{label} (int8)"));
-        }
-        return PieceWeights::I8(packed);
-    }
-    if let Some(label) = share_label {
-        weights.share(label);
+        return PieceWeights::I8(packed.into());
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     let weights = PieceWeights::I16(weights);
     weights
 }
 
+/// 重みをプロセス間共有メモリへ移行する。
+pub(super) fn share(weights: &mut PieceWeights, label: &str) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    match weights {
+        PieceWeights::I16(weights) => weights.share(label),
+        PieceWeights::I8(weights) => weights.share(&format!("{label} (int8)")),
+        #[cfg(ls_paired_columns)]
+        PieceWeights::PairedI16(weights) => weights.share(&format!("{label} (paired)")),
+        #[cfg(ls_paired_columns)]
+        PieceWeights::PairedI8(weights) => weights.share(&format!("{label} (paired int8)")),
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    weights.share(label);
+}
+
+/// 行を 2 列ずつ組にした形へ変換する。共有メモリへ移す前に呼ぶ。
+#[cfg(ls_paired_columns)]
+pub(super) fn pair(weights: &mut PieceWeights) {
+    use super::ft_pair;
+    let empty = PieceWeights::I8(super::accumulator::AlignedBox::new_zeroed(0).into());
+    *weights = match std::mem::replace(weights, empty) {
+        PieceWeights::I16(mut weights) => {
+            ft_pair::pair_columns(weights.make_mut());
+            PieceWeights::PairedI16(weights)
+        }
+        PieceWeights::I8(mut weights) => {
+            debug_assert!(ft_pair::can_pair_rows(&weights));
+            ft_pair::pair_rows(weights.make_mut());
+            PieceWeights::PairedI8(weights)
+        }
+        paired => paired,
+    };
+}
+
 pub(super) fn storage(weights: &PieceWeights) -> &'static str {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    if matches!(weights, PieceWeights::I8(_)) {
-        return "int8";
+    match weights {
+        PieceWeights::I8(_) => return "int8",
+        #[cfg(ls_paired_columns)]
+        PieceWeights::PairedI8(_) => return "int8",
+        _ => {}
     }
     let _ = weights;
     "i16"
@@ -88,6 +122,12 @@ pub(super) fn coefficient(weights: &PieceWeights, index: usize) -> i16 {
     match weights {
         PieceWeights::I16(weights) => weights[index],
         PieceWeights::I8(weights) => i16::from(weights[index]),
+        #[cfg(ls_paired_columns)]
+        PieceWeights::PairedI16(weights) => super::ft_pair::column_value(weights, index),
+        #[cfg(ls_paired_columns)]
+        PieceWeights::PairedI8(weights) => {
+            i16::from(super::ft_pair::row_coefficient(weights, index))
+        }
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
@@ -100,6 +140,10 @@ pub(super) fn coefficients(weights: &PieceWeights) -> impl ExactSizeIterator<Ite
     let len = match weights {
         PieceWeights::I16(weights) => weights.len(),
         PieceWeights::I8(weights) => weights.len(),
+        #[cfg(ls_paired_columns)]
+        PieceWeights::PairedI16(weights) => weights.len(),
+        #[cfg(ls_paired_columns)]
+        PieceWeights::PairedI8(weights) => weights.len(),
     };
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     let len = weights.len();
@@ -118,6 +162,16 @@ macro_rules! with_piece_weights {
                 let $rows: &[i8] = weights;
                 $body
             }
+            #[cfg(ls_paired_columns)]
+            $crate::nnue::piece_weights::PieceWeights::PairedI16(weights) => {
+                let $rows: &[i16] = weights;
+                $body
+            }
+            #[cfg(ls_paired_columns)]
+            $crate::nnue::piece_weights::PieceWeights::PairedI8(weights) => {
+                let $rows = $crate::nnue::piece_weights::PairedI8::rows(weights);
+                $body
+            }
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
@@ -128,7 +182,25 @@ macro_rules! with_piece_weights {
 }
 pub(super) use with_piece_weights;
 
+/// 2 列ずつ組にした i8 の行のバイト (`ft_pair`)。
+#[cfg(ls_paired_columns)]
+#[repr(transparent)]
+pub(super) struct PairedI8(i8);
+
+#[cfg(ls_paired_columns)]
+impl PairedI8 {
+    #[inline(always)]
+    pub(super) fn rows(weights: &[i8]) -> &[Self] {
+        // SAFETY: repr(transparent) なので、長さ・配置・有効な値が i8 のスライスと同じ。
+        unsafe { std::slice::from_raw_parts(weights.as_ptr().cast(), weights.len()) }
+    }
+}
+
 pub(super) trait PieceWeight: Sized {
+    /// `packed` の行が 2 列ずつ組になっているか。
+    #[cfg(ls_paired_columns)]
+    const PAIRED: bool = false;
+
     fn unpacked(weights: &[Self]) -> &[i16];
 
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -161,6 +233,22 @@ impl PieceWeight for i8 {
     }
 }
 
+#[cfg(ls_paired_columns)]
+impl PieceWeight for PairedI8 {
+    const PAIRED: bool = true;
+
+    #[inline(always)]
+    fn unpacked(_: &[Self]) -> &[i16] {
+        unreachable!("packed FT uses the int8 kernel");
+    }
+
+    #[inline(always)]
+    fn packed(weights: &[Self]) -> Option<&[i8]> {
+        // SAFETY: repr(transparent) なので、長さ・配置・有効な値が i8 のスライスと同じ。
+        Some(unsafe { std::slice::from_raw_parts(weights.as_ptr().cast(), weights.len()) })
+    }
+}
+
 #[inline]
 pub(super) fn refresh_with_diff<const L1: usize, W: PieceWeight>(
     cache: &mut [i16; L1],
@@ -172,7 +260,7 @@ pub(super) fn refresh_with_diff<const L1: usize, W: PieceWeight>(
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     if let Some(weights) = W::packed(weights) {
-        super::ft_packed8::refresh(cache, biases, accumulation, weights, removed, added);
+        super::ft_packed8::refresh::<W, _>(cache, biases, accumulation, weights, removed, added);
         return;
     }
     apply_weight_changes_to_two::<L1>(
@@ -197,7 +285,7 @@ mod tests {
             let mut weights = AlignedBox::new_zeroed(3);
             weights.copy_from_slice(&[-1, 127, value]);
             let expected = weights.to_vec();
-            let weights = select(weights.into(), None);
+            let weights = select(weights.into());
             let packed = eligible && cfg!(all(target_arch = "x86_64", target_feature = "avx2"));
             assert_eq!(storage(&weights), if packed { "int8" } else { "i16" });
             assert_eq!(coefficient(&weights, 2), value);
