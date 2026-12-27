@@ -508,13 +508,13 @@ For models with `Head=DenseConcat,` in the header, use a fixed edition matching 
 HalfKaMerged presets exist only for FT width 1024 / 1536 with Threat 512; all other presets are for HalfKaHmMerged.
 All configurations include `nnue-progress-diff`.
 
-| Threat | xtask preset for 1536-16-64 | xtask preset for 2304-16-64 |
-|---|---|---|
-| None | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |
-| Full width | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat` |
-| 256 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
-| 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
-| 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
+| Threat | xtask preset for 1024-16-64 | xtask preset for 1536-16-64 | xtask preset for 2304-16-64 |
+|---|---|---|---|
+| None | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |
+| Full width | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat` |
+| 256 | — | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
+| 512 | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
+| 768 | — | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
 For full Threat models with `PinnedPieces=1`, specify the corresponding static Threat edition together with `king-features`.
 For 1536×16×64 with Threat width 512, use

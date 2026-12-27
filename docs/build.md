@@ -514,13 +514,13 @@ HalfKaMerged の preset は、FT 幅 1024 / 1536・Threat 幅 512 のものだ�
 
 すべての構成に `nnue-progress-diff` が含まれます。
 
-| Threat | 1536-16-64 の xtask preset | 2304-16-64 の xtask preset |
-|---|---|---|
-| なし | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |
-| 全幅 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat` |
-| 256 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
-| 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
-| 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
+| Threat | 1024-16-64 の xtask preset | 1536-16-64 の xtask preset | 2304-16-64 の xtask preset |
+|---|---|---|---|
+| なし | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |
+| 全幅 | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat` |
+| 256 | — | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
+| 512 | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
+| 768 | — | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
 `PinnedPieces=1` がある full Threat モデルには、対応する静的 Threat edition と
 `king-features` を指定します。1536×16×64、Threat 幅 512 の場合は

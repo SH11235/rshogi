@@ -361,6 +361,13 @@ edition-layerstacks-dense-concat-halfka_hm_merged-768x16x64-threat256 = [
   "nnue-progress-diff", "threat-width-256",
 ]
 
+edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-none = [
+  "mode-specific", "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-1024x16x64",
+  "nnue-progress-diff",
+]
+edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat = [
+  "edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-none", "nnue-threat",
+]
 edition-layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512 = [
   "mode-specific", "layerstack-arch", "ft-halfka_hm_merged", "layerstacks-dense-concat-1024x16x64",
   "nnue-progress-diff", "nnue-threat", "threat-width-512",
