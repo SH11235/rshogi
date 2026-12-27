@@ -161,14 +161,13 @@ impl SharedHistories {
                 }
             }
             for entry in self.shogi_correction[range(self.shogi_correction.len())]
-                .iter()
-                .flatten()
-                .flatten()
+                .as_flattened()
+                .as_flattened()
             {
                 entry.set(0);
             }
             for entry in
-                self.pawn_history[range(self.pawn_history.len())].iter().flatten().flatten()
+                self.pawn_history[range(self.pawn_history.len())].as_flattened().as_flattened()
             {
                 entry.set(pawn_history_init);
             }
