@@ -27,9 +27,9 @@ use super::ls_feature_spec::{
 };
 use super::net_delta::{NetCoefficientId, NetTensorKind, NetTensorShape, add_i16_delta};
 use super::network::{
-    LayerStackBucketMode, compute_layer_stack_progresskpabs_bucket_index, get_fv_scale_override,
-    get_layer_stack_bucket_mode, get_layer_stack_progress_buckets,
-    get_layer_stack_progress_kpabs_weights, parse_fv_scale_from_arch,
+    LayerStackBucketMode, get_fv_scale_override, get_layer_stack_bucket_mode,
+    get_layer_stack_progress_buckets, get_layer_stack_progress_kpabs_weights,
+    parse_fv_scale_from_arch,
 };
 use super::network_layer_stacks::compute_layer_stack_kingrank9_bucket_index;
 use super::piece_list::PieceNumber;
@@ -1131,12 +1131,7 @@ impl DynamicLayerStacksNetwork {
                         "LayerStacks progress routing uses {routing_buckets} buckets, but the network stores only {}",
                         self.num_buckets
                     );
-                    compute_layer_stack_progresskpabs_bucket_index(
-                        pos,
-                        pos.side_to_move(),
-                        &stack.progress_kpabs_weights,
-                        routing_buckets,
-                    )
+                    stack.progress_kpabs_weights.bucket_index(pos, routing_buckets)
                 }
             }
         };
@@ -2514,7 +2509,7 @@ mod tests {
         .expect("routing");
         let mut pos = Position::new();
         pos.set_sfen(SFEN_HIRATE).expect("hirate");
-        let selected_bucket = compute_layer_stack_progresskpabs_bucket_index(
+        let selected_bucket = crate::nnue::compute_layer_stack_progresskpabs_bucket_index(
             &pos,
             pos.side_to_move(),
             &get_layer_stack_progress_kpabs_weights(),

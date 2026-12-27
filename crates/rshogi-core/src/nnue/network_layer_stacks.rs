@@ -72,9 +72,9 @@ use super::ls_feature_spec::LsFeatureSpec;
 #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
 use super::net_delta::{NetCoefficientId, NetTensorKind, NetTensorShape, add_i32_delta};
 use super::network::{
-    LayerStackBucketMode, compute_layer_stack_progresskpabs_bucket_index, get_fv_scale_override,
-    get_layer_stack_bucket_mode, get_layer_stack_progress_buckets,
-    get_layer_stack_progress_kpabs_weights, parse_fv_scale_from_arch,
+    LayerStackBucketMode, get_fv_scale_override, get_layer_stack_bucket_mode,
+    get_layer_stack_progress_buckets, get_layer_stack_progress_kpabs_weights,
+    parse_fv_scale_from_arch,
 };
 #[cfg(feature = "nnue-threat")]
 use super::threat_width::ThreatColumns;
@@ -123,12 +123,7 @@ pub(crate) fn compute_layer_stacks_bucket_index_with_q16(
                 routing_buckets <= num_buckets,
                 "LayerStacks progress routing uses {routing_buckets} buckets, but the network stores only {num_buckets}"
             );
-            compute_layer_stack_progresskpabs_bucket_index(
-                pos,
-                side_to_move,
-                &weights,
-                routing_buckets,
-            )
+            weights.bucket_index(pos, routing_buckets)
         }
     }
 }
@@ -1840,12 +1835,7 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
                 routing_buckets <= self.num_buckets(),
                 "progress routing exceeds stored buckets"
             );
-            Some(compute_layer_stack_progresskpabs_bucket_index(
-                pos,
-                pos.side_to_move(),
-                stack.progress_kpabs_weights(),
-                routing_buckets,
-            ))
+            Some(stack.progress_kpabs_weights().bucket_index(pos, routing_buckets))
         } else {
             None
         };

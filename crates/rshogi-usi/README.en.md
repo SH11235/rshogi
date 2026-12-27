@@ -42,7 +42,6 @@ The engine will start in USI mode, waiting for commands from stdin.
 - Among enabled features, all except those verified not to change search or evaluation results are appended after `+` in alphabetical order
   (determined in `crates/rshogi-core/build/result_features.rs` and `crates/rshogi-usi/build/source_version.rs`; new features are included by default).
 - If git is unavailable or fails (e.g., rejected by `safe.directory`), or if the build is not run at the top level of the git working tree, it outputs `unknown`.
-- Because `nnue-progress-diff` is also included, builds of the universal edition and a specific preset bundling it have different revisions even from the same source.
 - CPU-targeted optimizations (target-cpu, SIMD, build profile) are not included in the revision.
 
 When `isready` is received during a search, the engine replies with `readyok` without stopping the search. Clearing the TT / EvalHash and preparing models or the opening book are performed on `isready` while idle. Per the USI specification, send `setoption` after stopping the search, followed by `isready` to apply the settings.

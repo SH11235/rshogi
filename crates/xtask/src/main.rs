@@ -566,7 +566,7 @@ fn feature_closure<'a>(
 /// - NNUE 構造の family: `STRUCTURAL_FEATURE_FAMILY_PREFIXES` で始まる名前
 ///   (preset に束ねられているかによらず family ごと)
 /// - edition の構成部品: rshogi-core のいずれかの preset edition が bundle する feature
-///   (`mode-*` / `layerstack-arch` / `nnue-psqt` / `nnue-progress-diff` 等) を有効化する
+///   (`mode-*` / `layerstack-arch` / `nnue-psqt` / `nnue-threat` 等) を有効化する
 ///   もの。edition 名と実際の構成が食い違う binary を作らないため。
 fn resolve_extra_features(
     raw: &[String],
@@ -867,7 +867,6 @@ mod tests {
             ("layerstacks-1536x15x32", "building block"),
             ("ft-halfka_hm_merged", "building block"),
             ("nnue-psqt", "building block"),
-            ("nnue-progress-diff", "building block"),
             ("nnue-effect-bucket", "building block"),
             // NNUE 構造の family は preset に束ねられているかによらず拒否する。
             ("threat-profile-same-class", "selects NNUE structure"),

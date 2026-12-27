@@ -298,24 +298,5 @@ fn validate_feature_combination(
         }
     }
 
-    // SplitSkip の L0=768/512 では進行度の差分更新が NPS を下げるため、対象の slot を限定する。
-    if has_feature("nnue-progress-diff") {
-        let valid = mode_specific
-            && (has_feature("layerstacks-1536x15x32")
-                || has_feature("layerstacks-1536x31x32")
-                || has_feature("layerstacks-3072x15x32")
-                || has_feature("layerstacks-2304x15x64")
-                || has_feature("layerstacks-3072x15x64")
-                || has_feature("layerstacks-1536x15x64")
-                || dense_concat.is_some());
-        if !valid {
-            return Err(
-                "nnue-progress-diff は mode-specific + layerstacks-1536x15x32 / layerstacks-1536x31x32 \
-                 / layerstacks-3072x15x32 / layerstacks-2304x15x64 / layerstacks-3072x15x64 / layerstacks-1536x15x64 / DenseConcat でのみ有効です。他構成では NPS が退行します。"
-                    .to_string(),
-            );
-        }
-    }
-
     Ok(())
 }

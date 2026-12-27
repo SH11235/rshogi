@@ -334,18 +334,12 @@ pub struct StackEntryLayerStacks<const L1: usize> {
     pub dirty_piece: DirtyPiece,
     /// 直前のエントリインデックス（差分計算用）
     pub previous: Option<usize>,
-    /// Q16 の視点別部分和。f32 の差分キャッシュとは独立。
+    /// Q16 の視点別部分和。
     #[cfg(feature = "layerstack-arch")]
     pub progress_q16: [i64; Color::NUM],
     /// 計算済み視点のビットマスク（bit 0: 先手、bit 1: 後手）。
     #[cfg(feature = "layerstack-arch")]
     pub progress_q16_valid: u8,
-    /// progresskpabs の重み付き和（差分更新用）
-    #[cfg(feature = "nnue-progress-diff")]
-    pub progress_sum: f32,
-    /// progress_sum 計算済みフラグ
-    #[cfg(feature = "nnue-progress-diff")]
-    pub computed_progress: bool,
 }
 
 impl<const L1: usize> StackEntryLayerStacks<L1> {
@@ -358,10 +352,6 @@ impl<const L1: usize> StackEntryLayerStacks<L1> {
             progress_q16: [0; Color::NUM],
             #[cfg(feature = "layerstack-arch")]
             progress_q16_valid: 0,
-            #[cfg(feature = "nnue-progress-diff")]
-            progress_sum: 0.0,
-            #[cfg(feature = "nnue-progress-diff")]
-            computed_progress: false,
         }
     }
 }
@@ -465,10 +455,6 @@ impl<const L1: usize> AccumulatorStackLayerStacks<L1> {
         {
             entry.progress_q16_valid = 0;
         }
-        #[cfg(feature = "nnue-progress-diff")]
-        {
-            entry.computed_progress = false;
-        }
         self.current = next;
     }
 
@@ -529,14 +515,10 @@ impl<const L1: usize> AccumulatorStackLayerStacks<L1> {
             self.progress_q16_weights = super::progress_q16::snapshot_weights();
             self.progress_kpabs_weights = super::network::get_layer_stack_progress_kpabs_weights();
         }
-        #[cfg(feature = "nnue-progress-diff")]
-        {
-            self.entries[0].computed_progress = false;
-        }
     }
 
     #[cfg(feature = "layerstack-arch")]
-    pub(crate) fn progress_kpabs_weights(&self) -> &[f32] {
+    pub(crate) fn progress_kpabs_weights(&self) -> &super::network::ProgressKpAbsWeights {
         &self.progress_kpabs_weights
     }
 
@@ -789,7 +771,7 @@ macro_rules! ls_match {
 
 impl LayerStacksAccStack {
     #[cfg(feature = "layerstack-arch")]
-    pub(crate) fn progress_kpabs_weights(&self) -> &[f32] {
+    pub(crate) fn progress_kpabs_weights(&self) -> &super::network::ProgressKpAbsWeights {
         ls_match!(self, s => s.progress_kpabs_weights())
     }
 
