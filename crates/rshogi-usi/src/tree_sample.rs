@@ -1,7 +1,7 @@
 //! 探索木の局面の書き出し（`search-tree-sample` feature）の USI 側。
 //!
 //! `TreeSamplePpm` が 0 超で `TreeSampleOut` が空でないときだけ、`go` ごとに探索木の局面を採取し、
-//! 探索の終わりに PSV（40 byte、評価値・指し手・勝敗なし、padding bit 1 が探索木標本）で書き出す。
+//! 探索の終わりに PSV（40 byte、評価値は静的評価値、指し手・勝敗なし、padding bit 1 が探索木標本）で書き出す。
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -205,6 +205,7 @@ impl TreeSampleSink {
         for sample in samples {
             let mut record = [0u8; PSV_SIZE];
             record[..32].copy_from_slice(&sample.to_packed_sfen());
+            record[32..34].copy_from_slice(&sample.psv_score().to_le_bytes());
             let game_ply = sample.game_ply.clamp(0, i32::from(u16::MAX)) as u16;
             record[36..38].copy_from_slice(&game_ply.to_le_bytes());
             record[39] = PSV_PADDING_TREE_SAMPLE;
@@ -274,7 +275,7 @@ pub(crate) fn flush_tree_samples(search: &mut Search, sink: &Mutex<TreeSampleSin
 mod tests {
     use super::*;
     use rshogi_core::position::Position;
-    use rshogi_core::types::{Color, Square};
+    use rshogi_core::types::{Color, Square, Value};
 
     #[test]
     fn consecutive_searches_do_not_share_shifted_random_streams() {
@@ -295,6 +296,7 @@ mod tests {
             side_to_move: pos.side_to_move(),
             king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
             game_ply: pos.game_ply(),
+            static_eval: Value::new(-300),
         }
     }
 

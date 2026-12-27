@@ -32,10 +32,12 @@ pub struct TreeSample {
     pub king_squares: [Square; 2],
     /// 局面の手数（root の手数 + 探索の ply）。
     pub game_ply: i32,
+    /// 手番側から見た NNUE の静的評価値（補正履歴を足す前）。
+    pub static_eval: Value,
 }
 
 impl TreeSample {
-    fn from_position(pos: &Position, game_ply: i32) -> Self {
+    fn from_position(pos: &Position, game_ply: i32, static_eval: Value) -> Self {
         let mut board = [Piece::NONE; 81];
         for (index, slot) in board.iter_mut().enumerate() {
             *slot = pos.piece_on(Square::from_u8(index as u8).expect("index < 81"));
@@ -46,11 +48,20 @@ impl TreeSample {
             side_to_move: pos.side_to_move(),
             king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
             game_ply,
+            static_eval,
         }
     }
 }
 
 impl TreeSample {
+    /// PSV の評価値の欄に書く値。0 は評価値なしを表すので、静的評価値が 0 の局面は 1 にする。
+    pub fn psv_score(&self) -> i16 {
+        match self.static_eval.raw() {
+            0 => 1,
+            raw => raw.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        }
+    }
+
     /// YaneuraOu の PackedSfen（32 byte）に詰める。Position を作らずに詰められる。
     ///
     /// 手番 1 bit・先後の玉のマス 7 bit ずつ・盤上の駒（玉を除く 81 マス）・手駒の順に
@@ -293,17 +304,17 @@ impl TreeSampler {
 
     /// 静的評価を計算した直後に呼ぶ。局面と探索状態は変更しない。
     #[inline]
-    pub(crate) fn on_static_eval(&mut self, pos: &Position) {
+    pub(crate) fn on_static_eval(&mut self, pos: &Position, static_eval: Value) {
         if self.threshold == 0 {
             return;
         }
         if self.next_u64() < self.threshold || self.threshold == u64::MAX {
-            self.sample(pos);
+            self.sample(pos, static_eval);
         }
     }
 
     #[cold]
-    fn sample(&mut self, pos: &Position) {
+    fn sample(&mut self, pos: &Position, static_eval: Value) {
         self.stats.drawn += 1;
         match classify(pos) {
             Quietness::InCheck => self.stats.rejected_in_check += 1,
@@ -313,7 +324,7 @@ impl TreeSampler {
             Quietness::Quiet => {
                 if self.samples.len() < self.samples.capacity() {
                     let game_ply = self.root_game_ply + self.ply;
-                    self.samples.push(TreeSample::from_position(pos, game_ply));
+                    self.samples.push(TreeSample::from_position(pos, game_ply, static_eval));
                     self.stats.accepted += 1;
                 } else {
                     self.stats.dropped_full += 1;
@@ -350,7 +361,7 @@ mod tests {
         );
         sampler.begin_search(1);
         for _ in 0..5 {
-            sampler.on_static_eval(&pos);
+            sampler.on_static_eval(&pos, Value::new(-37));
         }
         let stats = sampler.stats();
         assert_eq!((stats.drawn, stats.accepted, stats.dropped_full), (5, 2, 3));
@@ -358,5 +369,14 @@ mod tests {
         sampler.drain_into(&mut out);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].game_ply, 1);
+        assert_eq!(out[0].psv_score(), -37);
+    }
+
+    #[test]
+    fn zero_eval_is_distinguished_from_a_missing_score() {
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
+        let score = |raw| TreeSample::from_position(&pos, 1, Value::new(raw)).psv_score();
+        assert_eq!((score(0), score(1), score(-1)), (1, 1, -1));
     }
 }

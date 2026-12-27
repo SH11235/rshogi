@@ -139,7 +139,8 @@ fn real_native_gensfen_tree_sample_is_reproducible_and_resumable() {
     assert_eq!(first.len() % PackedSfenValue::SIZE, 0);
     for bytes in first.as_chunks::<{ PackedSfenValue::SIZE }>().0 {
         let record = PackedSfenValue::from_bytes(bytes).unwrap();
-        assert_eq!((record.score, record.move16, record.game_result, record.padding), (0, 0, 0, 2));
+        assert_ne!(record.score, 0, "score は静的評価値で、0 は使わない");
+        assert_eq!((record.move16, record.game_result, record.padding), (0, 0, 2));
         assert!(record.game_ply >= 1);
     }
     assert_eq!(first, std::fs::read(dir.path().join("second/samples.psv")).unwrap());
