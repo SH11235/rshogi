@@ -3756,6 +3756,7 @@ mod tests {
         check::<288>();
         check::<512>();
         check::<768>();
+        check::<1024>();
         check::<1536>();
         #[cfg(ls_dense_concat_large)]
         check::<{ super::super::dense_concat::DENSE_CONCAT_FT }>();
@@ -3805,6 +3806,7 @@ mod tests {
         check::<256>();
         check::<512>();
         check::<768>();
+        check::<1024>();
     }
 
     #[cfg(feature = "nnue-threat")]
@@ -3857,6 +3859,7 @@ mod tests {
         check::<256>();
         check::<512>();
         check::<768>();
+        check::<1024>();
         check::<1536>();
     }
 

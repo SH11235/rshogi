@@ -413,13 +413,13 @@ LayerStacks-DenseConcat 會活化 `fc_0` 的全部 16 個輸出，並將 160 個
 HalfKaMerged 僅提供 FT 寬度 1024 / 1536 且 Threat 512 的 preset，其餘 preset 皆用於 HalfKaHmMerged。
 所有組態皆包含 `nnue-progress-diff`。
 
-| Threat | 1536-16-64 的 xtask preset | 2304-16-64 的 xtask preset |
-|---|---|---|
-| 無 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |
-| 全寬 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat` |
-| 256 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
-| 512 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
-| 768 | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
+| Threat | 1024-16-64 的 xtask preset | 1536-16-64 的 xtask preset | 2304-16-64 的 xtask preset |
+|---|---|---|---|
+| 無 | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |
+| 全寬 | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat` |
+| 256 | — | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat256` | — |
+| 512 | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat512` |
+| 768 | — | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat768` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-threat768` |
 
 針對含有 `PinnedPieces=1` 的 full Threat 模型，請指定對應的靜態 Threat edition 與 `king-features`。
 1536×16×64、Threat 寬度為 512 時，使用 `--no-default-features --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512,king-features`。
