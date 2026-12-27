@@ -270,7 +270,10 @@ impl ProgressKpAbsWeights {
     pub(crate) fn bucket_index(&self, pos: &Position, num_buckets: usize) -> usize {
         let sum = self.reordered_sum(pos);
         let bucket = progress_sum_to_bucket(sum - self.margin, num_buckets);
-        if bucket == progress_sum_to_bucket(sum + self.margin, num_buckets) {
+        // 係数が非有限だと和が NaN になり、両端の bucket がそろって 0 になりうる。
+        if self.margin.is_finite()
+            && bucket == progress_sum_to_bucket(sum + self.margin, num_buckets)
+        {
             bucket
         } else {
             self.bucket_index_near_threshold(pos, num_buckets)
@@ -3210,8 +3213,13 @@ mod tests {
 
     #[test]
     fn unusable_progress_coefficients_always_use_exact_sum() {
+        // 二枚落ち。駒の無い駒番号は係数 0 番を指す。
+        let mut pos = Position::new();
+        pos.set_sfen("lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1")
+            .unwrap();
         for (index, value) in [
             (0, 0.5),
+            (0, f32::NAN),
             (3 * FE_OLD_END, 0.5),
             (7, f32::NAN),
             (7, f32::INFINITY),
@@ -3220,6 +3228,15 @@ mod tests {
             coefficients[index] = value;
             let weights = ProgressKpAbsWeights::new(Arc::from(coefficients));
             assert_eq!(weights.margin, f32::INFINITY);
+            let sum = compute_progresskpabs_sum(&pos, &weights);
+            assert_eq!(weights.bucket_index(&pos, 8), progress_sum_to_bucket(sum, 8));
         }
+        // 全行の 0 番だけが NaN なら、駒の無い駒番号を読まない和は 0 のままになる。
+        let mut coefficients = vec![0.0f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
+        for row in coefficients.chunks_mut(FE_OLD_END) {
+            row[0] = f32::NAN;
+        }
+        let weights = ProgressKpAbsWeights::new(Arc::from(coefficients));
+        assert_eq!(weights.bucket_index(&pos, 8), 4);
     }
 }
