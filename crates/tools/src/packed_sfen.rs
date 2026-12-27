@@ -50,7 +50,7 @@
 use rshogi_core::position::{Position, StaticPosition};
 use rshogi_core::types::{Color, Hand, Move, Piece, PieceType, Square};
 
-/// PSV padding の bit 1: 探索木内の標本（score/result なし、学習は eval 項のみ）。
+/// PSV padding の bit 1: 探索木内の標本（score は静的評価値、result なし、学習は eval 項のみ）。
 /// bit 0 は dual-label PSV の識別に使う。
 pub const PSV_PADDING_TREE_SAMPLE: u8 = 1 << 1;
 
@@ -2228,6 +2228,7 @@ mod tree_sample_tests {
                 side_to_move: pos.side_to_move(),
                 king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
                 game_ply: pos.game_ply(),
+                static_eval: rshogi_core::types::Value::ZERO,
             };
             assert_eq!(pack_tree_sample(&sample), pack_position(&pos));
         }

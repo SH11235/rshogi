@@ -261,7 +261,7 @@ pub(super) fn nnue_evaluate_cached(
     if !eval_hash_enabled() {
         let value = nnue_evaluate(st, pos);
         #[cfg(feature = "search-tree-sample")]
-        sample_tree_position(st, pos);
+        sample_tree_position(st, pos, value);
         return value;
     }
     let key = pos.key();
@@ -271,7 +271,7 @@ pub(super) fn nnue_evaluate_cached(
     let value = nnue_evaluate(st, pos);
     ctx.eval_hash.store(key, value.raw());
     #[cfg(feature = "search-tree-sample")]
-    sample_tree_position(st, pos);
+    sample_tree_position(st, pos, value);
     value
 }
 
@@ -284,12 +284,12 @@ pub(super) fn set_tree_sample_ply(st: &mut SearchState, ply: i32) {
     }
 }
 
-/// NNUE を実際に計算した局面だけを書き出しの対象にする。EvalHash hit は同じ局面の重複になるので除く。
+/// 静的評価を実際に計算した局面だけを書き出しの対象にする。EvalHash hit は同じ局面の重複になるので除く。
 #[cfg(feature = "search-tree-sample")]
 #[inline]
-fn sample_tree_position(st: &mut SearchState, pos: &Position) {
+fn sample_tree_position(st: &mut SearchState, pos: &Position, value: Value) {
     if let Some(sampler) = st.tree_sampler.as_deref_mut() {
-        sampler.on_static_eval(pos);
+        sampler.on_static_eval(pos, value);
     }
 }
 

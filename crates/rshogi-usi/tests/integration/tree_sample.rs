@@ -1,6 +1,6 @@
 //! 探索木の局面の書き出し（`search-tree-sample` feature）の USI 統合テスト。
 //!
-//! - 書き出した PSV が 40 byte の倍数で、評価値・指し手・勝敗が 0、padding が探索木標本であること
+//! - 書き出した PSV が 40 byte の倍数で、評価値が静的評価値、指し手・勝敗が 0、padding が探索木標本であること
 //! - 書き出しの有無で、同じ node 数の探索の最後の段の結果（値・node 数・読み筋）と最善手が変わらないこと
 //!   （探索が消費した node 数そのものの一致は rshogi-core 側のテストが確かめる）
 
@@ -112,7 +112,8 @@ fn tree_sample_writes_psv_records() {
     assert!(!bytes.is_empty(), "標本が 1 局面も書かれていない:\n{stdout}");
     assert_eq!(bytes.len() % 40, 0);
     for record in bytes.as_chunks::<40>().0 {
-        assert_eq!(&record[32..36], &[0, 0, 0, 0], "score と move16 は 0");
+        assert_ne!(&record[32..34], &[0, 0], "score は静的評価値で、0 は使わない");
+        assert_eq!(&record[34..36], &[0, 0], "move16 は 0");
         let game_ply = u16::from_le_bytes([record[36], record[37]]);
         assert!(game_ply >= 1, "探索の root の手数以上");
         assert_eq!(record[38], 0, "game_result は 0");

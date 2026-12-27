@@ -291,7 +291,7 @@ K 回目は指さず、その局面を教師データと評価値のファイル
 ## 探索木内の局面の採取
 
 対局で指された局面とは別に、探索中に NNUE の静的評価を実際に計算した局面を
-確率で採取できます。採取時の評価値や勝敗は記録せず、後から評価値を付けて
+確率で採取できます。採取時の静的評価値を記録し、勝敗は記録しません。後から評価値を付け直して
 トレーナーの eval 項に使う局面を集める用途です。
 
 ビルド時に feature を有効にします（既定では無効）。
@@ -318,14 +318,14 @@ cargo build --release -p tools --bin gensfen --features search-tree-sample
 | フィールド | 値 |
 |---|---|
 | sfen | 採取した局面の PackedSfen（32 byte） |
-| score | 0 |
+| score | 採取時に使用中の評価関数で計算した静的評価値（手番側から見た内部の値。0 は値なしを表すので、ちょうど 0 の局面は 1） |
 | move16 | 0 |
 | game_ply | 探索の root の手数 + 探索の ply（null move も 1 手と数える。u16 の範囲に制限） |
 | game_result | 0 |
 | padding | 2（bit 1 が探索木標本、bit 0 の dual-label 識別とは別） |
 
-score/result の 0 は評価や引き分けの教師ではありません。
-学習前に [rescore_psv](rescore_psv.md) で評価値を付け、padding の bit 1 を解釈して
+score は探索していない静的評価値で、result の 0 は引き分けの教師ではありません。
+学習前に [rescore_psv](rescore_psv.md) で評価値を付け直し、padding の bit 1 を解釈して
 eval 項のみを使うトレーナーで読み込んでください。`rescore_psv` は bit 1 を常に保持し、
 dual-label の bit 0 は `move16` をそのまま出力する場合にだけ引き継ぎます。
 
