@@ -226,6 +226,15 @@ pub(super) fn with_combined_accumulators<const L1: usize, R>(
     } else {
         (acc.get(1), acc.get(0))
     };
+    #[cfg(ls_merged_threat)]
+    if threat == ThreatColumns::Merged {
+        let [us, them] = [us, them].map(|row| {
+            let mut columns = Aligned(*row);
+            super::ft_pair::unpair_columns(&mut columns.0);
+            columns
+        });
+        return f(&us.0, &them.0);
+    }
     #[cfg(feature = "nnue-threat")]
     if threat != ThreatColumns::Absent {
         let (us_threat, them_threat) = if side_to_move == Color::Black {
@@ -263,7 +272,9 @@ pub(super) fn transform_accumulators<const L1: usize, const QA: i16, const SHIFT
         target_feature = "avx2",
         not(all(target_feature = "avx512f", target_feature = "avx512bw"))
     ))]
-    if threat != ThreatColumns::Absent && super::layer_stacks::threat_transform_supported::<L1>() {
+    if !threat.separate_rows(acc, [0, 1])[0].is_empty()
+        && super::layer_stacks::threat_transform_supported::<L1>()
+    {
         let (us, them) = (side_to_move as usize, (!side_to_move) as usize);
         #[cfg(ls_paired_columns)]
         if threat == ThreatColumns::Paired {
@@ -1036,7 +1047,7 @@ impl<
         #[cfg(ls_paired_columns)]
         let unpaired = {
             let mut unpaired = acc.clone();
-            self.feature_transformer.unpair_accumulator(&mut unpaired);
+            self.feature_transformer.unpair_accumulator(pos, &mut unpaired);
             unpaired
         };
         #[cfg(ls_paired_columns)]
@@ -3955,6 +3966,30 @@ mod tests {
             );
             paired
         };
+        // 駒の重みが i8 で、玉の行も駒の一覧から引く特徴量なら、駒と Threat を 1 本にまとめる。
+        #[cfg(ls_merged_threat)]
+        let merged = {
+            let empty = super::super::accumulator::AlignedBox::<i16>::new_zeroed(0);
+            let mut feature_transformer =
+                FeatureTransformerLayerStacks::for_output_transform_tests();
+            feature_transformer.has_threat = use_threat;
+            feature_transformer.weights = super::super::piece_weights::select(empty.into());
+            feature_transformer.pair_columns();
+            let merged = NetworkLayerStacks::<N, FC0_OUT, 30, 32, HalfKaHmMergedSpec, L2> {
+                feature_transformer,
+                layer_stacks: network.layer_stacks.clone(),
+                fv_scale: network.fv_scale,
+                num_buckets: DEFAULT_NUM_BUCKETS,
+                bucket_routing: BucketRouting::NONE,
+                ft_quantization,
+                _ft: PhantomData,
+            };
+            assert_eq!(
+                merged.feature_transformer.threat_columns() == ThreatColumns::Merged,
+                use_threat && super::super::ft_pair::supported::<N>()
+            );
+            merged
+        };
         for _ in 0..8 {
             for perspective in 0..2 {
                 for i in 0..N {
@@ -4035,6 +4070,28 @@ mod tests {
                         "side={side:?}, bucket={bucket}"
                     );
                 }
+                // 駒の累積値に Threat を足し込んだ形でも、評価が一致する。
+                #[cfg(ls_merged_threat)]
+                if merged.feature_transformer.threat_columns() == ThreatColumns::Merged {
+                    let mut encoded = acc.clone();
+                    for perspective in 0..2 {
+                        let threat = *acc.get_threat(perspective);
+                        let row = encoded.get_mut(perspective);
+                        for (value, threat) in row.iter_mut().zip(threat) {
+                            *value = value.wrapping_add(threat);
+                        }
+                        super::super::ft_pair::pair_columns(row);
+                    }
+                    merged.transform_for_l1(&encoded, side, &mut input);
+                    assert_eq!(input, transformed.0, "merged, side={side:?}");
+                    for bucket in 0..DEFAULT_NUM_BUCKETS {
+                        assert_eq!(
+                            merged.evaluate_with_bucket_and_raw(&pos, &encoded, bucket),
+                            network.evaluate_with_bucket_and_raw(&pos, &acc, bucket),
+                            "merged, side={side:?}, bucket={bucket}"
+                        );
+                    }
+                }
                 // 2 列ずつ組にした累積値でも、変換と評価が列ごとの形と一致する。
                 #[cfg(ls_paired_columns)]
                 if paired.feature_transformer.threat_columns() == ThreatColumns::Paired {
@@ -4052,7 +4109,7 @@ mod tests {
                             "paired, side={side:?}, bucket={bucket}"
                         );
                     }
-                    paired.feature_transformer.unpair_accumulator(&mut encoded);
+                    paired.feature_transformer.unpair_accumulator(&pos, &mut encoded);
                     assert_eq!(encoded.accumulation, acc.accumulation);
                     assert_eq!(encoded.threat_accumulation, acc.threat_accumulation);
                 }

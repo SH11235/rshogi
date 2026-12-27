@@ -108,13 +108,14 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
             {
                 let score = match threat {
                     ThreatColumns::Absent => None,
-                    ThreatColumns::Separate => {
-                        self.propagate_accumulators_with_threat::<false, QA, SHIFT>(acc, side)
+                    #[cfg(ls_merged_threat)]
+                    ThreatColumns::Merged => {
+                        self.propagate_merged_accumulators::<QA, SHIFT>(acc, side)
                     }
-                    #[cfg(ls_paired_columns)]
-                    ThreatColumns::Paired => {
-                        self.propagate_accumulators_with_threat::<true, QA, SHIFT>(acc, side)
-                    }
+                    _ if threat.is_paired() => self
+                        .propagate_accumulators_with_threat::<true, QA, SHIFT>(acc, side, threat),
+                    _ => self
+                        .propagate_accumulators_with_threat::<false, QA, SHIFT>(acc, side, threat),
                 };
                 if let Some(score) = score {
                     return score;
@@ -136,16 +137,12 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         if let Some(weights) = &self.fused_weights {
             let (us, them) = (side as usize, (!side) as usize);
             #[cfg(feature = "nnue-threat")]
-            let threats: [&[i16]; 2] = if threat != ThreatColumns::Absent {
-                [acc.get_threat(us), acc.get_threat(them)]
-            } else {
-                [&[]; 2]
-            };
+            let threats = threat.separate_rows(acc, [us, them]);
             #[cfg(not(feature = "nnue-threat"))]
             let threats: [&[i16]; 2] = [&[]; 2];
-            #[cfg(ls_paired_columns)]
-            let paired = threat == ThreatColumns::Paired;
-            #[cfg(not(ls_paired_columns))]
+            #[cfg(feature = "nnue-threat")]
+            let paired = threat.is_paired();
+            #[cfg(not(feature = "nnue-threat"))]
             let paired = false;
             let fc0 = avx2_fused::propagate_l1::<L1, FC0_OUT, QA, SHIFT>(
                 [acc.get(us), acc.get(them)],
@@ -205,6 +202,29 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
     }
 
     #[cfg(all(
+        ls_merged_threat,
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+    ))]
+    #[inline]
+    fn propagate_merged_accumulators<const QA: i16, const SHIFT: i32>(
+        &self,
+        acc: &AccumulatorLayerStacks<L1>,
+        side: crate::types::Color,
+    ) -> Option<i32> {
+        let weights = self.fused_weights.as_ref()?;
+        let fc0 = avx512::fused_paired::<L1, _, QA, SHIFT>(
+            acc.get(side as usize),
+            acc.get((!side) as usize),
+            weights,
+            &self.l1.biases,
+        );
+        Some(self.propagate_from_l1(&fc0, None).0)
+    }
+
+    #[cfg(all(
         feature = "nnue-threat",
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -220,14 +240,16 @@ impl<const L1: usize, const FC0_OUT: usize, const FC1_OUT: usize>
         &self,
         acc: &AccumulatorLayerStacks<L1>,
         side: crate::types::Color,
+        threat: ThreatColumns,
     ) -> Option<i32> {
         let (us, them) = (side as usize, (!side) as usize);
         let weights = self.fused_weights.as_ref()?;
+        let [us_threat, them_threat] = threat.separate_rows(acc, [us, them]);
         let fc0 = avx512::fused_with_threat::<L1, _, PAIRED, QA, SHIFT>(
             acc.get(us),
             acc.get(them),
-            acc.get_threat(us),
-            acc.get_threat(them),
+            us_threat,
+            them_threat,
             weights,
             &self.l1.biases,
         );

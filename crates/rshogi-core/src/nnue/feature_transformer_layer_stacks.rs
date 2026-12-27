@@ -41,7 +41,7 @@ use std::marker::PhantomData;
 mod ls_finny_tests;
 
 #[cfg(feature = "nnue-threat")]
-struct ThreatRefreshBatch {
+pub(super) struct ThreatRefreshBatch {
     indices: [std::mem::MaybeUninit<usize>; 192],
     len: usize,
     first: bool,
@@ -57,8 +57,17 @@ impl ThreatRefreshBatch {
         }
     }
 
+    /// 渡された累積値を 0 から作り直さず、行を足し込む。
+    #[cfg(ls_merged_threat)]
+    pub(super) fn adding() -> Self {
+        Self {
+            first: false,
+            ..Self::new()
+        }
+    }
+
     #[inline]
-    fn push<const N: usize, FT: LsFeatureSpec>(
+    pub(super) fn push<const N: usize, FT: LsFeatureSpec>(
         &mut self,
         ft: &FeatureTransformerLayerStacks<N, FT>,
         accumulation: &mut ThreatAccumulation<N>,
@@ -72,7 +81,7 @@ impl ThreatRefreshBatch {
     }
 
     #[inline]
-    fn flush<const N: usize, FT: LsFeatureSpec>(
+    pub(super) fn flush<const N: usize, FT: LsFeatureSpec>(
         &mut self,
         ft: &FeatureTransformerLayerStacks<N, FT>,
         accumulation: &mut ThreatAccumulation<N>,
@@ -100,7 +109,7 @@ fn feature_index_oob(index: usize, max: usize) -> ! {
 }
 
 #[inline]
-fn append_changed_indices<FT: LsFeatureSpec>(
+pub(super) fn append_changed_indices<FT: LsFeatureSpec>(
     dirty_piece: &DirtyPiece,
     perspective: Color,
     king_sq: crate::types::Square,
@@ -128,7 +137,7 @@ fn append_changed_indices<FT: LsFeatureSpec>(
 }
 
 #[inline]
-fn append_active_indices<FT: LsFeatureSpec>(
+pub(super) fn append_active_indices<FT: LsFeatureSpec>(
     pos: &Position,
     perspective: Color,
     active: &mut IndexList<MAX_ACTIVE_FEATURES>,
@@ -360,7 +369,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             let label = match self.threat_columns() {
                 ThreatColumns::Absent | ThreatColumns::Separate => "FT threat",
                 #[cfg(ls_paired_columns)]
-                ThreatColumns::Paired => "FT threat (paired)",
+                _ => "FT threat (paired)",
             };
             self.threat_weights.share(label);
         }
@@ -392,7 +401,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     /// 累積値の初期値。
     #[inline]
-    fn initial_accumulation(&self) -> &[i16; L1] {
+    pub(super) fn initial_accumulation(&self) -> &[i16; L1] {
         #[cfg(ls_paired_columns)]
         if let Some(biases) = &self.paired_biases {
             return &biases.0;
@@ -416,6 +425,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     #[cfg(feature = "nnue-threat")]
     #[inline]
     pub(super) fn threat_columns(&self) -> ThreatColumns {
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return ThreatColumns::Merged;
+        }
         #[cfg(ls_paired_columns)]
         if self.paired_biases.is_some() {
             return ThreatColumns::Paired;
@@ -423,15 +436,23 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         ThreatColumns::separate(self.has_threat)
     }
 
-    /// 累積値を列ごとの値に戻す。
-    pub fn unpair_accumulator(&self, acc: &mut AccumulatorLayerStacks<L1>) {
+    /// 累積値を、駒と Threat を分けた列ごとの値に戻す。
+    ///
+    /// `acc` は `pos` の累積値であること。
+    pub fn unpair_accumulator(&self, pos: &Position, acc: &mut AccumulatorLayerStacks<L1>) {
         #[cfg(ls_paired_columns)]
         if self.paired_biases.is_some() {
+            #[cfg(ls_merged_threat)]
+            if self.merges_threat() {
+                self.split_merged(pos, acc);
+            }
             for perspective in 0..2 {
                 ft_pair::unpair_columns(acc.get_mut(perspective));
                 ft_pair::unpair_columns(acc.get_threat_mut(perspective));
             }
         }
+        #[cfg(not(ls_merged_threat))]
+        let _ = pos;
         #[cfg(not(ls_paired_columns))]
         let _ = acc;
     }
@@ -900,7 +921,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     #[cfg(feature = "nnue-threat")]
     #[inline]
-    fn refresh_threat_accumulator(
+    pub(super) fn refresh_threat_accumulator(
         &self,
         pos: &Position,
         perspective: Color,
@@ -1606,6 +1627,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     /// アキュムレータを局面から作り直す。
     #[inline]
     pub fn refresh_accumulator(&self, pos: &Position, acc: &mut AccumulatorLayerStacks<L1>) {
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return self.refresh_merged(pos, acc, None);
+        }
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
             .refresh_accumulator(pos, acc));
         #[cfg(feature = "threat-refresh")]
@@ -1621,6 +1646,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc: &mut AccumulatorLayerStacks<L1>,
         prev_acc: &AccumulatorLayerStacks<L1>,
     ) {
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return self.update_merged(pos, dirty_piece, acc, prev_acc, None);
+        }
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
             .update_accumulator(pos, dirty_piece, acc, prev_acc));
         #[cfg(feature = "threat-refresh")]
@@ -1637,6 +1666,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         prev_acc: &AccumulatorLayerStacks<L1>,
         cache: &mut AccumulatorCacheLayerStacks<L1>,
     ) {
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return self.update_merged(pos, dirty_piece, acc, prev_acc, Some(cache));
+        }
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
             .update_accumulator_with_cache(pos, dirty_piece, acc, prev_acc, cache));
         #[cfg(feature = "threat-refresh")]
@@ -1651,6 +1684,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc: &mut AccumulatorLayerStacks<L1>,
         cache: &mut AccumulatorCacheLayerStacks<L1>,
     ) {
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return self.refresh_merged(pos, acc, Some(cache));
+        }
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
             .refresh_accumulator_with_cache(pos, acc, cache));
         #[cfg(feature = "threat-refresh")]
@@ -1671,6 +1708,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         if stack.current().accumulator.computed_accumulation {
             return;
         }
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return self.ensure_merged(pos, stack, cache);
+        }
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
             .ensure_accumulator(pos, stack, cache))
     }
@@ -1682,6 +1723,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         stack: &mut AccumulatorStackLayerStacks<L1>,
         cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
     ) {
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return self.ensure_merged(pos, stack, cache);
+        }
         with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
             .update_with_threat_ancestor(pos, stack, cache))
     }
@@ -1694,6 +1739,10 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         stack: &mut AccumulatorStackLayerStacks<L1>,
         source_idx: usize,
     ) -> bool {
+        #[cfg(ls_merged_threat)]
+        if self.merges_threat() {
+            return self.forward_merged(pos, stack, source_idx);
+        }
         let updated = with_piece_weights!(self.weights, |rows| PieceTransformer { ft: self, rows }
             .forward_update_incremental(pos, stack, source_idx));
         #[cfg(feature = "threat-refresh")]
@@ -3710,7 +3759,9 @@ mod tests {
             }
             let mut paired = separate.clone();
             paired.pair_columns();
-            assert_eq!(paired.threat_columns(), ThreatColumns::Paired);
+            let merged = cfg!(ls_merged_threat) && pack;
+            assert_eq!(paired.threat_columns() == ThreatColumns::Paired, !merged);
+            assert!(paired.threat_columns().is_paired());
             assert_eq!(paired.piece_ft_storage(), separate.piece_ft_storage());
             assert!(paired.piece_weights().eq(separate.piece_weights()));
 
@@ -3744,9 +3795,12 @@ mod tests {
                 {
                     ft.ensure_accumulator(&pos, stack, Some(cache));
                 }
+                let mut refreshed = AccumulatorLayerStacks::new();
+                paired.refresh_accumulator(&pos, &mut refreshed);
                 let expected = &stacks[0].current().accumulator;
                 let mut actual = stacks[1].current().accumulator.clone();
-                paired.unpair_accumulator(&mut actual);
+                assert_eq!(actual.accumulation, refreshed.accumulation, "ply {ply}");
+                paired.unpair_accumulator(&pos, &mut actual);
                 assert_eq!(actual.accumulation, expected.accumulation, "ply {ply}");
                 assert_eq!(actual.threat_accumulation, expected.threat_accumulation, "ply {ply}");
             }

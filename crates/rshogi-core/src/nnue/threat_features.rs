@@ -1250,6 +1250,12 @@ impl<'a> ThreatAncestor<'a> {
         }
     }
 
+    /// 祖先の玉の位置。
+    #[cfg(ls_merged_threat)]
+    pub(crate) fn king_square(&self, color: Color) -> Square {
+        self.kings[color.index()]
+    }
+
     pub(crate) fn undo(&mut self, dirty: &DirtyPiece) {
         for cp in &dirty.changed_piece[..dirty.dirty_num as usize] {
             if let Some(sq) = decode_board_square_fb(cp.new_piece.fb) {
