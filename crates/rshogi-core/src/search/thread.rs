@@ -201,11 +201,14 @@ mod imp {
         }
 
         pub fn clear_histories(&self) {
+            self.start_clearing_histories();
+            self.wait_for_search_finished();
+        }
+
+        /// 各 helper に履歴の初期化を依頼する。完了は wait_for_search_finished で待つ。
+        pub(crate) fn start_clearing_histories(&self) {
             for thread in &self.threads {
                 thread.clear_worker();
-            }
-            for thread in &self.threads {
-                thread.wait_for_search_finished();
             }
         }
 

@@ -962,9 +962,13 @@ impl Search {
     /// 手番反転検出の状態を戻す。
     /// 置換表と EvalHash は `clear_tt` / `clear_eval_hash` で別に消す。
     pub fn clear_for_new_game(&mut self) {
+        // 各 worker の専用履歴は並行して消し、全員の完了後に共有履歴を消す。
+        #[cfg(not(target_arch = "wasm32"))]
+        self.thread_pool.start_clearing_histories();
         if let Some(worker) = &mut self.worker {
             worker.clear();
         }
+        #[cfg(target_arch = "wasm32")]
         self.thread_pool.clear_histories();
         self.thread_pool.wait_for_search_finished();
         // 最初の go までは共有表が設定値で初期化済みで、探索による更新もない。
@@ -3201,6 +3205,21 @@ mod tests {
                         assert!(Arc::ptr_eq(&worker.shared_histories, &shared));
                         assert_eq!(main_initial_value(worker), expected);
                     });
+                }
+
+                // 同じ worker を再利用する対局開始時も、全員の履歴が復元済みであること。
+                let dirty_history = |worker: &mut SearchWorker| {
+                    worker.history.get_mut().main_history.update(Color::Black, Move::NONE, 100);
+                    assert_ne!(main_initial_value(worker), expected);
+                };
+                dirty_history(search.worker.as_mut().unwrap());
+                for thread in search.thread_pool.helper_threads() {
+                    thread.with_worker(dirty_history);
+                }
+                search.clear_for_new_game();
+                assert_eq!(main_initial_value(search.worker.as_mut().unwrap()), expected);
+                for thread in search.thread_pool.helper_threads() {
+                    assert_eq!(thread.with_worker(main_initial_value), expected);
                 }
             })
             .unwrap()
