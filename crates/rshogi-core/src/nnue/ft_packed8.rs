@@ -63,6 +63,73 @@ pub(super) fn refresh<const W: usize>(
     }
 }
 
+#[cfg(all(
+    feature = "nnue-threat",
+    any(test, feature = "layerstack-arch"),
+    target_feature = "avx512bw",
+    target_feature = "avx512f",
+    not(feature = "nnue-psqt"),
+    not(feature = "nnue-effect-bucket")
+))]
+pub(super) fn try_update_chain<const W: usize, const N: usize>(
+    weights: &[i8],
+    source: &[i16; W],
+    output: &mut [i16; W],
+    removed: &IndexList<N>,
+    added: &IndexList<N>,
+    budget: usize,
+) -> bool {
+    let mut sub = [std::ptr::null(); N];
+    let mut add = sub;
+    for (slot, x) in sub.iter_mut().zip(removed.iter()) {
+        *slot = row(weights, W, x).as_ptr();
+    }
+    let mut nr = removed.len();
+    let mut na = 0;
+    // 同じ行の削除と追加を一対ずつ相殺する。加減算は i16 の wrapping。
+    for x in added.iter() {
+        let y = row(weights, W, x).as_ptr();
+        if let Some(j) = sub[..nr].iter().position(|&v| v == y) {
+            nr -= 1;
+            sub[j] = sub[nr];
+        } else {
+            add[na] = y;
+            na += 1;
+        }
+    }
+    if nr + na > budget {
+        return false;
+    }
+    apply_tiles::<8>(Some(source), output, None, &sub[..nr], &add[..na]);
+    true
+}
+
+#[cfg(all(
+    feature = "nnue-threat",
+    any(test, feature = "layerstack-arch"),
+    target_feature = "avx512bw",
+    target_feature = "avx512f",
+    not(feature = "nnue-psqt"),
+    not(feature = "nnue-effect-bucket")
+))]
+#[cfg(test)]
+#[test]
+fn cancellation_respects_multiplicity_and_budget() {
+    const W: usize = 256;
+    let mut weights = [127i8; W * 3];
+    weights[W..2 * W].fill(-128);
+    let mut removed = IndexList::<4>::new();
+    let mut added = IndexList::<4>::new();
+    removed.extend([0, 1, 1]);
+    added.extend([1, 2, 0]);
+    let source = [i16::MAX; W];
+    let mut output = [0; W];
+    assert!(!try_update_chain(&weights, &source, &mut output, &removed, &added, 1));
+    assert_eq!(output, [0; W]);
+    assert!(try_update_chain(&weights, &source, &mut output, &removed, &added, 2));
+    assert_eq!(output, [i16::MAX.wrapping_add(255); W]);
+}
+
 #[inline(always)]
 fn apply_tiles<const REGS: usize>(
     source: Option<&[i16]>,

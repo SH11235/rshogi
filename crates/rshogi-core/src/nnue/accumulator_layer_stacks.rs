@@ -202,6 +202,30 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
         }
     }
 
+    // 変更スロットごとに削除と追加を各 1 行、未登録なら全駒の追加と見積もる。
+    #[cfg(all(
+        any(test, feature = "layerstack-arch"),
+        feature = "nnue-threat",
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "avx512bw",
+        target_feature = "avx512f",
+        not(feature = "nnue-psqt"),
+        not(feature = "nnue-effect-bucket")
+    ))]
+    pub(super) fn estimated_refresh_rows(
+        &self,
+        king: Square,
+        perspective: Color,
+        pieces: &[BonaPiece; PieceNumber::NB],
+    ) -> usize {
+        let entry = &self.entries[king.raw() as usize][perspective.index()];
+        if !entry.valid {
+            return PieceNumber::NB;
+        }
+        super::finny::piece_list_diff_mask(&entry.piece_list, pieces).count_ones() as usize * 2
+    }
+
     /// bias/cache の tile を差分更新し、cache と探索 stack へ同時に書く。
     pub(super) fn refresh_or_cache<FI: Fn(BonaPiece) -> usize, W: PieceWeight>(
         &mut self,

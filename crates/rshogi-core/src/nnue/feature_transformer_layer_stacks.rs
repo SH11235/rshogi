@@ -2071,6 +2071,30 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         let parent = stack.current().previous.filter(|&i| {
             i < stack.current_index() && stack.entry_at(i).accumulator.computed_accumulation
         });
+        // 全幅の駒差分にも使う場合だけ、利きの更新元を先に探す。
+        let find_source = |stack: &AccumulatorStackLayerStacks<L1>| {
+            let mut index = stack.current_index();
+            for step in 1..=4 {
+                let Some(previous) = stack.entry_at(index).previous.filter(|&i| i < index) else {
+                    break;
+                };
+                index = previous;
+                if stack.entry_at(index).accumulator.computed_accumulation {
+                    return (Some(index), step);
+                }
+            }
+            (None, 0)
+        };
+        let early_source = (threat_width(L1) == 1536
+            && cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "avx512bw",
+                target_feature = "avx512f",
+                not(feature = "nnue-psqt"),
+                not(feature = "nnue-effect-bucket")
+            )))
+        .then(|| find_source(stack));
         for perspective in [Color::Black, Color::White] {
             let p = perspective.index();
             let reset = <FT::Set as FeatureSet>::needs_refresh(&dirty, perspective);
@@ -2122,6 +2146,27 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                     }
                 }
             } else {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512f",
+                    not(feature = "nnue-psqt"),
+                    not(feature = "nnue-effect-bucket")
+                ))]
+                if matches!(early_source, Some((Some(_), 2)))
+                    && let Some(weights) = W::packed(self.rows)
+                    && Self::try_update_piece_from_grandparent(
+                        pos,
+                        perspective,
+                        stack,
+                        weights,
+                        cache.as_deref(),
+                    )
+                {
+                    count_update!();
+                    continue;
+                }
                 count_refresh!();
                 let acc = &mut stack.current_mut().accumulator;
                 if let Some(cache) = cache.as_deref_mut() {
@@ -2148,24 +2193,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             }
         }
 
-        // 長い鎖の復元費用を制限し、駒側の Finny 選択とは切り離す。
-        // 計算済みの祖先が無いことが多いので、先に鎖だけを辿り、見つかったときだけ盤面を復元する。
-        let mut index = stack.current_index();
-        let mut source = None;
-        let mut steps = 0;
-        for step in 1..=4 {
-            let Some(previous) =
-                stack.entry_at(index).previous.filter(|&previous| previous < index)
-            else {
-                break;
-            };
-            index = previous;
-            if stack.entry_at(index).accumulator.computed_accumulation {
-                source = Some(index);
-                steps = step;
-                break;
-            }
-        }
+        let (source, steps) = early_source.unwrap_or_else(|| find_source(stack));
         let mut ancestor = threat_features::ThreatAncestor::new(pos);
         let mut index = stack.current_index();
         for _ in 0..steps {
@@ -2245,6 +2273,61 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         if parent.is_none() {
             self.backfill_parent(pos, stack);
         }
+    }
+
+    // 中間局面を具体化せずに駒の差分だけをまとめる。途中で自玉の位置など
+    // 特徴の基準が変わる場合は呼び出し元の Finny に戻す。
+    #[cfg(all(
+        feature = "nnue-threat",
+        any(test, feature = "layerstack-arch"),
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "avx512bw",
+        target_feature = "avx512f",
+        not(feature = "nnue-psqt"),
+        not(feature = "nnue-effect-bucket")
+    ))]
+    fn try_update_piece_from_grandparent(
+        pos: &Position,
+        perspective: Color,
+        stack: &mut AccumulatorStackLayerStacks<L1>,
+        weights: &[i8],
+        cache: Option<&AccumulatorCacheLayerStacks<L1>>,
+    ) -> bool {
+        let mut index = stack.current_index();
+        let mut removed = IndexList::new();
+        let mut added = IndexList::new();
+        let king = pos.king_square(perspective);
+        for _ in 0..2 {
+            let entry = stack.entry_at(index);
+            let dirty = &entry.dirty_piece;
+            if <FT::Set as FeatureSet>::needs_refresh(dirty, perspective)
+                || removed.len().max(added.len()) + dirty.dirty_num as usize > MAX_CHANGED_FEATURES
+            {
+                return false;
+            }
+            append_changed_indices::<FT>(dirty, perspective, king, &mut removed, &mut added);
+            index = entry.previous.expect("walked ancestor path");
+        }
+        let p = perspective.index();
+        let (prev, current) = stack.get_prev_and_current_accumulators(index);
+        let pieces = if perspective == Color::Black {
+            pos.piece_list().piece_list_fb()
+        } else {
+            pos.piece_list().piece_list_fw()
+        };
+        // Finny はキャッシュにも書き戻す。駒 1 枚分（削除と追加）までの超過は許容する。
+        let budget = cache
+            .map_or(PieceNumber::NB, |c| c.estimated_refresh_rows(king, perspective, pieces))
+            + 2;
+        super::ft_packed8::try_update_chain(
+            weights,
+            prev.get(p),
+            current.get_mut(p),
+            &removed,
+            &added,
+            budget,
+        )
     }
 
     /// 計算済みの親を持たない局面を計算した後、逆向きの差分で親の accumulator を書く。
@@ -3584,6 +3667,67 @@ mod tests {
         check::<32>();
         check::<288>();
         check::<1536>();
+    }
+
+    #[cfg(all(
+        feature = "nnue-threat",
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        not(feature = "nnue-psqt"),
+        not(feature = "nnue-effect-bucket")
+    ))]
+    #[test]
+    fn two_ply_packed_update_matches_active_rows() {
+        use crate::movegen::{MoveList, generate_legal};
+
+        const N: usize = 256;
+        let weights: Vec<_> = (0..TestSpec::DIMENSIONS * N)
+            .map(|i| ((i / N * 37 + i * 19) % 255) as i8)
+            .collect();
+        let rebuild = |pos: &Position, side| {
+            let mut active = IndexList::new();
+            append_active_indices::<TestSpec>(pos, side, &mut active);
+            let mut acc = [i16::MAX - 7; N];
+            for row in active.iter() {
+                for (value, &w) in acc.iter_mut().zip(&weights[row * N..][..N]) {
+                    *value = value.wrapping_add(i16::from(w));
+                }
+            }
+            acc
+        };
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let mut stack = AccumulatorStackLayerStacks::<N>::new();
+        let mut updates = 0;
+        for turn in 0..32 {
+            for side in [Color::Black, Color::White] {
+                *stack.current_mut().accumulator.get_mut(side.index()) = rebuild(&pos, side);
+            }
+            for ply in 0..2 {
+                let mut list = MoveList::new();
+                generate_legal(&pos, &mut list);
+                if list.is_empty() {
+                    break;
+                }
+                let mv = list[(turn * 137 + ply * 31) % list.len()];
+                stack.push();
+                stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+            }
+            if stack.current_index() != (turn + 1) * 2 {
+                break;
+            }
+            for side in [Color::Black, Color::White] {
+                if PieceTransformer::<N, TestSpec, i8>::try_update_piece_from_grandparent(
+                    &pos, side, &mut stack, &weights, None,
+                ) {
+                    updates += 1;
+                    assert_eq!(stack.current().accumulator.get(side.index()), &rebuild(&pos, side));
+                }
+            }
+        }
+        assert!(updates > 0);
     }
 
     #[cfg(feature = "nnue-threat")]
