@@ -1106,6 +1106,59 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         }
     }
 
+    /// 256 列なら先後の 16 本を同時に保持し、親の読み出しから差分適用までを一度で済ませる。
+    #[cfg(all(
+        feature = "nnue-threat",
+        feature = "threat-width-256",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw"
+    ))]
+    #[inline]
+    fn try_update_threat_pair(
+        &self,
+        source: &[[i16; 256]; 2],
+        output: &mut [[i16; 256]; 2],
+        removed: &[IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
+        added: &[IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
+    ) -> bool {
+        if removed[0].len() != removed[1].len() || added[0].len() != added[1].len() {
+            return false;
+        }
+        use std::arch::x86_64::*;
+        // SAFETY: cfg で AVX-512F/BW と幅 256 を保証。各行と累積値の 32 列を
+        // 非整列で 8 回読み書きし、全て 0..256 に収まる。先後の行数は上で確認済み。
+        unsafe {
+            let mut sums = [[_mm512_setzero_si512(); 8]; 2];
+            for (side, row) in sums.iter_mut().zip(source) {
+                for (i, v) in side.iter_mut().enumerate() {
+                    *v = _mm512_loadu_si512(row.as_ptr().add(i * 32).cast());
+                }
+            }
+            macro_rules! apply {
+                ($rows:ident, $op:ident) => {
+                    for (black, white) in $rows[0].iter().zip($rows[1].iter()) {
+                        for (side, index) in sums.iter_mut().zip([black, white]) {
+                            let row = self.threat_weight_row(index);
+                            for (i, v) in side.iter_mut().enumerate() {
+                                let w = _mm256_loadu_si256(row.as_ptr().add(i * 32).cast());
+                                *v = $op(*v, _mm512_cvtepi8_epi16(w));
+                            }
+                        }
+                    }
+                };
+            }
+            apply!(removed, _mm512_sub_epi16);
+            apply!(added, _mm512_add_epi16);
+            for (side, row) in sums.iter().zip(output) {
+                for (i, v) in side.iter().enumerate() {
+                    _mm512_storeu_si512(row.as_mut_ptr().add(i * 32).cast(), *v);
+                }
+            }
+        }
+        true
+    }
+
     /// `source` から `removed` の行を引き、`added` の行を足した値を `accumulation` に書く。
     ///
     /// 写し・減算・加算を tile ごとに register 上で済ませ、accumulator の往復を 1 回にする。
@@ -2152,6 +2205,24 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                 #[cfg(feature = "king-features")]
                 if !fused {
                     current.pin_rows = prev.pin_rows;
+                }
+                #[cfg(all(
+                    feature = "nnue-threat",
+                    feature = "threat-width-256",
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw"
+                ))]
+                if p == Color::Black.index()
+                    && !refresh[Color::White.index()]
+                    && self.try_update_threat_pair(
+                        &prev.threat_accumulation,
+                        &mut current.threat_accumulation,
+                        &removed,
+                        &added,
+                    )
+                {
+                    break;
                 }
                 let threat = current.get_threat_mut(p);
                 self.apply_threat_rows_from_source(
@@ -3861,6 +3932,51 @@ mod tests {
         check::<768>();
         check::<1024>();
         check::<1536>();
+    }
+
+    #[cfg(all(
+        feature = "nnue-threat",
+        feature = "threat-width-256",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw"
+    ))]
+    #[test]
+    fn threat_pair_matches_both_perspectives_and_rejects_uneven_lists() {
+        let mut ft = FeatureTransformerLayerStacks::<768, TestSpec>::for_output_transform_tests();
+        let mut weights = AlignedBox::<i8>::new_zeroed(256 * 7);
+        for (i, w) in weights.iter_mut().enumerate() {
+            *w = ((i as u32).wrapping_mul(0x9e37_79b9) >> 24) as i8;
+        }
+        ft.threat_weights = weights.into();
+        let source = [[i16::MAX; 256], [i16::MIN; 256]];
+        for (n, m) in [
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (3, 5),
+            (MAX_CHANGED_THREAT_FEATURES, 2),
+        ] {
+            let rows = |len: usize, offset: usize| {
+                let mut indices = IndexList::<MAX_CHANGED_THREAT_FEATURES>::new();
+                indices.extend((0..len).map(|i| (i + offset) % 7));
+                indices
+            };
+            let removed = [rows(n, 1), rows(n, 3)];
+            let added = [rows(m, 4), rows(m, 2)];
+            let mut result = [[0; 256]; 2];
+            assert!(ft.try_update_threat_pair(&source, &mut result, &removed, &added));
+            for p in 0..2 {
+                let mut expected = [0; 256];
+                ft.apply_threat_rows_from_source(&source[p], &mut expected, &removed[p], &added[p]);
+                assert_eq!(result[p], expected);
+            }
+            let uneven = [rows(0, 0), rows(1, 1)];
+            let before = result;
+            assert!(!ft.try_update_threat_pair(&source, &mut result, &uneven, &added));
+            assert!(!ft.try_update_threat_pair(&source, &mut result, &removed, &uneven));
+            assert_eq!(result, before);
+        }
     }
 
     #[cfg(feature = "nnue-psqt")]
