@@ -11,11 +11,14 @@ use std::sync::{Arc, Mutex};
 use rshogi_core::search::{Search, TreeSample};
 
 /// 1 回の探索で積む標本の上限。超えた分は捨てる（探索の後半の局面から落ちる）。
-pub(crate) const TREE_SAMPLE_CAPACITY: usize = 65_536;
+pub(crate) const TREE_SAMPLE_CAPACITY: usize = 524_288;
 
 /// PSV の padding の bit 1。探索木の標本を示す。
 const PSV_PADDING_TREE_SAMPLE: u8 = 1 << 1;
 const PSV_SIZE: usize = 40;
+/// 1 ファイルの長さの目安。書き込みの後にこの長さ以上なら閉じ、次の探索から新しいファイルに書く。
+/// 長く動くプロセスの標本を、閉じたファイルから順に転送して消せるようにする。
+const ROTATE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// 書き出しの設定。
 #[derive(Debug, Default)]
@@ -144,9 +147,9 @@ fn write_restoring(
     }
 }
 
-/// プロセスごとに 1 つ作る PSV ファイル。
+/// PSV ファイルへの書き出し。`ROTATE_BYTES` に達するたびに新しいファイルへ切り替える。
 ///
-/// 名前に pid と起動時刻を入れ、`create_new` で作る。複数の機械が同じ共有フォルダへ書いても、
+/// 名前に pid とファイルを作った時刻を入れ、`create_new` で作る。複数の機械が同じ共有フォルダへ書いても、
 /// pid が再利用されても、別のファイルの途中へ追記しない。書き込みに失敗したら、最後に成功した
 /// 位置まで切り詰めて 40 byte の境界を保つ。戻せないときは、以後書かない。
 #[derive(Debug)]
@@ -159,6 +162,8 @@ pub(crate) struct TreeSampleSink {
     len: u64,
     /// 切り詰めに失敗して、境界を保てなくなった。
     broken: bool,
+    /// この長さ以上になったらファイルを閉じる。
+    rotate_bytes: u64,
 }
 
 impl TreeSampleSink {
@@ -169,6 +174,7 @@ impl TreeSampleSink {
             path: None,
             len: 0,
             broken: false,
+            rotate_bytes: ROTATE_BYTES,
         }
     }
 
@@ -210,10 +216,16 @@ impl TreeSampleSink {
                 .map_err(|err| format!("cannot create a file in {}: {err}", self.dir.display()))?;
             self.file = Some(file);
             self.path = Some(path);
+            self.len = 0;
         }
         let file = self.file.as_mut().expect("opened above");
         match write_restoring(file, &mut self.len, &bytes) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if self.len >= self.rotate_bytes {
+                    self.file = None;
+                }
+                Ok(())
+            }
             Err(err) => {
                 if matches!(err, WriteError::Unrestored { .. }) {
                     self.broken = true;
@@ -273,6 +285,19 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    fn startpos_sample() -> TreeSample {
+        let mut pos = Position::new();
+        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
+            .expect("sfen");
+        TreeSample {
+            board: std::array::from_fn(|i| pos.piece_on(Square::from_u8(i as u8).expect("square"))),
+            hands: [pos.hand(Color::Black), pos.hand(Color::White)],
+            side_to_move: pos.side_to_move(),
+            king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
+            game_ply: pos.game_ply(),
+        }
+    }
+
     /// 先頭から `fail_after` byte だけ書いて失敗する、メモリ上のファイル。
     struct FlakyFile {
         data: Vec<u8>,
@@ -325,17 +350,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rshogi_tree_sink_{}", std::process::id()));
         let mut sink = TreeSampleSink::new(dir.clone());
         sink.broken = true;
-        let mut pos = Position::new();
-        pos.set_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
-            .expect("sfen");
-        let sample = TreeSample {
-            board: std::array::from_fn(|i| pos.piece_on(Square::from_u8(i as u8).expect("square"))),
-            hands: [pos.hand(Color::Black), pos.hand(Color::White)],
-            side_to_move: pos.side_to_move(),
-            king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
-            game_ply: pos.game_ply(),
-        };
-        assert!(sink.append(&[sample]).is_err());
+        assert!(sink.append(&[startpos_sample()]).is_err());
         assert!(!dir.exists(), "壊れた後はファイルも作らない");
+    }
+
+    #[test]
+    fn sink_starts_a_new_file_once_the_limit_is_reached() {
+        let dir = std::env::temp_dir().join(format!("rshogi_tree_rotate_{}", std::process::id()));
+        let mut sink = TreeSampleSink::new(dir.clone());
+        sink.rotate_bytes = 2 * PSV_SIZE as u64;
+        for count in [1, 1, 3, 1] {
+            sink.append(&vec![startpos_sample(); count]).expect("append");
+        }
+        let mut sizes: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").metadata().expect("metadata").len())
+            .collect();
+        sizes.sort_unstable();
+        drop(sink);
+        std::fs::remove_dir_all(&dir).expect("remove dir");
+        let size = PSV_SIZE as u64;
+        assert_eq!(sizes, [size, 2 * size, 3 * size], "1 探索の標本は 2 つのファイルに分けない");
     }
 }
