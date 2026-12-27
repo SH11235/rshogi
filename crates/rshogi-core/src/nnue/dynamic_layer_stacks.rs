@@ -552,6 +552,7 @@ impl DynamicLayerStacksNetwork {
         let current = stack.current;
         for perspective in [Color::Black, Color::White] {
             self.refresh_perspective(pos, perspective, stack, rows);
+            self.refresh_threat(pos, perspective, stack);
         }
         stack.computed[current] = true;
     }
@@ -588,7 +589,6 @@ impl DynamicLayerStacksNetwork {
                     );
                 }
             }
-            self.refresh_threat(pos, perspective, stack);
             return;
         }
 
@@ -713,7 +713,6 @@ impl DynamicLayerStacksNetwork {
         }
         cache.piece_lists[entry].copy_from_slice(piece_list);
         cache.valid[entry] = true;
-        self.refresh_threat(pos, perspective, stack);
     }
 
     fn refresh_threat(
@@ -742,6 +741,58 @@ impl DynamicLayerStacksNetwork {
         );
     }
 
+    /// 駒の更新とは独立に、計算済みの祖先から両視点の利きの差分を一度に求める。
+    #[cfg(feature = "nnue-threat")]
+    fn update_threat(&self, pos: &Position, stack: &mut DynamicLayerStacksStack, source: usize) {
+        use super::threat_features::{ThreatAncestor, append_threat_endpoint_diff};
+
+        if self.threat_dimensions == 0 {
+            return;
+        }
+        let mut ancestor = ThreatAncestor::new(pos);
+        for dirty in stack.dirty[source + 1..=stack.current].iter().rev() {
+            ancestor.undo(dirty);
+        }
+        let mut removed = std::array::from_fn(|_| IndexList::new());
+        let mut added = std::array::from_fn(|_| IndexList::new());
+        let ok = append_threat_endpoint_diff(&ancestor, &mut removed, &mut added);
+        let width = self.spec.l1;
+        for perspective in [Color::Black, Color::White] {
+            if !ok || !ancestor.same_mirror(perspective) {
+                self.refresh_threat(pos, perspective, stack);
+                continue;
+            }
+            let p = perspective.index();
+            let start = (stack.current * 2 + p) * width;
+            let prev = (source * 2 + p) * width;
+            let (before, after) = stack.threat_accumulations.split_at_mut(start);
+            let dst = &mut after[..width];
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if super::ft_packed8::can_tile_threat(removed[p].len(), added[p].len()) {
+                super::ft_packed8::update_threat(
+                    &self.threat_weights,
+                    &before[prev..prev + width],
+                    dst,
+                    &removed[p],
+                    &added[p],
+                );
+                continue;
+            }
+            dst.copy_from_slice(&before[prev..prev + width]);
+            let row = |i: usize| &self.threat_weights[i * width..(i + 1) * width];
+            for i in removed[p].iter() {
+                for (a, &w) in dst.iter_mut().zip(row(i)) {
+                    *a = a.wrapping_sub(i16::from(w));
+                }
+            }
+            for i in added[p].iter() {
+                for (a, &w) in dst.iter_mut().zip(row(i)) {
+                    *a = a.wrapping_add(i16::from(w));
+                }
+            }
+        }
+    }
+
     pub(crate) fn ensure(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) {
         if stack.computed[stack.current] {
             return;
@@ -762,14 +813,17 @@ impl DynamicLayerStacksNetwork {
 
         if stack.computed[stack.current - 1] {
             self.update_from_previous(pos, stack, rows);
+            #[cfg(feature = "nnue-threat")]
+            self.update_threat(pos, stack, stack.current - 1);
             return;
         }
 
-        if self.threat_dimensions == 0
-            && !matches!(self.feature, RuntimeLsFeature::EffectBucket(_))
+        if !matches!(self.feature, RuntimeLsFeature::EffectBucket(_))
             && let Some(source) = stack.find_usable_accumulator(4)
             && self.forward_update(pos, stack, source, rows)
         {
+            #[cfg(feature = "nnue-threat")]
+            self.update_threat(pos, stack, source);
             return;
         }
 
@@ -825,7 +879,6 @@ impl DynamicLayerStacksNetwork {
                 let (removed, added) = changes.as_ref().expect("non-EffectBucket feature");
                 self.apply_psqt_changes(curr, removed, added);
             }
-            self.refresh_threat(pos, perspective, stack);
         }
         stack.computed[current] = true;
     }
@@ -2708,10 +2761,8 @@ mod tests {
     }
 
     #[cfg(feature = "nnue-threat")]
-    #[test]
-    fn threat_updates_match_full_refresh_after_single_and_batched_moves() {
+    fn weighted_threat_network() -> DynamicLayerStacksNetwork {
         use crate::nnue::threat_features::THREAT_DIMENSIONS;
-
         let mut net = weighted_test_network();
         net.threat_dimensions = THREAT_DIMENSIONS;
         let mut threat_weights = AlignedBox::<i8>::new_zeroed(THREAT_DIMENSIONS * net.spec.l1);
@@ -2719,7 +2770,13 @@ mod tests {
             *weight = (i * 37 % 251) as i8;
         }
         net.threat_weights = threat_weights.into();
+        net
+    }
 
+    #[cfg(feature = "nnue-threat")]
+    #[test]
+    fn threat_updates_match_full_refresh_after_single_and_batched_moves() {
+        let net = weighted_threat_network();
         let mut pos = Position::new();
         pos.set_sfen(SFEN_HIRATE).unwrap();
         let mut single = net.new_stack();
@@ -2751,6 +2808,26 @@ mod tests {
                 assert_eq!(batched.test_threat(), fresh.test_threat());
                 assert_current_accumulators_equal(&batched, &fresh, net.spec.l1);
             }
+        }
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    #[test]
+    fn threat_updates_across_mirror_boundary_match_refresh() {
+        let net = weighted_threat_network();
+        let mut pos = Position::new();
+        pos.set_sfen("4k4/9/2p6/2P6/9/9/9/9/4K4 b - 1").unwrap();
+        let mut stack = net.new_stack();
+        net.ensure(&pos, &mut stack);
+        for text in ["5i6i", "5a4a", "6i5i", "4a5a"] {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            assert!(pos.is_legal(mv));
+            stack.push(pos.do_move(mv, pos.gives_check(mv)));
+            net.ensure(&pos, &mut stack);
+            let mut fresh = net.new_stack();
+            net.refresh(&pos, &mut fresh);
+            assert_eq!(stack.test_threat(), fresh.test_threat());
+            assert_current_accumulators_equal(&stack, &fresh, net.spec.l1);
         }
     }
 
