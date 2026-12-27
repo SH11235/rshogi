@@ -441,15 +441,19 @@ jobs:
           done
           # DenseConcat の評価経路と、静的な Threat edition の FT の更新は、この edition のビルドでしか
           # コンパイルされない。
+          # 駒と Threat の累積値を 1 本にまとめるのは全幅 (threat) だけなので、部分幅と両方を実行する。
           for isa in haswell:hsw icelake-server:icx; do
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=${isa%:*}"
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -${isa#*:} --"
-            echo "::group::$isa DenseConcat"
-            cargo test -p rshogi-core --lib --target x86_64-unknown-linux-gnu --no-default-features \
-              --features edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-threat512 -- \
-              nnue::dense_concat nnue::ls_l1_kernel:: nnue::ft_pair:: \
-              nnue::feature_transformer_layer_stacks:: nnue::network_layer_stacks:: || failed+=("$isa DenseConcat")
-            echo "::endgroup::"
+            for threat in threat512 threat; do
+              echo "::group::$isa DenseConcat $threat"
+              cargo test -p rshogi-core --lib --target x86_64-unknown-linux-gnu --no-default-features \
+                --features "edition-layerstacks-dense-concat-halfka_hm_merged-1536x16x64-$threat" -- \
+                nnue::dense_concat nnue::ls_l1_kernel:: nnue::ft_pair:: \
+                nnue::feature_transformer_layer_stacks:: nnue::network_layer_stacks:: \
+                || failed+=("$isa DenseConcat $threat")
+              echo "::endgroup::"
+            done
           done
           if [ ${#failed[@]} -ne 0 ]; then
             echo "::error::失敗した ISA: ${failed[*]}"

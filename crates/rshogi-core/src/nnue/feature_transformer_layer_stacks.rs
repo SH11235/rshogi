@@ -3761,7 +3761,7 @@ mod tests {
             paired.pair_columns();
             let merged = cfg!(ls_merged_threat) && pack;
             assert_eq!(paired.threat_columns() == ThreatColumns::Paired, !merged);
-            assert!(paired.threat_columns().is_paired());
+            assert_ne!(paired.threat_columns(), ThreatColumns::Separate);
             assert_eq!(paired.piece_ft_storage(), separate.piece_ft_storage());
             assert!(paired.piece_weights().eq(separate.piece_weights()));
 
