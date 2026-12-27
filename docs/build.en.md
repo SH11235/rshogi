@@ -33,7 +33,7 @@ For crates.io publishing and engine release procedures, see [RELEASING.md](../RE
   For models that select from 9 buckets based on the relative rank of both kings,
   specify only `setoption name LS_BUCKET_MODE value kingrank9`,
   keeping `LS_PROGRESS_BUCKETS=0` and leaving `LS_PROGRESS_COEFF` unset.
-  Whether the `nnue-progress-diff` feature is enabled does not change whether routing settings are required. Single HalfKX presets
+  Single HalfKX presets
   (`edition-halfkp-*` /
   `edition-halfka_hm_merged-*`, etc.) do not use the LS path and do not require this.
   Place models in `$SHOGI_DATA/nnue/` and progress coefficients in `$SHOGI_DATA/progress/`.
@@ -143,8 +143,8 @@ KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket modes.
 For dimension ranges and format constraints, see [NNUE Supported Architectures](nnue-supported-architectures.en.md).
 
 In builds where static slots coexist, non-extended nets with matching FT and dimensions are loaded with the static implementation.
-The generic implementation is used when PSQT, Threat, effect buckets, `ls_bucket=` specification, prepacked, architecture override, or
-`nnue-progress-diff` is enabled. You can check the implementation via
+The generic implementation is used when PSQT, Threat, effect buckets, `ls_bucket=` specification, prepacked weights,
+or an architecture override is in use. You can check the implementation via
 `NNUE LayerStack implementation=static|dynamic` in the rshogi-usi load log.
 
 On the other hand, family / specific presets continue to use the const-generic implementation. For tournaments, selfplay,
@@ -232,7 +232,7 @@ Builds a preset edition layered with opt-in features orthogonal to the edition a
 - `edition-*` (specify editions with `--edition`)
 - Edition components: features bundled by any preset edition of rshogi-core
   (`mode-*` / `layerstack-arch` / `ft-*` / `layerstacks-<dims>` / `nnue-psqt` /
-  `nnue-threat` / `nnue-effect-bucket` / `nnue-progress-diff`, etc.).
+  `nnue-threat` / `nnue-effect-bucket`, etc.).
   Select the corresponding preset via `--edition` to avoid creating a binary whose actual configuration mismatches its edition name.
 - NNUE architecture families: names starting with `threat-profile-*` / `threat-width-*` / `effect-bucket-*` are rejected
   by family regardless of whether they are bundled in a preset (since they change Threat dimensions or EffectBucket shape,
@@ -475,7 +475,6 @@ cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-102
 
 For nets with Threat, choose the edition that matches the FT width and the header's `ThreatWidth`.
 The full-width rows apply when `ThreatWidth` is omitted or explicitly set to the FT width.
-The editions with FT widths 1536, 2304, and 3072 listed in this section include `nnue-progress-diff`.
 
 | FT width | Threat width | edition |
 |---:|---:|---|
@@ -506,8 +505,6 @@ LayerStacks-DenseConcat activates all 16 outputs of `fc_0` and passes 160 elemen
 
 For models with `Head=DenseConcat,` in the header, use a fixed edition matching the FT type, FT width, and Threat width.
 HalfKaMerged presets exist only for FT width 1024 / 1536 with Threat 512; all other presets are for HalfKaHmMerged.
-All configurations include `nnue-progress-diff`.
-
 | Threat | xtask preset for 1024-16-64 | xtask preset for 1536-16-64 | xtask preset for 2304-16-64 |
 |---|---|---|---|
 | None | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |

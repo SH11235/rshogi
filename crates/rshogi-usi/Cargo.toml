@@ -63,8 +63,6 @@ threat-profile-compact-symdedup = ["rshogi-core/threat-profile-compact-symdedup"
 threat-profile-compact-direct = ["rshogi-core/threat-profile-compact-direct"]
 threat-profile-cross-side = ["rshogi-core/threat-profile-cross-side"]
 threat-refresh = ["rshogi-core/threat-refresh"]
-# NNUE progresskpabs 差分更新最適化（L0=1536 系 / L0=3072 で有効、L0=768/512 で退行）
-nnue-progress-diff = ["rshogi-core/nnue-progress-diff"]
 # 探索経路で有限パス権を扱う。USI の PassRights 系 option を探索へ反映するにはこれが必要。
 search-pass-rules = ["rshogi-core/search-pass-rules"]
 # 廃止予定の互換用。現在は何もしない。

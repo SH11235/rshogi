@@ -249,7 +249,6 @@ struct Snapshot {
     accumulation: Vec<i16>,
     psqt: Vec<i32>,
     threat: Vec<i16>,
-    progress: Option<u32>,
 }
 
 #[cfg(not(feature = "nnue-runtime-dimensions"))]
@@ -267,10 +266,6 @@ fn layer_snapshot<const N: usize>(
         threat: accumulator.threat_accumulation.iter().flatten().copied().collect(),
         #[cfg(not(feature = "nnue-threat"))]
         threat: Vec::new(),
-        #[cfg(feature = "nnue-progress-diff")]
-        progress: entry.computed_progress.then(|| entry.progress_sum.to_bits()),
-        #[cfg(not(feature = "nnue-progress-diff"))]
-        progress: None,
     }
 }
 
@@ -308,7 +303,6 @@ fn snapshot(evaluator: &SearchEvaluator) -> Snapshot {
             accumulation: stack.test_accumulation().to_vec(),
             psqt: stack.test_psqt().to_vec(),
             threat: stack.test_threat().to_vec(),
-            progress: None,
         },
         _ => unreachable!("LayerStacks 以外の評価器"),
     }

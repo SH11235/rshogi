@@ -32,7 +32,7 @@ crates.io publish と engine release の公開手順は [RELEASING.md](../RELEAS
   両玉の相対段で 9 bucket を選ぶモデルでは
   `setoption name LS_BUCKET_MODE value kingrank9` のみを指定し、
   `LS_PROGRESS_BUCKETS=0`、`LS_PROGRESS_COEFF` 未指定にする。
-  `nnue-progress-diff` feature の有無によって routing 設定の要否は変わらない。HalfKX 単一 preset
+  HalfKX 単一 preset
   (`edition-halfkp-*` /
   `edition-halfka_hm_merged-*` 等) は LS 経路を通らないので不要。
   モデルは `$SHOGI_DATA/nnue/`、進行度係数は `$SHOGI_DATA/progress/` に用意する。
@@ -142,8 +142,8 @@ KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket mode を扱う。
 寸法の範囲や形式の制約は [NNUE 対応表](./nnue-supported-architectures.md)を参照。
 
 静的 slot が併存する build では、対応する FT と寸法の拡張なし net を静的実装で読む。
-PSQT・Threat・effect bucket・`ls_bucket=` 指定、prepacked、architecture override、
-`nnue-progress-diff` 有効時は汎用実装を使う。rshogi-usi の読み込みログの
+PSQT・Threat・effect bucket・`ls_bucket=` 指定、prepacked、architecture override では
+汎用実装を使う。rshogi-usi の読み込みログの
 `NNUE LayerStack implementation=static|dynamic` で実装を確認できる。
 
 一方、family / specific preset は従来どおり const-generic 実装を使う。大会、selfplay、
@@ -232,7 +232,7 @@ Edition とは独立したオプトインの feature (`mimalloc` / `prepacked-nn
 - `edition-*` (edition は `--edition` で指定する)
 - edition の構成部品: rshogi-core のいずれかの preset edition が bundle する feature
   (`mode-*` / `layerstack-arch` / `ft-*` / `layerstacks-<dims>` / `nnue-psqt` /
-  `nnue-threat` / `nnue-effect-bucket` / `nnue-progress-diff` 等)。
+  `nnue-threat` / `nnue-effect-bucket` 等)。
   edition 名と実際の構成が食い違う binary を作らないため、該当 preset を `--edition` で選ぶ
 - NNUE 構造の family: `threat-profile-*` / `threat-width-*` / `effect-bucket-*` で始まる名前は、preset に
   束ねられているかによらず family ごと拒否する (Threat 次元や EffectBucket の形を変える
@@ -477,7 +477,6 @@ cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-102
 
 Threat 付きの net は、FT 幅とヘッダーの `ThreatWidth` に合う edition を選ぶ。
 全幅の行には `ThreatWidth` 省略時と FT 幅を明記した場合が該当する。
-この節で挙げる FT 幅 1536・2304・3072 の edition には `nnue-progress-diff` が含まれる。
 
 | FT 幅 | Threat 幅 | edition |
 |---:|---:|---|
@@ -511,8 +510,6 @@ LayerStacks-DenseConcat は、`fc_0` の 16 出力すべてを活性化し、`fc
 
 ヘッダーに `Head=DenseConcat,` があるモデルには、FT の種類・FT 幅・Threat 幅に合う固定 edition を使います。
 HalfKaMerged の preset は、FT 幅 1024 / 1536・Threat 幅 512 のものだけです。ほかの preset はすべて HalfKaHmMerged 用です。
-
-すべての構成に `nnue-progress-diff` が含まれます。
 
 | Threat | 1024-16-64 の xtask preset | 1536-16-64 の xtask preset | 2304-16-64 の xtask preset |
 |---|---|---|---|

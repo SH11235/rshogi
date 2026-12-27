@@ -45,12 +45,13 @@ use super::net_delta::{
 };
 #[cfg(feature = "layerstack-arch")]
 use super::network_layer_stacks::{LayerStacksNetwork, peek_layer_stacks_header};
+use super::piece_list::PieceNumber;
 use super::spec::{Activation, FeatureSet};
 #[cfg(feature = "halfkx-arch")]
 use super::stats::{count_already_computed, count_refresh, count_update};
 use crate::eval::material;
 use crate::position::Position;
-use crate::types::{Color, PieceType, Value};
+use crate::types::{Color, PieceType, Square, Value};
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::mem::size_of;
@@ -217,17 +218,101 @@ static LAYER_STACK_PROGRESS_BUCKETS: AtomicUsize = AtomicUsize::new(0);
 static LAYER_STACK_PROGRESS_KP_ABS_ZERO_WEIGHTS: [f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS] =
     [0.0; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
 
-static LAYER_STACK_PROGRESS_KP_ABS_WEIGHTS: RwLock<Option<Arc<[f32]>>> = RwLock::new(None);
+static LAYER_STACK_PROGRESS_KP_ABS_WEIGHTS: RwLock<ProgressKpAbsWeights> =
+    RwLock::new(ProgressKpAbsWeights::ZERO);
 
 /// progresskpabs 係数の不変スナップショット。再設定・reset 後も取得時の係数を保持する。
 #[derive(Clone)]
-pub struct ProgressKpAbsWeights(Option<Arc<[f32]>>);
+pub struct ProgressKpAbsWeights {
+    weights: Option<Arc<[f32]>>,
+    /// 加算順の違う 2 つの和 [`compute_progresskpabs_sum`] と `reordered_sum` の差の上限。
+    margin: f32,
+}
 
 impl std::ops::Deref for ProgressKpAbsWeights {
     type Target = [f32];
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_deref().unwrap_or(&LAYER_STACK_PROGRESS_KP_ABS_ZERO_WEIGHTS)
+        self.weights.as_deref().unwrap_or(&LAYER_STACK_PROGRESS_KP_ABS_ZERO_WEIGHTS)
+    }
+}
+
+impl ProgressKpAbsWeights {
+    const ZERO: Self = Self {
+        weights: None,
+        margin: 0.0,
+    };
+
+    fn new(weights: Arc<[f32]>) -> Self {
+        Self {
+            margin: Self::margin(&weights),
+            weights: Some(weights),
+        }
+    }
+
+    /// n 個の f32 を足した和の誤差は、どの順に足しても `(n - 1)u・Σ|w|` (u = 2^-24) にほぼ収まる。
+    /// 2 つの和の誤差と、閾値と比べる前の丸めを合わせて `2n・u・n・max|w|` で抑える。
+    fn margin(weights: &[f32]) -> f32 {
+        // `reordered_sum` は無い駒 (番号 0) の係数も足すので、0 でない係数では使えない。
+        let missing_piece_is_zero = weights.iter().step_by(FE_OLD_END).all(|&w| w == 0.0);
+        if !missing_piece_is_zero || weights.iter().any(|w| !w.is_finite()) {
+            return f32::INFINITY;
+        }
+        let terms = (2 * PieceNumber::KING as usize) as f32;
+        let max = weights.iter().fold(0.0, |max: f32, w| max.max(w.abs()));
+        terms * terms * f32::EPSILON * max
+    }
+
+    /// [`compute_layer_stack_progresskpabs_bucket_index`] と同じ bucket を返す。
+    ///
+    /// 和の丸めで bucket が変わりうるほど閾値に近いときだけ、決まった順で足し直す。
+    #[inline]
+    pub(crate) fn bucket_index(&self, pos: &Position, num_buckets: usize) -> usize {
+        let sum = self.reordered_sum(pos);
+        let bucket = progress_sum_to_bucket(sum - self.margin, num_buckets);
+        // 係数が非有限だと和が NaN になり、両端の bucket がそろって 0 になりうる。
+        if self.margin.is_finite()
+            && bucket == progress_sum_to_bucket(sum + self.margin, num_buckets)
+        {
+            bucket
+        } else {
+            self.bucket_index_near_threshold(pos, num_buckets)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bucket_index_near_threshold(&self, pos: &Position, num_buckets: usize) -> usize {
+        progress_sum_to_bucket(compute_progresskpabs_sum(pos, self), num_buckets)
+    }
+
+    /// 玉以外の 38 枚の係数を、駒番号の順に 4 列に分けて足す。
+    #[inline]
+    fn reordered_sum(&self, pos: &Position) -> f32 {
+        let row = |king: Square| {
+            let start = king.index() * FE_OLD_END;
+            &self[start..start + FE_OLD_END]
+        };
+        let black = row(pos.king_square(Color::Black));
+        let white = row(pos.king_square(Color::White).inverse());
+        let weight = |row: &[f32], piece: BonaPiece| {
+            let index = piece.value() as usize;
+            debug_assert!(index < row.len());
+            // SAFETY: row の長さは FE_OLD_END。PieceList の玉以外の駒番号に入る BonaPiece は、
+            // 盤上の駒も持ち駒も無い駒 (0) も FE_OLD_END 未満。
+            unsafe { *row.get_unchecked(index) }
+        };
+        let pieces = pos.piece_list();
+        let fb = pieces.piece_list_fb()[..PieceNumber::KING as usize].as_chunks::<2>().0;
+        let fw = pieces.piece_list_fw()[..PieceNumber::KING as usize].as_chunks::<2>().0;
+        let mut sums = [0.0f32; 4];
+        for (fb, fw) in fb.iter().zip(fw) {
+            sums[0] += weight(black, fb[0]);
+            sums[1] += weight(white, fw[0]);
+            sums[2] += weight(black, fb[1]);
+            sums[3] += weight(white, fw[1]);
+        }
+        (sums[0] + sums[1]) + (sums[2] + sums[3])
     }
 }
 
@@ -400,12 +485,10 @@ pub(crate) fn layer_stack_routing_test_guard() -> std::sync::MutexGuard<'static,
 /// LayerStacks progresskpabs 係数の所有権付きスナップショットを取得する。
 /// 未設定時は全ゼロを参照し、set/reset 後も取得済みの値は変わらない。
 pub fn get_layer_stack_progress_kpabs_weights() -> ProgressKpAbsWeights {
-    ProgressKpAbsWeights(
-        LAYER_STACK_PROGRESS_KP_ABS_WEIGHTS
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
-    )
+    LAYER_STACK_PROGRESS_KP_ABS_WEIGHTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// LayerStacks progresskpabs 係数を設定する。既存の探索stackへの反映にはresetが必要。
@@ -418,10 +501,10 @@ pub fn set_layer_stack_progress_kpabs_weights(weights: Box<[f32]>) -> Result<(),
         ));
     }
 
-    let snapshot = Arc::from(weights);
+    let snapshot = ProgressKpAbsWeights::new(Arc::from(weights));
     *LAYER_STACK_PROGRESS_KP_ABS_WEIGHTS
         .write()
-        .map_err(|_| "progresskpabs weights lock poisoned")? = Some(snapshot);
+        .map_err(|_| "progresskpabs weights lock poisoned")? = snapshot;
     crate::eval::changed();
     Ok(())
 }
@@ -429,7 +512,8 @@ pub fn set_layer_stack_progress_kpabs_weights(weights: Box<[f32]>) -> Result<(),
 /// LayerStacks progresskpabs 係数を全ゼロへ戻す。取得済みのsnapshotは元の係数を保持する。
 pub fn reset_layer_stack_progress_kpabs_weights() {
     crate::eval::changed();
-    *LAYER_STACK_PROGRESS_KP_ABS_WEIGHTS.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAYER_STACK_PROGRESS_KP_ABS_WEIGHTS.write().unwrap_or_else(|e| e.into_inner()) =
+        ProgressKpAbsWeights::ZERO;
 }
 
 // =============================================================================
@@ -469,10 +553,9 @@ fn layer_stacks_uses_static_slot<R: Read + Seek>(
     arch_override: NNUEArchitectureOverride,
     packed: bool,
 ) -> io::Result<bool> {
-    // progress-diff と effect は静的側の評価が汎用側と異なり得る。
+    // effect は静的側の評価が汎用側と異なり得る。
     // override と packed は専用の読み込み経路で解釈する。
-    if cfg!(feature = "nnue-progress-diff")
-        || cfg!(feature = "nnue-effect-bucket")
+    if cfg!(feature = "nnue-effect-bucket")
         || !matches!(arch_override, NNUEArchitectureOverride::Auto)
         || packed
     {
@@ -1644,71 +1727,6 @@ pub fn compute_progresskpabs_sum(pos: &Position, weights: &[f32]) -> f32 {
     sum
 }
 
-/// progress_sum から DirtyPiece の変化分を差分更新
-///
-/// 玉が動いていない場合にのみ使用可能。
-/// DirtyPiece の ExtBonaPiece.fb/fw は progresskpabs と同じ BonaPiece 体系。
-#[cfg(all(feature = "nnue-progress-diff", any(feature = "layerstack-arch", test)))]
-#[inline]
-pub fn update_progresskpabs_sum_diff(
-    prev_sum: f32,
-    dirty_piece: &super::accumulator::DirtyPiece,
-    sq_bk: usize,
-    sq_wk: usize,
-    weights: &[f32],
-) -> f32 {
-    // SAFETY: sq_bk, sq_wk は king_square().index() で 0..81 の範囲。
-    // weights の長さは 81 * FE_OLD_END であり、(sq + 1) * FE_OLD_END <= weights.len()。
-    debug_assert!(sq_bk < 81, "sq_bk out of range: {sq_bk}");
-    debug_assert!(sq_wk < 81, "sq_wk out of range: {sq_wk}");
-    debug_assert_eq!(
-        weights.len(),
-        SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS,
-        "progresskpabs weights length mismatch"
-    );
-    let weights_b = unsafe { weights.get_unchecked(sq_bk * FE_OLD_END..(sq_bk + 1) * FE_OLD_END) };
-    let weights_w = unsafe { weights.get_unchecked(sq_wk * FE_OLD_END..(sq_wk + 1) * FE_OLD_END) };
-    let mut sum = prev_sum;
-    for i in 0..dirty_piece.dirty_num as usize {
-        debug_assert!(i < dirty_piece.changed_piece.len());
-        // SAFETY: dirty_num は最大 2 であり、changed_piece は [ChangedBonaPiece; 2]。
-        let changed = unsafe { dirty_piece.changed_piece.get_unchecked(i) };
-
-        // old の寄与を引く
-        let old_fb = changed.old_piece.fb;
-        if old_fb != BonaPiece::ZERO {
-            let idx = old_fb.value() as usize;
-            debug_assert!(idx < weights_b.len());
-            // SAFETY: BonaPiece の値は FE_OLD_END 未満であり、weights_b の長さは FE_OLD_END。
-            sum -= unsafe { *weights_b.get_unchecked(idx) };
-        }
-        let old_fw = changed.old_piece.fw;
-        if old_fw != BonaPiece::ZERO {
-            let idx = old_fw.value() as usize;
-            debug_assert!(idx < weights_w.len());
-            // SAFETY: BonaPiece の値は FE_OLD_END 未満であり、weights_w の長さは FE_OLD_END。
-            sum -= unsafe { *weights_w.get_unchecked(idx) };
-        }
-
-        // new の寄与を足す
-        let new_fb = changed.new_piece.fb;
-        if new_fb != BonaPiece::ZERO {
-            let idx = new_fb.value() as usize;
-            debug_assert!(idx < weights_b.len());
-            // SAFETY: BonaPiece の値は FE_OLD_END 未満であり、weights_b の長さは FE_OLD_END。
-            sum += unsafe { *weights_b.get_unchecked(idx) };
-        }
-        let new_fw = changed.new_piece.fw;
-        if new_fw != BonaPiece::ZERO {
-            let idx = new_fw.value() as usize;
-            debug_assert!(idx < weights_w.len());
-            // SAFETY: BonaPiece の値は FE_OLD_END 未満であり、weights_w の長さは FE_OLD_END。
-            sum += unsafe { *weights_w.get_unchecked(idx) };
-        }
-    }
-    sum
-}
-
 /// progress_sum から bucket index を計算（閾値比較のみ）
 ///
 /// 戻り値は `[0, num_buckets)`。
@@ -2026,11 +2044,6 @@ pub fn get_network() -> Option<Arc<NNUENetwork>> {
 ///
 /// `LayerStacksNetwork::prepare_accumulator_for_eval()` と `evaluate_with_bucket()` に委譲する。
 /// AccumulatorCaches（Finny Tables）を使用して refresh を高速化する。
-///
-/// `nnue-progress-diff` feature 有効時は progresskpabs モードで差分更新を試み、
-/// 得られた bucket をそのまま評価に渡す。
-/// Threat なし環境では +3〜4% NPS、Threat あり環境では cache 圧迫で退行するため
-/// 運用モデルに応じて明示指定する。
 #[cfg(feature = "layerstack-arch")]
 #[inline(always)]
 pub(crate) fn update_and_evaluate_layer_stacks_cached(
@@ -2064,105 +2077,10 @@ pub(crate) fn update_and_evaluate_layer_stacks_cached(
                 num_buckets <= stored_buckets,
                 "LayerStacks progress routing uses {num_buckets} buckets, but the network stores only {stored_buckets}"
             );
-            #[cfg(feature = "nnue-progress-diff")]
-            match stack {
-                #[cfg(feature = "layerstacks-1536x15x32")]
-                LayerStacksAccStack::L1536x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-1536x31x32")]
-                LayerStacksAccStack::L1536x32x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-768x15x32")]
-                LayerStacksAccStack::L768x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-768x7x32")]
-                LayerStacksAccStack::L768x8x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-512x15x32")]
-                LayerStacksAccStack::L512x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-1024x15x32")]
-                LayerStacksAccStack::L1024x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-3072x15x32")]
-                LayerStacksAccStack::L3072x16x32(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-1024x15x64")]
-                LayerStacksAccStack::L1024x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-2304x15x64")]
-                LayerStacksAccStack::L2304x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(ls_dense_concat_dedicated)]
-                LayerStacksAccStack::LargeDenseConcat(s) => {
-                    ensure_progress_bucket(pos, s, num_buckets)
-                }
-                #[cfg(feature = "layerstacks-3072x15x64")]
-                LayerStacksAccStack::L3072x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(feature = "layerstacks-1536x15x64")]
-                LayerStacksAccStack::L1536x16x64(s) => ensure_progress_bucket(pos, s, num_buckets),
-                #[cfg(not(any(
-                    feature = "layerstacks-1536x15x32",
-                    feature = "layerstacks-1536x31x32",
-                    feature = "layerstacks-768x15x32",
-                    feature = "layerstacks-768x7x32",
-                    feature = "layerstacks-512x15x32",
-                    feature = "layerstacks-1024x15x32",
-                    feature = "layerstacks-3072x15x32",
-                    feature = "layerstacks-1024x15x64",
-                    ls_dense_concat_dedicated,
-                    feature = "layerstacks-2304x15x64",
-                    feature = "layerstacks-3072x15x64",
-                    feature = "layerstacks-1536x15x64"
-                )))]
-                _ => unreachable!("no LayerStacks variant enabled"),
-            }
-            #[cfg(not(feature = "nnue-progress-diff"))]
-            compute_layer_stack_progresskpabs_bucket_index(
-                pos,
-                pos.side_to_move(),
-                stack.progress_kpabs_weights(),
-                num_buckets,
-            )
+            stack.progress_kpabs_weights().bucket_index(pos, num_buckets)
         }
     };
     net.evaluate_with_bucket(pos, stack, bucket)
-}
-
-/// progresskpabs の progress_sum を計算済みにして bucket index を返す
-///
-/// 差分更新が可能な場合（前局面が計算済み、玉移動なし）は DirtyPiece の差分で O(1) 更新。
-/// それ以外は全駒スキャンにフォールバック。
-#[cfg(all(feature = "nnue-progress-diff", feature = "layerstack-arch"))]
-#[inline]
-fn ensure_progress_bucket<const L1: usize>(
-    pos: &Position,
-    stack: &mut super::accumulator_layer_stacks::AccumulatorStackLayerStacks<L1>,
-    num_buckets: usize,
-) -> usize {
-    if !stack.current().computed_progress {
-        let current_entry = stack.current();
-        let dirty = &current_entry.dirty_piece;
-        let king_moved = dirty.king_moved[0] || dirty.king_moved[1];
-
-        if !king_moved
-            && let Some(prev_idx) = current_entry.previous
-            && stack.entry_at(prev_idx).computed_progress
-        {
-            let prev_sum = stack.entry_at(prev_idx).progress_sum;
-            let sq_bk = pos.king_square(Color::Black).index();
-            let sq_wk = pos.king_square(Color::White).inverse().index();
-            let new_sum = update_progresskpabs_sum_diff(
-                prev_sum,
-                dirty,
-                sq_bk,
-                sq_wk,
-                stack.progress_kpabs_weights(),
-            );
-            let entry = stack.current_mut();
-            entry.progress_sum = new_sum;
-            entry.computed_progress = true;
-        }
-
-        if !stack.current().computed_progress {
-            let sum = compute_progresskpabs_sum(pos, stack.progress_kpabs_weights());
-            let entry = stack.current_mut();
-            entry.progress_sum = sum;
-            entry.computed_progress = true;
-        }
-    }
-    progress_sum_to_bucket(stack.current().progress_sum, num_buckets)
 }
 
 /// HalfKaHmMerged アキュムレータを更新して評価（内部実装）
@@ -3165,7 +3083,6 @@ mod tests {
         feature = "layerstack-arch",
         feature = "layerstacks-1536x15x32",
         feature = "ft-halfka_hm_merged",
-        not(feature = "nnue-progress-diff"),
         not(feature = "nnue-effect-bucket")
     ))]
     #[test]
@@ -3234,63 +3151,92 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "nnue-progress-diff")]
+    /// 係数と手順を変えながら、並べ替えた和で選ぶ bucket を全駒から計算した bucket と比べる。
     #[test]
-    fn test_progresskpabs_diff_update() {
+    fn reordered_progress_sum_selects_same_bucket() {
+        use crate::movegen::{MoveList, generate_legal};
         use crate::nnue::constants::DEFAULT_NUM_BUCKETS;
-        use crate::types::Move;
 
-        // ランダムな重みを生成（固定シード）
-        let mut weights = vec![0.0f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
-        let mut rng: u64 = 12345;
-        for w in weights.iter_mut() {
-            // 簡易 xorshift
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
-            *w = ((rng as i64 % 1000) as f32) / 1000.0;
-        }
-
-        let mut pos = Position::new();
-        pos.set_sfen(SFEN_HIRATE).unwrap();
-
-        // 初期局面での全駒スキャン sum
-        let sum0 = compute_progresskpabs_sum(&pos, &weights);
-
-        // いくつかの手を実行して差分更新と全計算を比較
-        let moves_usi = [
-            "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b",
-        ];
-        let mut prev_sum = sum0;
-
-        for &mv_str in &moves_usi {
-            let mv = Move::from_usi(mv_str).expect("valid move");
-            let gives_check = pos.gives_check(mv);
-            let dirty = pos.do_move(mv, gives_check);
-
-            // 全駒スキャンによる正解値
-            let expected_sum = compute_progresskpabs_sum(&pos, &weights);
-            let expected_bucket = progress_sum_to_bucket(expected_sum, DEFAULT_NUM_BUCKETS);
-
-            if dirty.king_moved[0] || dirty.king_moved[1] {
-                // 玉が動いた場合は差分更新不可（全計算にフォールバック）
-                prev_sum = expected_sum;
-            } else {
-                // 差分更新
-                let sq_bk = pos.king_square(Color::Black).index();
-                let sq_wk = pos.king_square(Color::White).inverse().index();
-                let diff_sum =
-                    update_progresskpabs_sum_diff(prev_sum, &dirty, sq_bk, sq_wk, &weights);
-                let diff_bucket = progress_sum_to_bucket(diff_sum, DEFAULT_NUM_BUCKETS);
-
-                assert!(
-                    (diff_sum - expected_sum).abs() < 1e-5,
-                    "sum mismatch after {mv_str}: diff={diff_sum}, expected={expected_sum}"
-                );
-                assert_eq!(diff_bucket, expected_bucket, "bucket mismatch after {mv_str}");
-
-                prev_sum = diff_sum;
+            rng
+        };
+        let mut near_threshold = 0;
+        // 小さい係数では和が中央の閾値 0 に集まり、足し直す経路を通りやすい。
+        for scale in [1e-6f32, 0.3, 4.0] {
+            let mut coefficients = vec![0.0f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
+            for (i, w) in coefficients.iter_mut().enumerate() {
+                if i % FE_OLD_END != 0 {
+                    *w = scale * ((next() % 20001) as f32 / 10000.0 - 1.0);
+                }
+            }
+            let weights = ProgressKpAbsWeights::new(Arc::from(coefficients));
+            assert!(weights.margin.is_finite());
+            for sfen in [
+                SFEN_HIRATE,
+                // 二枚落ち。駒番号の一部に駒が無い。
+                "lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/9/LNSGKGSNL w - 1",
+            ] {
+                for _ in 0..20 {
+                    let mut pos = Position::new();
+                    pos.set_sfen(sfen).unwrap();
+                    for _ in 0..100 {
+                        let exact = compute_progresskpabs_sum(&pos, &weights);
+                        let sum = weights.reordered_sum(&pos);
+                        assert!((exact - sum).abs() <= weights.margin, "{exact} {sum}");
+                        let expected = progress_sum_to_bucket(exact, DEFAULT_NUM_BUCKETS);
+                        assert_eq!(weights.bucket_index(&pos, DEFAULT_NUM_BUCKETS), expected);
+                        near_threshold += usize::from(
+                            progress_sum_to_bucket(sum - weights.margin, DEFAULT_NUM_BUCKETS)
+                                != progress_sum_to_bucket(
+                                    sum + weights.margin,
+                                    DEFAULT_NUM_BUCKETS,
+                                ),
+                        );
+                        let mut moves = MoveList::new();
+                        generate_legal(&pos, &mut moves);
+                        if moves.is_empty() {
+                            break;
+                        }
+                        let mv = moves.as_slice()[next() as usize % moves.len()];
+                        let gives_check = pos.gives_check(mv);
+                        pos.do_move(mv, gives_check);
+                    }
+                }
             }
         }
+        assert!(near_threshold > 0, "足し直す経路を通っていない");
+    }
+
+    #[test]
+    fn unusable_progress_coefficients_always_use_exact_sum() {
+        // 二枚落ち。駒の無い駒番号は係数 0 番を指す。
+        let mut pos = Position::new();
+        pos.set_sfen("lnsgkgsnl/9/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL w - 1")
+            .unwrap();
+        for (index, value) in [
+            (0, 0.5),
+            (0, f32::NAN),
+            (3 * FE_OLD_END, 0.5),
+            (7, f32::NAN),
+            (7, f32::INFINITY),
+        ] {
+            let mut coefficients = vec![0.0f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
+            coefficients[index] = value;
+            let weights = ProgressKpAbsWeights::new(Arc::from(coefficients));
+            assert_eq!(weights.margin, f32::INFINITY);
+            let sum = compute_progresskpabs_sum(&pos, &weights);
+            assert_eq!(weights.bucket_index(&pos, 8), progress_sum_to_bucket(sum, 8));
+        }
+        // 全行の 0 番だけが NaN なら、駒の無い駒番号を読まない和は 0 のままになる。
+        let mut coefficients = vec![0.0f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
+        for row in coefficients.chunks_mut(FE_OLD_END) {
+            row[0] = f32::NAN;
+        }
+        let weights = ProgressKpAbsWeights::new(Arc::from(coefficients));
+        assert_eq!(weights.bucket_index(&pos, 8), 4);
     }
 }

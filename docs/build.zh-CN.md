@@ -22,7 +22,7 @@
 - Rust toolchain（stable，以 `rust-toolchain.toml` 中的指定为准）
 - Linux / macOS / Windows。在 x86_64 平台的 Windows / Linux 上，由于 `.cargo/config.toml` 中配置了 `target-cpu=native`，构建时会使用适配当前构建机 CPU 的指令集。如需分发到其他机器，请使用适配目标运行 CPU 的配置进行构建。并行搜索不强制要求 AVX2。
 - NNUE 模型需另行准备（启动时通过 `setoption name EvalFile value <path>` 指定）
-- 运行 **LayerStack (LS) 系列 preset**（`edition-layerstacks*` 以及 `edition-universal`）时，需显式指定与模型匹配的 bucket routing。对于 `progresskpabs` 模型，请指定以下选项：`setoption name LS_BUCKET_MODE value progresskpabs`、`setoption name LS_PROGRESS_BUCKETS value <训练时的 bucket 数>`、`setoption name LS_PROGRESS_COEFF value <progress.bin path>`（bucket 数为 1 时无需指定）。对于根据双方玉将的相对段选择 9 个 bucket 的模型，仅需指定 `setoption name LS_BUCKET_MODE value kingrank9`，保持 `LS_PROGRESS_BUCKETS=0` 且不指定 `LS_PROGRESS_COEFF`。是否需要配置 routing 与是否启用 `nnue-progress-diff` feature 无关。HalfKX 单一 preset（`edition-halfkp-*` / `edition-halfka_hm_merged-*` 等）不经过 LS 路径，因此无需这些设置。请将模型放置在 `$SHOGI_DATA/nnue/`，将进度系数放置在 `$SHOGI_DATA/progress/`。包括 `progresskpabsq16` 在内的各方式差异及配置条件，请参阅 [NNUE 支持表](nnue-supported-architectures.zh-CN.md#分桶方式的设置)。
+- 运行 **LayerStack (LS) 系列 preset**（`edition-layerstacks*` 以及 `edition-universal`）时，需显式指定与模型匹配的 bucket routing。对于 `progresskpabs` 模型，请指定以下选项：`setoption name LS_BUCKET_MODE value progresskpabs`、`setoption name LS_PROGRESS_BUCKETS value <训练时的 bucket 数>`、`setoption name LS_PROGRESS_COEFF value <progress.bin path>`（bucket 数为 1 时无需指定）。对于根据双方玉将的相对段选择 9 个 bucket 的模型，仅需指定 `setoption name LS_BUCKET_MODE value kingrank9`，保持 `LS_PROGRESS_BUCKETS=0` 且不指定 `LS_PROGRESS_COEFF`。HalfKX 单一 preset（`edition-halfkp-*` / `edition-halfka_hm_merged-*` 等）不经过 LS 路径，因此无需这些设置。请将模型放置在 `$SHOGI_DATA/nnue/`，将进度系数放置在 `$SHOGI_DATA/progress/`。包括 `progresskpabsq16` 在内的各方式差异及配置条件，请参阅 [NNUE 支持表](nnue-supported-architectures.zh-CN.md#分桶方式的设置)。
 
 ## 典型工作流
 
@@ -110,7 +110,7 @@ preset edition 是用于唯一确定网络架构 + LayerStack 配置 + activatio
 
 `edition-universal` 的通用实现会根据 HalfKX 和 LayerStacks 的维度动态配置缓冲区和 dense layer。HalfKX 优先匹配已知的 payload 大小，未匹配时使用文件头中的维度。LayerStacks 则使用文件头中的维度。因此，无需每增加一种新维度就新增 Cargo feature 和二进制文件。支持 HalfKP / HalfKaSplit / HalfKaMerged / HalfKaHmSplit / HalfKaHmMerged、HalfKX 的 CReLU / SCReLU / PairwiseCReLU、LayerStacks 的 PSQT / Threat profile 0 / EffectBucket，以及 KingRank9 / ProgressKPAbs / ProgressKPAbsQ16 bucket mode。维度范围和格式限制请参阅 [NNUE 支持表](nnue-supported-architectures.zh-CN.md)。
 
-在静态 slot 共存的构建中，对于匹配对应 FT 和维度的无扩展网络，会使用静态实现加载。当使用 PSQT、Threat、effect bucket、指定 `ls_bucket=`、prepacked、architecture override 或启用 `nnue-progress-diff` 时，则会使用通用实现。可通过 rshogi-usi 加载日志中的 `NNUE LayerStack implementation=static|dynamic` 确认当前使用的实现。
+在静态 slot 共存的构建中，对于匹配对应 FT 和维度的无扩展网络，会使用静态实现加载。当使用 PSQT、Threat、effect bucket、指定 `ls_bucket=`、prepacked 或 architecture override 时，则会使用通用实现。可通过 rshogi-usi 加载日志中的 `NNUE LayerStack implementation=static|dynamic` 确认当前使用的实现。
 
 另一方面，family / specific preset 仍沿用原有的 const-generic 实现。在比赛、selfplay、SPRT 等长时间使用同一模型的场景下，请选择可以获得 SIMD 优化并消除 dispatch 开销的 specific preset。universal 的目标是模型兼容性与分发体积，而非替代固定 edition。
 
@@ -175,7 +175,7 @@ cargo xtask build [--edition <preset>[,<preset>...]] [--all-presets]
 - rshogi-usi 中不存在的名称
 - `default`（xtask 会通过 `--no-default-features` 将 edition 固定为 1 个）
 - `edition-*`（edition 应通过 `--edition` 指定）
-- edition 的组成部分：rshogi-core 中任意 preset edition 所包含的 feature（`mode-*` / `layerstack-arch` / `ft-*` / `layerstacks-<dims>` / `nnue-psqt` / `nnue-threat` / `nnue-effect-bucket` / `nnue-progress-diff` 等）。为避免构建出 edition 名称与实际配置不符的二进制文件，请通过 `--edition` 选择对应的 preset
+- edition 的组成部分：rshogi-core 中任意 preset edition 所包含的 feature（`mode-*` / `layerstack-arch` / `ft-*` / `layerstacks-<dims>` / `nnue-psqt` / `nnue-threat` / `nnue-effect-bucket` 等）。为避免构建出 edition 名称与实际配置不符的二进制文件，请通过 `--edition` 选择对应的 preset
 - NNUE 结构所属的 family：以 `threat-profile-*` / `threat-width-*` / `effect-bucket-*` 开头的名称，无论是否已包含在 preset 中，都会按整个 family 拒绝（因为会改变 Threat 维度或 EffectBucket 的形态，只能通过 edition 选择；同时也能防止因新增 preset 而改变可接受的名称范围）
 
 feature 之间的互斥关系（如 `mimalloc` 与 `allocation-stats` 等）不会由 xtask 检查，而是留到 cargo build 时报错检出。
@@ -380,7 +380,6 @@ cargo run --release -p xtask -- build --edition layerstacks-halfka_hm_merged-102
 
 对于带有 Threat 的网络，请选择与 FT 宽度及文件头中的 `ThreatWidth` 相匹配的 edition。
 “全宽”一行适用于省略 `ThreatWidth`，或显式指定其等于 FT 宽度的情况。
-本节列出的 FT 宽度为 1536、2304、3072 的 edition 均包含 `nnue-progress-diff`。
 
 | FT 宽度 | Threat 宽度 | edition |
 |---:|---:|---|
@@ -409,8 +408,6 @@ LayerStacks-DenseConcat 会对 `fc_0` 的全部 16 个输出进行激活，并�
 
 对于文件头包含 `Head=DenseConcat,` 的模型，请使用与 FT 类型、FT 宽度和 Threat 宽度相匹配的固定 edition。
 HalfKaMerged 仅提供 FT 宽度 1024 / 1536 且 Threat 512 的 preset，其余 preset 均用于 HalfKaHmMerged。
-所有配置均包含 `nnue-progress-diff`。
-
 | Threat | 1024-16-64 的 xtask preset | 1536-16-64 的 xtask preset | 2304-16-64 的 xtask preset |
 |---|---|---|---|
 | 无 | `layerstacks-dense-concat-halfka_hm_merged-1024x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-1536x16x64-none` | `layerstacks-dense-concat-halfka_hm_merged-2304x16x64-none` |

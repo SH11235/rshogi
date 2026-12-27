@@ -191,7 +191,7 @@ cargo build --release -p tools --bin rescore_psv --target-dir target/rescore-ls1
 
 上の 2 つのビルドでは、水匠5 と progresskpabs の LayerStacks のモデルを深さ 9 の探索でリスコアした出力が、既定のビルドと byte 単位で一致しました。`gensfen` も同じ feature のビルドで、progresskpabs の LayerStacks 1536x16x32 のモデルと同じ seed の対局から、既定のビルドと同じ教師局面を出しました（並列の対局では出力の順が変わるので、局面の集合で比べました）。ほかの構成で同じ値になることは試験していないので、教師を作る前に少数の局面で既定のビルドと出力を比べてください。
 
-HalfKX は rshogi-core の preset edition (`rshogi-core/edition-halfkp-crelu` など、`cargo xtask list-editions` で一覧) を指定しても同じビルドになります。LayerStacks の preset のうち寸法が 1536 / 2304 / 3072 系のものは `nnue-progress-diff` を含み、progresskpabs の bucket を f32 の差分更新で求めます。全駒から計算する既定のビルドとは丸めが違うので、progresskpabs のモデルでは bucket の境界付近の局面で評価値が変わります。既定のビルドと同じ値が要る教師のリスコアでは、これらの preset を使わないでください。
+HalfKX は rshogi-core の preset edition (`rshogi-core/edition-halfkp-crelu` など、`cargo xtask list-editions` で一覧) を指定しても同じビルドになります。
 
 静的 LayerStacks を直接読む診断ツール (`bench_nnue_eval` 等) も同じ構成でビルドするときは、LayerStacks の行の `rshogi-core/layerstack-arch` を tools の `layerstack-arch` に替えます。preset に足すときは、tools の `layerstack-arch` と、preset と同じサイズ・FT の slot を tools の feature
 (`layerstacks-<サイズ>` / `ft-<FT>`、`rshogi-core/` を付けない) で指定します。サイズは shortcut を除いた数え方に従います。実寸法との対応は [NNUE 対応表](../../../docs/nnue-supported-architectures.md#layerstacks) を参照してください。

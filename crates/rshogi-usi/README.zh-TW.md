@@ -41,7 +41,6 @@ rshogi-usi
 - 若上述原始碼有尚未 commit 的變更（已追蹤的檔案），會加上 `-dirty`
 - 在已啟用的 feature 中，除了已確認不會改變搜尋與評估結果的項目外，其餘會依名稱順序附在 `+` 後方（判定邏輯位於 `crates/rshogi-core/build/result_features.rs` 與 `crates/rshogi-usi/build/source_version.rs`，新增的 feature 預設會被附加）
 - 若找不到 git、git 執行失敗（例如遭 `safe.directory` 拒絕等），或並非在 git 工作樹的最上層建置，則為 `unknown`
-- `nnue-progress-diff` 也在會被附加的項目之列，因此即使是相同的原始碼，universal edition 與將其納入的 specific preset 所建置出的版本也會不同
 - 針對 CPU 的最佳化（target-cpu、SIMD、build profile）不包含在版本中
 
 搜尋期間收到 `isready` 時，不會停止搜尋，而是直接回傳 `readyok`。清除 TT / EvalHash 以及準備模型與開局庫，會在待機狀態下收到 `isready` 時進行。請依照 USI 規格，先停止搜尋再傳送 `setoption`，接著透過 `isready` 套用設定。

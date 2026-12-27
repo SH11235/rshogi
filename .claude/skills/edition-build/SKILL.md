@@ -1,6 +1,6 @@
 ---
 name: edition-build
-description: "rshogi engine の preset edition build と NNUE format 互換性管理。xtask で多数の architecture variant (HalfKP / HalfKA / HalfKA_HM、LayerStack 1536x15x32 / 3072x15x64 等の build サイズ名 (網羅は `cargo xtask list-editions`)、PSQT / Threat / progress-diff) を build し engines/ 配下に配置する。古い engine binary が新 NNUE ckpt format (`Unknown NNUE version: 0x...`) を load できない場合の rebuild 手順、preset から外れた手動 cargo build 時の feature 表、build profile (release / production) 選択基準を扱う。「engine build」「edition build」「format 互換性」「Unknown NNUE version」「preset 一覧」等のリクエストに使用する。"
+description: "rshogi engine の preset edition build と NNUE format 互換性管理。xtask で多数の architecture variant (HalfKP / HalfKA / HalfKA_HM、LayerStack 1536x15x32 / 3072x15x64 等の build サイズ名 (網羅は `cargo xtask list-editions`)、PSQT / Threat) を build し engines/ 配下に配置する。古い engine binary が新 NNUE ckpt format (`Unknown NNUE version: 0x...`) を load できない場合の rebuild 手順、preset から外れた手動 cargo build 時の feature 表、build profile (release / production) 選択基準を扱う。「engine build」「edition build」「format 互換性」「Unknown NNUE version」「preset 一覧」等のリクエストに使用する。"
 user-invocable: true
 ---
 
@@ -60,7 +60,7 @@ cargo run --release -p xtask -- build \
 `rshogi-usi-<edition>+<feature>[+<feature>...]` (feature は名前順) になり、meta.toml に
 `features = [...]` が記録される。追加なしの build とは別ファイルになるので上書きしない。
 指定できるのは rshogi-usi の `[features]` にある opt-in feature だけで、`default` /
-`edition-*` / edition の構成部品 (`layerstack-arch` / `nnue-psqt` / `nnue-progress-diff`
+`edition-*` / edition の構成部品 (`layerstack-arch` / `nnue-psqt` / `nnue-threat`
 等、preset が bundle する feature) / NNUE 構造の family (`threat-profile-*` /
 `effect-bucket-*`、preset に束ねられていない member も含む) は拒否される。
 詳細は `docs/build.md`。
@@ -166,9 +166,6 @@ feature は 5 カテゴリの組み合わせ:
 4. **拡張 / 最適化**: PSQT や Threat を使うモデルに合わせて `nnue-psqt` / `nnue-threat` を指定する。
    部分幅の Threat (`threat-width-*`) には幅ごとのサイズ制限があり、`mode-specific` と `layerstack-arch` が要る
    (`nnue-runtime-dimensions` とは併用できない)。
-   `mode-*` を指定する build では、`nnue-progress-diff` には `mode-specific` と
-   `1536x15x32` / `1536x31x32` / `3072x15x32` / `2304x15x64` / `3072x15x64` /
-   `1536x15x64` のいずれかが必要 (`crates/rshogi-core/build/checks.rs`)。
 5. **Threat profile** (Threat 使用時に任意で 1 つ): `threat-profile-same-class` (id1) /
    `threat-profile-same-class-major-pawn` (id2) / `threat-profile-step-attacker` (id3) /
    `threat-profile-full-symdedup` (id4、dims は full と同一) /
@@ -241,7 +238,7 @@ LayerStack の新しい固定サイズや edition を足したら、対局評価
 (`1536x15x64` など) にある最適化が新しい構成でも有効かを確かめる。
 
 - 洗い出す: L1 の融合カーネル (`ls_l1_kernel.rs` の対応条件)、build の組み合わせ検査で大きさごとに
-  許している feature (`build/checks.rs`、`nnue-progress-diff` 等)、prepacked・融合用の重みの生成、
+  許している feature (`build/checks.rs`)、prepacked・融合用の重みの生成、
   静的・汎用併載の振り分け表。乗せられないものは理由を PR 本文に書く。
 - 測る: AVX-512 機 (本番と同じ CPU 系統) で、既存の大きさと NPS を比べる (1 thread・CPU 固定・
   同じ局面で交互に回す。計測の作法は [`usi-perf-measure` SKILL](../usi-perf-measure/SKILL.md))。

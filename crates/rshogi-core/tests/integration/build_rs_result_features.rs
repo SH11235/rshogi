@@ -11,7 +11,6 @@ fn real_manifest_lists_every_feature_and_default_build_is_neutral() {
         "default",
         "use-lazy-evaluate",
         "search-pass-rules",
-        "nnue-progress-diff",
         "edition-universal",
     ] {
         assert!(names.iter().any(|n| n == name), "{name}");
@@ -36,13 +35,9 @@ fn real_manifest_lists_every_feature_and_default_build_is_neutral() {
             "layerstack-arch",
             "ft-halfka_hm_merged",
             "layerstacks-1536x15x32",
-            "nnue-progress-diff",
             "use-lazy-evaluate",
         ]
         .contains(&name)
     };
-    assert_eq!(
-        result_features(&manifest, &specific),
-        ["nnue-progress-diff", "use-lazy-evaluate"]
-    );
+    assert_eq!(result_features(&manifest, &specific), ["use-lazy-evaluate"]);
 }

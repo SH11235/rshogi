@@ -43,7 +43,6 @@ rshogi-usi
 - 在启用的 feature 中，除已确认不影响搜索与评估结果的外，其余会按名称顺序附加在 `+` 之后
   （判定逻辑位于 `crates/rshogi-core/build/result_features.rs` 和 `crates/rshogi-usi/build/source_version.rs`；新增 feature 默认会附加）
 - 若缺少 git、git 执行失败（例如因 `safe.directory` 被拒绝等），或未在 git 工作树顶层目录下构建，则版本为 `unknown`
-- `nnue-progress-diff` 也属于会附加的一类，因此即便是同一份源码，universal edition 与封装它的 specific preset 构建出的版本也不同
 - 面向 CPU 的优化（target-cpu、SIMD、build profile）不包含在版本中
 
 搜索过程中收到 `isready` 时，不会停止搜索，而是直接返回 `readyok`。清空 TT / EvalHash
