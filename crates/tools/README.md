@@ -52,7 +52,7 @@ cargo run --release -p tools --bin benchmark -- --help
 |---|---|
 | TUI・ONNX・CSA 再生の依存を外してビルドする | `--no-default-features --features nnue-arch`（`kifu_player`・`ek_testset`・`nyugyoku_metrics` や ONNX 系は対象外） |
 | `prepack_nnue` をビルドする | `--features prepacked-nnue` |
-| 探索木内の局面を採取する | `--features search-tree-sample`。詳細は [gensfen](docs/gensfen.md) を参照 |
+| 探索木内の局面を静的評価値つきで採取する | `--features search-tree-sample`。詳細は [gensfen](docs/gensfen.md) を参照 |
 | 1 つの NNUE 構成に絞って高速にビルドする | [単一構成でのビルド](docs/rescore_psv.md#単一構成の-build) |
 | 診断ツールで既定以外の LayerStacks 寸法を読む | `--features layerstacks-<サイズ>`。寸法の対応は [NNUE 対応表](../../docs/nnue-supported-architectures.md#layerstacks) を参照 |
 | LayerStacks の振り分け方式と進行度係数を指定する | [LayerStacks routing 対応表](docs/nnue-routing.md) |
