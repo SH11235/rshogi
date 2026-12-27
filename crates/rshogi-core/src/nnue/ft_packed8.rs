@@ -123,3 +123,59 @@ fn apply_tiles<const REGS: usize>(
         }
     }
 }
+
+// 利きの差分が多いときは呼び出し側で行ごとに処理し、一時配列を小さく保つ。
+#[cfg(all(feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
+const THREAT_ROWS: usize = 16;
+
+#[cfg(all(feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
+#[inline]
+pub(super) fn can_tile_threat(removed: usize, added: usize) -> bool {
+    removed <= THREAT_ROWS && added <= THREAT_ROWS && removed + added != 0
+}
+
+#[cfg(all(feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
+#[inline]
+pub(super) fn update_threat<const N: usize>(
+    weights: &[i8],
+    source: &[i16],
+    output: &mut [i16],
+    removed: &IndexList<N>,
+    added: &IndexList<N>,
+) {
+    let pointers = |indices: &IndexList<N>| {
+        let mut rows = [std::ptr::null(); THREAT_ROWS];
+        for (slot, index) in rows.iter_mut().zip(indices.iter()) {
+            *slot = row(weights, output.len(), index).as_ptr();
+        }
+        rows
+    };
+    let sub = pointers(removed);
+    let add = pointers(added);
+    apply_tiles::<8>(Some(source), output, None, &sub[..removed.len()], &add[..added.len()]);
+}
+
+#[cfg(all(test, feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
+#[test]
+fn threat_tiles_match_wrapping_updates() {
+    assert!(!can_tile_threat(0, 0));
+    assert!(!can_tile_threat(THREAT_ROWS + 1, 0));
+    assert!(can_tile_threat(THREAT_ROWS, THREAT_ROWS));
+    let mut removed = IndexList::<THREAT_ROWS>::new();
+    let mut added = IndexList::<THREAT_ROWS>::new();
+    for i in 0..THREAT_ROWS {
+        assert!(removed.push(i % 3));
+        assert!(added.push(3 + i % 2));
+    }
+    for width in [8, 256, 512, 768, 1536, 1552] {
+        let weights: Vec<i8> = (0..5 * width).map(|i| (i * 71 + i / width * 13) as i8).collect();
+        let source = vec![i16::MAX; width];
+        let mut actual = vec![0; width];
+        update_threat(&weights, &source, &mut actual, &removed, &added);
+        for (j, value) in actual.into_iter().enumerate() {
+            let weight = |i: usize| i16::from(weights[i * width + j]);
+            let sub = removed.iter().map(weight).fold(source[j], i16::wrapping_sub);
+            assert_eq!(value, added.iter().map(weight).fold(sub, i16::wrapping_add));
+        }
+    }
+}

@@ -141,7 +141,7 @@
 //! スライダー駒 (Lance, Bishop, Rook, Horse, Dragon) では index と active 列挙で
 //! 異なる利きを参照する点に注意。
 
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 use crate::bitboard::{BISHOP_STEP, ROOK_STEP, king_effect, lance_step_effect};
 use crate::bitboard::{
     Bitboard, bishop_effect, dragon_effect, gold_effect, horse_effect, knight_effect, lance_effect,
@@ -1221,7 +1221,7 @@ pub(crate) fn decode_board_threat_info_fb(
 }
 
 /// 現局面から未評価の手を逆順に戻し、触れた升の駒だけを上書きする。
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 pub(crate) struct ThreatAncestor<'a> {
     pos: &'a Position,
     pieces: [Piece; 81],
@@ -1234,7 +1234,7 @@ pub(crate) struct ThreatAncestor<'a> {
     kings: [Square; 2],
 }
 
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 impl<'a> ThreatAncestor<'a> {
     pub(crate) fn new(pos: &'a Position) -> Self {
         Self {
@@ -1313,7 +1313,7 @@ impl<'a> ThreatAncestor<'a> {
     }
 }
 
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 fn canonical_piece(pc: Piece) -> Piece {
     if pc.is_none() {
         return pc;
@@ -1327,7 +1327,7 @@ fn canonical_piece(pc: Piece) -> Piece {
 }
 
 /// `sq` に短い利きが届く駒 (玉を除く)。
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 fn threat_short_attackers(pos: &Position, sq: Square) -> Bitboard {
     let pawns = pos.pieces_pt(PieceType::Pawn);
     let knights = pos.pieces_pt(PieceType::Knight);
@@ -1346,7 +1346,7 @@ fn threat_short_attackers(pos: &Position, sq: Square) -> Bitboard {
 }
 
 /// 利きを数える駒か (空き升と玉を除く)。
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 #[inline]
 fn is_threat_piece(pc: Piece) -> bool {
     !pc.is_none() && pc.piece_type() != PieceType::King
@@ -1462,13 +1462,13 @@ impl ThreatEdges {
 }
 
 /// 差分の辺を両視点の index にして書き込む。
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 struct ThreatEdgeWriter<'a> {
     rows: &'a mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
     len: usize,
 }
 
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 impl ThreatEdgeWriter<'_> {
     fn new(rows: &mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2]) -> ThreatEdgeWriter<'_> {
         // 1 つの長さで両視点を伸ばすので、違っていると未初期化の要素を公開してしまう。
@@ -1556,7 +1556,7 @@ impl ThreatEdgeSource {
 
     /// # Safety
     /// `ThreatEdgeWriter::write` と同じ。
-    #[cfg(any(test, feature = "layerstack-arch"))]
+    #[cfg(any(test, feature = "layerstack-arch", feature = "nnue-runtime-dimensions"))]
     #[inline]
     unsafe fn write(&self, to: Square, target: Piece, output: &mut ThreatEdgeWriter<'_>) {
         let indices = self.indices(target, self.order(to));
@@ -1566,7 +1566,7 @@ impl ThreatEdgeSource {
 }
 
 /// 変化した升を通りうる、動いていない長い利きの駒。
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 #[inline]
 fn threat_sliders_through(pos: &Position, changed: Bitboard, unchanged: Bitboard) -> Bitboard {
     let black_lances = pos.pieces(Color::Black, PieceType::Lance);
@@ -1591,7 +1591,7 @@ fn threat_sliders_through(pos: &Position, changed: Bitboard, unchanged: Bitboard
 /// - 変化した升の駒から出る辺
 /// - 動いていない駒の短い利きが、変化した升に届く辺
 /// - 動いていない駒の長い利きのうち、遮蔽か届く先の駒が変わった辺
-#[cfg(all(feature = "nnue-threat", any(test, feature = "layerstack-arch")))]
+#[cfg(feature = "nnue-threat")]
 pub(crate) fn append_threat_endpoint_diff(
     before: &ThreatAncestor<'_>,
     removed: &mut [IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
