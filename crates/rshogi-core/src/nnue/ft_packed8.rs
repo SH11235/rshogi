@@ -13,7 +13,7 @@ use std::arch::x86_64::{
 
 use super::accumulator::IndexList;
 use super::piece_list::PieceNumber;
-use super::piece_weights::LANES;
+use super::piece_weights::{LANES, PieceWeight};
 
 #[inline(always)]
 fn row(weights: &[i8], width: usize, index: usize) -> &[i8] {
@@ -21,8 +21,9 @@ fn row(weights: &[i8], width: usize, index: usize) -> &[i8] {
     &weights[offset..][..width]
 }
 
+/// `W` は行の形を選ぶ。`weights` は `W::packed` の戻り値を渡す。
 #[inline(always)]
-pub(super) fn update<const R: usize, const A: usize>(
+pub(super) fn update<W: PieceWeight, const R: usize, const A: usize>(
     weights: &[i8],
     source: Option<&[i16]>,
     output: &mut [i16],
@@ -30,24 +31,48 @@ pub(super) fn update<const R: usize, const A: usize>(
     added: [usize; A],
 ) {
     let width = output.len();
+    #[cfg(ls_paired_columns)]
+    if W::PAIRED {
+        super::ft_pair::apply::<2>(
+            source.map_or(super::ft_pair::Start::Output, super::ft_pair::Start::From),
+            output,
+            None,
+            removed.iter().map(|&index| row(weights, width, index)),
+            added.iter().map(|&index| row(weights, width, index)),
+        );
+        return;
+    }
     let removed = removed.map(|index| row(weights, width, index).as_ptr());
     let added = added.map(|index| row(weights, width, index).as_ptr());
     apply_tiles::<1>(source, output, None, &removed, &added);
 }
 
 #[inline]
-pub(super) fn refresh<const W: usize>(
-    cache: &mut [i16; W],
-    biases: Option<&[i16; W]>,
-    output: &mut [i16; W],
+pub(super) fn refresh<W: PieceWeight, const WIDTH: usize>(
+    cache: &mut [i16; WIDTH],
+    biases: Option<&[i16; WIDTH]>,
+    output: &mut [i16; WIDTH],
     weights: &[i8],
     removed: &IndexList<{ PieceNumber::NB }>,
     added: &IndexList<{ PieceNumber::NB }>,
 ) {
+    #[cfg(ls_paired_columns)]
+    if W::PAIRED {
+        use super::ft_pair::{Start, apply};
+        let start = biases.map_or(Start::Output, |row| Start::From(row));
+        let removed = removed.iter().map(|index| row(weights, WIDTH, index));
+        let added = added.iter().map(|index| row(weights, WIDTH, index));
+        if WIDTH.is_multiple_of(LANES * 8) {
+            apply::<8>(start, cache, Some(output), removed, added);
+        } else {
+            apply::<2>(start, cache, Some(output), removed, added);
+        }
+        return;
+    }
     let pointers = |indices: &IndexList<{ PieceNumber::NB }>| {
         let mut rows = [std::ptr::null(); PieceNumber::NB];
         for (slot, index) in rows.iter_mut().zip(indices.iter()) {
-            *slot = row(weights, W, index).as_ptr();
+            *slot = row(weights, WIDTH, index).as_ptr();
         }
         rows
     };
@@ -56,7 +81,7 @@ pub(super) fn refresh<const W: usize>(
     let removed = &sub[..removed.len()];
     let added = &add[..added.len()];
     let biases = biases.map(|row| row.as_slice());
-    if W.is_multiple_of(LANES * 8) {
+    if WIDTH.is_multiple_of(LANES * 8) {
         apply_tiles::<8>(biases, cache, Some(output), removed, added);
     } else {
         apply_tiles::<1>(biases, cache, Some(output), removed, added);

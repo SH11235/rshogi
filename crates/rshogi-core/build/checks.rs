@@ -74,6 +74,20 @@ fn use_avx512bw_fused_1536(has_feature: &dyn Fn(&str) -> bool) -> bool {
         && excluded.iter().all(|f| !has_feature(f))
 }
 
+/// 駒と Threat の FT を 2 列ずつ組にして加減算できる構成か (`nnue::ft_pair`)。
+///
+/// 除外するのは、列ごとの形の重みを直接読む構成 (mapping した重み、評価時に Threat を作る経路、
+/// 実行時に幅を決める経路) と、駒の行を差分更新しない effect bucket。
+fn use_paired_columns(has_feature: &dyn Fn(&str) -> bool) -> bool {
+    let excluded = [
+        "nnue-runtime-dimensions",
+        "prepacked-nnue",
+        "threat-refresh",
+        "nnue-effect-bucket",
+    ];
+    has_feature("nnue-threat") && excluded.iter().all(|f| !has_feature(f))
+}
+
 /// Cargo feature 組合せの整合性を検証する。
 ///
 /// 不正組合せが見つかれば `Err(message)` を返す。

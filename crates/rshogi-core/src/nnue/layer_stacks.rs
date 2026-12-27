@@ -20,6 +20,8 @@ use super::accumulator::Aligned;
 use super::accumulator_layer_stacks::AccumulatorLayerStacks;
 use super::constants::{DEFAULT_NUM_BUCKETS, MAX_LAYER_STACK_BUCKETS, NNUE_PYTORCH_L3};
 use super::layers::AffineTransform;
+#[cfg(all(feature = "nnue-threat", not(ls_dense_concat)))]
+use super::threat_width::ThreatColumns;
 use std::io::{self, Read};
 
 #[cfg(test)]
@@ -174,7 +176,7 @@ impl<
         &self,
         acc: &AccumulatorLayerStacks<L1>,
         side: crate::types::Color,
-        #[cfg(feature = "nnue-threat")] has_threat: bool,
+        #[cfg(feature = "nnue-threat")] threat: ThreatColumns,
     ) -> i32 {
         #[cfg(all(
             target_arch = "x86_64",
@@ -184,14 +186,18 @@ impl<
         ))]
         if super::ls_l1_kernel::avx512::supported::<L1, LS_L1_OUT, LS_L2_OUT>() {
             #[cfg(feature = "nnue-threat")]
-            if has_threat {
-                let (us, them) = (side as usize, (!side) as usize);
-                if let Some(score) = self.propagate_accumulators_with_threat::<QA, SHIFT>(
-                    acc.get(us),
-                    acc.get(them),
-                    acc.get_threat(us),
-                    acc.get_threat(them),
-                ) {
+            {
+                let score = match threat {
+                    ThreatColumns::Absent => None,
+                    ThreatColumns::Separate => {
+                        self.propagate_accumulators_with_threat::<false, QA, SHIFT>(acc, side)
+                    }
+                    #[cfg(ls_paired_columns)]
+                    ThreatColumns::Paired => {
+                        self.propagate_accumulators_with_threat::<true, QA, SHIFT>(acc, side)
+                    }
+                };
+                if let Some(score) = score {
                     return score;
                 }
             }
@@ -199,7 +205,7 @@ impl<
                 acc,
                 side,
                 #[cfg(feature = "nnue-threat")]
-                has_threat,
+                threat,
                 |us, them| self.propagate_accumulators::<QA, SHIFT>(us, them),
             );
         }
@@ -211,16 +217,21 @@ impl<
         if let Some(weights) = &self.fused_weights {
             let (us, them) = (side as usize, (!side) as usize);
             #[cfg(feature = "nnue-threat")]
-            let threats: [&[i16]; 2] = if has_threat {
+            let threats: [&[i16]; 2] = if threat != ThreatColumns::Absent {
                 [acc.get_threat(us), acc.get_threat(them)]
             } else {
                 [&[]; 2]
             };
             #[cfg(not(feature = "nnue-threat"))]
             let threats: [&[i16]; 2] = [&[]; 2];
+            #[cfg(ls_paired_columns)]
+            let paired = threat == ThreatColumns::Paired;
+            #[cfg(not(ls_paired_columns))]
+            let paired = false;
             let l1_out = super::ls_l1_kernel::avx2_fused::propagate_l1::<L1, LS_L1_OUT, QA, SHIFT>(
                 [acc.get(us), acc.get(them)],
                 threats,
+                paired,
                 &self.l1,
                 weights,
             );
@@ -230,7 +241,7 @@ impl<
             acc,
             side,
             #[cfg(feature = "nnue-threat")]
-            has_threat,
+            threat,
         );
         self.propagate(&transformed.0)
     }
@@ -347,19 +358,22 @@ impl<
         any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
     ))]
     #[inline]
-    pub(super) fn propagate_accumulators_with_threat<const QA: i16, const SHIFT: i32>(
+    pub(super) fn propagate_accumulators_with_threat<
+        const PAIRED: bool,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
         &self,
-        us: &[i16; L1],
-        them: &[i16; L1],
-        us_threat: &super::threat_width::ThreatAccumulation<L1>,
-        them_threat: &super::threat_width::ThreatAccumulation<L1>,
+        acc: &AccumulatorLayerStacks<L1>,
+        side: crate::types::Color,
     ) -> Option<i32> {
+        let (us, them) = (side as usize, (!side) as usize);
         let weights = self.fused_weights.as_ref()?;
-        let l1_out = super::ls_l1_kernel::avx512::fused_with_threat::<L1, _, QA, SHIFT>(
-            us,
-            them,
-            us_threat,
-            them_threat,
+        let l1_out = super::ls_l1_kernel::avx512::fused_with_threat::<L1, _, PAIRED, QA, SHIFT>(
+            acc.get(us),
+            acc.get(them),
+            acc.get_threat(us),
+            acc.get_threat(them),
             weights,
             &self.l1.biases,
         );
@@ -1022,7 +1036,8 @@ pub(super) const fn threat_transform_supported<const L1: usize>() -> bool {
 /// 駒と Threat の accumulator を合算しながら L1 入力に変換する (AVX2)。
 ///
 /// 合算した配列を作らず、Threat のある列 (各視点の半分の先頭 `threat_half` 列) だけ clamp の前に
-/// Threat を足す。`threat_transform_supported::<L1>()` が真の幅でだけ呼ぶ。
+/// Threat を足す。`PAIRED` は累積値が 2 列ずつの組 (`ft_pair`) かを表す。
+/// `threat_transform_supported::<L1>()` が真の幅でだけ呼ぶ。
 #[cfg(all(
     feature = "nnue-threat",
     target_arch = "x86_64",
@@ -1030,7 +1045,12 @@ pub(super) const fn threat_transform_supported<const L1: usize>() -> bool {
     not(all(target_feature = "avx512f", target_feature = "avx512bw"))
 ))]
 #[inline]
-pub(super) fn sqr_clipped_relu_new_with_threat<const L1: usize, const QA: i16, const SHIFT: i32>(
+pub(super) fn sqr_clipped_relu_new_with_threat<
+    const L1: usize,
+    const PAIRED: bool,
+    const QA: i16,
+    const SHIFT: i32,
+>(
     us_acc: &[i16; L1],
     them_acc: &[i16; L1],
     us_threat: &super::threat_width::ThreatAccumulation<L1>,
@@ -1073,6 +1093,10 @@ pub(super) fn sqr_clipped_relu_new_with_threat<const L1: usize, const QA: i16, c
                     vb0 = _mm256_add_epi16(vb0, _mm256_loadu_si256(tb.cast()));
                     va1 = _mm256_add_epi16(va1, _mm256_loadu_si256(ta.add(16).cast()));
                     vb1 = _mm256_add_epi16(vb1, _mm256_loadu_si256(tb.add(16).cast()));
+                }
+                if PAIRED {
+                    va0 = _mm256_sub_epi16(va0, _mm256_slli_epi16::<8>(va1));
+                    vb0 = _mm256_sub_epi16(vb0, _mm256_slli_epi16::<8>(vb1));
                 }
                 let a0 = _mm256_min_epi16(_mm256_max_epi16(va0, zero), max);
                 let b0 = _mm256_min_epi16(_mm256_max_epi16(vb0, zero), max);
@@ -1812,6 +1836,7 @@ mod tests {
             let l1_out = super::super::ls_l1_kernel::avx2_fused::propagate_l1::<_, _, 127, 7>(
                 [&acc; 2],
                 [&[]; 2],
+                false,
                 &bucket.l1,
                 bucket.fused_weights.as_ref().unwrap(),
             );
@@ -2190,7 +2215,7 @@ mod kernel_tests {
                 let weights = bucket.fused_weights.as_ref().unwrap();
                 assert_eq!(
                     scalar_l1_reference(&bucket, &uc, &tc),
-                    avx512::fused_with_threat::<_, _, 127, 7>(
+                    avx512::fused_with_threat::<_, _, false, 127, 7>(
                         &us,
                         &them,
                         &ut,

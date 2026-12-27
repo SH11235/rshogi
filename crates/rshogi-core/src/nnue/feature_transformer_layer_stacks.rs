@@ -16,6 +16,8 @@ use super::constants::MAX_LAYER_STACK_PSQT_BUCKETS;
 #[cfg(not(feature = "nnue-effect-bucket"))]
 use super::features::Feature;
 use super::features::FeatureSet;
+#[cfg(ls_paired_columns)]
+use super::ft_pair;
 use super::leb128::read_layer_stacks_ft_i16;
 use super::ls_feature_spec::LsFeatureSpec;
 use super::piece_list::PieceNumber;
@@ -26,7 +28,7 @@ use super::stats::{count_refresh, count_update};
 #[cfg(feature = "nnue-threat")]
 use super::threat_features::{self, MAX_CHANGED_THREAT_FEATURES, THREAT_DIMENSIONS};
 #[cfg(feature = "nnue-threat")]
-use super::threat_width::{ThreatAccumulation, width as threat_width};
+use super::threat_width::{ThreatAccumulation, ThreatColumns, width as threat_width};
 #[cfg(feature = "nnue-effect-bucket")]
 use super::{EFFECT_BUCKET_CONFIG, append_active_effect_bucket};
 use crate::position::Position;
@@ -196,6 +198,10 @@ pub struct FeatureTransformerLayerStacks<const L1: usize, FT: LsFeatureSpec> {
     #[cfg(feature = "threat-refresh")]
     pub(super) refresh_threat: bool,
 
+    /// 駒と Threat の行・累積値を 2 列ずつ組にして持つときの、組の形にした `biases` (`ft_pair`)。
+    #[cfg(ls_paired_columns)]
+    paired_biases: Option<Aligned<[i16; L1]>>,
+
     _ft: PhantomData<FT>,
 }
 
@@ -309,6 +315,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_defended: false,
             #[cfg(feature = "threat-refresh")]
             refresh_threat: false,
+            #[cfg(ls_paired_columns)]
+            paired_biases: None,
             _ft: PhantomData,
         }
     }
@@ -336,17 +344,96 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_defended: false,
             #[cfg(feature = "threat-refresh")]
             refresh_threat: false,
+            #[cfg(ls_paired_columns)]
+            paired_biases: None,
             _ft: PhantomData,
         }
     }
 
-    /// PSQT と Threat の重みをプロセス間共有メモリへ移行する。
-    #[cfg(any(feature = "nnue-psqt", feature = "nnue-threat"))]
-    pub(crate) fn share_auxiliary_weights(&mut self) {
+    /// 駒 FT・PSQT・Threat の重みをプロセス間共有メモリへ移行する。
+    pub(super) fn share_weights(&mut self) {
+        piece_weights::share(&mut self.weights, "FT weights");
         #[cfg(feature = "nnue-psqt")]
         self.psqt_weights.share("FT psqt");
         #[cfg(feature = "nnue-threat")]
-        self.threat_weights.share("FT threat");
+        {
+            let label = match self.threat_columns() {
+                ThreatColumns::Absent | ThreatColumns::Separate => "FT threat",
+                #[cfg(ls_paired_columns)]
+                ThreatColumns::Paired => "FT threat (paired)",
+            };
+            self.threat_weights.share(label);
+        }
+    }
+
+    /// 全重みの読み込み後に、駒と Threat の行を 2 列ずつ組にした形へ変換する。
+    ///
+    /// 組の形にできない重みを含む net は列ごとの形のまま評価する。
+    #[cfg(ls_paired_columns)]
+    pub(super) fn pair_columns(&mut self) {
+        if !ft_pair::supported::<L1>()
+            || !self.has_threat
+            || self.paired_biases.is_some()
+            || !ft_pair::can_pair_rows(&self.threat_weights)
+        {
+            return;
+        }
+        ft_pair::pair_rows(self.threat_weights.make_mut());
+        piece_weights::pair(&mut self.weights);
+        self.update_paired_biases();
+    }
+
+    #[cfg(ls_paired_columns)]
+    fn update_paired_biases(&mut self) {
+        let mut biases = self.biases;
+        ft_pair::pair_columns(&mut biases.0);
+        self.paired_biases = Some(biases);
+    }
+
+    /// 累積値の初期値。
+    #[inline]
+    fn initial_accumulation(&self) -> &[i16; L1] {
+        #[cfg(ls_paired_columns)]
+        if let Some(biases) = &self.paired_biases {
+            return &biases.0;
+        }
+        &self.biases.0
+    }
+
+    /// `biases` の 1 要素に飽和加算し、値を切り詰めたかを返す。
+    #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
+    pub(super) fn add_bias_delta(&mut self, index: usize, delta: i32) -> bool {
+        let (value, clamped) = super::net_delta::add_i16_delta(self.biases.0[index], delta);
+        self.biases.0[index] = value;
+        #[cfg(ls_paired_columns)]
+        if self.paired_biases.is_some() {
+            self.update_paired_biases();
+        }
+        clamped
+    }
+
+    /// 累積値が Threat を含むかと、その列の持ち方。
+    #[cfg(feature = "nnue-threat")]
+    #[inline]
+    pub(super) fn threat_columns(&self) -> ThreatColumns {
+        #[cfg(ls_paired_columns)]
+        if self.paired_biases.is_some() {
+            return ThreatColumns::Paired;
+        }
+        ThreatColumns::separate(self.has_threat)
+    }
+
+    /// 累積値を列ごとの値に戻す。
+    pub fn unpair_accumulator(&self, acc: &mut AccumulatorLayerStacks<L1>) {
+        #[cfg(ls_paired_columns)]
+        if self.paired_biases.is_some() {
+            for perspective in 0..2 {
+                ft_pair::unpair_columns(acc.get_mut(perspective));
+                ft_pair::unpair_columns(acc.get_threat_mut(perspective));
+            }
+        }
+        #[cfg(not(ls_paired_columns))]
+        let _ = acc;
     }
 
     /// ファイル上の駒 FT 係数をフラットなインデックスで取得する。
@@ -374,7 +461,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         let weights = match &self.weights {
             PieceWeights::I16(weights) => weights,
-            PieceWeights::I8(_) => panic!("test requires unpacked FT weights"),
+            _ => panic!("test requires unpacked FT weights"),
         };
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         let weights = &self.weights;
@@ -438,7 +525,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
         Ok(Self {
             biases: Aligned(biases),
-            weights: piece_weights::select(weights.into(), None),
+            weights: piece_weights::select(weights.into()),
             #[cfg(feature = "nnue-psqt")]
             psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
@@ -457,6 +544,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_defended: false,
             #[cfg(feature = "threat-refresh")]
             refresh_threat: false,
+            #[cfg(ls_paired_columns)]
+            paired_biases: None,
             _ft: PhantomData,
         })
     }
@@ -470,7 +559,6 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     pub fn read_leb128<R: Read>(reader: &mut R) -> io::Result<Self> {
         Self::read_with_source(
             reader,
-            None,
             #[cfg(feature = "prepacked-nnue")]
             None,
         )
@@ -478,7 +566,6 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
 
     pub(super) fn read_with_source<R: Read>(
         reader: &mut R,
-        share_label: Option<&str>,
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<Self> {
         Self::validate_width()?;
@@ -502,7 +589,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 .into();
         Ok(Self {
             biases: Aligned(biases),
-            weights: piece_weights::select(weights, share_label),
+            weights: piece_weights::select(weights),
             #[cfg(feature = "nnue-psqt")]
             psqt_biases: [0; MAX_LAYER_STACK_PSQT_BUCKETS],
             #[cfg(feature = "nnue-psqt")]
@@ -521,6 +608,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             threat_defended: false,
             #[cfg(feature = "threat-refresh")]
             refresh_threat: false,
+            #[cfg(ls_paired_columns)]
+            paired_biases: None,
             _ft: PhantomData,
         })
     }
@@ -832,6 +921,17 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         accumulation: &mut ThreatAccumulation<L1>,
         indices: &[usize],
     ) {
+        #[cfg(ls_paired_columns)]
+        if self.paired_biases.is_some() {
+            let start = if FIRST {
+                ft_pair::Start::Zero
+            } else {
+                ft_pair::Start::Output
+            };
+            let rows = indices.iter().map(|&index| self.threat_weight_row(index));
+            ft_pair::apply::<8>(start, accumulation, None, std::iter::empty(), rows);
+            return;
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -1022,6 +1122,17 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         accumulation: &mut ThreatAccumulation<L1>,
         indices: &IndexList<MAX_CHANGED_THREAT_FEATURES>,
     ) {
+        #[cfg(ls_paired_columns)]
+        if self.paired_biases.is_some() {
+            use ft_pair::{Start::Output, apply};
+            let rows = indices.iter().map(|index| self.threat_weight_row(index));
+            if ADD {
+                apply::<8>(Output, accumulation, None, std::iter::empty(), rows);
+            } else {
+                apply::<8>(Output, accumulation, None, rows, std::iter::empty());
+            }
+            return;
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -1125,9 +1236,34 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         if removed[0].len() != removed[1].len() || added[0].len() != added[1].len() {
             return false;
         }
+        #[cfg(ls_paired_columns)]
+        if self.paired_biases.is_some() {
+            self.update_threat_pair::<true>(source, output, removed, added);
+            return true;
+        }
+        self.update_threat_pair::<false>(source, output, removed, added);
+        true
+    }
+
+    /// 先後の行数が等しい差分を、両視点の累積値へ同時に適用する。
+    #[cfg(all(
+        feature = "nnue-threat",
+        feature = "threat-width-256",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw"
+    ))]
+    #[inline]
+    fn update_threat_pair<const PAIRED: bool>(
+        &self,
+        source: &[[i16; 256]; 2],
+        output: &mut [[i16; 256]; 2],
+        removed: &[IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
+        added: &[IndexList<MAX_CHANGED_THREAT_FEATURES>; 2],
+    ) {
         use std::arch::x86_64::*;
-        // SAFETY: cfg で AVX-512F/BW と幅 256 を保証。各行と累積値の 32 列を
-        // 非整列で 8 回読み書きし、全て 0..256 に収まる。先後の行数は上で確認済み。
+        // SAFETY: cfg で AVX-512F/BW と幅 256 を保証。累積値は 32 列ずつ 8 回、行は 64 バイトずつ
+        // 4 回、非整列で読み書きし、全て 0..256 に収まる。
         unsafe {
             let mut sums = [[_mm512_setzero_si512(); 8]; 2];
             for (side, row) in sums.iter_mut().zip(source) {
@@ -1140,9 +1276,21 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                     for (black, white) in $rows[0].iter().zip($rows[1].iter()) {
                         for (side, index) in sums.iter_mut().zip([black, white]) {
                             let row = self.threat_weight_row(index);
-                            for (i, v) in side.iter_mut().enumerate() {
-                                let w = _mm256_loadu_si256(row.as_ptr().add(i * 32).cast());
-                                *v = $op(*v, _mm512_cvtepi8_epi16(w));
+                            for (i, [low, high]) in
+                                side.as_chunks_mut::<2>().0.iter_mut().enumerate()
+                            {
+                                let row = row.as_ptr().add(i * 64);
+                                let (x, y) = if PAIRED {
+                                    let pair = _mm512_loadu_si512(row.cast());
+                                    (pair, _mm512_mulhrs_epi16(pair, _mm512_set1_epi16(128)))
+                                } else {
+                                    let widen = |row: *const i8| {
+                                        _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.cast()))
+                                    };
+                                    (widen(row), widen(row.add(32)))
+                                };
+                                *low = $op(*low, x);
+                                *high = $op(*high, y);
                             }
                         }
                     }
@@ -1156,7 +1304,6 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 }
             }
         }
-        true
     }
 
     /// `source` から `removed` の行を引き、`added` の行を足した値を `accumulation` に書く。
@@ -1171,6 +1318,21 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         removed: &IndexList<MAX_CHANGED_THREAT_FEATURES>,
         added: &IndexList<MAX_CHANGED_THREAT_FEATURES>,
     ) {
+        #[cfg(ls_paired_columns)]
+        if self.paired_biases.is_some() {
+            let start = ft_pair::Start::From(source);
+            let removed = removed.iter().map(|index| self.threat_weight_row(index));
+            let added = added.iter().map(|index| self.threat_weight_row(index));
+            // 32 本のレジスタがあれば、累積値を 16 本に載せて行ごとの読み出しを連続させる。
+            if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw"))
+                && threat_width(L1).is_multiple_of(16 * piece_weights::LANES)
+            {
+                ft_pair::apply::<16>(start, accumulation, None, removed, added);
+            } else {
+                ft_pair::apply::<8>(start, accumulation, None, removed, added);
+            }
+            return;
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -1566,7 +1728,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             let accumulation = acc.get_mut(p);
 
             // バイアスで初期化
-            accumulation.copy_from_slice(&self.biases.0);
+            accumulation.copy_from_slice(self.initial_accumulation());
 
             // アクティブな特徴量の重みを加算
             let mut active_indices = IndexList::new();
@@ -1613,7 +1775,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             if reset {
                 // 玉が移動した場合は全計算
                 let accumulation = acc.get_mut(p);
-                accumulation.copy_from_slice(&self.biases.0);
+                accumulation.copy_from_slice(self.initial_accumulation());
 
                 let mut active_indices = IndexList::new();
                 append_active_indices::<FT>(pos, perspective, &mut active_indices);
@@ -1942,7 +2104,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         cache: &mut AccumulatorCacheLayerStacks<L1>,
     ) {
         if cfg!(feature = "nnue-effect-bucket") {
-            accumulation.copy_from_slice(&self.biases.0);
+            accumulation.copy_from_slice(self.initial_accumulation());
             let mut active_indices = IndexList::new();
             append_active_indices::<FT>(pos, perspective, &mut active_indices);
             for index in active_indices.iter() {
@@ -1987,7 +2149,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
             cache.refresh_or_cache_with_psqt(
                 (king_sq, perspective),
                 piece_list,
-                &self.biases.0,
+                self.initial_accumulation(),
                 &self.psqt_biases,
                 accumulation,
                 psqt_acc,
@@ -2002,7 +2164,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
         cache.refresh_or_cache(
             (king_sq, perspective),
             piece_list,
-            &self.biases.0,
+            self.initial_accumulation(),
             accumulation,
             self.rows,
             idx_fn,
@@ -2134,7 +2296,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
                         cache,
                     );
                 } else {
-                    acc.get_mut(p).copy_from_slice(&self.biases.0);
+                    acc.get_mut(p).copy_from_slice(self.initial_accumulation());
                     let mut active = IndexList::new();
                     append_active_indices::<FT>(pos, perspective, &mut active);
                     for index in active.iter() {
@@ -2489,7 +2651,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
     fn add_weights(&self, accumulation: &mut [i16; L1], index: usize) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if let Some(weights) = W::packed(self.rows) {
-            super::ft_packed8::update(weights, None, accumulation, [], [index]);
+            super::ft_packed8::update::<W, _, _>(weights, None, accumulation, [], [index]);
             return;
         }
         let weights = self.weight_row(index);
@@ -2770,7 +2932,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if let Some(weights) = W::packed(self.rows) {
-            super::ft_packed8::update(
+            super::ft_packed8::update::<W, _, _>(
                 weights,
                 Some(source),
                 accumulation,
@@ -2867,7 +3029,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if let Some(weights) = W::packed(self.rows) {
-            super::ft_packed8::update(
+            super::ft_packed8::update::<W, _, _>(
                 weights,
                 Some(source),
                 accumulation,
@@ -2979,7 +3141,13 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if let Some(weights) = W::packed(self.rows) {
-            super::ft_packed8::update(weights, None, accumulation, [sub_index], [add_index]);
+            super::ft_packed8::update::<W, _, _>(
+                weights,
+                None,
+                accumulation,
+                [sub_index],
+                [add_index],
+            );
             return;
         }
         let sub_weights = self.weight_row(sub_index);
@@ -3107,7 +3275,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if let Some(weights) = W::packed(self.rows) {
-            super::ft_packed8::update(
+            super::ft_packed8::update::<W, _, _>(
                 weights,
                 None,
                 accumulation,
@@ -3275,7 +3443,7 @@ impl<'a, const L1: usize, FT: LsFeatureSpec, W: PieceWeight> PieceTransformer<'a
     fn sub_weights(&self, accumulation: &mut [i16; L1], index: usize) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         if let Some(weights) = W::packed(self.rows) {
-            super::ft_packed8::update(weights, None, accumulation, [index], []);
+            super::ft_packed8::update::<W, _, _>(weights, None, accumulation, [index], []);
             return;
         }
         let weights = self.weight_row(index);
@@ -3512,6 +3680,84 @@ mod tests {
         }
     }
 
+    #[cfg(ls_paired_columns)]
+    #[test]
+    fn paired_columns_match_separate_columns() {
+        use crate::movegen::{MoveList, generate_legal_all};
+        use rand::{Rng, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        const L1: usize = 1536;
+        for pack in [false, true] {
+            let mut separate =
+                FeatureTransformerLayerStacks::<L1, TestSpec>::for_accumulator_tests();
+            separate.has_threat = true;
+            #[cfg(feature = "king-features")]
+            {
+                separate.has_pins = true;
+                separate.threat_weights = AlignedBox::new_zeroed(
+                    (THREAT_DIMENSIONS + threat_features::PIN_DIMENSIONS) * threat_width(L1),
+                )
+                .into();
+            }
+            for (i, w) in separate.threat_weights.make_mut().iter_mut().enumerate() {
+                *w = (((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 255) as i8;
+                *w = (*w).max(-127);
+            }
+            fill_piece_weights_for_tests(&mut separate, pack);
+            for (i, bias) in separate.biases.0.iter_mut().enumerate() {
+                *bias = (i as i16).wrapping_mul(97);
+            }
+            let mut paired = separate.clone();
+            paired.pair_columns();
+            assert_eq!(paired.threat_columns(), ThreatColumns::Paired);
+            assert_eq!(paired.piece_ft_storage(), separate.piece_ft_storage());
+            assert!(paired.piece_weights().eq(separate.piece_weights()));
+
+            let mut stacks = [(); 2].map(|_| AccumulatorStackLayerStacks::<L1>::new());
+            let mut caches = [(); 2].map(|_| AccumulatorCacheLayerStacks::<L1>::new());
+            let mut pos = Position::new();
+            pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x9a12);
+            for ply in 0..200 {
+                let mut legal = MoveList::new();
+                generate_legal_all(&pos, &mut legal);
+                if legal.is_empty() {
+                    break;
+                }
+                let mv = legal[rng.random_range(0..legal.len())];
+                let dirty = pos.do_move(mv, pos.gives_check(mv));
+                for stack in &mut stacks {
+                    if ply % 60 == 59 {
+                        stack.reset();
+                    } else {
+                        stack.push();
+                        stack.current_mut().dirty_piece = dirty;
+                    }
+                }
+                // 親が未計算の局面も混ぜ、祖先からの差分と作り直しを通す。
+                if rng.random_range(0..4) == 0 {
+                    continue;
+                }
+                for ((ft, stack), cache) in
+                    [&separate, &paired].into_iter().zip(&mut stacks).zip(&mut caches)
+                {
+                    ft.ensure_accumulator(&pos, stack, Some(cache));
+                }
+                let expected = &stacks[0].current().accumulator;
+                let mut actual = stacks[1].current().accumulator.clone();
+                paired.unpair_accumulator(&mut actual);
+                assert_eq!(actual.accumulation, expected.accumulation, "ply {ply}");
+                assert_eq!(actual.threat_accumulation, expected.threat_accumulation, "ply {ply}");
+            }
+
+            // 組にできない値が 1 つでもあれば、列ごとの形のまま使う。
+            separate.threat_weights.make_mut()[7] = i8::MIN;
+            separate.pair_columns();
+            assert_eq!(separate.threat_columns(), ThreatColumns::Separate);
+        }
+    }
+
     /// 駒の重みを行・列ごとに違う値で埋める。`pack` なら i8 に詰められる構成では i8 の経路を通る。
     #[cfg(all(
         feature = "nnue-threat",
@@ -3526,7 +3772,7 @@ mod tests {
             *weight = ((i as u32).wrapping_mul(0x9e37_79b9) >> 26) as i16 - 32;
         }
         ft.weights = if pack {
-            crate::nnue::piece_weights::select(weights.into(), None)
+            crate::nnue::piece_weights::select(weights.into())
         } else {
             weights.into()
         };

@@ -198,7 +198,7 @@ impl<const N: usize> IndexList<N> {
 
     /// イテレータを返す（usize に変換して返す）
     #[inline]
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {
         // SAFETY: 0..len の範囲は全て初期化済み
         self.indices[..self.len as usize]
             .iter()
@@ -743,11 +743,12 @@ impl<T: Zeroable> WeightBox<T> {
     /// コスト: read-only backing に対する最初の 1 回だけ tensor 全体を確保してコピーする
     /// （FT 重みなら数百 MB になり得る）。2 回目以降は既に Heap なのでコピーしない。
     ///
-    /// 重みを書き換えるのは net delta (`SPSA_NET_*`) だけなので、それを持つ構成に
-    /// 限ってコンパイルする。
+    /// 重みを書き換えるのは net delta (`SPSA_NET_*`) と、行を 2 列ずつの組にする変換
+    /// (`ft_pair`) だけなので、それらを持つ構成に限ってコンパイルする。
     #[cfg(any(
         test,
         feature = "nnue-runtime-dimensions",
+        ls_paired_columns,
         all(feature = "layerstack-arch", not(ls_dense_concat))
     ))]
     pub(crate) fn make_mut(&mut self) -> &mut [T] {

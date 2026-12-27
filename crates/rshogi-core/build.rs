@@ -26,6 +26,14 @@ fn main() {
     if use_avx512bw_fused_1536(&has_feature) {
         println!("cargo:rustc-cfg=ls_avx512bw_fused_1536");
     }
+    println!("cargo:rustc-check-cfg=cfg(ls_paired_columns)");
+    let target = |key: &str| env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_ARCH") == "x86_64"
+        && target("CARGO_CFG_TARGET_FEATURE").split(',').any(|feature| feature == "avx2")
+        && use_paired_columns(&has_feature)
+    {
+        println!("cargo:rustc-cfg=ls_paired_columns");
+    }
 
     if let Err(msg) = validate_feature_combination(&has_feature) {
         panic!("rshogi-core build.rs: {msg}");

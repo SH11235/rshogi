@@ -293,18 +293,18 @@ mod scalar_reference {
         let mut scores = Vec::new();
         for side in [Color::Black, Color::White] {
             for has_threat in [false, true] {
+                let threat = super::super::threat_width::ThreatColumns::separate(has_threat);
                 let expected = super::super::network_layer_stacks::with_combined_accumulators(
                     &acc,
                     side,
-                    has_threat,
+                    threat,
                     |us, them| {
                         bucket.propagate(
                             &super::super::layer_stacks::sqr_clipped_relu_new(us, them).0,
                         )
                     },
                 );
-                let actual =
-                    bucket.evaluate_accumulators_quantized::<127, 7>(&acc, side, has_threat);
+                let actual = bucket.evaluate_accumulators_quantized::<127, 7>(&acc, side, threat);
                 assert_eq!(actual, expected, "{side:?}, has_threat={has_threat}");
                 assert!(!scores.contains(&actual), "{side:?}, has_threat={has_threat}");
                 scores.push(actual);
