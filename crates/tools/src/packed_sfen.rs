@@ -2228,6 +2228,7 @@ mod tree_sample_tests {
                 side_to_move: pos.side_to_move(),
                 king_squares: [pos.king_square(Color::Black), pos.king_square(Color::White)],
                 game_ply: pos.game_ply(),
+                static_eval: rshogi_core::types::Value::ZERO,
             };
             assert_eq!(pack_tree_sample(&sample), pack_position(&pos));
         }

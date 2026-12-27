@@ -7413,7 +7413,7 @@ fn format_engine_settings(engine: &ResolvedEnginePath, usi_options: &[String]) -
 fn tree_sample_record(sample: &rshogi_core::search::TreeSample) -> PackedSfenValue {
     PackedSfenValue {
         sfen: tools::packed_sfen::pack_tree_sample(sample),
-        score: 0,
+        score: sample.psv_score(),
         move16: 0,
         game_ply: sample.game_ply.clamp(0, i32::from(u16::MAX)) as u16,
         game_result: 0,
