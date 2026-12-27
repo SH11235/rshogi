@@ -284,7 +284,7 @@ pub(super) fn set_tree_sample_ply(st: &mut SearchState, ply: i32) {
     }
 }
 
-/// NNUE を実際に計算した局面だけを書き出しの対象にする。EvalHash hit は同じ局面の重複になるので除く。
+/// 静的評価を実際に計算した局面だけを書き出しの対象にする。EvalHash hit は同じ局面の重複になるので除く。
 #[cfg(feature = "search-tree-sample")]
 #[inline]
 fn sample_tree_position(st: &mut SearchState, pos: &Position, value: Value) {
