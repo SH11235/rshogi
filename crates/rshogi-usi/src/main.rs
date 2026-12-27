@@ -484,8 +484,8 @@ impl UsiEngine {
             "option name PassRightValueLate type spin default {DEFAULT_PASS_RIGHT_VALUE_LATE} min 0 max 500"
         ));
         lines.push("option name SPSAParamsFile type string default <auto>".to_string());
-        // 探索木の局面の書き出し。1 億ノードの探索なら TreeSamplePpm は 300 前後にする
-        // （1 探索の上限 65,536 局面を超えると、探索の後半の局面から捨てる）。
+        // 探索木の局面の書き出し。1 億ノードの探索なら TreeSamplePpm は 16000 前後までにする
+        // （1 探索の上限 524,288 局面を超えると、探索の後半の局面から捨てる）。
         // 名前を file・dir・path・coeff で終わらせない。book_mine の指紋 (book_fingerprint) は
         // そういう名前の option を解決できない資源とみなし、実行ごとの乱数を混ぜて journal を再利用しなくなる。
         #[cfg(feature = "search-tree-sample")]

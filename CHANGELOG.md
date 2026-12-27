@@ -18,6 +18,10 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 - LayerStacks-DenseConcat の固定 edition に、FT 幅 1024 の Threat なしと全幅の構成を追加した。`tools` にも同名の feature がある。
 
+### USI エンジン
+
+- 探索木の局面の書き出し (`search-tree-sample` feature) で、1 回の `go` で保持できる標本の上限を 65,536 から 524,288 局面に上げた。書き出すファイルは 256 MiB に達するたびに閉じ、新しいファイルに移る。長く動くプロセスでも、閉じたファイルから順に転送して消せる。
+
 ### ツール
 
 - `book_merge` で、元の定跡が反転した局面 (盤を 180 度回して先後を入れ替えた局面) を両方の向きで収録しているとき、両方に足した手を、それぞれの向きの局面に重ねるようにした。以前は先に足した向きにまとめ、もう片方の局面には手も値も入らなかった。crate `rshogi-book-file` では、`Layer::add` と `Layer::find_either` が元の定跡を受け取り、`Layer::read_db` に代わる `layer::read_db` が局面をファイルの順に返す。使われていない `Layer::remove` は削除した。
