@@ -362,6 +362,8 @@ struct NumaState {
     topology: NumaTopology,
     plan: Arc<NumaPlan>,
     replicas: Option<NumaReplicas>,
+    /// 今の置換表を各 node に分けて置いたときの割り当て。まだ置いていなければ `None`。
+    tt_plan: Option<Arc<NumaPlan>>,
 }
 
 /// best_move_changes を集約する（並列探索対応のためのヘルパー）
@@ -873,6 +875,10 @@ impl Search {
     /// 置換表のサイズを変更
     pub fn resize_tt(&mut self, size_mb: usize) {
         self.tt = Arc::new(TranspositionTable::new(size_mb));
+        #[cfg(target_os = "linux")]
+        if let Some(numa) = &mut self.numa {
+            numa.tt_plan = None;
+        }
         self.tt_size_mb = size_mb;
         // workerが存在する場合、TT参照を更新
         if let Some(worker) = &mut self.worker {
@@ -1277,16 +1283,20 @@ impl Search {
     }
 
     /// `NumaPolicy=auto` で有効なとき、ロード済みの評価関数の写しを node ごとに作り、各スレッドに
-    /// 渡す。評価関数・Threads・NumaPolicy が前回から変わっていなければ何もしない。
+    /// 渡す。置換表も各 node に分けて置き直し、中身を消す。評価関数・Threads・NumaPolicy・
+    /// 置換表の大きさが前回から変わっていなければ、どちらも何もしない。
     ///
     /// 評価関数のロード後 (isready) に呼ぶと、最初の `go` の持ち時間で写しを作らずに済む。
-    /// 呼ばなくても `go` の開始時に同じ処理をする。写しを作れなかったときは NUMA を無効にして
+    /// 呼ばなくても写しは `go` の開始時に作るが、置換表は置き直さない。写しを作れなかったときは NUMA を無効にして
     /// 共有の重みに戻し、その理由を返す。CPU 固定に失敗したスレッドがあればその理由も返す。
     /// 前回からの間に `go` の中で起きた失敗があれば、その理由も返す。
     pub fn prepare_numa_networks(&mut self) -> Option<String> {
         #[cfg(target_os = "linux")]
         {
             if let Some(message) = self.sync_numa_networks() {
+                self.add_numa_report(message);
+            }
+            if let Some(message) = self.place_tt() {
                 self.add_numa_report(message);
             }
             self.numa_report.take()
@@ -1359,6 +1369,7 @@ impl Search {
             topology,
             plan: Arc::clone(&plan),
             replicas: None,
+            tt_plan: None,
         });
         self.rebuild_helpers(Some(plan));
     }
@@ -1432,6 +1443,26 @@ impl Search {
         self.thread_pool
             .numa_pin_error()
             .map(|reason| format!("NumaPolicy=auto: {reason}"))
+    }
+
+    /// 置換表を、各 node に固定したスレッドで書き直して node に分けて置く。表の中身は消える。
+    /// 失敗したらその理由を返す。
+    ///
+    /// 確保時は 1 スレッドが全体を埋めるので、そのままでは表が 1 つの node に偏り、ほかの node の
+    /// スレッドは毎回遠いメモリを読む。表の大きさに比例した時間がかかり、中身も消えるので、
+    /// `go` からは呼ばない。
+    #[cfg(target_os = "linux")]
+    fn place_tt(&mut self) -> Option<String> {
+        let numa = self.numa.as_mut()?;
+        let plan = Arc::clone(&numa.plan);
+        if numa.tt_plan.as_ref() == Some(&plan) {
+            return None;
+        }
+        numa.tt_plan = Some(Arc::clone(&plan));
+        let pin = |thread| super::numa::pin_current_thread(plan.cpus_of_thread(thread));
+        self.tt.clear_and_place(self.num_threads, pin).err().map(|reason| {
+            format!("NumaPolicy=auto: cannot place the transposition table on each node ({reason})")
+        })
     }
 
     /// 次の `prepare_numa_networks` で返す理由に `message` を足す。

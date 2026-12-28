@@ -127,6 +127,24 @@ pub struct TranspositionTable {
     write_counters: super::write_stats::WriteCounters,
 }
 
+/// 表のページを OS に返す。次に触れたときに 0 のページが割り当てられる。
+#[cfg(target_os = "linux")]
+fn release_pages(table: &[Cluster]) -> Result<(), String> {
+    // SAFETY: 引数の値を読むだけ。
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .map_err(|_| "cannot get the page size".to_string())?;
+    // 表の先頭は 2 MiB 境界にある。末尾がページの途中なら、そのページは返さない。
+    let len = size_of_val(table) / page * page;
+    // SAFETY: 範囲は表が単独所有する匿名メモリの中にあり、ページは 0 で読み直される。Cluster は
+    // atomic と padding だけなので、共有参照の間に 0 に変わってもよく、0 は有効な値。
+    let result =
+        unsafe { libc::madvise(table.as_ptr().cast_mut().cast(), len, libc::MADV_DONTNEED) };
+    if result != 0 {
+        return Err(format!("madvise failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 impl TranspositionTable {
     /// 新しい置換表を作成（サイズはMB単位）
     pub fn new(mb_size: usize) -> Self {
@@ -217,6 +235,47 @@ impl TranspositionTable {
                 scope.spawn(move || clear_clusters(part));
             }
         });
+    }
+
+    /// 全 entry を未書込状態に戻し、表を `threads` 個の区間に分けて、それぞれを別のスレッドで
+    /// 書き直す。`pin` は区間の番号を受け取り、書く前にそのスレッドを固定する。
+    ///
+    /// Linux は、ページを最初に書いたスレッドの近くのメモリに置く。いったんページを手放してから
+    /// 書くので、確保時にどのスレッドが書いたかによらず、置き場所が `pin` の固定先で決まる。
+    /// 同じ表で探索中のスレッドがないときに呼ぶこと。失敗しても表は空の状態で使える。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_and_place(
+        &self,
+        threads: usize,
+        pin: impl Fn(usize) -> Result<(), String> + Sync,
+    ) -> Result<(), String> {
+        self.generation8.store(0, Ordering::Relaxed);
+        let table: &[Cluster] = &self.table;
+        if let Err(reason) = release_pages(table) {
+            clear_clusters(table);
+            return Err(reason);
+        }
+        // 区間の境目が huge page の途中に来ると、そのページは先に書いた側に載る。
+        const CLUSTERS_PER_HUGE_PAGE: usize = (2 << 20) / size_of::<Cluster>();
+        let chunk = table.len().div_ceil(threads).next_multiple_of(CLUSTERS_PER_HUGE_PAGE);
+        std::thread::scope(|scope| {
+            let pin = &pin;
+            let handles: Vec<_> = table
+                .chunks(chunk)
+                .enumerate()
+                .map(|(index, part)| {
+                    scope.spawn(move || {
+                        let pinned = pin(index);
+                        clear_clusters(part);
+                        pinned
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("clearing thread panicked"))
+                .fold(Ok(()), Result::and)
+        })
     }
 
     /// 新しい探索を開始（世代を進める）
@@ -497,6 +556,28 @@ mod tests {
     use super::*;
 
     /// 並列に区間を分ける大きさの表でも、全 cluster の全 entry と世代が 0 に戻る。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clear_and_place_zeroes_every_cluster_even_if_pinning_fails() {
+        for (mb, threads) in [(1, 3), (9, 3), (9, 64)] {
+            let tt = TranspositionTable::new(mb);
+            let table: &[Cluster] = &tt.table;
+            for cluster in table {
+                cluster.data[1].store(5, Ordering::Relaxed);
+            }
+            let result = tt.clear_and_place(threads, |index| {
+                assert!(index < threads);
+                if index == 0 {
+                    Err("cannot pin".to_string())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result.unwrap_err(), "cannot pin");
+            assert!(table.iter().all(|c| c.data[1].load(Ordering::Relaxed) == 0));
+        }
+    }
+
     #[test]
     fn clear_in_place_zeroes_every_cluster_with_threads() {
         let tt = TranspositionTable::new(1);
