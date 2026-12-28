@@ -403,6 +403,9 @@ impl Check<'_> {
         wins: &KeyMap<Win>,
         control: &mut Control,
     ) -> Result<DeclarationResult, Failure> {
+        if control.interrupted() {
+            return Err(Failure::Interrupted);
+        }
         let halt = AtomicBool::new(false);
         let verifier = Verifier::new(goal, self.banned, wins, &halt);
         let (alive, finished) = channel::<()>();
