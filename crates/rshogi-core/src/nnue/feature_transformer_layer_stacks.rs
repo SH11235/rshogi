@@ -950,7 +950,14 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 ft_pair::Start::Output
             };
             let rows = indices.iter().map(|&index| self.threat_weight_row(index));
-            ft_pair::apply::<8>(start, accumulation, None, std::iter::empty(), rows);
+            if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw"))
+                && L1 == 1536
+                && threat_width(L1) == L1
+            {
+                ft_pair::apply::<16>(start, accumulation, None, std::iter::empty(), rows);
+            } else {
+                ft_pair::apply::<8>(start, accumulation, None, std::iter::empty(), rows);
+            }
             return;
         }
         #[cfg(all(
