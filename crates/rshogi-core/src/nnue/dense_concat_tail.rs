@@ -1,13 +1,13 @@
 //! DenseConcat の L1 より後ろ (活性化 → 32x64 → 活性化 → 160x1) を、途中の値をレジスタに持ったまま計算する。
 //!
-//! AVX2 だけの経路で、AVX-512 と他の CPU では層ごとに計算する。
+//! AVX2 と AVX-512 の経路で、他の CPU では層ごとに計算する。
 
 #[cfg(any(
     test,
     not(all(
         target_arch = "x86_64",
         target_feature = "avx2",
-        not(target_feature = "avx512f")
+        any(not(target_feature = "avx512f"), target_feature = "avx512bw")
     ))
 ))]
 use super::accumulator::Aligned;
@@ -18,6 +18,8 @@ use super::layers::AffineTransform;
     not(target_feature = "avx512f")
 ))]
 use super::tail_avx2;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+use super::tail_avx512;
 
 pub(super) const FC1_IN: usize = 32;
 pub(super) const FC2_IN: usize = 160;
@@ -70,10 +72,12 @@ impl<const FC1_OUT: usize> Tail<FC1_OUT> {
             &self.output,
             activations,
         );
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+        return tail_avx512::propagate_dense_concat(fc0, &self.l2, &self.output, activations);
         #[cfg(not(all(
             target_arch = "x86_64",
             target_feature = "avx2",
-            not(target_feature = "avx512f")
+            any(not(target_feature = "avx512f"), target_feature = "avx512bw")
         )))]
         self.propagate_generic(fc0, activations)
     }
@@ -83,7 +87,7 @@ impl<const FC1_OUT: usize> Tail<FC1_OUT> {
         not(all(
             target_arch = "x86_64",
             target_feature = "avx2",
-            not(target_feature = "avx512f")
+            any(not(target_feature = "avx512f"), target_feature = "avx512bw")
         ))
     ))]
     fn propagate_generic<const FC0_OUT: usize>(
@@ -113,7 +117,7 @@ impl<const FC1_OUT: usize> Tail<FC1_OUT> {
     not(all(
         target_arch = "x86_64",
         target_feature = "avx2",
-        not(target_feature = "avx512f")
+        any(not(target_feature = "avx512f"), target_feature = "avx512bw")
     ))
 ))]
 #[inline]
@@ -131,7 +135,7 @@ fn pair_activations(input: &[i32], output: &mut [u8]) {
     test,
     target_arch = "x86_64",
     target_feature = "avx2",
-    not(target_feature = "avx512f")
+    any(not(target_feature = "avx512f"), target_feature = "avx512bw")
 ))]
 mod tests {
     use super::*;
@@ -190,6 +194,7 @@ mod tests {
         let mut output = AffineTransform::<FC2_IN, 1>::new();
         output.weights.make_mut().fill(1);
         let tail = Tail::new(l2, output);
+        #[cfg(not(target_feature = "avx512f"))]
         assert!(tail.l2_words.is_none());
         // 二乗の側だけ、両方、線形の一部だけが 127 になる入力。
         check(&[-20_000; 16], &tail);
@@ -227,6 +232,7 @@ mod tests {
                     *bias = rng.random_range(-20_000..20_000);
                 }
                 let tail = Tail::new(l2, output);
+                #[cfg(not(target_feature = "avx512f"))]
                 if limit != 48 {
                     assert_eq!(tail.l2_words.is_some(), limit == 32);
                 }
