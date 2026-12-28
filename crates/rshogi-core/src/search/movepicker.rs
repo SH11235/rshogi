@@ -752,17 +752,6 @@ impl MovePicker {
         None
     }
 
-    /// 静止探索の生成済みの取る手から、条件を満たす手を元の順序で返す。
-    pub(super) fn next_qsearch_capture(&mut self, mut keep: impl FnMut(Move) -> bool) -> Move {
-        debug_assert_eq!(self.stage, Stage::QCapture);
-        while let Some(mv) = self.select_simple() {
-            if keep(mv) {
-                return mv;
-            }
-        }
-        Move::NONE
-    }
-
     /// ProbCut用の手の選択（SEE閾値チェック）
     fn select_probcut(&mut self, pos: &Position, threshold: Value) -> Option<Move> {
         while self.cur < self.end_cur {
