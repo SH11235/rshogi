@@ -208,6 +208,39 @@ pub(super) fn apply<'r, const REGS: usize>(
     }
 }
 
+/// 駒だけの値を Finny キャッシュに保存し、同じタイルに利きを加えて探索用の累積値を出力する。
+#[cfg(ls_merged_threat)]
+#[inline(always)]
+pub(super) fn refresh_joined<'r>(
+    cache: &mut [i16],
+    bias: Option<&[i16]>,
+    output: &mut [i16],
+    removed: impl Iterator<Item = &'r [i8]> + Clone,
+    added: impl Iterator<Item = &'r [i8]> + Clone,
+    threats: impl Iterator<Item = &'r [i8]> + Clone,
+) {
+    const REGS: usize = 16;
+    assert!(cache.len() == 1536 && output.len() == 1536 && bias.is_none_or(|b| b.len() == 1536));
+    for offset in (0..1536).step_by(REGS * LANES) {
+        // SAFETY: 1536 は 16 * LANES の倍数。キャッシュ、出力、バイアスの長さは上で検査済み。
+        // 重み行は add_rows で検査し、すべて非整列の load/store を使う。
+        unsafe {
+            let src = bias.unwrap_or(cache);
+            let mut values: [Vector; REGS] =
+                std::array::from_fn(|i| load(src.as_ptr().add(offset + i * LANES).cast()));
+            add_rows::<REGS, false>(&mut values, offset, removed.clone());
+            add_rows::<REGS, true>(&mut values, offset, added.clone());
+            for (i, &value) in values.iter().enumerate() {
+                store(cache.as_mut_ptr().add(offset + i * LANES).cast(), value);
+            }
+            add_rows::<REGS, true>(&mut values, offset, threats.clone());
+            for (i, &value) in values.iter().enumerate() {
+                store(output.as_mut_ptr().add(offset + i * LANES).cast(), value);
+            }
+        }
+    }
+}
+
 /// 玉の移動で使う `replace` のレジスタの本数。累積値と作業中のキャッシュで 2 倍を使う。
 #[cfg(ls_merged_threat)]
 pub(super) const REPLACE_REGS: usize = if LANES == 32 { 8 } else { 4 };
@@ -271,6 +304,51 @@ pub(super) fn replace<'r, const REGS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(
+        ls_merged_threat,
+        target_feature = "avx512f",
+        target_feature = "avx512bw"
+    ))]
+    #[test]
+    fn joined_refresh_keeps_only_piece_rows_in_cache() {
+        const WIDTH: usize = 1536;
+        let mut rows: Vec<i8> = (0..68 * WIDTH)
+            .map(|i| (((i * 113 + i / WIDTH) % 255) as i16 - 127) as i8)
+            .collect();
+        pair_rows(&mut rows);
+        let rows = rows.as_chunks::<WIDTH>().0;
+        let bias: [i16; WIDTH] = std::array::from_fn(|i| (i as i16).wrapping_mul(30103));
+        let mut expected = [i16::MAX; WIDTH];
+        let mut cache = expected;
+        // 初回は bias から、以降は前回の駒キャッシュから開始する。
+        for (step, count) in [64, 1, 0, 63].into_iter().enumerate() {
+            let initial = (step == 0).then_some(bias.as_slice());
+            let removed = rows[..step].iter().map(|r| r.as_slice());
+            let added = rows[step..4].iter().map(|r| r.as_slice());
+            let threats = rows[4..4 + count].iter().map(|r| r.as_slice());
+            let mut output = [0; WIDTH];
+            refresh_joined(
+                &mut cache,
+                initial,
+                &mut output,
+                removed.clone(),
+                added.clone(),
+                threats.clone(),
+            );
+            apply::<8>(
+                initial.map_or(Start::Output, Start::From),
+                &mut expected,
+                None,
+                removed,
+                added,
+            );
+            assert_eq!(cache, expected);
+            let mut combined = expected;
+            apply::<16>(Start::Output, &mut combined, None, std::iter::empty(), threats);
+            assert_eq!(output, combined);
+        }
+    }
 
     #[test]
     fn paired_rows_match_scalar_columns() {
