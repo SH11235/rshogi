@@ -88,6 +88,26 @@ fn use_paired_columns(has_feature: &dyn Fn(&str) -> bool) -> bool {
     has_feature("nnue-threat") && excluded.iter().all(|f| !has_feature(f))
 }
 
+/// 駒と Threat を 1 本の累積値に足し込める構成か (`nnue::ft_merged`)。
+///
+/// 両者の列が 1 対 1 に対応する全幅の Threat だけを対象にする。部分幅では、駒の行を Threat の幅で
+/// 区切って処理する費用が、読み書きの減る分を上回る。PSQT と pin は累積値を別に更新する。
+fn use_merged_threat(has_feature: &dyn Fn(&str) -> bool) -> bool {
+    let excluded = [
+        "threat-width-256",
+        "threat-width-512",
+        "threat-width-768",
+        "threat-width-2816",
+        "threat-width-3072",
+        "threat-profile-compact-direct",
+        "king-features",
+        "nnue-psqt",
+    ];
+    use_paired_columns(has_feature)
+        && has_feature("layerstack-arch")
+        && excluded.iter().all(|f| !has_feature(f))
+}
+
 /// Cargo feature 組合せの整合性を検証する。
 ///
 /// 不正組合せが見つかれば `Err(message)` を返す。

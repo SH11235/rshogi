@@ -41,6 +41,8 @@ pub mod features;
 mod finny;
 #[cfg(test)]
 mod finny_tests;
+#[cfg(ls_merged_threat)]
+mod ft_merged;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod ft_packed8;
 #[cfg(ls_paired_columns)]

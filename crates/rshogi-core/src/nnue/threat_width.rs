@@ -1,5 +1,6 @@
 //! Threat accumulator の格納幅。
 
+#[cfg(feature = "nnue-threat")]
 #[cfg(any(
     feature = "threat-width-256",
     feature = "threat-width-512",
@@ -59,9 +60,61 @@ pub(crate) enum ThreatColumns {
     /// 駒と Threat をどちらも 2 列ずつ組にして持つ (`ft_pair`)。
     #[cfg(ls_paired_columns)]
     Paired,
+    /// 駒の累積値に Threat を足し込み、2 列ずつ組にして持つ (`ft_merged`)。
+    #[cfg(ls_merged_threat)]
+    Merged,
 }
 
 impl ThreatColumns {
+    /// 評価のときに駒の累積値へ足す Threat の累積値。足すものが無ければ空。
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        any(
+            not(target_feature = "avx512f"),
+            all(
+                target_feature = "avx512bw",
+                any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+            )
+        )
+    ))]
+    #[inline]
+    pub(crate) fn separate_rows<const L1: usize>(
+        self,
+        acc: &super::accumulator_layer_stacks::AccumulatorLayerStacks<L1>,
+        perspectives: [usize; 2],
+    ) -> [&[i16]; 2] {
+        match self {
+            Self::Absent => [&[]; 2],
+            #[cfg(ls_merged_threat)]
+            Self::Merged => [&[]; 2],
+            _ => perspectives.map(|p| &acc.get_threat(p)[..]),
+        }
+    }
+
+    /// 累積値を 2 列ずつ組にして持つか。
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        any(
+            not(target_feature = "avx512f"),
+            all(
+                target_feature = "avx512bw",
+                any(target_feature = "avx512vnni", ls_avx512bw_fused_1536)
+            )
+        )
+    ))]
+    #[inline]
+    pub(crate) fn is_paired(self) -> bool {
+        match self {
+            Self::Absent | Self::Separate => false,
+            #[cfg(ls_paired_columns)]
+            Self::Paired => true,
+            #[cfg(ls_merged_threat)]
+            Self::Merged => true,
+        }
+    }
+
     #[inline]
     pub(crate) fn separate(has_threat: bool) -> Self {
         if has_threat {

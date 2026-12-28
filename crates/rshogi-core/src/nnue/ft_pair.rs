@@ -149,22 +149,23 @@ pub(super) fn apply<'r, const REGS: usize>(
                 Start::Output => read(output),
                 Start::From(source) => read(source),
             };
-            for row in removed.clone() {
+            // `Chain` は for 文より for_each の方が行ごとの分岐が少ない。
+            removed.clone().for_each(|row| {
                 let row = &row[offset..][..tile];
                 for (i, [low, high]) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let pair = load(row.as_ptr().add(i * GROUP).cast());
                     *low = sub_i16(*low, pair);
                     *high = sub_i16(*high, mulhrs(pair, round));
                 }
-            }
-            for row in added.clone() {
+            });
+            added.clone().for_each(|row| {
                 let row = &row[offset..][..tile];
                 for (i, [low, high]) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let pair = load(row.as_ptr().add(i * GROUP).cast());
                     *low = add_i16(*low, pair);
                     *high = add_i16(*high, mulhrs(pair, round));
                 }
-            }
+            });
             for (i, value) in values.into_iter().enumerate() {
                 store(output.as_mut_ptr().add(offset + i * LANES).cast(), value);
                 if let Some(second) = second.as_deref_mut() {

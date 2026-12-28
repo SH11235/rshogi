@@ -240,7 +240,7 @@ fn dump_debug_first<
     let white_scalar = recompute_ft_scalar(network, pos, Color::White);
     // 累積値はエンジン内部の並びで持つことがあるので、列ごとの値に戻してから比べる。
     let mut columns = acc.clone();
-    network.feature_transformer.unpair_accumulator(&mut columns);
+    network.feature_transformer.unpair_accumulator(pos, &mut columns);
     compare_i16_vs_i32(
         "FT acc black(simd vs scalar)",
         columns.get(Color::Black as usize),

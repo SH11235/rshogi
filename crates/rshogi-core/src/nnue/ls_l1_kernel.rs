@@ -319,6 +319,23 @@ pub(super) mod avx512 {
         fused_impl::<N, OUT, false, false, QA, SHIFT>(us, them, us, them, weights, biases)
     }
 
+    /// 累積値は 2 列ずつの組 (`ft_pair`) で、足す Threat は無い。
+    #[cfg(ls_merged_threat)]
+    #[inline]
+    pub(crate) fn fused_paired<
+        const N: usize,
+        const OUT: usize,
+        const QA: i16,
+        const SHIFT: i32,
+    >(
+        us: &[i16; N],
+        them: &[i16; N],
+        weights: &FusedWeights<N>,
+        biases: &[i32; OUT],
+    ) -> [i32; OUT] {
+        fused_impl::<N, OUT, false, true, QA, SHIFT>(us, them, us, them, weights, biases)
+    }
+
     /// `PAIRED` は、駒と Threat の累積値がどちらも 2 列ずつの組 (`ft_pair`) かを表す。
     #[cfg(feature = "nnue-threat")]
     #[inline]
