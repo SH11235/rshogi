@@ -413,7 +413,7 @@ describe('終局保存の復旧', () => {
       expect(await client.recvLine()).toBe('#SENNICHITE');
       expect(await client.recvLine()).toBe('#DRAW');
     }
-    expect((await control({})).finished?.result_code).toBe('#SENNICHITE');
+    expect((await waitForFinished()).finished?.result_code).toBe('#SENNICHITE');
     const bucket = await getKifuBucket(mf);
     const key = (await bucket.list()).objects.find(o => o.key.endsWith('.csa'))!.key;
     const csa = await (await bucket.get(key))!.text();
