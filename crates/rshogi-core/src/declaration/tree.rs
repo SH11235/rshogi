@@ -389,6 +389,10 @@ impl<'a> Worker<'a> {
     }
 
     fn visit_node(&mut self, pos: &mut Position, others: u32) -> f32 {
+        // 止めた後も枝を順に選ぶと、残りの木を全部たどってしまう。
+        if self.shared.halted() {
+            return BUSY;
+        }
         let key = pos.key();
         if self.solver.solved(pos).is_some() {
             if !self.solver.wins.contains_key(&key) {
@@ -690,6 +694,38 @@ impl<'a> Worker<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Color, EnteringKingRule};
+
+    #[test]
+    fn halted_worker_does_not_walk_the_tree() {
+        let mut pos = Position::new();
+        // 5d5c の後は、どの応手にも宣言できる。
+        pos.set_sfen("+P+P+P+P+P+P+P+P+P/+P8/9/4K4/9/9/9/9/4k4 b 2R2B 1").unwrap();
+        let goal = Goal::new(&pos, Color::Black, EnteringKingRule::Point27).unwrap();
+        let mv = Move::from_usi("5d5c").and_then(|mv| pos.to_move(mv)).unwrap();
+        for halted in [false, true] {
+            let mut search = Search::new_with_eval_hash(1, 0);
+            let halt = AtomicBool::new(false);
+            let nodes = AtomicU64::new(0);
+            let shared = Shared::new(std::slice::from_ref(&search), 0, 1_000, &halt, &nodes);
+            let mut worker = Worker::new(0, goal, &[], &shared, &mut search);
+            let edge = Edge {
+                mv,
+                key: pos.key_after(mv),
+                penalty: 0.0,
+            };
+            let node = Node {
+                edges: vec![edge],
+                cost: 1.0,
+            };
+            worker.nodes.insert(pos.key(), node);
+            if halted {
+                shared.finish(Finish::Interrupted);
+            }
+            let cost = worker.visit(&mut pos);
+            assert_eq!(cost, if halted { BUSY } else { 0.0 });
+        }
+    }
 
     fn keys(updates: &[Update]) -> Vec<u64> {
         updates
