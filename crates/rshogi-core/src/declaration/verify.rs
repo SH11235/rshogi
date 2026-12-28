@@ -64,6 +64,9 @@ impl<'a> Verifier<'a> {
             let next = AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..threads {
+                    if self.halt.load(Ordering::Relaxed) {
+                        break;
+                    }
                     // 起動できなくても、最後に根から通して確かめるので結果は変わらない。
                     let spawned = std::thread::Builder::new()
                         .name("declaration-verify".into())

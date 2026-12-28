@@ -323,7 +323,7 @@ impl DeclarationSearch {
             search.set_search_tune_params(options.tune_params);
             search.set_dedicated_network(options.network.clone());
         }
-        true
+        !control.interrupted()
     }
 
     /// 根を証明するか、止まるまで全スレッドを走らせる。
@@ -346,6 +346,10 @@ impl DeclarationSearch {
             let (alive, finished) = channel::<()>();
             let mut workers = Vec::new();
             for (index, search) in self.candidates.iter_mut().enumerate() {
+                if control.interrupted() {
+                    shared.finish(Finish::Interrupted);
+                    break;
+                }
                 let alive = alive.clone();
                 let spawned = thread::Builder::new()
                     .name("declaration".into())

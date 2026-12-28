@@ -7,6 +7,7 @@ use rand_xoshiro::Xoroshiro128Plus;
 use super::dfpn::Solver;
 use super::estimate::{play, points_on};
 use super::*;
+use crate::eval::material::test_support::{MaterialGuard, lock_material};
 
 const RULE: EnteringKingRule = EnteringKingRule::Point27;
 /// 先手は駒も点も足りていて、玉を 1 段進めれば次に宣言できる。
@@ -31,12 +32,15 @@ fn options(rule: EnteringKingRule) -> DeclarationOptions {
     }
 }
 
-fn use_material() {
+/// 返り値を持つ間、駒得評価を使う。探索が終わるまで手放さないこと。
+fn use_material() -> MaterialGuard {
+    let guard = lock_material();
     crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
+    guard
 }
 
 fn solve(pos: &Position, who: Color, options: &DeclarationOptions) -> DeclarationResult {
-    use_material();
+    let _material = use_material();
     let deadline = Instant::now() + Duration::from_secs(30);
     DeclarationSearch::new().search(
         pos,
@@ -155,7 +159,7 @@ fn stop_request_ends_the_search() {
 
 #[test]
 fn later_moves_reuse_the_proof() {
-    use_material();
+    let _material = use_material();
     let mut pos = position(TWO_DROPS);
     let mut search = DeclarationSearch::new();
     let mut run = |pos: &Position| {
@@ -183,7 +187,7 @@ fn later_moves_reuse_the_proof() {
 
 #[test]
 fn interrupted_check_keeps_the_proof() {
-    use_material();
+    let _material = use_material();
     let pos = position(TWO_DROPS);
     let mut search = DeclarationSearch::new();
     let (goal, wins) = proven(&pos);
@@ -206,7 +210,7 @@ fn interrupted_check_keeps_the_proof() {
 
 #[test]
 fn progress_counts_positions_during_the_search() {
-    use_material();
+    let _material = use_material();
     let mut pos = Position::new();
     pos.set_hirate();
     let stop = AtomicBool::new(false);
@@ -232,14 +236,14 @@ fn progress_counts_positions_during_the_search() {
 
 #[test]
 fn panic_in_the_progress_callback_ends_the_search() {
-    use_material();
+    let _material = use_material();
     let mut pos = Position::new();
     pos.set_hirate();
     let stop = AtomicBool::new(false);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let goal = Goal::new(&pos, Color::Black, RULE).unwrap();
         let nodes = AtomicU64::new(0);
-        let mut on_progress = |_| panic!("callback");
+        let mut on_progress = |_| std::panic::panic_any("callback");
         let mut control = Control {
             stop: &stop,
             start: Instant::now(),
@@ -250,7 +254,7 @@ fn panic_in_the_progress_callback_ends_the_search() {
         };
         DeclarationSearch::new().search_with(&pos, goal, &[], &options(RULE), &mut control)
     }));
-    assert!(result.is_err());
+    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"callback"));
 }
 
 #[test]
