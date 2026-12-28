@@ -28,6 +28,9 @@ pub mod search;
 
 pub(crate) mod prefetch;
 
+// 大きな表の 2 MiB ページ
+pub(crate) mod huge_pages;
+
 // 時刻（Instant）抽象化
 pub(crate) mod time;
 

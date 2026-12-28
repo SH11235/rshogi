@@ -784,7 +784,7 @@ impl HistoryCell {
     pub(super) fn new_boxed_with_params(params: SearchTuneRef<'_>) -> Box<Self> {
         // SAFETY: UnsafeCell<HistoryTables> はゼロ初期化が有効な HistoryTables と同じ
         // レイアウトを持ち、PhantomData はサイズ 0 のマーカー型。
-        let mut cell = unsafe { Box::<Self>::new_zeroed().assume_init() };
+        let mut cell = unsafe { crate::huge_pages::new_zeroed_box::<Self>() };
         cell.get_mut().clear_with_params(params);
         cell
     }

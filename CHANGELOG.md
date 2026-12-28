@@ -23,6 +23,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - Linux で、プロセス間で共有する NNUE の重みを 2 MiB ページに載せるようにした。共有メモリの Huge Page が無効な設定 (`shmem_enabled` が `never`) でも効く。Linux 6.1 以降が対象で、使えない環境では従来の 4 KiB ページで動く。
 - 全幅の Threat を使う固定 edition で、駒と Threat の重みがどちらも 8 bit に収まる net のとき、駒と Threat の累積値を 1 本にまとめて更新するようにした。評価値は変わらない。AVX2 / AVX-512 の x86-64 build が対象。
 - DenseConcat の L1 より後ろの計算を、AVX-512 の build でもレジスタ上で続けて行うようにした。評価値は変わらない。
+- Linux で、探索の履歴表 (1 スレッドあたり約 60 MB と、スレッド間で共有する約 40 MB) に 2 MiB ページを要求するようにした。Transparent Huge Pages が `madvise` か `always` の環境で効く。
 
 ### USI エンジン
 
