@@ -69,7 +69,7 @@ impl DfpnSolver {
             history,
             moves: Vec::new(),
         };
-        let paused = EffectsPaused::new(pos);
+        let paused = EffectsPaused::new(pos, true);
         let plies = verifier.verify(paused.0, true, 0, Some(first))?;
         verifier.running().then_some(GameMate { first, plies })
     }

@@ -154,7 +154,7 @@ impl GameMateSolver {
             progress: &mut |_| {},
         };
         let result = {
-            let paused = EffectsPaused::new(pos);
+            let paused = EffectsPaused::new(pos, true);
             match self.mode {
                 MateMode::Speed => self.search::<false>(paused.0, budget),
                 MateMode::Power => self.search::<true>(paused.0, budget),

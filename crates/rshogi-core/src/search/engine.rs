@@ -22,7 +22,7 @@ use super::{
     ThreadPool, TimeManagement, TimePoint,
 };
 use crate::movegen::{MoveList, generate_legal_all_with_pass};
-use crate::position::Position;
+use crate::position::{EffectsPaused, Position};
 use crate::tt::TranspositionTable;
 use crate::types::{Bound, Color, Depth, EnteringKingRule, MAX_PLY, Move, Value};
 
@@ -2381,6 +2381,8 @@ where
     FInfo: FnMut(&SearchInfo),
     FProgress: FnMut(u64, f64),
 {
+    let paused = EffectsPaused::new(pos, !worker.state.evaluator.reads_board_effects());
+    let pos = &mut *paused.0;
     let is_main = main_state.is_some();
     #[cfg(feature = "allocation-stats")]
     let _allocation_scope =

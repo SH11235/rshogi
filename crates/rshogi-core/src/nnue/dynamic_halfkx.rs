@@ -200,16 +200,114 @@ impl DynamicAffine {
         self.propagate_impl::<false>(input, output);
     }
 
-    /// パディングを含む全入力が 0..=127 の層に限って使う。
+    /// パディングを含む全入力が 0..=127 で、パディングが 0 の層に限って使う。
     #[inline]
     pub(crate) fn propagate_7bit(&self, input: &[u8], output: &mut [i32]) {
         debug_assert!(input[..self.padded_input].iter().all(|&x| x <= 127));
-        const USE_DOT: bool = cfg!(all(
-            target_arch = "wasm32",
-            target_feature = "simd128",
-            target_feature = "relaxed-simd"
-        ));
-        self.propagate_impl::<USE_DOT>(input, output);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        self.propagate_7bit_avx2(input, output);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        self.propagate_impl::<{ cfg!(all(target_arch = "wasm32", target_feature = "relaxed-simd")) }>(
+            input, output,
+        );
+    }
+
+    /// 入力のロードを共有しながら、パディングまで含めて 32 バイト単位で積和する。
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    fn propagate_7bit_avx2(&self, input: &[u8], output: &mut [i32]) {
+        use std::arch::x86_64::*;
+
+        /// 連続する `ROWS` 行と入力の内積。水平加算の前の値を返す。
+        ///
+        /// # Safety
+        /// `input` と、`weights` から `len` バイトごとの `ROWS` 行が、それぞれ `len` バイト読めること。
+        /// `len` は 32 の倍数、入力は 127 以下であること。
+        #[inline(always)]
+        unsafe fn dot<const ROWS: usize>(
+            input: *const u8,
+            weights: *const i8,
+            len: usize,
+        ) -> [__m256i; ROWS] {
+            // SAFETY: 読む範囲は呼び出し側が保証する。命令は cfg が保証する。
+            unsafe {
+                #[cfg(all(
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vnni"
+                ))]
+                let (mut sums, start) = {
+                    let mut sums = [_mm512_setzero_si512(); ROWS];
+                    let end = len / 64 * 64;
+                    for i in (0..end).step_by(64) {
+                        let x = _mm512_loadu_si512(input.add(i).cast());
+                        for (row, sum) in sums.iter_mut().enumerate() {
+                            let w = _mm512_loadu_si512(weights.add(row * len + i).cast());
+                            *sum = _mm512_dpbusd_epi32(*sum, x, w);
+                        }
+                    }
+                    let sums = sums.map(|sum| {
+                        _mm256_add_epi32(
+                            _mm512_castsi512_si256(sum),
+                            _mm512_extracti64x4_epi64::<1>(sum),
+                        )
+                    });
+                    (sums, end)
+                };
+                #[cfg(not(all(
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vnni"
+                )))]
+                let (mut sums, start) = ([_mm256_setzero_si256(); ROWS], 0);
+                let ones = _mm256_set1_epi16(1);
+                for i in (start..len).step_by(32) {
+                    let x = _mm256_loadu_si256(input.add(i).cast());
+                    for (row, sum) in sums.iter_mut().enumerate() {
+                        let w = _mm256_loadu_si256(weights.add(row * len + i).cast());
+                        // 入力が 127 以下なので、隣り合う 2 積の和は i16 に収まる。
+                        let pairs = _mm256_maddubs_epi16(x, w);
+                        *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
+                    }
+                }
+                sums
+            }
+        }
+
+        let len = self.padded_input;
+        let input = &input[..len];
+        let output = &mut output[..self.output_dim];
+        let biases = &self.biases[..self.output_dim];
+        assert!(len.is_multiple_of(32));
+        assert_eq!(self.weights.len(), len * self.output_dim);
+        // SAFETY: 行番号は output_dim 未満で、重みは output_dim 行ぶんある。4 個ずつの読み書きは
+        // output と biases の中に収まる。
+        unsafe {
+            let sum4 = |o: usize, sums: &[__m256i]| {
+                let sums = _mm256_hadd_epi32(
+                    _mm256_hadd_epi32(sums[0], sums[1]),
+                    _mm256_hadd_epi32(sums[2], sums[3]),
+                );
+                let sums = _mm_add_epi32(
+                    _mm256_castsi256_si128(sums),
+                    _mm256_extracti128_si256::<1>(sums),
+                );
+                let bias = _mm_loadu_si128(biases.as_ptr().add(o).cast());
+                _mm_add_epi32(sums, bias)
+            };
+            let row = |o: usize| self.weights.as_ptr().add(o * len);
+            let mut o = 0;
+            while o + 8 <= output.len() {
+                let sums = dot::<8>(input.as_ptr(), row(o), len);
+                let (low, high) = sums.split_at(4);
+                let values = _mm256_set_m128i(sum4(o + 4, high), sum4(o, low));
+                _mm256_storeu_si256(output.as_mut_ptr().add(o).cast(), values);
+                o += 8;
+            }
+            for o in o..output.len() {
+                let [sum] = dot::<1>(input.as_ptr(), row(o), len);
+                output[o] = biases[o].wrapping_add(super::layers::hsum_i32_avx2(sum));
+            }
+        }
     }
 
     #[inline]
