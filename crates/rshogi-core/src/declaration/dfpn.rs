@@ -684,9 +684,21 @@ impl<'a> Solver<'a> {
 
     /// 解けている `reference` の勝ち方を `pos` に当てはめ、勝てれば残り手数を返す。
     pub(super) fn replay(&mut self, pos: &mut Position, reference: &Position) -> Option<u16> {
+        if self.halted() {
+            self.stopped = true;
+            return None;
+        }
         let mut reference = reference.clone();
         let mut budget = REPLAY_NODES;
         self.replay_attack(pos, Some(&mut reference), &mut budget)
+    }
+
+    fn count_replay_node(&mut self, budget: &mut i32) {
+        *budget -= 1;
+        self.replay_nodes += 1;
+        if self.replay_nodes & STOP_CHECK_MASK == 0 && self.halted() {
+            self.stopped = true;
+        }
     }
 
     fn replay_attack(
@@ -695,17 +707,13 @@ impl<'a> Solver<'a> {
         reference: Option<&mut Position>,
         budget: &mut i32,
     ) -> Option<u16> {
-        *budget -= 1;
-        self.replay_nodes += 1;
+        self.count_replay_node(budget);
         let key = pos.key();
         if let Some(distance) = self.solved(pos) {
             return Some(distance);
         }
         if self.is_banned(key) {
             return None;
-        }
-        if self.replay_nodes & STOP_CHECK_MASK == 0 && self.halted() {
-            self.stopped = true;
         }
         if *budget <= 0 || self.stopped {
             return None;
@@ -732,8 +740,7 @@ impl<'a> Solver<'a> {
         reference: &mut Position,
         budget: &mut i32,
     ) -> Option<u16> {
-        *budget -= 1;
-        self.replay_nodes += 1;
+        self.count_replay_node(budget);
         let key = pos.key();
         if self.is_banned(key) {
             return None;
@@ -746,7 +753,7 @@ impl<'a> Solver<'a> {
             self.record_win(key, Move::NONE, 0);
             return Some(0);
         }
-        if self.goal.declares(pos) || *budget <= 0 {
+        if self.goal.declares(pos) || *budget <= 0 || self.stopped {
             return None;
         }
         let features = self.goal.features(pos);

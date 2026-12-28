@@ -71,6 +71,20 @@ fn verify(
 }
 
 #[test]
+fn halted_solver_does_not_replay_a_win() {
+    let solved = position("+P+P+P+P+P+P+P+P+P/+P8/9/4K4/9/9/9/9/4k4 b 2R2B 1");
+    let mut similar = position("+P+P+P+P+P+P+P+P+P/+P8/9/4K4/9/9/9/9/3k5 b 2R2B 1");
+    let goal = Goal::new(&solved, Color::Black, RULE).unwrap();
+    for halted in [false, true] {
+        let halt = AtomicBool::new(false);
+        let mut solver = Solver::new(goal, &[], &halt, false);
+        assert!(solver.solve_slice(&mut solved.clone(), (10, 1)));
+        halt.store(halted, Ordering::Relaxed);
+        assert_eq!(solver.replay(&mut similar, &solved).is_some(), !halted);
+    }
+}
+
+#[test]
 fn declares_at_the_root() {
     let pos = position("+P+P+P+P+P+P+P+P+P/+P3K4/9/9/9/9/9/9/4k4 b 2R2B 1");
     assert_eq!(
