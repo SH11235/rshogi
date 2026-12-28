@@ -132,9 +132,9 @@ impl<const L1: usize> Default for AccumulatorLayerStacks<L1> {
 /// 玉移動時の PSQT フル再計算（40 駒 × num_buckets bucket = 数百 i32 加算）を
 /// slot 差分（通常 0〜数 slot）に置き換える。
 #[repr(C, align(64))]
-struct AccCacheEntry<const L1: usize> {
+pub(super) struct AccCacheEntry<const L1: usize> {
     /// キャッシュされたアキュムレータ値
-    accumulation: [i16; L1],
+    pub(super) accumulation: [i16; L1],
     /// キャッシュされた PSQT アキュムレータ値
     ///
     /// `refresh_or_cache_with_psqt` の `add_psqt_fn` / `sub_psqt_fn` で
@@ -165,6 +165,39 @@ impl<const L1: usize> AccCacheEntry<L1> {
             piece_list: [BonaPiece::ZERO; PieceNumber::NB],
             valid: false,
         }
+    }
+
+    /// `piece_list` との差分の行を集めて駒の一覧を差し替え、累積値が有効だったかを返す。
+    ///
+    /// 呼び出し側が累積値に行を足し引きして `finish` を呼ぶまで、項目は無効になる。
+    /// 途中で panic しても、更新しかけの累積値は再利用されない。
+    #[inline]
+    pub(super) fn begin(
+        &mut self,
+        piece_list: &[BonaPiece; PieceNumber::NB],
+        idx_fn: impl Fn(BonaPiece) -> usize,
+        removed: &mut IndexList<{ PieceNumber::NB }>,
+        added: &mut IndexList<{ PieceNumber::NB }>,
+    ) -> bool {
+        let was_valid = std::mem::replace(&mut self.valid, false);
+        if was_valid {
+            crate::nnue::stats::count_cache_hit!();
+            collect_piece_list_diff(&self.piece_list, piece_list, idx_fn, removed, added);
+            crate::nnue::stats::count_refresh_diff!(removed.len() + added.len());
+        } else {
+            crate::nnue::stats::count_cache_miss!();
+            added.extend(
+                piece_list.iter().filter(|bp| **bp != BonaPiece::ZERO).map(|&bp| idx_fn(bp)),
+            );
+        }
+        self.piece_list = *piece_list;
+        was_valid
+    }
+
+    /// 累積値が `begin` に渡した駒の一覧と一致したことを記録する。
+    #[inline]
+    pub(super) fn finish(&mut self) {
+        self.valid = true;
     }
 }
 
@@ -213,27 +246,9 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
         idx_fn: FI,
     ) {
         let entry = &mut self.entries[key.0.raw() as usize][key.1 as usize];
-        let was_valid = entry.valid;
-        // panic 時は、途中まで更新された cache を再利用しない。
-        entry.valid = false;
         let mut removed = IndexList::new();
         let mut added = IndexList::new();
-        if was_valid {
-            crate::nnue::stats::count_cache_hit!();
-            collect_piece_list_diff(
-                &entry.piece_list,
-                piece_list,
-                idx_fn,
-                &mut removed,
-                &mut added,
-            );
-            crate::nnue::stats::count_refresh_diff!(removed.len() + added.len());
-        } else {
-            crate::nnue::stats::count_cache_miss!();
-            added.extend(
-                piece_list.iter().filter(|bp| **bp != BonaPiece::ZERO).map(|&bp| idx_fn(bp)),
-            );
-        }
+        let was_valid = entry.begin(piece_list, idx_fn, &mut removed, &mut added);
         refresh_with_diff(
             &mut entry.accumulation,
             (!was_valid).then_some(biases),
@@ -242,8 +257,19 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
             &removed,
             &added,
         );
-        entry.piece_list.copy_from_slice(piece_list);
-        entry.valid = true;
+        entry.finish();
+    }
+
+    /// 玉が別の升へ動いた視点について、移動前後のキャッシュの項目を順に返す。
+    #[cfg(ls_merged_threat)]
+    pub(super) fn king_entries(
+        &mut self,
+        perspective: Color,
+        kings: [Square; 2],
+    ) -> [&mut AccCacheEntry<L1>; 2] {
+        let squares = kings.map(|king| king.raw() as usize);
+        let entries = self.entries.get_disjoint_mut(squares).expect("king moved to another square");
+        entries.map(|entry| &mut entry[perspective.index()])
     }
 
     /// PSQT を含む cache と accumulator を同じ駒の差分で更新する。

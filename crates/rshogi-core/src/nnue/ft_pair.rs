@@ -115,6 +115,38 @@ pub(super) enum Start<'a> {
     From(&'a [i16]),
 }
 
+/// `values` に行を足す (`ADD` が偽なら引く)。
+///
+/// # Safety
+/// cfg の SIMD 命令が使えて、各行に `offset` から `REGS * LANES` 要素があること。
+#[cfg(ls_merged_threat)]
+#[inline(always)]
+unsafe fn add_rows<'r, const REGS: usize, const ADD: bool>(
+    values: &mut [Vector; REGS],
+    offset: usize,
+    rows: impl Iterator<Item = &'r [i8]>,
+) {
+    for row in rows {
+        let row = &row[offset..][..REGS * LANES];
+        // SAFETY: 命令は呼び出し元が保証する。行は検査済みの REGS * LANES バイトで、
+        // LANES * 2 バイトずつ REGS / 2 回、非整列で読む。
+        unsafe {
+            let round = splat(128);
+            for (i, [low, high]) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let pair = load(row.as_ptr().add(i * GROUP).cast());
+                let y = mulhrs(pair, round);
+                if ADD {
+                    *low = add_i16(*low, pair);
+                    *high = add_i16(*high, y);
+                } else {
+                    *low = sub_i16(*low, pair);
+                    *high = sub_i16(*high, y);
+                }
+            }
+        }
+    }
+}
+
 /// `start` から `removed` の行を引き、`added` の行を足した値を `output` (と `second`) に書く。
 ///
 /// `REGS` 本のレジスタに載る列ごとに全部の行を処理する。`output` の長さは `REGS * LANES` の倍数で、
@@ -172,6 +204,66 @@ pub(super) fn apply<'r, const REGS: usize>(
                     store(second.as_mut_ptr().add(offset + i * LANES).cast(), value);
                 }
             }
+        }
+    }
+}
+
+/// 玉の移動で使う `replace` のレジスタの本数。累積値と作業中のキャッシュで 2 倍を使う。
+#[cfg(ls_merged_threat)]
+pub(super) const REPLACE_REGS: usize = if LANES == 32 { 8 } else { 4 };
+
+/// 移動前後の玉の位置のキャッシュ `caches` を更新しながら、`source` の駒の寄与を差し替えて
+/// `threats` の行を適用した値を `output` に書く。
+///
+/// `biases` があるキャッシュは、その値から作り直す。行の組はどれも `(引く行, 足す行)`。
+#[cfg(ls_merged_threat)]
+#[inline(always)]
+pub(super) fn replace<'r, const REGS: usize>(
+    source: &[i16],
+    output: &mut [i16],
+    caches: [&mut [i16]; 2],
+    biases: [Option<&[i16]>; 2],
+    pieces: [(impl Iterator<Item = &'r [i8]> + Clone, impl Iterator<Item = &'r [i8]> + Clone); 2],
+    threats: (impl Iterator<Item = &'r [i8]> + Clone, impl Iterator<Item = &'r [i8]> + Clone),
+) {
+    const { assert!(REGS != 0 && REGS.is_multiple_of(2)) };
+    let tile = REGS * LANES;
+    let width = output.len();
+    assert!(width.is_multiple_of(tile) && source.len() == width);
+    assert!(caches.iter().all(|cache| cache.len() == width));
+    assert!(biases.iter().flatten().all(|bias| bias.len() == width));
+    let [old_cache, new_cache] = caches;
+    let [(old_removed, old_added), (new_removed, new_added)] = pieces;
+    for offset in (0..width).step_by(tile) {
+        // SAFETY: cfg が使用する SIMD 命令を保証する。offset + tile <= width で、累積値の配列は
+        // どれも width 要素。行の読み込みは add_rows が検査する。すべて非整列の load/store を使う。
+        unsafe {
+            let read = |source: &[i16]| -> [Vector; REGS] {
+                std::array::from_fn(|i| load(source.as_ptr().add(offset + i * LANES).cast()))
+            };
+            let write = |target: &mut [i16], values: &[Vector; REGS]| {
+                for (i, &value) in values.iter().enumerate() {
+                    store(target.as_mut_ptr().add(offset + i * LANES).cast(), value);
+                }
+            };
+            let mut values = read(source);
+            let mut cached = read(biases[0].unwrap_or(old_cache));
+            add_rows::<REGS, false>(&mut cached, offset, old_removed.clone());
+            add_rows::<REGS, true>(&mut cached, offset, old_added.clone());
+            write(old_cache, &cached);
+            for (value, &old) in values.iter_mut().zip(&cached) {
+                *value = sub_i16(*value, old);
+            }
+            cached = read(biases[1].unwrap_or(new_cache));
+            add_rows::<REGS, false>(&mut cached, offset, new_removed.clone());
+            add_rows::<REGS, true>(&mut cached, offset, new_added.clone());
+            write(new_cache, &cached);
+            for (value, &new) in values.iter_mut().zip(&cached) {
+                *value = add_i16(*value, new);
+            }
+            add_rows::<REGS, false>(&mut values, offset, threats.0.clone());
+            add_rows::<REGS, true>(&mut values, offset, threats.1.clone());
+            write(output, &values);
         }
     }
 }

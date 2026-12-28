@@ -3736,6 +3736,113 @@ mod tests {
         }
     }
 
+    /// 玉が何度も動く手順で、1〜4 手前からの更新と、評価していない親の子からの更新が作り直しと一致する。
+    #[cfg(ls_merged_threat)]
+    #[test]
+    fn merged_king_moves_match_full_refresh() {
+        use crate::movegen::{MoveList, generate_legal_all};
+        use crate::types::PieceType;
+        use rand::{Rng, SeedableRng};
+        use rand_xoshiro::Xoshiro256PlusPlus;
+
+        const L1: usize = 1536;
+        let mut ft = FeatureTransformerLayerStacks::<L1, TestSpec>::for_accumulator_tests();
+        ft.has_threat = true;
+        for (i, w) in ft.threat_weights.make_mut().iter_mut().enumerate() {
+            *w = (((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 255) as i8;
+            *w = (*w).max(-127);
+        }
+        fill_piece_weights_for_tests(&mut ft, true);
+        // 累積値が i16 の範囲を回り込んでも一致する。
+        ft.biases.0.fill(i16::MAX - 100);
+        ft.pair_columns();
+        assert!(ft.merges_threat());
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x6b69_6e67);
+        // 別の升へ移動、元の升へ戻る、左右の向きが変わる、子の計算で親が求まる。
+        let mut seen = [0; 4];
+        let check = |pos: &Position, acc: &AccumulatorLayerStacks<L1>| {
+            let mut fresh = AccumulatorLayerStacks::new();
+            ft.refresh_accumulator(pos, &mut fresh);
+            assert!(acc.computed_accumulation);
+            assert_eq!(acc.accumulation, fresh.accumulation, "{}", pos.to_sfen());
+        };
+        for sfen in [
+            crate::position::SFEN_HIRATE,
+            "4k4/9/9/9/9/9/9/9/4K4 b R2Pbr 1",
+            "l4S2l/4g1gs1/5p1p1/pr2N1pkp/4Gn3/PP3PPPP/2GPP4/1K7/L3r+s2L w BS2N5Pb 1",
+        ] {
+            for cached in [false, true] {
+                let mut pos = Position::new();
+                pos.set_sfen(sfen).unwrap();
+                let mut stack = AccumulatorStackLayerStacks::new();
+                let mut cache = AccumulatorCacheLayerStacks::new();
+                ft.ensure_accumulator(&pos, &mut stack, cached.then_some(&mut cache));
+                'game: for round in 0..40 {
+                    let before = [Color::Black, Color::White].map(|c| pos.king_square(c));
+                    let mut moved = [false; 2];
+                    for _ in 0..=round % 4 {
+                        let mut legal = MoveList::new();
+                        generate_legal_all(&pos, &mut legal);
+                        if legal.is_empty() {
+                            break 'game;
+                        }
+                        let kings: Vec<_> = legal
+                            .iter()
+                            .copied()
+                            .filter(|mv| {
+                                !mv.is_drop()
+                                    && pos.piece_on(mv.from()).piece_type() == PieceType::King
+                            })
+                            .collect();
+                        let moves = if kings.is_empty() || rng.random_range(0..4) == 0 {
+                            legal.as_slice()
+                        } else {
+                            &kings[..]
+                        };
+                        let mv = moves[rng.random_range(0..moves.len())];
+                        stack.push();
+                        let dirty = pos.do_move(mv, pos.gives_check(mv));
+                        for (moved, now) in moved.iter_mut().zip(dirty.king_moved) {
+                            *moved |= now;
+                        }
+                        stack.current_mut().dirty_piece = dirty;
+                    }
+                    if round % 3 == 0 {
+                        let mut legal = MoveList::new();
+                        generate_legal_all(&pos, &mut legal);
+                        for _ in 0..legal.len().min(4) {
+                            let mv = legal[rng.random_range(0..legal.len())];
+                            stack.push();
+                            stack.current_mut().dirty_piece = pos.do_move(mv, pos.gives_check(mv));
+                            ft.ensure_accumulator(&pos, &mut stack, cached.then_some(&mut cache));
+                            check(&pos, &stack.current().accumulator);
+                            pos.undo_move(mv);
+                            stack.pop();
+                        }
+                        if stack.current().accumulator.computed_accumulation {
+                            seen[3] += 1;
+                            check(&pos, &stack.current().accumulator);
+                        }
+                    }
+                    ft.ensure_accumulator(&pos, &mut stack, cached.then_some(&mut cache));
+                    check(&pos, &stack.current().accumulator);
+                    for side in [Color::Black, Color::White] {
+                        let p = side.index();
+                        let now = pos.king_square(side);
+                        let mirror = |king| {
+                            crate::nnue::bona_piece_halfka_hm_merged::is_hm_mirror(king, side)
+                        };
+                        seen[0] += usize::from(before[p] != now);
+                        seen[1] += usize::from(moved[p] && before[p] == now);
+                        seen[2] += usize::from(mirror(before[p]) != mirror(now));
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&count| count >= 5), "{seen:?}");
+    }
+
     #[cfg(ls_paired_columns)]
     #[test]
     fn paired_columns_match_separate_columns() {

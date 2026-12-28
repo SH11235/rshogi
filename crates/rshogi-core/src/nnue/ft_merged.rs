@@ -15,7 +15,7 @@ use super::bona_piece::{BonaPiece, ExtBonaPiece};
 use super::feature_transformer_layer_stacks::{
     FeatureTransformerLayerStacks, ThreatRefreshBatch, append_active_indices,
 };
-use super::ft_pair::{Start, apply};
+use super::ft_pair::{REPLACE_REGS, Start, apply, replace};
 use super::ls_feature_spec::LsFeatureSpec;
 use super::piece_list::PieceNumber;
 use super::piece_weights::{LANES, PairedI8, PieceWeights};
@@ -32,30 +32,27 @@ type ThreatRows = IndexList<MAX_CHANGED_THREAT_FEATURES>;
 
 /// 祖先から現在の局面までの変化。
 struct Change<'a> {
+    pos: &'a Position,
     ancestor: ThreatAncestor<'a>,
     /// 変わった駒ごとの、祖先での位置と現在の位置。
     pieces: [(PieceNumber, ExtBonaPiece, ExtBonaPiece); 2 * MAX_PATH_LENGTH],
     len: usize,
-    king_moved: [bool; Color::NUM],
 }
 
 impl<'a> Change<'a> {
     fn new(pos: &'a Position) -> Self {
         Self {
+            pos,
             ancestor: ThreatAncestor::new(pos),
             pieces: [(PieceNumber::NONE, ExtBonaPiece::ZERO, ExtBonaPiece::ZERO);
                 2 * MAX_PATH_LENGTH],
             len: 0,
-            king_moved: [false; Color::NUM],
         }
     }
 
     /// 1 手戻す。現在に近い手から順に呼ぶ。
     fn undo(&mut self, dirty: &DirtyPiece) {
         self.ancestor.undo(dirty);
-        for (moved, &now) in self.king_moved.iter_mut().zip(&dirty.king_moved) {
-            *moved |= now;
-        }
         let changed = dirty.piece_no.iter().zip(&dirty.changed_piece);
         for (&number, piece) in changed.take(usize::from(dirty.dirty_num)) {
             let known = self.pieces[..self.len].iter_mut().find(|known| known.0 == number);
@@ -197,7 +194,7 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             let output = acc.get_mut(p);
             if !fits || !change.ancestor.same_mirror(perspective) {
                 self.refresh_merged_perspective(pos, perspective, output, cache.as_deref_mut());
-            } else if !change.king_moved[p] {
+            } else if change.ancestor.king_square(perspective) == pos.king_square(perspective) {
                 count_update!();
                 let mut rows = [PieceRows::new(), PieceRows::new()];
                 self.changed_rows(pos, change, perspective, &mut rows);
@@ -205,9 +202,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
                 self.apply_rows(Start::From(source.get(p)), output, [old, new], [removed, added]);
             } else if let Some(cache) = cache.as_deref_mut() {
                 count_refresh!();
-                self.replace_pieces(pos, change, perspective, source.get(p), output, cache);
-                let none = IndexList::<0>::new();
-                self.apply_rows(Start::Output, output, [&none, &none], [removed, added]);
+                let threats = [removed, added];
+                self.replace_pieces(change, perspective, source.get(p), output, threats, cache);
             } else {
                 self.refresh_merged_perspective(pos, perspective, output, None);
             }
@@ -238,30 +234,53 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         }
     }
 
-    /// 玉の移動で入れ替わる駒の寄与を差し替える。
+    /// 玉の移動で入れ替わる駒の寄与を差し替え、`threats` の `[引く行, 足す行]` も適用する。
     #[inline(never)]
     fn replace_pieces(
         &self,
-        pos: &Position,
         change: &Change<'_>,
         perspective: Color,
         source: &[i16; L1],
         output: &mut [i16; L1],
+        threats: [&ThreatRows; 2],
         cache: &mut AccumulatorCacheLayerStacks<L1>,
     ) {
+        let pos = change.pos;
         let new_pieces = piece_list(pos, perspective);
         let mut old_pieces = *new_pieces;
         for &(number, old, _) in change.pieces() {
             old_pieces[usize::from(number.0)] = seen_from(old, perspective);
         }
-        let old_king = change.ancestor.king_square(perspective);
-        let mut old = [0; L1];
-        self.refresh_pieces(perspective, old_king, &old_pieces, &mut old, cache);
-        let mut new = [0; L1];
-        let new_king = pos.king_square(perspective);
-        self.refresh_pieces(perspective, new_king, new_pieces, &mut new, cache);
-        for (((output, &source), &old), &new) in output.iter_mut().zip(source).zip(&old).zip(&new) {
-            *output = source.wrapping_sub(old).wrapping_add(new);
+        let kings = [
+            change.ancestor.king_square(perspective),
+            pos.king_square(perspective),
+        ];
+        let mut lists: [[IndexList<{ PieceNumber::NB }>; 2]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| IndexList::new()));
+        let mut entries = cache.king_entries(perspective, kings);
+        let mut valid = [false; 2];
+        for (i, pieces) in [&old_pieces, new_pieces].into_iter().enumerate() {
+            let [removed, added] = &mut lists[i];
+            let indexer = FT::feature_indexer(perspective, kings[i]);
+            valid[i] = entries[i].begin(pieces, indexer, removed, added);
+        }
+        let [[old_removed, old_added], [new_removed, new_added]] = &lists;
+        let row = |index| self.piece_row(index);
+        let threat = |index| self.threat_weight_row(index);
+        let [old, new] = &mut entries;
+        replace::<REPLACE_REGS>(
+            source,
+            output,
+            [&mut old.accumulation, &mut new.accumulation],
+            valid.map(|valid| (!valid).then_some(self.initial_accumulation().as_slice())),
+            [
+                (old_removed.iter().map(row), old_added.iter().map(row)),
+                (new_removed.iter().map(row), new_added.iter().map(row)),
+            ],
+            (threats[0].iter().map(threat), threats[1].iter().map(threat)),
+        );
+        for entry in entries {
+            entry.finish();
         }
     }
 
