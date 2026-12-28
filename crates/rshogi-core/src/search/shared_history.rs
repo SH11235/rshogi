@@ -9,6 +9,7 @@
 
 use std::sync::atomic::{AtomicI16, Ordering};
 
+use crate::huge_pages::new_zeroed_slice;
 use crate::types::{Color, Piece, Square};
 
 use super::history::{CORRECTION_HISTORY_LIMIT, CORRECTION_HISTORY_SIZE, PAWN_HISTORY_SIZE};
@@ -112,9 +113,9 @@ impl SharedHistories {
         // 構成され、AtomicI16 はゼロのビット列が有効な値 (0) である。
         let (correction, shogi_correction, pawn_history) = unsafe {
             (
-                Box::<[CorrectionBundle]>::new_zeroed_slice(correction_len).assume_init(),
-                Box::<[ShogiCorrectionBundle]>::new_zeroed_slice(correction_len).assume_init(),
-                Box::<[SharedPawnHistoryRow]>::new_zeroed_slice(pawn_history_len).assume_init(),
+                new_zeroed_slice::<CorrectionBundle>(correction_len),
+                new_zeroed_slice::<ShogiCorrectionBundle>(correction_len),
+                new_zeroed_slice::<SharedPawnHistoryRow>(pawn_history_len),
             )
         };
         let shared = Self {
