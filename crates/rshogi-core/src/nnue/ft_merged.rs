@@ -130,6 +130,23 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         output: &mut [i16; L1],
         cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
     ) {
+        self.refresh_piece_part(pos, perspective, output, cache);
+        let king = pos.king_square(perspective);
+        let mut batch = ThreatRefreshBatch::adding();
+        threat_features::for_each_active_threat_index(pos, perspective, king, |index| {
+            batch.push(self, output, index);
+        });
+        batch.flush(self, output);
+    }
+
+    #[inline]
+    fn refresh_piece_part(
+        &self,
+        pos: &Position,
+        perspective: Color,
+        output: &mut [i16; L1],
+        cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
+    ) {
         count_refresh!();
         let king = pos.king_square(perspective);
         if let Some(cache) = cache {
@@ -141,11 +158,6 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             let start = Start::From(self.initial_accumulation());
             apply::<8>(start, output, None, std::iter::empty(), rows);
         }
-        let mut batch = ThreatRefreshBatch::adding();
-        threat_features::for_each_active_threat_index(pos, perspective, king, |index| {
-            batch.push(self, output, index);
-        });
-        batch.flush(self, output);
     }
 
     pub(super) fn refresh_merged(
@@ -156,7 +168,15 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     ) {
         for perspective in [Color::Black, Color::White] {
             let output = acc.get_mut(perspective.index());
-            self.refresh_merged_perspective(pos, perspective, output, cache.as_deref_mut());
+            self.refresh_piece_part(pos, perspective, output, cache.as_deref_mut());
+        }
+        let mut batches = [ThreatRefreshBatch::adding(), ThreatRefreshBatch::adding()];
+        threat_features::for_each_active_threat_index_both(pos, |side, index| {
+            let p = side.index();
+            batches[p].push(self, acc.get_mut(p), index);
+        });
+        for (p, batch) in batches.iter_mut().enumerate() {
+            batch.flush(self, acc.get_mut(p));
         }
         acc.computed_accumulation = true;
         acc.computed_score = false;
