@@ -94,7 +94,7 @@ struct Control<'a> {
     stop: &'a AtomicBool,
     start: Instant,
     deadline: Option<Instant>,
-    nodes: AtomicU64,
+    nodes: &'a AtomicU64,
     next_progress: Duration,
     on_progress: &'a mut dyn FnMut(DeclarationProgress),
 }
@@ -130,6 +130,17 @@ impl Drop for FinishOnPanic<'_> {
     fn drop(&mut self) {
         if thread::panicking() {
             self.0.finish(Finish::Interrupted);
+        }
+    }
+}
+
+/// 進捗の通知が panic したときに確かめるスレッドを止める。
+struct HaltOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for HaltOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -208,25 +219,37 @@ impl DeclarationSearch {
         if options.max_moves > 0 && pos.game_ply() > options.max_moves {
             return DeclarationResult::NotFound;
         }
-        let mut root = Position::new();
-        if root.set_sfen(&pos.to_sfen()).is_err() {
-            return DeclarationResult::Unsupported;
-        }
+        let nodes = AtomicU64::new(0);
         let mut control = Control {
             stop,
             start: Instant::now(),
             deadline,
-            nodes: AtomicU64::new(0),
+            nodes: &nodes,
             next_progress: PROGRESS_INTERVAL,
             on_progress,
         };
         if control.interrupted() {
             return DeclarationResult::Unknown;
         }
+        self.search_with(pos, goal, &banned, options, &mut control)
+    }
+
+    fn search_with(
+        &mut self,
+        pos: &Position,
+        goal: Goal,
+        banned: &[u64],
+        options: &DeclarationOptions,
+        control: &mut Control,
+    ) -> DeclarationResult {
+        let mut root = Position::new();
+        if root.set_sfen(&pos.to_sfen()).is_err() {
+            return DeclarationResult::Unsupported;
+        }
         let threads = options.threads.max(1);
         let check = Check {
             root: &root,
-            banned: &banned,
+            banned,
             max_moves: options.max_moves,
             threads,
         };
@@ -236,29 +259,34 @@ impl DeclarationSearch {
         }
         if let Some(proof) = &self.proof
             && proof.wins.contains_key(&root.key())
-            && let Ok(result) = check.run(goal, &proof.wins, &mut control)
         {
-            return result;
+            match check.run(goal, &proof.wins, control) {
+                Ok(result) => return result,
+                Err(Failure::Interrupted) => return DeclarationResult::Unknown,
+                Err(Failure::Broken) => {}
+            }
         }
         self.proof = None;
 
-        self.prepare_candidates(threads, options);
-        let record_bytes = RECORD_BYTES * if threads > 1 { threads + 1 } else { 1 };
-        let record_limit = (options.hash_mb << 20) / 2 / record_bytes;
+        if !self.prepare_candidates(threads, options, control) {
+            return DeclarationResult::Unknown;
+        }
+        // 全スレッドが同じ記録を持ち、確かめるときに同じ数まで増える表をもう 1 つ使う。
+        let record_limit = (options.hash_mb << 20) / 2 / (RECORD_BYTES * (threads + 1));
         let mut round = 0;
         loop {
             let (finish, wins, next_round) =
-                self.prove(&root, goal, &banned, round, record_limit.max(1), &mut control);
+                self.prove(&root, goal, banned, round, record_limit.max(1), control);
             match finish {
-                Finish::Proven => match check.run(goal, &wins, &mut control) {
-                    Ok(result) => {
-                        self.proof = Some(Proof { goal, wins });
-                        return result;
-                    }
-                    Err(Failure::Interrupted) => return DeclarationResult::Unknown,
+                Finish::Proven => {
+                    let checked = check.run(goal, &wins, control);
                     // 確かめられない記録が混ざると後の証明も信用できないので、全部捨てて続ける。
-                    Err(Failure::Broken) => {}
-                },
+                    if checked != Err(Failure::Broken) {
+                        // 途中で止めた証明も残し、次の探索で確かめ直す。
+                        self.proof = Some(Proof { goal, wins });
+                        return checked.unwrap_or(DeclarationResult::Unknown);
+                    }
+                }
                 Finish::DeadEnd => return DeclarationResult::NotFound,
                 Finish::RecordsFull => {}
                 Finish::Interrupted => return DeclarationResult::Unknown,
@@ -270,7 +298,13 @@ impl DeclarationSearch {
         }
     }
 
-    fn prepare_candidates(&mut self, threads: usize, options: &DeclarationOptions) {
+    /// 候補の読みをスレッド数だけ用意する。確保の途中で中断されたら偽を返す。
+    fn prepare_candidates(
+        &mut self,
+        threads: usize,
+        options: &DeclarationOptions,
+        control: &Control,
+    ) -> bool {
         let megabytes = (options.hash_mb / 2 / threads).max(1);
         if self.candidate_mb != megabytes {
             self.candidates.clear();
@@ -278,6 +312,9 @@ impl DeclarationSearch {
         }
         self.candidates.truncate(threads);
         while self.candidates.len() < threads {
+            if control.interrupted() {
+                return false;
+            }
             self.candidates.push(Search::new_with_eval_hash(megabytes, 0));
         }
         for search in &mut self.candidates {
@@ -286,6 +323,7 @@ impl DeclarationSearch {
             search.set_search_tune_params(options.tune_params);
             search.set_dedicated_network(options.network.clone());
         }
+        true
     }
 
     /// 根を証明するか、止まるまで全スレッドを走らせる。
@@ -299,14 +337,15 @@ impl DeclarationSearch {
         control: &mut Control,
     ) -> (Finish, KeyMap<Win>, u32) {
         let halt = AtomicBool::new(false);
-        let node_count = AtomicU64::new(control.nodes.load(Ordering::Relaxed));
-        let shared = Shared::new(&self.candidates, first_round, record_limit, &halt, &node_count);
+        let shared = Shared::new(&self.candidates, first_round, record_limit, &halt, control.nodes);
         let mut proven = None;
         thread::scope(|scope| {
             let shared = &shared;
+            // 進捗の通知が panic しても、scope の終わりで待ち続けないように全スレッドを止める。
+            let _guard = FinishOnPanic(shared);
             let (alive, finished) = channel::<()>();
             let mut workers = Vec::new();
-            for search in &mut self.candidates {
+            for (index, search) in self.candidates.iter_mut().enumerate() {
                 let alive = alive.clone();
                 let spawned = thread::Builder::new()
                     .name("declaration".into())
@@ -315,14 +354,14 @@ impl DeclarationSearch {
                         let _alive = alive;
                         let _guard = FinishOnPanic(shared);
                         let mut pos = root.clone();
-                        let mut worker = Worker::new(goal, banned, shared, search);
+                        let mut worker = Worker::new(index, goal, banned, shared, search);
                         worker.run(EffectsPaused::new(&mut pos, true).0);
                         let wins = worker.solver.wins;
                         wins.contains_key(&root.key()).then_some(wins)
                     });
                 match spawned {
                     Ok(worker) => workers.push(worker),
-                    Err(_) => break,
+                    Err(_) => shared.retire(index),
                 }
             }
             drop(alive);
@@ -339,7 +378,6 @@ impl DeclarationSearch {
                 }
             }
         });
-        control.nodes.store(node_count.load(Ordering::Relaxed), Ordering::Relaxed);
         let next_round = shared.next_round();
         // 期限と同時に証明できていれば、それを使うかは確かめる段階で決める。
         let finish = shared.finished().unwrap_or(Finish::Interrupted);
@@ -365,6 +403,7 @@ impl Check<'_> {
         let verifier = Verifier::new(goal, self.banned, wins, &halt);
         let (alive, finished) = channel::<()>();
         let result = thread::scope(|scope| {
+            let _guard = HaltOnPanic(&halt);
             let worker = thread::Builder::new()
                 .name("declaration-verify".into())
                 .stack_size(HELPER_STACK_SIZE)

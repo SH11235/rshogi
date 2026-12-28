@@ -31,7 +31,12 @@ fn options(rule: EnteringKingRule) -> DeclarationOptions {
     }
 }
 
+fn use_material() {
+    crate::eval::set_material_level(crate::eval::MaterialLevel::Lv1);
+}
+
 fn solve(pos: &Position, who: Color, options: &DeclarationOptions) -> DeclarationResult {
+    use_material();
     let deadline = Instant::now() + Duration::from_secs(30);
     DeclarationSearch::new().search(
         pos,
@@ -150,6 +155,7 @@ fn stop_request_ends_the_search() {
 
 #[test]
 fn later_moves_reuse_the_proof() {
+    use_material();
     let mut pos = position(TWO_DROPS);
     let mut search = DeclarationSearch::new();
     let mut run = |pos: &Position| {
@@ -173,6 +179,78 @@ fn later_moves_reuse_the_proof() {
     let (_, plies, known) = run(&pos);
     assert!(known);
     assert!(plies < first_plies);
+}
+
+#[test]
+fn interrupted_check_keeps_the_proof() {
+    use_material();
+    let pos = position(TWO_DROPS);
+    let mut search = DeclarationSearch::new();
+    let (goal, wins) = proven(&pos);
+    search.proof = Some(Proof { goal, wins });
+    let stop = AtomicBool::new(false);
+    let nodes = AtomicU64::new(0);
+    let mut on_progress = |_| {};
+    let mut control = Control {
+        stop: &stop,
+        start: Instant::now(),
+        deadline: Some(Instant::now()),
+        nodes: &nodes,
+        next_progress: PROGRESS_INTERVAL,
+        on_progress: &mut on_progress,
+    };
+    let result = search.search_with(&pos, goal, &[], &options(RULE), &mut control);
+    assert_eq!(result, DeclarationResult::Unknown);
+    assert!(search.has_proof_for(&pos));
+}
+
+#[test]
+fn progress_counts_positions_during_the_search() {
+    use_material();
+    let mut pos = Position::new();
+    pos.set_hirate();
+    let stop = AtomicBool::new(false);
+    let mut nodes = 0;
+    let options = DeclarationOptions {
+        threads: 2,
+        ..options(RULE)
+    };
+    let result = DeclarationSearch::new().search(
+        &pos,
+        Color::Black,
+        &options,
+        Some(Instant::now() + Duration::from_secs(60)),
+        &stop,
+        &mut |progress| {
+            nodes = progress.nodes;
+            stop.store(nodes > 0, Ordering::Release);
+        },
+    );
+    // 候補が尽きて先に終わることもある。
+    assert!(nodes > 0 || result == DeclarationResult::NotFound);
+}
+
+#[test]
+fn panic_in_the_progress_callback_ends_the_search() {
+    use_material();
+    let mut pos = Position::new();
+    pos.set_hirate();
+    let stop = AtomicBool::new(false);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let goal = Goal::new(&pos, Color::Black, RULE).unwrap();
+        let nodes = AtomicU64::new(0);
+        let mut on_progress = |_| panic!("callback");
+        let mut control = Control {
+            stop: &stop,
+            start: Instant::now(),
+            deadline: None,
+            nodes: &nodes,
+            next_progress: Duration::ZERO,
+            on_progress: &mut on_progress,
+        };
+        DeclarationSearch::new().search_with(&pos, goal, &[], &options(RULE), &mut control)
+    }));
+    assert!(result.is_err());
 }
 
 #[test]
@@ -211,12 +289,13 @@ fn proof_longer_than_the_move_limit_is_rejected() {
     let (goal, wins) = proven(&pos);
     let stop = AtomicBool::new(false);
     let mut on_progress = |_| {};
+    let nodes = AtomicU64::new(0);
     let mut run = |max_moves| {
         let mut control = Control {
             stop: &stop,
             start: Instant::now(),
             deadline: None,
-            nodes: AtomicU64::new(0),
+            nodes: &nodes,
             next_progress: PROGRESS_INTERVAL,
             on_progress: &mut on_progress,
         };

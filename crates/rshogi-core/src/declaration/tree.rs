@@ -1,7 +1,8 @@
 //! 根に近い木の最良優先探索。攻める側の候補は評価関数の読みが出し、末端は証明数探索で解く。
 
-use std::sync::Mutex;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::dfpn::{KeyMap, Solver, Win};
@@ -46,7 +47,7 @@ struct Node {
 #[derive(Clone)]
 enum Update {
     Win(u64, Win),
-    Node(u32, u64, Vec<Edge>, f32),
+    Node(u32, u64, Arc<[Edge]>, f32),
     Cost(u32, u64, f32),
 }
 
@@ -56,6 +57,42 @@ impl Update {
             Self::Win(..) => None,
             Self::Node(round, ..) | Self::Cost(round, ..) => Some(*round),
         }
+    }
+}
+
+/// 全スレッドへ渡す更新の列。全員が取り込んだものから捨てる。
+struct UpdateLog {
+    entries: VecDeque<Update>,
+    /// 捨てた数。`entries` の先頭の通し番号になる。
+    dropped: usize,
+    /// スレッドごとの、次に取り込む通し番号
+    next: Vec<usize>,
+}
+
+impl UpdateLog {
+    fn new(threads: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            dropped: 0,
+            next: vec![0; threads],
+        }
+    }
+
+    /// `worker` がまだ見ていない更新を返し、`own` を加える。
+    fn exchange(&mut self, worker: usize, own: &mut Vec<Update>) -> Vec<Update> {
+        let seen = self.next[worker] - self.dropped;
+        let unseen = self.entries.range(seen..).cloned().collect();
+        self.entries.extend(own.drain(..));
+        self.advance(worker, self.dropped + self.entries.len());
+        unseen
+    }
+
+    fn advance(&mut self, worker: usize, next: usize) {
+        self.next[worker] = next;
+        let end = self.dropped + self.entries.len();
+        let taken = self.next.iter().copied().min().map_or(end, |next| next.min(end));
+        self.entries.drain(..taken - self.dropped);
+        self.dropped = taken;
     }
 }
 
@@ -74,8 +111,8 @@ pub(super) struct Shared<'a> {
     record_limit: usize,
     halt: &'a AtomicBool,
     finish: Mutex<Option<Finish>>,
-    candidate_stops: Vec<std::sync::Arc<AtomicBool>>,
-    updates: Mutex<Vec<Update>>,
+    candidate_stops: Vec<Arc<AtomicBool>>,
+    updates: Mutex<UpdateLog>,
     /// 局面ごとの、調べている最中のスレッドの数
     visiting: Mutex<KeyMap<u32>>,
     visits: AtomicU32,
@@ -99,7 +136,7 @@ impl<'a> Shared<'a> {
             halt,
             finish: Mutex::new(None),
             candidate_stops: candidates.iter().map(Search::stop_flag).collect(),
-            updates: Mutex::default(),
+            updates: Mutex::new(UpdateLog::new(candidates.len())),
             visiting: Mutex::default(),
             visits: AtomicU32::new(0),
             skipped_rounds: AtomicU32::new(first_round),
@@ -131,6 +168,11 @@ impl<'a> Shared<'a> {
 
     fn halted(&self) -> bool {
         self.halt.load(Ordering::SeqCst)
+    }
+
+    /// `worker` 番のスレッドを起動できなかった。その分の更新を待たない。
+    pub(super) fn retire(&self, worker: usize) {
+        lock(&self.updates).advance(worker, usize::MAX);
     }
 
     /// (通算の回, 訪問の数だけで数えた回)
@@ -184,6 +226,7 @@ impl Tuning {
 
 pub(super) struct Worker<'a> {
     pub(super) solver: Solver<'a>,
+    index: usize,
     shared: &'a Shared<'a>,
     search: &'a mut Search,
     nodes: KeyMap<Node>,
@@ -191,8 +234,6 @@ pub(super) struct Worker<'a> {
     round: u32,
     visit_round: u32,
     tuning: Tuning,
-    /// 共有の更新のうち、取り込み終えた数
-    applied: usize,
     outgoing: Vec<Update>,
     /// 先に木を作り直したスレッドの更新。自分も作り直すまで取っておく。
     pending: Vec<Update>,
@@ -200,6 +241,7 @@ pub(super) struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     pub(super) fn new(
+        index: usize,
         goal: Goal,
         banned: &'a [u64],
         shared: &'a Shared<'a>,
@@ -208,6 +250,7 @@ impl<'a> Worker<'a> {
         let (round, visit_round) = shared.round();
         Self {
             solver: Solver::new(goal, banned, shared.halt, shared.threads > 1),
+            index,
             shared,
             search,
             nodes: KeyMap::default(),
@@ -215,7 +258,6 @@ impl<'a> Worker<'a> {
             round,
             visit_round,
             tuning: Tuning::for_round(round),
-            applied: 0,
             outgoing: Vec::new(),
             pending: Vec::new(),
         }
@@ -289,7 +331,10 @@ impl<'a> Worker<'a> {
                 }
             }
             Update::Node(round, key, edges, cost) if round == self.round => {
-                self.nodes.entry(key).or_insert(Node { edges, cost });
+                self.nodes.entry(key).or_insert_with(|| Node {
+                    edges: edges.to_vec(),
+                    cost,
+                });
             }
             Update::Cost(round, key, cost) if round == self.round => {
                 if let Some(node) = self.nodes.get_mut(&key) {
@@ -308,13 +353,10 @@ impl<'a> Worker<'a> {
         // 節点の値より先に、それを決めた勝ちの記録を渡す。
         let mut own: Vec<Update> = wins.drain(..).map(|(key, win)| Update::Win(key, win)).collect();
         own.append(&mut self.outgoing);
-        let shared = self.shared;
-        let mut updates = lock(&shared.updates);
-        for update in &updates[self.applied..] {
-            self.apply(update.clone());
+        let unseen = lock(&self.shared.updates).exchange(self.index, &mut own);
+        for update in unseen {
+            self.apply(update);
         }
-        updates.append(&mut own);
-        self.applied = updates.len();
     }
 
     fn publish(&mut self, update: Update) {
@@ -428,7 +470,9 @@ impl<'a> Worker<'a> {
             self.unsolved_replies(pos, moves)
         };
         let cost = self.cost(&edges, attack);
-        self.publish(Update::Node(self.round, key, edges.clone(), cost));
+        if self.shared.threads > 1 {
+            self.publish(Update::Node(self.round, key, edges.as_slice().into(), cost));
+        }
         self.nodes.insert(key, Node { edges, cost });
         self.sync();
         cost
@@ -640,5 +684,37 @@ impl<'a> Worker<'a> {
             let hardest = edges.iter().map(|edge| self.child_cost(edge.key)).fold(0.0, f32::max);
             (1.0 + hardest + REPLY_COST * edges.len() as f32).min(DEAD_END)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(updates: &[Update]) -> Vec<u64> {
+        updates
+            .iter()
+            .map(|update| match update {
+                Update::Win(key, _) | Update::Node(_, key, ..) | Update::Cost(_, key, _) => *key,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn updates_are_dropped_after_every_worker_has_seen_them() {
+        let mut log = UpdateLog::new(3);
+        let own = |key| vec![Update::Cost(0, key, 1.0)];
+        assert!(log.exchange(0, &mut own(1)).is_empty());
+        assert_eq!(keys(&log.exchange(1, &mut own(2))), [1]);
+        assert_eq!(log.entries.len(), 2);
+        assert_eq!(keys(&log.exchange(2, &mut own(3))), [1, 2]);
+        // 1 件目は出した本人を含めて全員が見た。
+        assert_eq!(keys(&log.entries.iter().cloned().collect::<Vec<_>>()), [2, 3]);
+        assert_eq!(keys(&log.exchange(0, &mut Vec::new())), [2, 3]);
+        log.advance(1, usize::MAX);
+        assert!(log.entries.is_empty());
+        log.advance(2, usize::MAX);
+        assert!(log.exchange(0, &mut own(4)).is_empty());
+        assert!(log.entries.is_empty());
     }
 }

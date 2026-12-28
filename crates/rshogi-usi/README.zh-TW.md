@@ -119,7 +119,7 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `MateMode` | `go mate` 的搜尋方式。`Speed`（速度優先，適合多數為無強制將死的叫殺（詰めろ）判定：置換表僅比對完全一致的局面，也不預估子節點的初始值）、`Power`（解題能力優先：透過證明駒與反證駒將結果沿用至持駒不同的局面，依局面預估子節點 pn/dn 的初始值，並以 WPNS 計算攻方局面的 dn。在可將死、長手數與高難度題目中能減少節點數，也能以較小的置換表解出更多題目，但單一節點開銷較高，且在判定無強制將死時節點數會增加） | Power |
 | `DeclarationThreads` | `go declaration` 的執行緒數。僅限原生版（以下名稱中含 `Declaration` 的選項亦同） | 1 |
 | `GameDeclarationThreads` | 一般對局中用於入玉宣言搜尋的最大執行緒數。設為 0 表示停用 | 0 |
-| `DeclarationHashMB` | 入玉宣言搜尋使用的記憶體概略上限（MB）。為所有執行緒的合計，與 `USI_Hash` 分開配置 | 256 |
+| `DeclarationHashMB` | 入玉宣言搜尋的置換表與證明記錄使用的記憶體概略用量（MB）。為所有執行緒的合計，與 `USI_Hash` 分開配置。不包含搜尋歷史表（每執行緒約 90 MB）。增加 `DeclarationThreads` 時請一併增大 | 256 |
 | `DeclarationEvalFile` | 僅供入玉宣言搜尋使用的 NNUE 模型路徑。留空時使用 `EvalFile` 的評估函數 | 空 |
 | `DeclarationFvScale` | `DeclarationEvalFile` 評估函數的 FV_SCALE。0 表示自動判定。不使用主搜尋的 `FV_SCALE` | 0 |
 
@@ -225,9 +225,9 @@ go declaration infinite      # 持續至 stop（僅輸入 go declaration 或設�
 | 回應 | 意義 |
 |------|------|
 | `declaration <走法順序>` | 已證明。走法為 USI 格式，以空格分隔；以宣言結束時最後為 `win`，以將死結束時最後為將死的棋步。不一定最短 |
-| `declaration notfound` | 查遍進攻候選仍未能證明。並不證明沒有宣言勝 |
+| `declaration notfound` | 查遍進攻候選仍未能證明。並不證明沒有宣言勝。因千日手或 `MaxMovesToDraw` 手數而已經終局的局面也會回傳此結果 |
 | `declaration timeout` | 在時間限制或 `stop` 之前未能證明 |
-| `declaration notimplemented` | 不支援的規則或局面（`EnteringKingRule` 不是點數法、雙方的玉不齊全、非手番方正遭將軍） |
+| `declaration notimplemented` | 不支援的規則或局面（`EnteringKingRule` 不是點數法、雙方的玉不齊全、非手番方正遭將軍、啟用了 PASS 權） |
 
 - 進攻棋步以評估函數的搜尋篩選候選，對手的棋步則檢查所有合法手。回傳的走法已透過另行走訪所證明的勝法加以確認。
   局面的同一性以 64bit 雜湊鍵判定。

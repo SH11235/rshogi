@@ -77,7 +77,7 @@
 
 ### 入玉宣言搜尋
 
-透過 `go declaration` 搜尋無論對手如何應對都能達成入玉宣言勝的走法。在一般對局中，以 `GameDeclarationThreads` 分配執行緒後，
+透過 `go declaration` 搜尋無論對手如何應對都能達成入玉宣言勝（或將死）的走法。在一般對局中，以 `GameDeclarationThreads` 分配執行緒後，
 也會在接近宣言的局面下並行搜尋，並下出已證明的棋步（預設不使用）。
 詳情請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md)。
 

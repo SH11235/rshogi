@@ -75,21 +75,47 @@ struct Child {
     unvisited: bool,
 }
 
-/// (順位, 値) の小さい順に並べる。同じなら元の順を保つ。
-fn sort_children(children: &mut Vec<Child>, key: impl Fn(&Child) -> (u32, i32)) {
-    // 値と元の位置を 1 つの整数に詰め、大きい要素を動かすのを最後の 1 回だけにする。
-    let mut keys: Vec<u64> = children
-        .iter()
-        .enumerate()
-        .map(|(index, child)| {
+/// 並べ替えの作業領域
+#[derive(Default)]
+struct Sorter {
+    keys: Vec<u64>,
+    sorted: Vec<Child>,
+}
+
+impl Sorter {
+    /// (順位, 値) の小さい順に並べる。同じなら元の順を保つ。
+    fn sort(&mut self, children: &mut Vec<Child>, key: impl Fn(&Child) -> (u32, i32)) {
+        // 値と元の位置を 1 つの整数に詰め、大きい要素を動かすのを最後の 1 回だけにする。
+        self.keys.clear();
+        self.keys.extend(children.iter().enumerate().map(|(index, child)| {
             let (rank, order) = key(child);
             let order = order.wrapping_sub(i32::MIN) as u32;
             debug_assert!(index < 1 << 16);
             (u64::from(rank) << 48) | (u64::from(order) << 16) | index as u64
-        })
-        .collect();
-    keys.sort_unstable();
-    *children = keys.iter().map(|&key| children[key as usize & 0xffff]).collect();
+        }));
+        self.keys.sort_unstable();
+        self.sorted.clear();
+        self.sorted.extend(self.keys.iter().map(|&key| children[key as usize & 0xffff]));
+        std::mem::swap(children, &mut self.sorted);
+    }
+}
+
+/// 1 局面の子の一覧。局面ごとに確保し直さないように使い回す。
+#[derive(Default)]
+struct Children {
+    active: Vec<Child>,
+    /// まだ調べる対象に入れていない手。有望なものほど後ろに置く。
+    rest: Vec<Child>,
+    /// 残りの応手に当てはめ終えた勝つ手
+    replayed: Vec<Move>,
+}
+
+impl Children {
+    fn clear(&mut self) {
+        self.active.clear();
+        self.rest.clear();
+        self.replayed.clear();
+    }
 }
 
 pub(super) struct Solver<'a> {
@@ -105,6 +131,9 @@ pub(super) struct Solver<'a> {
     path: KeySet,
     hints: KeyMap<Move>,
     killers: Vec<[Move; 2]>,
+    sorter: Sorter,
+    /// 使っていない子の一覧
+    spare: Vec<Children>,
     node_limit: u64,
     replay_nodes: u64,
     stopped: bool,
@@ -123,6 +152,8 @@ impl<'a> Solver<'a> {
             path: KeySet::default(),
             hints: KeyMap::default(),
             killers: vec![[Move::NONE; 2]; MAX_DEPTH + 1],
+            sorter: Sorter::default(),
+            spare: Vec::new(),
             node_limit: u64::MAX,
             replay_nodes: 0,
             stopped: false,
@@ -290,27 +321,32 @@ impl<'a> Solver<'a> {
             return (INF, 0, true);
         }
         self.path.insert(key);
-        let mut children = self.expand(pos, moves.as_slice(), attack);
-        let mut rest = Vec::new();
+        let mut children = self.spare.pop().unwrap_or_default();
+        self.expand(pos, moves.as_slice(), attack, &mut children.active);
         if attack {
-            self.order_attack(pos, key, depth, &mut children);
-            if children.len() > WIDTH {
-                rest = children.split_off(WIDTH);
-                rest.retain(|child| child.proof < INF || child.path_dependent);
-                rest.reverse();
+            self.order_attack(pos, key, depth, &mut children.active);
+            let Children { active, rest, .. } = &mut children;
+            if active.len() > WIDTH {
+                rest.extend(
+                    active
+                        .drain(WIDTH..)
+                        .filter(|child| child.proof < INF || child.path_dependent)
+                        .rev(),
+                );
             }
         }
-        let result = self.iterate(pos, key, (proof_limit, disproof_limit), depth, children, rest);
+        let result = self.iterate(pos, key, (proof_limit, disproof_limit), depth, &mut children);
+        children.clear();
+        self.spare.push(children);
         self.path.remove(&key);
         result
     }
 
     #[inline(never)]
-    fn expand(&self, pos: &Position, moves: &[Move], attack: bool) -> Vec<Child> {
+    fn expand(&self, pos: &Position, moves: &[Move], attack: bool, children: &mut Vec<Child>) {
         let goal = self.goal;
         let features = goal.features(pos);
         let base = goal.distance(features);
-        let mut children = Vec::with_capacity(moves.len());
         for &mv in moves {
             if !attack
                 && goal.declares_after_reply(pos, features, mv)
@@ -334,7 +370,7 @@ impl<'a> Solver<'a> {
         }
         // 相手の利き、宣言する側の利きの数。升ごとに初めて使うときに数える。
         let mut effects = [[u8::MAX; Square::NUM]; 2];
-        for child in &mut children {
+        for child in children {
             let mv = child.mv;
             let captured = points_on(pos, mv.to());
             let check = pos.gives_check(mv);
@@ -384,11 +420,10 @@ impl<'a> Solver<'a> {
                 child.order = 4 * distance as i32 + risk - 2 * captured - if check { 2 } else { 0 };
             }
         }
-        children
     }
 
     #[inline(never)]
-    fn order_attack(&self, pos: &Position, key: u64, depth: usize, children: &mut Vec<Child>) {
+    fn order_attack(&mut self, pos: &Position, key: u64, depth: usize, children: &mut Vec<Child>) {
         let (threat, hanging) = self.goal.threats(pos);
         let near_king = king_effect(pos.king_square(self.goal.who));
         for child in children.iter_mut().filter(|child| child.unvisited) {
@@ -405,7 +440,7 @@ impl<'a> Solver<'a> {
                 child.order -= 8;
             }
         }
-        sort_children(children, |child| (0, child.order));
+        self.sorter.sort(children, |child| (0, child.order));
         // 同じ駒を打つ手ばかりで幅が埋まらないように、駒の種類ごとの数を絞る。
         let mut drops = [0u32; PieceType::NUM + 1];
         for child in children.iter_mut().filter(|child| child.unvisited && child.mv.is_drop()) {
@@ -418,7 +453,7 @@ impl<'a> Solver<'a> {
         }
         let hint = self.hints.get(&key).copied();
         let killers = self.killers[depth];
-        sort_children(children, |child| {
+        self.sorter.sort(children, |child| {
             let rank = if child.proof >= INF {
                 4
             } else if child.proof == 0 {
@@ -449,12 +484,15 @@ impl<'a> Solver<'a> {
         key: u64,
         (proof_limit, disproof_limit): (u32, u32),
         depth: usize,
-        mut children: Vec<Child>,
-        mut rest: Vec<Child>,
+        children: &mut Children,
     ) -> (u32, u32, bool) {
         let attack = pos.side_to_move() == self.goal.who;
+        let Children {
+            active: children,
+            rest,
+            replayed,
+        } = children;
         let narrowed = !rest.is_empty();
-        let mut replayed: Vec<Move> = Vec::new();
         loop {
             // 手番側が最小にする値を a、相手側の合計を b とする。
             let (mut best, mut second, mut index) = (u32::MAX, u32::MAX, 0usize);
@@ -580,7 +618,7 @@ impl<'a> Solver<'a> {
                 child.distance = win.distance;
                 if !attack && win.distance > 0 && !replayed.contains(&win.mv) {
                     replayed.push(win.mv);
-                    self.replay_on_siblings(pos, chosen.mv, win.mv, &mut children);
+                    self.replay_on_siblings(pos, chosen.mv, win.mv, children);
                 }
             }
         }

@@ -128,7 +128,7 @@ When `PassRights` is enabled, omitting them uses `InitialPassCount`; when disabl
 | `MateMode` | Search strategy for `go mate`: `Speed` (speed-oriented, suited for mate-threat checks with many no-forced-mate positions: transposition table matches exact positions only and does not estimate initial child values), `Power` (solving-power-oriented: reuses entries across positions with different pieces in hand via proof/disproof pieces, estimates initial child pn/dn from the position, and counts attacker-side dn with WPNS. Reduces node counts on mating, long, and hard problems and solves more problems with a small transposition table, but is heavier per node and visits more nodes on no-forced-mate verdicts) | Power |
 | `DeclarationThreads` | Number of threads for `go declaration`. Native builds only (this also applies to the other options below whose names contain `Declaration`) | 1 |
 | `GameDeclarationThreads` | Maximum number of threads used for entering-king declaration search during normal games (0 to disable) | 0 |
-| `DeclarationHashMB` | Approximate memory used by the declaration search (MB). This is the total for all threads and is allocated separately from `USI_Hash` | 256 |
+| `DeclarationHashMB` | Approximate memory for the declaration search's transposition tables and proof records (MB). This is the total for all threads and is allocated separately from `USI_Hash`. The search history tables (about 90 MB per thread) are not included. Increase it together with `DeclarationThreads` | 256 |
 | `DeclarationEvalFile` | Path to an NNUE model used only by the declaration search. When empty, the `EvalFile` network is used | empty |
 | `DeclarationFvScale` | FV_SCALE for the `DeclarationEvalFile` network. 0 detects it automatically. The main search's `FV_SCALE` is not used | 0 |
 
@@ -251,9 +251,9 @@ go declaration infinite      # until stop (go declaration alone or 0 ms is the s
 | Response | Meaning |
 |------|------|
 | `declaration <moves>` | Proven. The moves are in USI notation separated by spaces. The last one is `win` when the line ends in a declaration, or the mating move when it ends in checkmate. Not necessarily the shortest |
-| `declaration notfound` | The attacking candidates were exhausted without a proof. This does not prove that no declaration win exists |
+| `declaration notfound` | The attacking candidates were exhausted without a proof. This does not prove that no declaration win exists. Also returned when the game has already ended by repetition or by the `MaxMovesToDraw` limit |
 | `declaration timeout` | No proof was found before the time limit or `stop` |
-| `declaration notimplemented` | Unsupported rule or position (`EnteringKingRule` is not a point-based rule, both kings are not present, or the side not to move is in check) |
+| `declaration notimplemented` | Unsupported rule or position (`EnteringKingRule` is not a point-based rule, both kings are not present, the side not to move is in check, or pass rights are enabled) |
 
 - Attacking moves are narrowed down to candidates by reading with the evaluation function, while all legal replies are examined. The returned line has been checked by walking the proven win separately.
   Positions are identified by 64-bit hash keys.

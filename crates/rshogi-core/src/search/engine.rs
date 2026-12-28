@@ -2094,7 +2094,12 @@ impl Search {
                 );
                 BestThreadResult {
                     best_move: win.first,
-                    score: Value::mate_in(i32::from(win.plies).min(MAX_PLY)),
+                    // 値で表せないほど長い手数は、通常探索の値のままにする。
+                    score: if i32::from(win.plies) <= MAX_PLY {
+                        Value::mate_in(i32::from(win.plies))
+                    } else {
+                        best_result.score
+                    },
                     bound: Bound::Lower,
                     pv: vec![win.first],
                     ..best_result

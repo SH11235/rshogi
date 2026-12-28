@@ -135,7 +135,7 @@ SFEN の手数は正の整数で、省略時は 1 です。指し手の末尾に
 | `MateMode` | `go mate` の進め方。`Speed` (速さ優先、不詰の多い詰めろ判定向け: 置換表は局面の完全一致だけ、子の初期値も見積もらない)、`Power` (解く力優先: 証明駒・反証駒で持駒違いの局面に流用し、子の pn/dn の初期値を局面から見積もり、攻め方の局面の dn を WPNS で数える。詰む問題・長手数・難問でノードが減り、少ない置換表で解ける問題が増えるが、1 ノードあたりは重く不詰の判定ではノードが増える) | Power |
 | `DeclarationThreads` | `go declaration` のスレッド数。ネイティブ版のみ (以下の `Declaration` を含む設定も同じ) | 1 |
 | `GameDeclarationThreads` | 通常対局の入玉宣言探索に使う最大スレッド数。0 で無効 | 0 |
-| `DeclarationHashMB` | 入玉宣言探索が使うメモリの目安 (MB)。全スレッドの合計で、`USI_Hash` とは別に確保する | 256 |
+| `DeclarationHashMB` | 入玉宣言探索の置換表と証明の記録に使うメモリの目安 (MB)。全スレッドの合計で、`USI_Hash` とは別に確保する。探索の履歴表 (1 スレッドあたり約 90 MB) は含まない。`DeclarationThreads` を増やすときは一緒に増やす | 256 |
 | `DeclarationEvalFile` | 入玉宣言探索だけが使う NNUE モデルのパス。空なら `EvalFile` の評価関数を使う | 空 |
 | `DeclarationFvScale` | `DeclarationEvalFile` の評価関数の FV_SCALE。0 なら自動判定。探索部の `FV_SCALE` は使わない | 0 |
 
@@ -276,9 +276,9 @@ go declaration infinite      # stop まで (go declaration だけ、または 0 
 | 応答 | 意味 |
 |------|------|
 | `declaration <手順>` | 証明できた。手順は USI 表記の空白区切りで、宣言で終わるなら最後が `win`、詰みで終わるなら詰ます手。最短とは限らない |
-| `declaration notfound` | 攻めの候補を調べ尽くしても証明できなかった。宣言勝ちが無いことの証明ではない |
+| `declaration notfound` | 攻めの候補を調べ尽くしても証明できなかった。宣言勝ちが無いことの証明ではない。千日手か `MaxMovesToDraw` の手数で既に終わっている局面でも返す |
 | `declaration timeout` | 制限時間か `stop` までに証明できなかった |
-| `declaration notimplemented` | 扱えない規則か局面 (`EnteringKingRule` が点数法でない、玉が 2 枚そろっていない、手番でない側が王手されている) |
+| `declaration notimplemented` | 扱えない規則か局面 (`EnteringKingRule` が点数法でない、玉が 2 枚そろっていない、手番でない側が王手されている、パス権が有効) |
 
 - 攻めの手は評価関数の読みで候補を絞り、相手の手は合法手を全部調べます。返す手順は、証明した勝ち方を別にたどって確かめたものです。
   局面の同一性は 64bit のハッシュキーで判定します。

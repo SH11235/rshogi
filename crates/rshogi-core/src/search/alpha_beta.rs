@@ -1162,7 +1162,11 @@ impl SearchWorker {
         let network = NumaNetwork::select(self.numa_network.as_ref(), get_network());
         #[cfg(not(target_os = "linux"))]
         let network = get_network();
-        self.state.evaluator.prepare(self.dedicated_network.clone().or(network));
+        if let Some(network) = &self.dedicated_network {
+            self.state.evaluator.prepare_network(network);
+        } else {
+            self.state.evaluator.prepare(network);
+        }
         // check_abort頻度制御カウンターをリセット
         // これにより新しい探索開始時に即座に停止チェックが行われる
         self.state.calls_cnt = 0;

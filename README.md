@@ -76,7 +76,7 @@ Rust で書かれた将棋エンジンと、その開発に使うツール群で
 
 ### 入玉宣言探索
 
-`go declaration` で、相手がどう応じても入玉宣言勝ちにできる手順を探します。通常の対局でも `GameDeclarationThreads` でスレッドを割り当てると、
+`go declaration` で、相手がどう応じても入玉宣言勝ち (または詰み) にできる手順を探します。通常の対局でも `GameDeclarationThreads` でスレッドを割り当てると、
 宣言が近い局面で並行して探し、証明できた手を指します (既定では使いません)。
 詳細は [rshogi-usi の README](crates/rshogi-usi/README.md) を参照してください。
 

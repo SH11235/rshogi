@@ -92,3 +92,18 @@ fn game_search_returns_a_proven_move() {
     let bestmove = engine.wait_for(|line| line.starts_with("bestmove"), Duration::from_secs(5));
     assert_eq!(bestmove.split_whitespace().nth(1), Some(mv.as_str()));
 }
+
+#[test]
+fn missing_dedicated_network_fails_isready() {
+    let output = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("rshogi-usi"))
+        .write_stdin(
+            "usi\nsetoption name MaterialLevel value 9\n\
+             setoption name DeclarationEvalFile value missing-declaration-net.bin\nisready\n",
+        )
+        .timeout(Duration::from_secs(20))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("readyok"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing-declaration-net.bin"));
+}

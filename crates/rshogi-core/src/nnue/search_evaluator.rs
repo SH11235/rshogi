@@ -168,7 +168,8 @@ impl SearchEvaluator {
         }
     }
 
-    fn prepare_network(&mut self, network: &NNUENetwork) {
+    /// `MaterialLevel` によらず `network` を使う。
+    pub(crate) fn prepare_network(&mut self, network: &NNUENetwork) {
         // 同じ重みの探索では領域を再利用し、計算済みフラグだけを無効化する。
         // Arc が変わった場合は形状が同じでも cache ごと作り直す。
         match (&mut *self, network) {

@@ -1802,11 +1802,6 @@ impl UsiEngine {
         let Some(network) = self.declaration.load_network()? else {
             return Ok(());
         };
-        if is_material_enabled() {
-            println!(
-                "info string Warning: MaterialLevel is set; DeclarationEvalFile may not be used"
-            );
-        }
         if network.layer_stack_bucket_spec().is_some() {
             return Ok(());
         }

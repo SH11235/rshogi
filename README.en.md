@@ -77,7 +77,7 @@ See the [rshogi-usi README](crates/rshogi-usi/README.en.md#mate-search-go-mate) 
 
 ### Entering-king declaration search
 
-`go declaration` looks for a line that reaches an entering-king declaration win no matter how the opponent replies. In normal games, assigning threads with
+`go declaration` looks for a line that reaches an entering-king declaration win (or checkmate) no matter how the opponent replies. In normal games, assigning threads with
 `GameDeclarationThreads` runs it in parallel in positions close to a declaration and plays the proven move (off by default).
 See the [rshogi-usi README](crates/rshogi-usi/README.en.md) for details.
 

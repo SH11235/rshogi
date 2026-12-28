@@ -37,6 +37,7 @@ pub(super) struct Verifier<'a> {
     banned: &'a [u64],
     wins: &'a KeyMap<Win>,
     halt: &'a AtomicBool,
+    /// 確かめ終えた局面の残り手数。0 手の局面は数が多く、調べ直しても軽いので入れない。
     checked: [Mutex<HashMap<Identity, u16>>; SHARDS],
 }
 
@@ -95,6 +96,9 @@ impl<'a> Verifier<'a> {
             }
             let mut next = Vec::new();
             for pos in &mut positions {
+                if self.halt.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
                 let attack = pos.side_to_move() == self.goal.who;
                 let winning = self.wins.get(&pos.key()).map(|win| win.mv);
                 for &mv in legal_moves(pos).iter() {
@@ -152,7 +156,9 @@ impl<'a> Verifier<'a> {
                 longest.ok_or(Failure::Broken)?.saturating_add(1)
             }
         };
-        self.shard(key).insert(id, distance);
+        if distance > 0 {
+            self.shard(key).insert(id, distance);
+        }
         Ok(distance)
     }
 

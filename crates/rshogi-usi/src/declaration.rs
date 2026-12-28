@@ -27,6 +27,8 @@ pub(crate) struct DeclarationEngine {
     /// 終了時にソルバーを返す。panic したら `None`
     thread: Option<thread::JoinHandle<Option<DeclarationSearch>>>,
     stop: Arc<AtomicBool>,
+    /// 応答を出す直前に下ろす。応答を読んだ GUI がすぐ送る isready を実行中と数えない。
+    running: Arc<AtomicBool>,
 }
 
 impl DeclarationEngine {
@@ -41,6 +43,7 @@ impl DeclarationEngine {
             solver: None,
             thread: None,
             stop: Arc::new(AtomicBool::new(false)),
+            running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -143,6 +146,8 @@ impl DeclarationEngine {
         let mut solver = self.solver.take().unwrap_or_default();
         self.stop.store(false, Ordering::SeqCst);
         let stop = Arc::clone(&self.stop);
+        self.running.store(true, Ordering::SeqCst);
+        let running = Arc::clone(&self.running);
         let thread = thread::Builder::new().stack_size(stack_size).spawn(move || {
             // panic しても GUI は応答を待ち続けるので、捕まえて timeout として応答する。
             // panic = "abort" のビルド (production プロファイル) ではプロセスごと終了する。
@@ -166,6 +171,7 @@ impl DeclarationEngine {
                     (None, DeclarationResult::Unknown)
                 }
             };
+            running.store(false, Ordering::SeqCst);
             if !suppress_response.load(Ordering::SeqCst) {
                 if let DeclarationResult::Win { plies, .. } = result {
                     println!("info string declaration verified within {plies} plies");
@@ -174,8 +180,14 @@ impl DeclarationEngine {
                 super::flush_stdout();
             }
             solver
-        })?;
-        self.thread = Some(thread);
+        });
+        match thread {
+            Ok(thread) => self.thread = Some(thread),
+            Err(error) => {
+                self.running.store(false, Ordering::SeqCst);
+                return Err(error).context("failed to start the declaration search");
+            }
+        }
         Ok(())
     }
 
@@ -194,7 +206,7 @@ impl DeclarationEngine {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+        self.running.load(Ordering::SeqCst)
     }
 }
 
