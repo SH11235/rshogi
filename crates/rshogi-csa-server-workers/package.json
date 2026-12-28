@@ -17,11 +17,11 @@
   "devDependencies": {
     "@types/node": "^24.19.1",
     "@types/ws": "^8.18.2",
-    "miniflare": "5.20261001.0-alpha",
+    "miniflare": "5.20261217.1",
     "typescript": "^7.0.2",
     "vitest": "^5.0.3",
-    "wrangler": "^4.147.0",
-    "ws": "^8.22.0"
+    "wrangler": "^4.176.0",
+    "ws": "^8.23.4"
   },
   "packageManager": "pnpm@12.30.1"
 }

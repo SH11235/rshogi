@@ -9,6 +9,6 @@
     },
     "dependencies": {
         "@pulumi/cloudflare": "6.21.0",
-        "@pulumi/pulumi": "3.267.0"
+        "@pulumi/pulumi": "3.278.0"
     }
 }
