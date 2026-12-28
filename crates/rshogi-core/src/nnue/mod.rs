@@ -85,6 +85,8 @@ pub mod stats;
     not(target_feature = "avx512f")
 ))]
 mod tail_avx2;
+#[cfg(all(ls_dense_concat, target_arch = "x86_64", target_feature = "avx512bw"))]
+mod tail_avx512;
 #[cfg(feature = "nnue-threat")]
 pub(crate) mod threat_exclusion;
 #[cfg(feature = "nnue-threat")]

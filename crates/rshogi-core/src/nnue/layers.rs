@@ -246,7 +246,7 @@ pub(crate) unsafe fn hsum_i32_avx2(v: std::arch::x86_64::__m256i) -> i32 {
 /// 512bit = 64バイト = 16 x i32 を一度に処理。
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni"))]
 #[inline]
-unsafe fn m512_add_dpbusd_epi32<const FULL_RANGE: bool>(
+pub(crate) unsafe fn m512_add_dpbusd_epi32<const FULL_RANGE: bool>(
     acc: &mut std::arch::x86_64::__m512i,
     a: std::arch::x86_64::__m512i,
     b: std::arch::x86_64::__m512i,
@@ -267,7 +267,7 @@ unsafe fn m512_add_dpbusd_epi32<const FULL_RANGE: bool>(
     not(target_feature = "avx512vnni")
 ))]
 #[inline]
-unsafe fn m512_add_dpbusd_epi32<const FULL_RANGE: bool>(
+pub(crate) unsafe fn m512_add_dpbusd_epi32<const FULL_RANGE: bool>(
     acc: &mut std::arch::x86_64::__m512i,
     a: std::arch::x86_64::__m512i,
     b: std::arch::x86_64::__m512i,
