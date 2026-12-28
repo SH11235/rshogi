@@ -22,6 +22,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 - Linux で、プロセス間で共有する NNUE の重みを 2 MiB ページに載せるようにした。共有メモリの Huge Page が無効な設定 (`shmem_enabled` が `never`) でも効く。Linux 6.1 以降が対象で、使えない環境では従来の 4 KiB ページで動く。
 - 全幅の Threat を使う固定 edition で、駒と Threat の重みがどちらも 8 bit に収まる net のとき、駒と Threat の累積値を 1 本にまとめて更新するようにした。評価値は変わらない。AVX2 / AVX-512 の x86-64 build が対象。
+- 上の構成で累積値を作り直すとき、利きの列挙を両視点で 1 回にまとめた。
 - DenseConcat の L1 より後ろの計算を、AVX-512 の build でもレジスタ上で続けて行うようにした。評価値は変わらない。
 - 既定の universal edition で、LayerStacks の net の評価を速くした。Threat の累積値を駒とは独立に更新し、作り直すときは行をまとめて足す。L1・L2・出力層の積和は複数の行で入力のロードを共有する。評価値は変わらない。
 - universal edition の探索で、net が使わない盤面の利き数の表を更新しないようにした。

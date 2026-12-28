@@ -119,8 +119,8 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         );
     }
 
-    #[inline(never)]
-    fn refresh_merged_perspective(
+    /// 現在の局面の駒の寄与だけを `output` に書く。
+    fn refresh_merged_pieces(
         &self,
         pos: &Position,
         perspective: Color,
@@ -138,6 +138,18 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             let start = Start::From(self.initial_accumulation());
             apply::<8>(start, output, None, std::iter::empty(), rows);
         }
+    }
+
+    #[inline(never)]
+    fn refresh_merged_perspective(
+        &self,
+        pos: &Position,
+        perspective: Color,
+        output: &mut [i16; L1],
+        cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
+    ) {
+        self.refresh_merged_pieces(pos, perspective, output, cache);
+        let king = pos.king_square(perspective);
         let mut batch = ThreatRefreshBatch::adding();
         threat_features::for_each_active_threat_index(pos, perspective, king, |index| {
             batch.push(self, output, index);
@@ -153,7 +165,16 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     ) {
         for perspective in [Color::Black, Color::White] {
             let output = acc.get_mut(perspective.index());
-            self.refresh_merged_perspective(pos, perspective, output, cache.as_deref_mut());
+            self.refresh_merged_pieces(pos, perspective, output, cache.as_deref_mut());
+        }
+        // 利きの列挙は両視点で共通なので、1 回の走査で両方の行番号を集める。
+        let mut batches = [ThreatRefreshBatch::adding(), ThreatRefreshBatch::adding()];
+        threat_features::for_each_active_threat_index_both(pos, |perspective, index| {
+            let p = perspective.index();
+            batches[p].push(self, acc.get_mut(p), index);
+        });
+        for (p, batch) in batches.iter_mut().enumerate() {
+            batch.flush(self, acc.get_mut(p));
         }
         acc.computed_accumulation = true;
         acc.computed_score = false;
