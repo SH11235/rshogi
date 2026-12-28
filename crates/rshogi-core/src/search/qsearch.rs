@@ -242,7 +242,6 @@ pub(super) fn qsearch<const NT: u8>(
 
     let mut best_move = Move::NONE;
 
-    let corr_value = correction_value(st, ctx, pos, ply);
     #[cfg(feature = "search-tree-sample")]
     super::search_helpers::set_tree_sample_ply(st, ply);
     let mut unadjusted_static_eval = Value::NONE;
@@ -307,6 +306,7 @@ pub(super) fn qsearch<const NT: u8>(
 
     if !in_check && unadjusted_static_eval != Value::NONE {
         let decayed = apply_quiet_decay(pos, unadjusted_static_eval, ctx.tune_params);
+        let corr_value = correction_value(st, ctx, pos, ply);
         static_eval = to_corrected_static_eval(decayed, corr_value);
         // パス権評価を動的に追加（TTには保存されないので手数依存でもOK）
         #[cfg(feature = "search-pass-rules")]

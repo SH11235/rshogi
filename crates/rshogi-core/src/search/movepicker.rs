@@ -631,10 +631,17 @@ impl MovePicker {
         if self.ply < LOW_PLY_HISTORY_SIZE as i32 {
             debug_assert!(self.ply >= 0, "ply must be non-negative: {}", self.ply);
             let low_ply_idx = self.ply as usize;
+            let divisor = 1 + low_ply_idx as i64;
+            // 除数はループ内で一定なので、除算命令の代わりに逆数の乗算で割る。
+            // 逆数を真の値より大きくしてあり、被除数の絶対値は 2^18 以下なので、床に丸めた積は
+            // 非負なら商そのもの、負なら 0 方向に丸めた商より 1 小さい。
+            let reciprocal = (1_i64 << 32) / divisor + 1;
             for ext in moves {
-                let low_ply = history.low_ply_history.get(low_ply_idx, ext.mv) as i32;
-                let value = ext.value + 8 * low_ply / (1 + low_ply_idx as i32);
-                set_value(ext, value);
+                let low_ply = history.low_ply_history.get(low_ply_idx, ext.mv);
+                let scaled = 8 * i64::from(low_ply);
+                let quotient = ((scaled * reciprocal) >> 32) + i64::from(scaled < 0);
+                debug_assert_eq!(quotient, scaled / divisor);
+                set_value(ext, ext.value + quotient as i32);
             }
         }
     }
