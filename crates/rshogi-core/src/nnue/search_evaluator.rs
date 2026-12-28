@@ -135,6 +135,18 @@ pub(crate) enum SearchEvaluator {
 }
 
 impl SearchEvaluator {
+    /// 評価が `Position` の利き表を読むか。
+    ///
+    /// Material は表が無ければ作り直して読むので、差分更新を続ける方が速い。
+    pub(crate) fn reads_board_effects(&self) -> bool {
+        #[cfg(feature = "nnue-runtime-dimensions")]
+        if let Self::DynamicLayerStacks { net, .. } = self {
+            return net.reads_board_effects();
+        }
+        cfg!(feature = "nnue-effect-bucket")
+            || matches!(self, Self::Uninitialized | Self::Material { .. })
+    }
+
     /// `network` は探索スレッドが読む重み (通常は `get_network()`、NUMA 有効時は node の写し)。
     pub(crate) fn prepare(&mut self, network: Option<Arc<NNUENetwork>>) {
         // 固定 edition ではロード済みの静的 LayerStacks を MaterialLevel より優先する。

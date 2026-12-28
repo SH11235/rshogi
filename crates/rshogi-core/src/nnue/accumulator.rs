@@ -196,6 +196,14 @@ impl<const N: usize> IndexList<N> {
         other.len = other_len as u8;
     }
 
+    /// 格納している形のままのスライス。
+    #[cfg(all(feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u32] {
+        // SAFETY: 0..len の範囲は全て初期化済みで、MaybeUninit<u32> と u32 は同じ配置。
+        unsafe { std::slice::from_raw_parts(self.indices.as_ptr().cast(), self.len as usize) }
+    }
+
     /// イテレータを返す（usize に変換して返す）
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = usize> + Clone + '_ {

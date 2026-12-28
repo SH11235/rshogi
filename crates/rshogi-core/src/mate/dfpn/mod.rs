@@ -44,7 +44,7 @@ use state::NoAttackerKing;
 use table::MateTable;
 
 use crate::movegen::{MoveList, generate_legal_all};
-use crate::position::Position;
+use crate::position::{EffectsPaused, Position};
 /// 詰み探索の時間予算の起点。
 pub use crate::time::Instant;
 use crate::types::{Hand, Move, PieceType};
@@ -346,7 +346,7 @@ impl DfpnSolver {
         let start = Instant::now();
         let kingless = pos.pieces(us, PieceType::King).is_empty();
         let result = {
-            let paused = EffectsPaused::new(pos);
+            let paused = EffectsPaused::new(pos, true);
             if kingless {
                 let mut st = NoAttackerKing::new(paused.0.clone());
                 self.run_mode(&mut st, *limits, start, stop, &mut progress, &mut on_line)
@@ -367,23 +367,6 @@ impl DfpnSolver {
             Some(SolveOutcome::NoMate) => MateResult::NoMate,
             None => MateResult::Unknown,
         }
-    }
-}
-
-/// 探索の間だけ利きの差分更新を止める (詰みの探索は利きを読まない)。panic で抜けても呼び出し側の局面を
-/// 戻すよう、再開は drop で行う
-struct EffectsPaused<'a>(&'a mut Position);
-
-impl<'a> EffectsPaused<'a> {
-    fn new(pos: &'a mut Position) -> Self {
-        pos.pause_board_effects(true);
-        Self(pos)
-    }
-}
-
-impl Drop for EffectsPaused<'_> {
-    fn drop(&mut self) {
-        self.0.pause_board_effects(false);
     }
 }
 
@@ -435,7 +418,7 @@ impl DfpnSolver {
         let us = pos.side_to_move();
         let start = Instant::now();
         let kingless = pos.pieces(us, PieceType::King).is_empty();
-        let paused = EffectsPaused::new(pos);
+        let paused = EffectsPaused::new(pos, true);
         if kingless {
             let mut st = NoAttackerKing::new(paused.0.clone());
             self.leftover_in_mode(&mut st, pv, *limits, nodes_per_reply, start, stop)

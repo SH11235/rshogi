@@ -182,7 +182,7 @@ impl DfpnSolver {
             stop,
             nodes: 0,
         };
-        let paused = EffectsPaused::new(pos);
+        let paused = EffectsPaused::new(pos, true);
         let check = if kingless {
             pass.check_in_mode(&mut NoAttackerKing::new(paused.0.clone()), pv)
         } else {

@@ -525,6 +525,10 @@ impl DynamicLayerStacksNetwork {
         }
     }
 
+    pub(crate) fn reads_board_effects(&self) -> bool {
+        matches!(self.feature, RuntimeLsFeature::EffectBucket(_))
+    }
+
     pub(crate) fn new_stack(&self) -> DynamicLayerStacksStack {
         DynamicLayerStacksStack::new(self)
     }
@@ -553,8 +557,9 @@ impl DynamicLayerStacksNetwork {
         let current = stack.current;
         for perspective in [Color::Black, Color::White] {
             self.refresh_perspective(pos, perspective, stack, rows);
-            self.refresh_threat(pos, perspective, stack);
         }
+        #[cfg(feature = "nnue-threat")]
+        self.refresh_threat(pos, stack, [true; 2]);
         stack.computed[current] = true;
     }
 
@@ -716,82 +721,149 @@ impl DynamicLayerStacksNetwork {
         cache.valid[entry] = true;
     }
 
+    /// `refresh` が真の視点の Threat の累積値を作り直す。
+    #[cfg(feature = "nnue-threat")]
     fn refresh_threat(
         &self,
         pos: &Position,
-        perspective: Color,
         stack: &mut DynamicLayerStacksStack,
+        refresh: [bool; 2],
     ) {
-        if self.threat_dimensions == 0 {
+        use super::threat_features::{
+            for_each_active_threat_index, for_each_active_threat_index_both,
+        };
+
+        if self.threat_dimensions == 0 || refresh == [false; 2] {
             return;
         }
-        let start = (stack.current * 2 + perspective.index()) * self.spec.l1;
-        let threat = &mut stack.threat_accumulations[start..start + self.spec.l1];
-        threat.fill(0);
-        #[cfg(feature = "nnue-threat")]
-        super::threat_features::for_each_active_threat_index(
-            pos,
-            perspective,
-            pos.king_square(perspective),
-            |idx| {
-                let row = &self.threat_weights[idx * self.spec.l1..(idx + 1) * self.spec.l1];
-                for (a, &w) in threat.iter_mut().zip(row) {
-                    *a = a.wrapping_add(i16::from(w));
-                }
-            },
-        );
+        let start = stack.current * 2 * self.spec.l1;
+        let (black, white) =
+            stack.threat_accumulations[start..start + 2 * self.spec.l1].split_at_mut(self.spec.l1);
+        let mut batches = [black, white].map(|output| ThreatRefresh {
+            weights: &self.threat_weights,
+            output,
+            rows: IndexList::new(),
+            started: false,
+        });
+        if refresh == [true; 2] {
+            for_each_active_threat_index_both(pos, |side, index| batches[side.index()].push(index));
+        } else {
+            let side = if refresh[Color::Black.index()] {
+                Color::Black
+            } else {
+                Color::White
+            };
+            let batch = &mut batches[side.index()];
+            for_each_active_threat_index(pos, side, pos.king_square(side), |index| {
+                batch.push(index);
+            });
+        }
+        for (batch, _) in batches.iter_mut().zip(refresh).filter(|(_, refresh)| *refresh) {
+            batch.flush();
+        }
     }
 
     /// 駒の更新とは独立に、計算済みの祖先から両視点の利きの差分を一度に求める。
+    ///
+    /// 祖先が無い、差分が多すぎる、または玉の移動で左右反転が変わった視点は作り直す。
     #[cfg(feature = "nnue-threat")]
-    fn update_threat(&self, pos: &Position, stack: &mut DynamicLayerStacksStack, source: usize) {
+    fn update_threat(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) {
         use super::threat_features::{ThreatAncestor, append_threat_endpoint_diff};
 
         if self.threat_dimensions == 0 {
             return;
         }
-        let mut ancestor = ThreatAncestor::new(pos);
-        for dirty in stack.dirty[source + 1..=stack.current].iter().rev() {
-            ancestor.undo(dirty);
+        let current = stack.current;
+        // 長い鎖は、盤面の復元と差分の行数が作り直しに見合わない。
+        let source = (current.saturating_sub(4)..current).rev().find(|&i| stack.computed[i]);
+        let mut refresh = [true; 2];
+        if let Some(source) = source {
+            let mut ancestor = ThreatAncestor::new(pos);
+            for dirty in stack.dirty[source + 1..=current].iter().rev() {
+                ancestor.undo(dirty);
+            }
+            let mut removed = std::array::from_fn(|_| IndexList::new());
+            let mut added = std::array::from_fn(|_| IndexList::new());
+            if append_threat_endpoint_diff(&ancestor, &mut removed, &mut added) {
+                refresh = [Color::Black, Color::White].map(|p| !ancestor.same_mirror(p));
+                let width = self.spec.l1;
+                let (before, after) = stack.threat_accumulations.split_at_mut(current * 2 * width);
+                for p in (0..2).filter(|&p| !refresh[p]) {
+                    apply_threat_rows(
+                        &self.threat_weights,
+                        ThreatStart::From(&before[(source * 2 + p) * width..][..width]),
+                        &mut after[p * width..][..width],
+                        removed[p].as_slice(),
+                        added[p].as_slice(),
+                    );
+                }
+            }
         }
-        let mut removed = std::array::from_fn(|_| IndexList::new());
-        let mut added = std::array::from_fn(|_| IndexList::new());
-        let ok = append_threat_endpoint_diff(&ancestor, &mut removed, &mut added);
+        self.refresh_threat(pos, stack, refresh);
+    }
+
+    /// 計算済みの親を持たない局面を計算した後、逆向きの差分で親の累積値を書く。
+    ///
+    /// 親が評価されない局面の子は、どれも作り直しになる。親に書いておくと、後に評価される兄弟が
+    /// 1 手の差分で済む。Threat の作り直しが重い net だけで使う。
+    #[cfg(feature = "nnue-threat")]
+    fn backfill_parent<W: PieceWeight>(
+        &self,
+        pos: &Position,
+        stack: &mut DynamicLayerStacksStack,
+        rows: &[W],
+    ) {
+        use super::threat_features::{ThreatAncestor, append_threat_endpoint_diff};
+
+        let current = stack.current;
+        let Some(parent) = current.checked_sub(1).filter(|_| self.threat_dimensions != 0) else {
+            return;
+        };
+        // 評価される子が 1 つだけの親では書いても使われないので、2 つ目の子から書く。
+        if !std::mem::replace(&mut stack.child_refreshed[parent], true) {
+            return;
+        }
+        let dirty = stack.dirty[current];
+        if [Color::Black, Color::White]
+            .iter()
+            .any(|&p| self.feature.needs_refresh(&dirty, p))
+        {
+            return;
+        }
+        let mut ancestor = ThreatAncestor::new(pos);
+        ancestor.undo(&dirty);
+        let mut threat_removed = std::array::from_fn(|_| IndexList::new());
+        let mut threat_added = std::array::from_fn(|_| IndexList::new());
+        if ![Color::Black, Color::White].iter().all(|&p| ancestor.same_mirror(p))
+            || !append_threat_endpoint_diff(&ancestor, &mut threat_removed, &mut threat_added)
+        {
+            return;
+        }
         let width = self.spec.l1;
         for perspective in [Color::Black, Color::White] {
-            if !ok || !ancestor.same_mirror(perspective) {
-                self.refresh_threat(pos, perspective, stack);
-                continue;
-            }
             let p = perspective.index();
-            let start = (stack.current * 2 + p) * width;
-            let prev = (source * 2 + p) * width;
-            let (before, after) = stack.threat_accumulations.split_at_mut(start);
-            let dst = &mut after[..width];
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-            if super::ft_packed8::can_tile_threat(removed[p].len(), added[p].len()) {
-                super::ft_packed8::update_threat(
-                    &self.threat_weights,
-                    &before[prev..prev + width],
-                    dst,
-                    &removed[p],
-                    &added[p],
-                );
-                continue;
-            }
-            dst.copy_from_slice(&before[prev..prev + width]);
-            let row = |i: usize| &self.threat_weights[i * width..(i + 1) * width];
-            for i in removed[p].iter() {
-                for (a, &w) in dst.iter_mut().zip(row(i)) {
-                    *a = a.wrapping_sub(i16::from(w));
-                }
-            }
-            for i in added[p].iter() {
-                for (a, &w) in dst.iter_mut().zip(row(i)) {
-                    *a = a.wrapping_add(i16::from(w));
-                }
-            }
+            let (removed, added) = self
+                .feature
+                .changed(&dirty, perspective, pos)
+                .expect("non-EffectBucket feature");
+            let split = |values| split_child_and_parent(values, current, p, width);
+            let (child, output) = split(&mut stack.accumulations);
+            output.copy_from_slice(child);
+            self.apply_feature_changes(output, &added, &removed, rows);
+            let (child, output) = split(&mut stack.threat_accumulations);
+            apply_threat_rows(
+                &self.threat_weights,
+                ThreatStart::From(child),
+                output,
+                threat_added[p].as_slice(),
+                threat_removed[p].as_slice(),
+            );
+            let (child, output) =
+                split_child_and_parent(&mut stack.psqt, current, p, self.num_buckets);
+            output.copy_from_slice(child);
+            self.apply_psqt_changes(output, &added, &removed);
         }
+        stack.computed[parent] = true;
     }
 
     pub(crate) fn ensure(&self, pos: &Position, stack: &mut DynamicLayerStacksStack) {
@@ -812,23 +884,27 @@ impl DynamicLayerStacksNetwork {
             return;
         }
 
-        if stack.computed[stack.current - 1] {
+        let parent_computed = stack.computed[stack.current - 1];
+        let forward = !parent_computed && !self.reads_board_effects();
+        if parent_computed {
             self.update_from_previous(pos, stack, rows);
-            #[cfg(feature = "nnue-threat")]
-            self.update_threat(pos, stack, stack.current - 1);
-            return;
-        }
-
-        if !matches!(self.feature, RuntimeLsFeature::EffectBucket(_))
-            && let Some(source) = stack.find_usable_accumulator(4)
-            && self.forward_update(pos, stack, source, rows)
+        } else if !(forward
+            && stack
+                .find_usable_accumulator(4)
+                .is_some_and(|source| self.forward_update(pos, stack, source, rows)))
         {
-            #[cfg(feature = "nnue-threat")]
-            self.update_threat(pos, stack, source);
-            return;
+            for perspective in [Color::Black, Color::White] {
+                self.refresh_perspective(pos, perspective, stack, rows);
+            }
         }
-
-        self.refresh_with_rows(pos, stack, rows);
+        #[cfg(feature = "nnue-threat")]
+        {
+            self.update_threat(pos, stack);
+            if !parent_computed {
+                self.backfill_parent(pos, stack, rows);
+            }
+        }
+        stack.computed[stack.current] = true;
     }
 
     fn update_from_previous<W: PieceWeight>(
@@ -1141,10 +1217,14 @@ impl DynamicLayerStacksNetwork {
         let main_dim = self.spec.l2 - 1;
         let skip = stack.l1_out[main_dim];
         stack.l2_input.fill(0);
-        for i in 0..main_dim {
-            let v = stack.l1_out[i];
-            stack.l2_input[i] = (((i64::from(v) * i64::from(v)) >> 19).clamp(0, 127)) as u8;
-            stack.l2_input[main_dim + i] = (v >> 6).clamp(0, 127) as u8;
+        let (squared, linear) = stack.l2_input[..2 * main_dim].split_at_mut(main_dim);
+        for (dst, &v) in squared.iter_mut().zip(&stack.l1_out[..main_dim]) {
+            // 絶対値 8192 で出力は上限 127 に達するので、先に切り詰めれば積が i32 に収まる。
+            let v = v.clamp(-8192, 8192);
+            *dst = ((v * v) >> 19).min(127) as u8;
+        }
+        for (dst, &v) in linear.iter_mut().zip(&stack.l1_out[..main_dim]) {
+            *dst = (v >> 6).clamp(0, 127) as u8;
         }
         bucket.l2.propagate_7bit(&stack.l2_input, &mut stack.l2_out);
         stack.l3_input.fill(0);
@@ -1152,7 +1232,7 @@ impl DynamicLayerStacksNetwork {
             *dst = (v >> 6).clamp(0, 127) as u8;
         }
         let mut output = [0];
-        bucket.output.propagate(&stack.l3_input, &mut output);
+        bucket.output.propagate_7bit(&stack.l3_input, &mut output);
         let psqt_base = stack.current * 2 * self.num_buckets;
         let psqt = if self.psqt_weights.is_empty() {
             0
@@ -1195,6 +1275,62 @@ impl DynamicLayerStacksNetwork {
     }
 }
 
+/// 累積値の行に足し込む前の値。
+#[cfg(feature = "nnue-threat")]
+#[derive(Clone, Copy)]
+pub(super) enum ThreatStart<'a> {
+    Zero,
+    Output,
+    From(&'a [i16]),
+}
+
+/// Threat の累積値を 0 から作る途中の状態。行番号を貯めて、まとめて足す。
+#[cfg(feature = "nnue-threat")]
+struct ThreatRefresh<'a> {
+    weights: &'a [i8],
+    output: &'a mut [i16],
+    rows: IndexList<192>,
+    started: bool,
+}
+
+#[cfg(feature = "nnue-threat")]
+impl ThreatRefresh<'_> {
+    #[inline]
+    fn push(&mut self, index: usize) {
+        if self.rows.len() == 192 {
+            self.flush();
+        }
+        let pushed = self.rows.push(index);
+        debug_assert!(pushed);
+    }
+
+    fn flush(&mut self) {
+        let start = if self.started {
+            ThreatStart::Output
+        } else {
+            ThreatStart::Zero
+        };
+        apply_threat_rows(self.weights, start, self.output, &[], self.rows.as_slice());
+        self.started = true;
+        self.rows = IndexList::new();
+    }
+}
+
+/// 視点 `p` の累積値を、`current` のものと、その親の書き込み先に分ける。
+#[cfg(feature = "nnue-threat")]
+fn split_child_and_parent<T>(
+    values: &mut [T],
+    current: usize,
+    p: usize,
+    width: usize,
+) -> (&[T], &mut [T]) {
+    let (before, after) = values.split_at_mut(current * 2 * width);
+    (
+        &after[p * width..][..width],
+        &mut before[((current - 1) * 2 + p) * width..][..width],
+    )
+}
+
 pub struct DynamicLayerStacksStack {
     progress_q16_weights: Option<std::sync::Arc<[i32]>>,
     progress_kpabs_weights: super::network::ProgressKpAbsWeights,
@@ -1204,6 +1340,9 @@ pub struct DynamicLayerStacksStack {
     threat_accumulations: AlignedBox<i16>,
     psqt: AlignedBox<i32>,
     computed: Vec<bool>,
+    /// 計算済みの親を持たずに計算した子があるか。
+    #[cfg(feature = "nnue-threat")]
+    child_refreshed: Vec<bool>,
     dirty: Vec<DirtyPiece>,
     cache: DynamicLayerStacksCache,
     transformed: AlignedBox<u8>,
@@ -1247,6 +1386,8 @@ impl DynamicLayerStacksStack {
             ),
             psqt: AlignedBox::new_zeroed(STACK_CAPACITY * 2 * net.num_buckets),
             computed: vec![false; STACK_CAPACITY],
+            #[cfg(feature = "nnue-threat")]
+            child_refreshed: vec![false; STACK_CAPACITY],
             dirty: (0..STACK_CAPACITY).map(|_| DirtyPiece::default()).collect(),
             cache: DynamicLayerStacksCache::new(
                 net.spec.l1,
@@ -1268,6 +1409,10 @@ impl DynamicLayerStacksStack {
         self.progress_kpabs_weights = get_layer_stack_progress_kpabs_weights();
         self.current = 0;
         self.computed[0] = false;
+        #[cfg(feature = "nnue-threat")]
+        {
+            self.child_refreshed[0] = false;
+        }
         self.dirty[0].clear();
         // A same-shaped EvalFile reuses this stack. Its cached accumulators were
         // computed from the previous network weights and must not survive reset.
@@ -1277,6 +1422,10 @@ impl DynamicLayerStacksStack {
         assert!(self.current + 1 < STACK_CAPACITY, "dynamic NNUE accumulator stack overflow");
         self.current += 1;
         self.computed[self.current] = false;
+        #[cfg(feature = "nnue-threat")]
+        {
+            self.child_refreshed[self.current] = false;
+        }
         self.dirty[self.current] = dirty;
     }
     pub(crate) fn pop(&mut self) {
@@ -1315,6 +1464,38 @@ fn read_i32s<R: Read>(reader: &mut R, dst: &mut [i32]) -> io::Result<()> {
         *v = i32::from_le_bytes(b);
     }
     Ok(())
+}
+/// Threat の行を `start` の値に足し引きして `output` へ書く。
+#[cfg(feature = "nnue-threat")]
+fn apply_threat_rows(
+    weights: &[i8],
+    start: ThreatStart<'_>,
+    output: &mut [i16],
+    removed: &[u32],
+    added: &[u32],
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    super::ft_packed8::update_threat(weights, start, output, removed, added);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        match start {
+            ThreatStart::Zero => output.fill(0),
+            ThreatStart::Output => {}
+            ThreatStart::From(source) => output.copy_from_slice(source),
+        }
+        let width = output.len();
+        let row = |index: u32| &weights[index as usize * width..][..width];
+        for &index in removed {
+            for (a, &w) in output.iter_mut().zip(row(index)) {
+                *a = a.wrapping_sub(i16::from(w));
+            }
+        }
+        for &index in added {
+            for (a, &w) in output.iter_mut().zip(row(index)) {
+                *a = a.wrapping_add(i16::from(w));
+            }
+        }
+    }
 }
 fn add_i16(a: &mut [i16], b: &[i16]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -1682,33 +1863,57 @@ fn sqr_transform_avx2<const QA: i16, const SHIFT: i32>(
     output: &mut [u8],
 ) {
     use std::arch::x86_64::*;
+    #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
+    use std::arch::x86_64::{
+        _mm256_add_epi16 as add, _mm256_loadu_si256 as load, _mm256_max_epi16 as max,
+        _mm256_min_epi16 as min, _mm256_mullo_epi16 as mul, _mm256_set1_epi16 as set1,
+        _mm256_srli_epi16 as shift_right,
+    };
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
+    use std::arch::x86_64::{
+        _mm512_add_epi16 as add, _mm512_loadu_si512 as load, _mm512_max_epi16 as max,
+        _mm512_min_epi16 as min, _mm512_mullo_epi16 as mul, _mm512_set1_epi16 as set1,
+    };
+    const LANES: usize = if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw")) {
+        32
+    } else {
+        16
+    };
     let half = us.len() / 2;
     let (us, them) = (&us[..half * 2], &them[..half * 2]);
     let us_threat = us_threat.map(|t| &t[..half * 2]);
     let them_threat = them_threat.map(|t| &t[..half * 2]);
     let output = &mut output[..half * 2];
-    // SAFETY: every slice was re-sliced to exactly `2 * half` elements above. `end` is a multiple of 16 no larger than `half`, so each 256-bit load
-    // and 128-bit store stays inside its half.
+    // SAFETY: every slice was re-sliced to exactly `2 * half` elements above. `end` is a multiple
+    // of LANES no larger than `half`, so each load and store of LANES elements stays inside its half.
     unsafe {
-        let zero = _mm256_setzero_si256();
-        let max = _mm256_set1_epi16(QA);
+        let (zero, limit) = (set1(0), set1(QA));
         for (acc, threat, out_offset) in [(us, us_threat, 0), (them, them_threat, half)] {
-            let end = half / 16 * 16;
-            for i in (0..end).step_by(16) {
-                let mut a = _mm256_loadu_si256(acc.as_ptr().add(i).cast());
-                let mut b = _mm256_loadu_si256(acc.as_ptr().add(half + i).cast());
+            let end = half / LANES * LANES;
+            for i in (0..end).step_by(LANES) {
+                let mut a = load(acc.as_ptr().add(i).cast());
+                let mut b = load(acc.as_ptr().add(half + i).cast());
                 if let Some(t) = threat {
-                    a = _mm256_add_epi16(a, _mm256_loadu_si256(t.as_ptr().add(i).cast()));
-                    b = _mm256_add_epi16(b, _mm256_loadu_si256(t.as_ptr().add(half + i).cast()));
+                    a = add(a, load(t.as_ptr().add(i).cast()));
+                    b = add(b, load(t.as_ptr().add(half + i).cast()));
                 }
-                a = _mm256_min_epi16(_mm256_max_epi16(a, zero), max);
-                b = _mm256_min_epi16(_mm256_max_epi16(b, zero), max);
-                let product = _mm256_srli_epi16::<SHIFT>(_mm256_mullo_epi16(a, b));
-                let packed = _mm_packus_epi16(
-                    _mm256_castsi256_si128(product),
-                    _mm256_extracti128_si256::<1>(product),
-                );
-                _mm_storeu_si128(output.as_mut_ptr().add(out_offset + i).cast(), packed);
+                let product = mul(min(max(a, zero), limit), min(max(b, zero), limit));
+                let output = output.as_mut_ptr().add(out_offset + i);
+                #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
+                {
+                    // シフト量の const 引数は u32 なので、変数シフトの形で渡す。
+                    let shifted = _mm512_srl_epi16(product, _mm_cvtsi32_si128(SHIFT));
+                    _mm256_storeu_si256(output.cast(), _mm512_cvtepi16_epi8(shifted));
+                }
+                #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
+                {
+                    let shifted = shift_right::<SHIFT>(product);
+                    let packed = _mm_packus_epi16(
+                        _mm256_castsi256_si128(shifted),
+                        _mm256_extracti128_si256::<1>(shifted),
+                    );
+                    _mm_storeu_si128(output.cast(), packed);
+                }
             }
             for i in end..half {
                 let a = acc[i].wrapping_add(threat.map_or(0, |t| t[i])).clamp(0, QA) as u32;
@@ -2825,6 +3030,43 @@ mod tests {
             assert_eq!(stack.test_threat(), fresh.test_threat());
             assert_current_accumulators_equal(&stack, &fresh, net.spec.l1);
         }
+    }
+
+    #[cfg(feature = "nnue-threat")]
+    #[test]
+    fn threat_updates_from_skipped_parents_match_refresh() {
+        let net = weighted_threat_network();
+        let mut pos = Position::new();
+        pos.set_sfen(SFEN_HIRATE).unwrap();
+        let mut stack = net.new_stack();
+        net.ensure(&pos, &mut stack);
+        // 玉の移動を含む、評価しない手をはさむ。
+        for text in ["7g7f", "5a4b", "5i6h"] {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            stack.push(pos.do_move(mv, pos.gives_check(mv)));
+        }
+        let parent = stack.current;
+        for (text, parent_computed) in [
+            ("3c3d", false),
+            ("8c8d", true),
+            ("4b3b", true),
+            ("7a7b", true),
+        ] {
+            let mv = pos.to_move(Move::from_usi(text).unwrap()).unwrap();
+            stack.push(pos.do_move(mv, pos.gives_check(mv)));
+            net.ensure(&pos, &mut stack);
+            let mut fresh = net.new_stack();
+            net.refresh(&pos, &mut fresh);
+            assert_eq!(stack.test_threat(), fresh.test_threat());
+            assert_current_accumulators_equal(&stack, &fresh, net.spec.l1);
+            assert_eq!(stack.computed[parent], parent_computed);
+            stack.pop();
+            pos.undo_move(mv);
+        }
+        let mut fresh = net.new_stack();
+        net.refresh(&pos, &mut fresh);
+        assert_eq!(stack.test_threat(), fresh.test_threat());
+        assert_current_accumulators_equal(&stack, &fresh, net.spec.l1);
     }
 
     fn check_transform_against_scalar<const QA: i16, const SHIFT: i32>() {

@@ -1,5 +1,18 @@
 //! SIMD で駒 FT の i8 行を符号拡張し、i16 の累積値に加減算する。
 
+#[cfg(all(
+    not(all(target_feature = "avx512f", target_feature = "avx512bw")),
+    feature = "nnue-runtime-dimensions",
+    feature = "nnue-threat"
+))]
+use std::arch::x86_64::_mm256_setzero_si256 as zero;
+#[cfg(all(
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    feature = "nnue-runtime-dimensions",
+    feature = "nnue-threat"
+))]
+use std::arch::x86_64::_mm512_setzero_si512 as zero;
 #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
 use std::arch::x86_64::{
     _mm_loadu_si128 as load_weights, _mm256_add_epi16 as add_i16, _mm256_cvtepi8_epi16 as widen,
@@ -149,58 +162,105 @@ fn apply_tiles<const REGS: usize>(
     }
 }
 
-// 利きの差分が多いときは呼び出し側で行ごとに処理し、一時配列を小さく保つ。
 #[cfg(all(feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
-const THREAT_ROWS: usize = 16;
+use super::dynamic_layer_stacks::ThreatStart;
 
+/// Threat の i8 行を `start` の値に足し引きして `output` へ書く。
+///
+/// 行は何本でもよい。レジスタ 8 本分の列ごとに全部の行を足してから書くので、累積値の読み書きは
+/// 行の本数によらず 1 回で済む。
 #[cfg(all(feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
-#[inline]
-pub(super) fn can_tile_threat(removed: usize, added: usize) -> bool {
-    removed <= THREAT_ROWS && added <= THREAT_ROWS && removed + added != 0
-}
-
-#[cfg(all(feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
-#[inline]
-pub(super) fn update_threat<const N: usize>(
+#[inline(never)]
+pub(super) fn update_threat(
     weights: &[i8],
-    source: &[i16],
+    start: ThreatStart<'_>,
     output: &mut [i16],
-    removed: &IndexList<N>,
-    added: &IndexList<N>,
+    removed: &[u32],
+    added: &[u32],
 ) {
-    let pointers = |indices: &IndexList<N>| {
-        let mut rows = [std::ptr::null(); THREAT_ROWS];
-        for (slot, index) in rows.iter_mut().zip(indices.iter()) {
-            *slot = row(weights, output.len(), index).as_ptr();
+    const REGS: usize = 8;
+    const TILE: usize = LANES * REGS;
+    let width = output.len();
+    let rows = weights.len().checked_div(width).unwrap_or(0);
+    let output = output.as_mut_ptr();
+    let source = match start {
+        ThreatStart::Zero => std::ptr::null(),
+        ThreatStart::Output => output.cast_const(),
+        ThreatStart::From(row) => {
+            assert_eq!(row.len(), width);
+            row.as_ptr()
         }
-        rows
     };
-    let sub = pointers(removed);
-    let add = pointers(added);
-    apply_tiles::<8>(Some(source), output, None, &sub[..removed.len()], &add[..added.len()]);
+    assert!(removed.iter().chain(added).all(|&index| (index as usize) < rows));
+    let vector_width = width - width % TILE;
+    // SAFETY: cfg が使用する SIMD 命令を保証する。行番号は rows 未満で、各行は weights の中の
+    // width バイト。source は null か width 要素の列で、output と同じときも区切りごとに読み終えてから
+    // 上書きする。列は width 以下で区切り、非整列 load/store を使う。
+    unsafe {
+        let row = |index: u32| weights.as_ptr().add(index as usize * width);
+        for offset in (0..vector_width).step_by(TILE) {
+            let mut values: [_; REGS] = if source.is_null() {
+                [zero(); REGS]
+            } else {
+                std::array::from_fn(|lane| load_acc(source.add(offset + lane * LANES).cast()))
+            };
+            for &index in removed {
+                let row = row(index).add(offset);
+                for (lane, value) in values.iter_mut().enumerate() {
+                    *value = sub_i16(*value, widen(load_weights(row.add(lane * LANES).cast())));
+                }
+            }
+            for &index in added {
+                let row = row(index).add(offset);
+                for (lane, value) in values.iter_mut().enumerate() {
+                    *value = add_i16(*value, widen(load_weights(row.add(lane * LANES).cast())));
+                }
+            }
+            for (lane, value) in values.into_iter().enumerate() {
+                store_acc(output.add(offset + lane * LANES).cast(), value);
+            }
+        }
+        for column in vector_width..width {
+            let weight = |&index: &u32| i16::from(*row(index).add(column));
+            let start = if source.is_null() {
+                0
+            } else {
+                *source.add(column)
+            };
+            let value = removed.iter().map(weight).fold(start, i16::wrapping_sub);
+            *output.add(column) = added.iter().map(weight).fold(value, i16::wrapping_add);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "nnue-runtime-dimensions", feature = "nnue-threat"))]
 #[test]
 fn threat_tiles_match_wrapping_updates() {
-    assert!(!can_tile_threat(0, 0));
-    assert!(!can_tile_threat(THREAT_ROWS + 1, 0));
-    assert!(can_tile_threat(THREAT_ROWS, THREAT_ROWS));
-    let mut removed = IndexList::<THREAT_ROWS>::new();
-    let mut added = IndexList::<THREAT_ROWS>::new();
-    for i in 0..THREAT_ROWS {
-        assert!(removed.push(i % 3));
-        assert!(added.push(3 + i % 2));
-    }
+    let removed: Vec<u32> = (0..200).map(|i| i % 3).collect();
+    let added: Vec<u32> = (0..200).map(|i| 3 + i % 2).collect();
     for width in [8, 256, 512, 768, 1536, 1552] {
         let weights: Vec<i8> = (0..5 * width).map(|i| (i * 71 + i / width * 13) as i8).collect();
-        let source = vec![i16::MAX; width];
-        let mut actual = vec![0; width];
-        update_threat(&weights, &source, &mut actual, &removed, &added);
-        for (j, value) in actual.into_iter().enumerate() {
-            let weight = |i: usize| i16::from(weights[i * width + j]);
-            let sub = removed.iter().map(weight).fold(source[j], i16::wrapping_sub);
-            assert_eq!(value, added.iter().map(weight).fold(sub, i16::wrapping_add));
+        let start = vec![i16::MAX; width];
+        for (removals, additions) in [(0, 0), (1, 1), (17, 0), (0, 200), (200, 199)] {
+            let (removed, added) = (&removed[..removals], &added[..additions]);
+            for source in [
+                ThreatStart::Zero,
+                ThreatStart::Output,
+                ThreatStart::From(&start),
+            ] {
+                let mut actual = vec![1; width];
+                update_threat(&weights, source, &mut actual, removed, added);
+                for (j, value) in actual.into_iter().enumerate() {
+                    let weight = |&i: &u32| i16::from(weights[i as usize * width + j]);
+                    let start = match source {
+                        ThreatStart::Zero => 0,
+                        ThreatStart::Output => 1,
+                        ThreatStart::From(row) => row[j],
+                    };
+                    let sub = removed.iter().map(weight).fold(start, i16::wrapping_sub);
+                    assert_eq!(value, added.iter().map(weight).fold(sub, i16::wrapping_add));
+                }
+            }
         }
     }
 }

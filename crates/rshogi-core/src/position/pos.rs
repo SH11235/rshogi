@@ -211,6 +211,28 @@ pub struct EnteringKingPointInfo {
     pub enemy_zone_pieces: u32,
 }
 
+/// 利きを読まない探索の間だけ、利きの差分更新を止める。
+///
+/// panic で抜けても呼び出し側の局面を戻すよう、再開は drop で行う。入れ子にすると、内側は外側の状態へ戻す。
+pub(crate) struct EffectsPaused<'a>(pub(crate) &'a mut Position, bool);
+
+impl<'a> EffectsPaused<'a> {
+    /// `paused` が偽なら、いまの状態を変えない。
+    pub(crate) fn new(pos: &'a mut Position, paused: bool) -> Self {
+        let outer = pos.board_effects_paused;
+        pos.board_effects_paused |= paused;
+        Self(pos, outer)
+    }
+}
+
+impl Drop for EffectsPaused<'_> {
+    fn drop(&mut self) {
+        if self.0.board_effects_paused != self.1 {
+            self.0.pause_board_effects(self.1);
+        }
+    }
+}
+
 impl Position {
     /// 動いた駒の升と駒の組を、部分ハッシュ (歩・小駒・歩以外の先後別) にまとめて反映する。
     /// `Piece::NONE` の組は何も変えない。
@@ -2759,6 +2781,25 @@ mod tests {
                 pos.board_effects == fresh.board_effects && pos.long_effects == fresh.long_effects
             );
         }
+    }
+
+    #[test]
+    fn nested_effects_pause_restores_outer_state() {
+        let mut pos = Position::new();
+        pos.set_sfen(crate::position::SFEN_HIRATE).unwrap();
+        {
+            let outer = EffectsPaused::new(&mut pos, true);
+            let mv = outer.0.to_move(Move::from_usi("7g7f").unwrap()).unwrap();
+            {
+                let inner = EffectsPaused::new(outer.0, true);
+                inner.0.do_move(mv, false);
+            }
+            assert!(outer.0.board_effects_paused);
+            drop(EffectsPaused::new(outer.0, false));
+            assert!(outer.0.board_effects_paused);
+        }
+        assert!(!pos.board_effects_paused);
+        assert_eq!(pos.board_effects_dirty, !Position::should_update_board_effects());
     }
 
     fn assert_key_after_move(pos: &mut Position, mv: Move, counts: &mut [[usize; 6]; 2]) {
