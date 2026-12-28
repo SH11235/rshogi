@@ -40,9 +40,14 @@ use std::marker::PhantomData;
 #[path = "ls_finny_tests.rs"]
 mod ls_finny_tests;
 
+// 全幅の統合経路では両視点分を同時に持つ。差分更新と共用するスタックを小さくし、
+// 容量を超えた分は push 内で加算してから次のバッチに回す。
+#[cfg(feature = "nnue-threat")]
+const THREAT_REFRESH_CAPACITY: usize = if cfg!(ls_merged_threat) { 64 } else { 192 };
+
 #[cfg(feature = "nnue-threat")]
 pub(super) struct ThreatRefreshBatch {
-    indices: [std::mem::MaybeUninit<usize>; 192],
+    indices: [std::mem::MaybeUninit<usize>; THREAT_REFRESH_CAPACITY],
     len: usize,
     first: bool,
 }
@@ -51,7 +56,7 @@ pub(super) struct ThreatRefreshBatch {
 impl ThreatRefreshBatch {
     fn new() -> Self {
         Self {
-            indices: [std::mem::MaybeUninit::uninit(); 192],
+            indices: [std::mem::MaybeUninit::uninit(); THREAT_REFRESH_CAPACITY],
             len: 0,
             first: true,
         }
@@ -4202,7 +4207,9 @@ mod tests {
                 };
             }
             ft.threat_weights = weights.into();
-            for count in [0, 1, 3, 133, 173, 191, 192, 193, 385, 769] {
+            for count in [
+                0, 1, 3, 63, 64, 65, 127, 128, 129, 133, 173, 191, 192, 193, 385, 769,
+            ] {
                 for repeated in [false, true] {
                     let mut actual = super::super::threat_width::zero::<N>();
                     actual.fill(i16::MAX);
