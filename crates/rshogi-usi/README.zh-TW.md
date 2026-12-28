@@ -117,6 +117,11 @@ SFEN 的手數須為正整數，省略時預設為 1。棋步結尾若有多餘�
 | `MateShortest` | `go mate` 求取走法順序的方式。`Off`（一般：快速檢查是否可將死，所得走法不一定為最短）、`Tsume`（最短將死路線（詰將棋規則）：不計入無用合駒，同手數時避免留有剩餘持駒）、`All`（最短將死路線（所有應手）：將所有合駒皆視為守方應手計入）、`Estimate`（作意推估：不證明最短，快速推估詰將棋規則下的解題走法）。詳情請見下方的「將死搜尋」。各模式對將死與無強制將死的判定皆相同，但求取最短將死路線會花費相應的額外時間 | Off |
 | `MateRecapturableFutile` | 當 `MateShortest` 為 `Tsume` 或 `Estimate` 時，即使守方能夠將吃掉合駒的棋子吃回，只要不延長將死手數，該合駒也視為無用合駒。詳情請見下方的「最短將死路線」 | false |
 | `MateMode` | `go mate` 的搜尋方式。`Speed`（速度優先，適合多數為無強制將死的叫殺（詰めろ）判定：置換表僅比對完全一致的局面，也不預估子節點的初始值）、`Power`（解題能力優先：透過證明駒與反證駒將結果沿用至持駒不同的局面，依局面預估子節點 pn/dn 的初始值，並以 WPNS 計算攻方局面的 dn。在可將死、長手數與高難度題目中能減少節點數，也能以較小的置換表解出更多題目，但單一節點開銷較高，且在判定無強制將死時節點數會增加） | Power |
+| `DeclarationThreads` | `go declaration` 的執行緒數。僅限原生版（以下名稱中含 `Declaration` 的選項亦同） | 1 |
+| `GameDeclarationThreads` | 一般對局中用於入玉宣言搜尋的最大執行緒數。設為 0 表示停用 | 0 |
+| `DeclarationHashMB` | 入玉宣言搜尋使用的記憶體概略上限（MB）。為所有執行緒的合計，與 `USI_Hash` 分開配置 | 256 |
+| `DeclarationEvalFile` | 僅供入玉宣言搜尋使用的 NNUE 模型路徑。留空時使用 `EvalFile` 的評估函數 | 空 |
+| `DeclarationFvScale` | `DeclarationEvalFile` 評估函數的 FV_SCALE。0 表示自動判定。不使用主搜尋的 `FV_SCALE` | 0 |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate` 用於設定可選的有限過手權規則。所有建置版本的局面處理與棋步產生皆支援此規則，且 `PassMoveBonus` 始終生效。只有在建置引擎時啟用 `search-pass-rules` feature（預設停用，在 `cargo xtask build` 的 preset 中亦為停用），搜尋才會加入過手權評估項（`PassRightValueEarly` / `PassRightValueLate`）並在 null-move 剪枝中使用 PASS。若未啟用該 feature，開啟 `PassRights` 時引擎會輸出一則提示訊息。
 
@@ -144,7 +149,7 @@ LS_BUCKET_MODE progresskpabsq16
 - 已固定的選項不會受後續的 `setoption` 影響（會輸出 `info string ... setoption ignored`）。此檔案的優先順序始終高於 GUI 設定。若固定了 `SPSA_*`，也不會被 `SPSAParamsFile` 或 `spsa.params` 覆蓋。已內嵌數值的建置雖然不會在 `usi` 中宣告 `SPSA_*` / `SPSA_NET_*`，但仍可透過此檔案固定。在啟用 `fixed-search-params` 的建置中，與內嵌值不同的 `SPSA_*` 不會生效，並會輸出警告（`SPSA_NET_*` 仍可固定）。
 - 修改檔案中的選項值後，會在下一次 `isready` 時生效。即使刪除該行或整個檔案，固定狀態仍會維持至引擎重新啟動。
 - 若同一名稱出現在多行，會採用最後一行。選項值不符合 `usi` 所宣告型別或範圍的行，會發出警告並略過（也不會固定）。
-- `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` 的相對路徑，會以 `engine_options.txt` 所在的資料夾為基準解析（`BookFile` 則照常以 `BookDir` 為基準）。
+- `EvalFile` / `DeclarationEvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` 的相對路徑，會以 `engine_options.txt` 所在的資料夾為基準解析（`BookFile` 則照常以 `BookDir` 為基準）。
 - 名稱不區分大小寫。無法辨識的名稱或無法解析的行也會輸出 `info string Warning` 後略過。使用 `=` 時可撰寫如 `Skill Level=10` 這類包含空白的名稱。空行及以 `#`、`//` 開頭的行會被忽略。
 - `engine_options.txt` 會從執行檔所在的資料夾讀取，不受 GUI 設定的目前工作資料夾影響。
 - 在對局或 SPRT 工具中執行時也會讀取此檔案，且優先順序高於工具傳送的 `setoption`。由於這會導致條件指紋或輸入保護無法反映實際設定，使用 `book_mine` / `book_extend` / `book_rescore` / `rescore_psv` / `spsa` 以及 `gensfen`（外部引擎）時，若引擎執行檔旁存在此檔案，便會發生錯誤而停止。
@@ -206,6 +211,47 @@ go mate infinite      # 持續至 stop（僅輸入 go mate 或設為 0 毫秒亦
 - 不回報餘詰與變同（僅回傳其中一種走法順序）。`Tsume` 走法順序的餘詰、非限定與變同，可用 `mate_bench` 的 `--check-work` 檢查（[使用方式](../tools/docs/mate_bench.md)）。
 - 若在求得走法順序前達到時間限制或收到 `stop`，便回傳 `checkmate timeout`（`Tsume` 的無用合駒判定與剩餘持駒比較也會持續執行直到算完為止）。
 - 在求取走法順序的階段中，用於證明最短性的搜尋（例如 `Tsume` 證明縮短 2 手即無法將死），以及推估階段（`Estimate` 與 `Tsume` 中途的推估）用來縮短將死手數的搜尋，會使用 `MateThreads` 指定的執行緒數求解；挑選走法順序的搜尋則以 1 個執行緒求解。
+
+## 入玉宣言搜尋 (`go declaration`)
+
+證明手番方無論對手如何應對都能達成入玉宣言勝（或將死）的搜尋。
+與只檢查連續將軍的 `go mate` 不同，它也會搜尋非將軍的棋步，尋找直到宣言為止的走法。僅限原生版。
+
+```text
+go declaration <毫秒>        # 有時間限制
+go declaration infinite      # 持續至 stop（僅輸入 go declaration 或設為 0 毫秒亦同）
+```
+
+| 回應 | 意義 |
+|------|------|
+| `declaration <走法順序>` | 已證明。走法為 USI 格式，以空格分隔；以宣言結束時最後為 `win`，以將死結束時最後為將死的棋步。不一定最短 |
+| `declaration notfound` | 查遍進攻候選仍未能證明。並不證明沒有宣言勝 |
+| `declaration timeout` | 在時間限制或 `stop` 之前未能證明 |
+| `declaration notimplemented` | 不支援的規則或局面（`EnteringKingRule` 不是點數法、雙方的玉不齊全、非手番方正遭將軍） |
+
+- 進攻棋步以評估函數的搜尋篩選候選，對手的棋步則檢查所有合法手。回傳的走法已透過另行走訪所證明的勝法加以確認。
+  局面的同一性以 64bit 雜湊鍵判定。
+- 由於使用評估函數，請先完成 `isready` 再送出。
+- 宣言條件依循 `EnteringKingRule`，手數上限依循 `MaxMovesToDraw`。`position ... moves ...` 中的走法用於避免千日手。
+- 使用多個執行緒時，同一局面的結果與走法不一定每次相同。
+- 約每 1 秒輸出一次 `info time <ms> nodes <n> nps <nps>`。
+
+### 一般對局中的宣言搜尋
+
+將 `GameDeclarationThreads` 設為 1 以上時，在有計時的對局中，僅在接近宣言的局面下從 `Threads` 中最多分配該數量的執行緒給宣言搜尋。
+一般搜尋至少保留 1 個執行緒，因此 `Threads=1` 時不會啟動。可與 `GameMateThreads` 併用，執行緒不足時優先分配給將死搜尋。
+
+啟動條件為：手番方的玉在敵陣內、敵陣內己方棋子達 8 枚以上、點數差距在 5 點以內，且上一手搜尋的評估值顯示優勢在 1500 以上。
+若在時限內完成證明，便停止一般搜尋並下出該棋步，同時輸出 `info string game declaration verified: ...`。未能證明時則下一般搜尋的棋步。
+已證明的勝法在之後的棋步中也會沿用。請以 `startpos` 或手數為 1 的 `sfen` 送出 `position`，並附上全部棋步
+（若從中途局面開始，便無法計算千日手，因此不會啟動）。在 `ponder`、固定深度、固定節點、`NodesTime` 以及 MultiPV 下不會啟動。
+
+### 專用評估函數
+
+指定 `DeclarationEvalFile` 後，僅入玉宣言搜尋使用另一個評估函數。一般搜尋的評估值不變。
+
+- 僅限所用建置能夠讀取的結構。無法讀取時 `isready` 會報錯。
+- 對於 LayerStacks 評估函數，`LS_BUCKET_MODE` 等 bucket 設定與主搜尋共用。設定不相符時 `isready` 會報錯。
 
 ## 記憶體配置診斷
 

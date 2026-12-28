@@ -133,6 +133,11 @@ SFEN の手数は正の整数で、省略時は 1 です。指し手の末尾に
 | `MateShortest` | `go mate` の手順の求め方。`Off` (通常: 詰むかどうかを速く調べる。手順は最短とは限らない)、`Tsume` (最短手順 (詰将棋ルール): 無駄合いを数えず、同手数なら駒余りを避ける)、`All` (最短手順 (全応手): 合駒をすべて受け方の応手として数える)、`Estimate` (作意推定: 詰将棋ルールの正解手順を、最短と証明せずに速く推定する)。詳細は下の「詰み探索」。詰み・不詰の判定はどれも同じで、最短手順は求める分だけ時間がかかる | Off |
 | `MateRecapturableFutile` | `MateShortest` の `Tsume` と `Estimate` で、受け方が取り返せる合駒も、詰みが延びなければ無駄合いとする。詳細は下の「最短手順」を参照 | false |
 | `MateMode` | `go mate` の進め方。`Speed` (速さ優先、不詰の多い詰めろ判定向け: 置換表は局面の完全一致だけ、子の初期値も見積もらない)、`Power` (解く力優先: 証明駒・反証駒で持駒違いの局面に流用し、子の pn/dn の初期値を局面から見積もり、攻め方の局面の dn を WPNS で数える。詰む問題・長手数・難問でノードが減り、少ない置換表で解ける問題が増えるが、1 ノードあたりは重く不詰の判定ではノードが増える) | Power |
+| `DeclarationThreads` | `go declaration` のスレッド数。ネイティブ版のみ (以下の `Declaration` を含む設定も同じ) | 1 |
+| `GameDeclarationThreads` | 通常対局の入玉宣言探索に使う最大スレッド数。0 で無効 | 0 |
+| `DeclarationHashMB` | 入玉宣言探索が使うメモリの目安 (MB)。全スレッドの合計で、`USI_Hash` とは別に確保する | 256 |
+| `DeclarationEvalFile` | 入玉宣言探索だけが使う NNUE モデルのパス。空なら `EvalFile` の評価関数を使う | 空 |
+| `DeclarationFvScale` | `DeclarationEvalFile` の評価関数の FV_SCALE。0 なら自動判定。探索部の `FV_SCALE` は使わない | 0 |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate`
 configure the optional finite pass-rights rule. The position and move generation support it in
@@ -171,7 +176,7 @@ LS_BUCKET_MODE progresskpabsq16
   `fixed-search-params` の build では、焼き込んだ値と違う `SPSA_*` は適用せずに知らせます (`SPSA_NET_*` は固定できます)。
 - ファイルの値を書き換えると、次の `isready` で反映します。行やファイルを消しても、固定はエンジンを起動し直すまで残ります。
 - 同じ名前が複数行にあれば最後の行を使います。値が `usi` で示す型・範囲に合わない行は警告して飛ばします (固定もしない)。
-- `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` の相対パスは、
+- `EvalFile` / `DeclarationEvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` の相対パスは、
   `engine_options.txt` のあるフォルダからのパスとして読みます (`BookFile` は今までどおり `BookDir` からのパス)。
 - 名前の大文字・小文字は区別しません。知らない名前や読めない行も `info string Warning` を出して飛ばします。
   `=` を使うと `Skill Level=10` のように空白を含む名前も書けます。空行と `#`・`//` で始まる行は読みません。
@@ -257,6 +262,47 @@ go mate infinite      # stop まで (go mate だけ、または 0 ミリ秒も�
 - 手順を求める段階のうち、最短であることを証明する探索 (`Tsume` の 2 手短くは詰まないことの証明など) と、
   推定 (`Estimate` と、`Tsume` の途中の推定) で詰みを縮める探索は `MateThreads` のスレッド数で解きます。
   手順を選ぶ探索は 1 スレッドで解きます。
+
+## 入玉宣言探索 (`go declaration`)
+
+手番側が、相手のどの応手に対しても入玉宣言勝ち (または詰み) にできることを証明する探索です。
+王手の連続だけを調べる `go mate` と違い、王手でない手も含めて宣言までの手順を探します。ネイティブ版だけで使えます。
+
+```text
+go declaration <ミリ秒>      # 制限時間つき
+go declaration infinite      # stop まで (go declaration だけ、または 0 ミリ秒も同じ)
+```
+
+| 応答 | 意味 |
+|------|------|
+| `declaration <手順>` | 証明できた。手順は USI 表記の空白区切りで、宣言で終わるなら最後が `win`、詰みで終わるなら詰ます手。最短とは限らない |
+| `declaration notfound` | 攻めの候補を調べ尽くしても証明できなかった。宣言勝ちが無いことの証明ではない |
+| `declaration timeout` | 制限時間か `stop` までに証明できなかった |
+| `declaration notimplemented` | 扱えない規則か局面 (`EnteringKingRule` が点数法でない、玉が 2 枚そろっていない、手番でない側が王手されている) |
+
+- 攻めの手は評価関数の読みで候補を絞り、相手の手は合法手を全部調べます。返す手順は、証明した勝ち方を別にたどって確かめたものです。
+  局面の同一性は 64bit のハッシュキーで判定します。
+- 評価関数を使うので、`isready` を済ませてから送ってください。
+- 宣言の条件は `EnteringKingRule`、手数の上限は `MaxMovesToDraw` に従います。`position ... moves ...` の手順は千日手を避けるために使います。
+- 複数スレッドでは、同じ局面でも結果と手順が毎回同じとは限りません。
+- 約 1 秒ごとに `info time <ms> nodes <n> nps <nps>` を出力します。
+
+### 通常対局での宣言探索
+
+`GameDeclarationThreads` を 1 以上にすると、時計付きの対局で、宣言が近い局面だけ `Threads` のうちの最大その数を宣言探索に回します。
+通常探索には最低 1 スレッドを残すので、`Threads=1` では起動しません。`GameMateThreads` と併用でき、足りないときは詰み探索が先に取ります。
+
+始めるのは、手番側の玉が敵陣にあり、敵陣の駒が 8 枚以上、点数の不足が 5 点以内で、前の手の評価値が 1500 以上優勢なときです。
+期限内に証明できたら通常探索を止めてその手を指し、`info string game declaration verified: ...` を出力します。証明できなければ通常探索の手を指します。
+証明した勝ち方は次の手でも使います。`position` は `startpos` か、手数 1 の `sfen` に続けて全部の指し手を送ってください
+(途中の局面から始めると千日手を数えられないので起動しません)。`ponder`、固定深さ・固定ノード、`NodesTime`、MultiPV では起動しません。
+
+### 専用の評価関数
+
+`DeclarationEvalFile` を指定すると、入玉宣言探索だけが別の評価関数を使います。通常探索の評価値は変わりません。
+
+- 使っている build が読める構造の評価関数に限ります。読めなければ `isready` でエラーになります。
+- LayerStacks の評価関数では、`LS_BUCKET_MODE` などの bucket の設定を探索部と共通に使います。合わない設定なら `isready` でエラーになります。
 
 ## Allocation diagnostics
 

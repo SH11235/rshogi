@@ -165,6 +165,13 @@ macro_rules! define_l1_variants {
                 }
             }
 
+            /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする
+            pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+                match self {
+                    $(Self::$Var(net) => net.fix_fv_scale(scale),)+
+                }
+            }
+
             /// アーキテクチャ名を取得
             ///
             /// `architecture_spec().name()` に委譲する。feature set 名は

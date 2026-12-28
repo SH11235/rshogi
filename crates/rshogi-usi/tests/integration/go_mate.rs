@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 /// 将棋図巧 第 1 番 (69 手詰め)。短い制限時間では解けない局面として使う。
 const ZUKOU_001: &str = "1pG1B4/Gs+P6/pP7/n1ls5/3k5/nL4+r1b/1+p1p+R4/1S7/2N5K b SP2gn2l11p 1";
 
-struct Engine {
+pub(super) struct Engine {
     child: Child,
     lines: Receiver<String>,
 }
 
 impl Engine {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let mut child = Command::new(assert_cmd::cargo::cargo_bin!("rshogi-usi"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -36,12 +36,16 @@ impl Engine {
         engine
     }
 
-    fn send(&mut self, commands: &str) {
+    pub(super) fn send(&mut self, commands: &str) {
         writeln!(self.child.stdin.as_mut().unwrap(), "{commands}").expect("write to engine");
     }
 
     /// `predicate` を満たす行を待って返す
-    fn wait_for(&mut self, predicate: impl Fn(&str) -> bool, timeout: Duration) -> String {
+    pub(super) fn wait_for(
+        &mut self,
+        predicate: impl Fn(&str) -> bool,
+        timeout: Duration,
+    ) -> String {
         let deadline = Instant::now() + timeout;
         loop {
             let line = self

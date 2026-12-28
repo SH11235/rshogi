@@ -72,7 +72,7 @@ use super::ls_feature_spec::LsFeatureSpec;
 #[cfg(all(feature = "layerstack-arch", not(ls_dense_concat)))]
 use super::net_delta::{NetCoefficientId, NetTensorKind, NetTensorShape, add_i32_delta};
 use super::network::{
-    LayerStackBucketMode, get_fv_scale_override, get_layer_stack_bucket_mode,
+    LayerStackBucketMode, effective_fv_scale, get_layer_stack_bucket_mode,
     get_layer_stack_progress_buckets, get_layer_stack_progress_kpabs_weights,
     parse_fv_scale_from_arch,
 };
@@ -325,6 +325,8 @@ pub struct NetworkLayerStacks<
     pub layer_stacks: DenseConcatLayerStacks<L1, LS_L1_OUT, LS_L2_OUT>,
     /// 評価値スケーリング係数（アーキテクチャ文字列から取得、USIオプションでオーバーライド可）
     pub fv_scale: i32,
+    /// 真なら `FV_SCALE` の上書きを受けず、`fv_scale` をそのまま使う
+    pub(crate) fv_scale_fixed: bool,
     /// bucket 数 (= net file の `num_buckets` field、legacy `.bin` は 9)
     pub num_buckets: usize,
     bucket_routing: BucketRouting,
@@ -748,6 +750,7 @@ impl<
             feature_transformer,
             layer_stacks,
             fv_scale,
+            fv_scale_fixed: false,
             num_buckets,
             bucket_routing,
             ft_quantization,
@@ -859,6 +862,13 @@ impl<
         self.bucket_routing.bucket(pos).unwrap_or_else(|| {
             compute_layer_stacks_bucket_index(pos, pos.side_to_move(), self.num_buckets)
         })
+    }
+
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする。`None` なら net 自身の値で固定する。
+    #[cfg(feature = "layerstack-arch")]
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        self.fv_scale = scale.unwrap_or(self.fv_scale);
+        self.fv_scale_fixed = true;
     }
 
     /// 評価値を計算。
@@ -1013,7 +1023,7 @@ impl<
         #[cfg(not(feature = "nnue-psqt"))]
         let psqt_value = 0;
 
-        let fv_scale = get_fv_scale_override().unwrap_or(self.fv_scale);
+        let fv_scale = effective_fv_scale(self.fv_scale, self.fv_scale_fixed);
         (Value::new(raw_score.saturating_add(psqt_value) / fv_scale), raw_score)
     }
 
@@ -1159,7 +1169,7 @@ impl<
             0
         };
 
-        let fv_scale = get_fv_scale_override().unwrap_or(self.fv_scale);
+        let fv_scale = effective_fv_scale(self.fv_scale, self.fv_scale_fixed);
         let combined = raw_score.saturating_add(psqt_value);
         let score = combined / fv_scale;
         let score_float = combined as f64 / fv_scale as f64;
@@ -1569,6 +1579,12 @@ impl<FT: LsFeatureSpec + 'static> LsNetByFt<FT> {
             l3,
             super::spec::Activation::CReLU,
         )
+    }
+
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする
+    #[cfg(feature = "layerstack-arch")]
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        ls_match_size!(self, net => net.fix_fv_scale(scale))
     }
 
     /// FV_SCALE を取得
@@ -3081,6 +3097,12 @@ impl LayerStacksNetwork {
         ls_match_ft!(self, by_ft => by_ft.architecture_spec())
     }
 
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする
+    #[cfg(feature = "layerstack-arch")]
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        ls_match_ft!(self, by_ft => by_ft.fix_fv_scale(scale))
+    }
+
     /// FV_SCALE を取得
     pub fn fv_scale(&self) -> i32 {
         ls_match_ft!(self, by_ft => by_ft.fv_scale())
@@ -3771,6 +3793,7 @@ mod tests {
             feature_transformer: ft,
             layer_stacks,
             fv_scale: 16,
+            fv_scale_fixed: false,
             num_buckets: 1,
             bucket_routing: BucketRouting::NONE,
             ft_quantization: FtQuantization::Qa127,
@@ -3931,6 +3954,7 @@ mod tests {
             feature_transformer: FeatureTransformerLayerStacks::for_output_transform_tests(),
             layer_stacks: TestLayerStacks::read(&mut &bytes[..], DEFAULT_NUM_BUCKETS).unwrap(),
             fv_scale: 16,
+            fv_scale_fixed: false,
             num_buckets: DEFAULT_NUM_BUCKETS,
             bucket_routing: BucketRouting::NONE,
             ft_quantization,
@@ -3979,6 +4003,7 @@ mod tests {
                 feature_transformer,
                 layer_stacks: network.layer_stacks.clone(),
                 fv_scale: network.fv_scale,
+                fv_scale_fixed: false,
                 num_buckets: DEFAULT_NUM_BUCKETS,
                 bucket_routing: BucketRouting::NONE,
                 ft_quantization,
@@ -4063,7 +4088,8 @@ mod tests {
                             / 2;
                     #[cfg(not(feature = "nnue-psqt"))]
                     let score = raw;
-                    let expected = score / get_fv_scale_override().unwrap_or(network.fv_scale);
+                    let expected =
+                        score / crate::nnue::get_fv_scale_override().unwrap_or(network.fv_scale);
                     assert_eq!(
                         network.evaluate_with_bucket_and_raw(&pos, &acc, bucket),
                         (Value::new(expected), raw),
@@ -4154,6 +4180,7 @@ mod tests {
             },
             layer_stacks: TestLayerStacks::read(&mut &bytes[..], NUM_BUCKETS).unwrap(),
             fv_scale: 16,
+            fv_scale_fixed: false,
             num_buckets: NUM_BUCKETS,
             bucket_routing: BucketRouting::from_spec(Some("ownking:5".parse().unwrap())),
             ft_quantization: FtQuantization::Qa127,

@@ -37,4 +37,8 @@ pub(crate) mod time;
 // 1手詰め探索
 pub mod mate;
 
+// 入玉宣言探索
+#[cfg(not(target_arch = "wasm32"))]
+pub mod declaration;
+
 pub use position::json_conversion;

@@ -243,6 +243,16 @@ impl HalfKaSplitNetwork {
         }
     }
 
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        match self {
+            Self::L256(net) => net.fix_fv_scale(scale),
+            Self::L512(net) => net.fix_fv_scale(scale),
+            Self::L768(net) => net.fix_fv_scale(scale),
+            Self::L1024(net) => net.fix_fv_scale(scale),
+        }
+    }
+
     /// アーキテクチャ名を取得
     pub fn architecture_name(&self) -> String {
         match self {

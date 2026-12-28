@@ -27,7 +27,7 @@ use super::ls_feature_spec::{
 };
 use super::net_delta::{NetCoefficientId, NetTensorKind, NetTensorShape, add_i16_delta};
 use super::network::{
-    LayerStackBucketMode, get_fv_scale_override, get_layer_stack_bucket_mode,
+    LayerStackBucketMode, effective_fv_scale, get_layer_stack_bucket_mode,
     get_layer_stack_progress_buckets, get_layer_stack_progress_kpabs_weights,
     parse_fv_scale_from_arch,
 };
@@ -203,10 +203,18 @@ pub struct DynamicLayerStacksNetwork {
     threat_weights: WeightBox<i8>,
     buckets: Box<[DynamicLsBucket]>,
     fv_scale: i32,
+    /// 真なら `FV_SCALE` の上書きを受けず、`fv_scale` をそのまま使う
+    fv_scale_fixed: bool,
     ft_quantization: FtQuantization,
 }
 
 impl DynamicLayerStacksNetwork {
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする。`None` なら net 自身の値で固定する。
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        self.fv_scale = scale.unwrap_or(self.fv_scale);
+        self.fv_scale_fixed = true;
+    }
+
     pub(super) fn bucket_spec(&self) -> Option<super::LayerStackBucketSpec> {
         self.bucket_routing.spec()
     }
@@ -455,6 +463,7 @@ impl DynamicLayerStacksNetwork {
             threat_weights,
             buckets: buckets.into_boxed_slice(),
             fv_scale: parse_fv_scale_from_arch(arch).unwrap_or(FV_SCALE_HALFKA),
+            fv_scale_fixed: false,
             ft_quantization,
         })
     }
@@ -1244,7 +1253,7 @@ impl DynamicLayerStacksNetwork {
         };
         Value::new(
             (output[0] + skip).saturating_add(psqt)
-                / get_fv_scale_override().unwrap_or(self.fv_scale),
+                / effective_fv_scale(self.fv_scale, self.fv_scale_fixed),
         )
     }
 
@@ -2903,6 +2912,7 @@ mod tests {
             threat_weights: AlignedBox::new_zeroed(0).into(),
             buckets: Box::default(),
             fv_scale: FV_SCALE_HALFKA,
+            fv_scale_fixed: false,
             ft_quantization: FtQuantization::Qa127,
         }
     }

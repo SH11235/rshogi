@@ -5,6 +5,7 @@
 
 mod book_flow;
 mod build_rs_source_version;
+mod go_declaration;
 mod go_mate;
 mod ponder_nodes;
 #[cfg(feature = "search-tree-sample")]

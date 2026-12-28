@@ -15,7 +15,7 @@ mod analysis;
 mod engine;
 mod eval_helpers;
 #[cfg(not(target_arch = "wasm32"))]
-mod game_mate;
+mod game_proof;
 mod history;
 mod limits;
 mod movepicker;

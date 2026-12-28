@@ -126,6 +126,11 @@ When `PassRights` is enabled, omitting them uses `InitialPassCount`; when disabl
 | `MateShortest` | How `go mate` finds the mating sequence: `Off` (normal: quickly determines whether checkmate exists; the sequence is not necessarily shortest), `Tsume` (shortest mating sequence under tsumeshogi rules: does not count futile interpositions and avoids leftover pieces at the same move count), `All` (shortest mating sequence across all replies: counts every interposition as a defender reply), `Estimate` (intended-line estimation: quickly estimates the tsumeshogi-rule solution line without proving it is shortest). See "Mate Search" below for details. Checkmate / no forced mate verdicts are identical across all modes; finding the shortest mating sequence takes additional time | Off |
 | `MateRecapturableFutile` | With `MateShortest` set to `Tsume` or `Estimate`, also treat an interposition whose capturer can be recaptured as futile when it does not lengthen the mate. See "Shortest mating sequence" below for details | false |
 | `MateMode` | Search strategy for `go mate`: `Speed` (speed-oriented, suited for mate-threat checks with many no-forced-mate positions: transposition table matches exact positions only and does not estimate initial child values), `Power` (solving-power-oriented: reuses entries across positions with different pieces in hand via proof/disproof pieces, estimates initial child pn/dn from the position, and counts attacker-side dn with WPNS. Reduces node counts on mating, long, and hard problems and solves more problems with a small transposition table, but is heavier per node and visits more nodes on no-forced-mate verdicts) | Power |
+| `DeclarationThreads` | Number of threads for `go declaration`. Native builds only (this also applies to the other options below whose names contain `Declaration`) | 1 |
+| `GameDeclarationThreads` | Maximum number of threads used for entering-king declaration search during normal games (0 to disable) | 0 |
+| `DeclarationHashMB` | Approximate memory used by the declaration search (MB). This is the total for all threads and is allocated separately from `USI_Hash` | 256 |
+| `DeclarationEvalFile` | Path to an NNUE model used only by the declaration search. When empty, the `EvalFile` network is used | empty |
+| `DeclarationFvScale` | FV_SCALE for the `DeclarationEvalFile` network. 0 detects it automatically. The main search's `FV_SCALE` is not used | 0 |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate`
 configure the optional finite pass-rights rule. The position and move generation support it in
@@ -164,7 +169,7 @@ LS_BUCKET_MODE progresskpabsq16
   Builds with `fixed-search-params` do not apply `SPSA_*` values that differ from the baked-in ones and print a warning instead (`SPSA_NET_*` can still be locked).
 - Editing values in the file takes effect on the next `isready`. Even if you remove lines or delete the file, locks remain in effect until the engine is restarted.
 - If the same name appears on multiple lines, the last line is used. Lines whose values do not match the type or range reported by `usi` are skipped with a warning (and are not locked).
-- Relative paths for `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` are resolved
+- Relative paths for `EvalFile` / `DeclarationEvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` are resolved
   relative to the folder containing `engine_options.txt` (`BookFile` continues to be resolved relative to `BookDir`).
 - Option names are case-insensitive. Unknown names and unparseable lines are skipped with `info string Warning`.
   Using `=` allows names containing spaces, such as `Skill Level=10`. Blank lines and lines starting with `#` or `//` are ignored.
@@ -232,6 +237,47 @@ All of `Tsume`, `All`, and `Estimate` share the following behavior:
 - If the time limit or `stop` is reached before finding the sequence completes, `checkmate timeout` is returned (including while `Tsume` is still finishing futile-interposition checks and leftover-piece comparisons).
 - During the sequence-finding phase, searches that prove minimality (such as `Tsume`'s proof that no mate exists 2 plies shorter) and searches that shorten mates during estimation (`Estimate` and the intermediate estimation in `Tsume`) run with `MateThreads` threads.
   The search that selects the sequence runs on 1 thread.
+
+## Entering-king declaration search (`go declaration`)
+
+Proves that the side to move can reach an entering-king declaration win (or checkmate) against every reply by the opponent.
+Unlike `go mate`, which only considers consecutive checks, it also searches non-checking moves leading to a declaration. Native builds only.
+
+```text
+go declaration <ms>          # with a time limit
+go declaration infinite      # until stop (go declaration alone or 0 ms is the same)
+```
+
+| Response | Meaning |
+|------|------|
+| `declaration <moves>` | Proven. The moves are in USI notation separated by spaces. The last one is `win` when the line ends in a declaration, or the mating move when it ends in checkmate. Not necessarily the shortest |
+| `declaration notfound` | The attacking candidates were exhausted without a proof. This does not prove that no declaration win exists |
+| `declaration timeout` | No proof was found before the time limit or `stop` |
+| `declaration notimplemented` | Unsupported rule or position (`EnteringKingRule` is not a point-based rule, both kings are not present, or the side not to move is in check) |
+
+- Attacking moves are narrowed down to candidates by reading with the evaluation function, while all legal replies are examined. The returned line has been checked by walking the proven win separately.
+  Positions are identified by 64-bit hash keys.
+- It uses the evaluation function, so send `isready` first.
+- The declaration conditions follow `EnteringKingRule` and the move limit follows `MaxMovesToDraw`. The moves in `position ... moves ...` are used to avoid repetition.
+- With multiple threads, the result and the line are not always the same for the same position.
+- Prints `info time <ms> nodes <n> nps <nps>` about once per second.
+
+### Declaration search in normal games
+
+With `GameDeclarationThreads` set to 1 or more, up to that many of the `Threads` are given to the declaration search in timed games, only in positions close to a declaration.
+At least 1 thread is always kept for the normal search, so it does not start when `Threads=1`. It can be combined with `GameMateThreads`; when threads are short, mate search takes them first.
+
+It starts when the king of the side to move is in the enemy camp, at least 8 of its pieces are there, it is at most 5 points short, and the previous search scored the position as winning by 1500 or more.
+If a proof is found in time, the normal search stops, the proven move is played, and `info string game declaration verified: ...` is printed. Otherwise the move of the normal search is played.
+The proven win is reused on later moves. Send `position` with `startpos`, or an `sfen` whose move number is 1, followed by all moves of the game
+(it does not start from a mid-game position because repetitions cannot be counted). It does not run for `ponder`, fixed depth / fixed nodes, `NodesTime`, or MultiPV.
+
+### Dedicated evaluation function
+
+With `DeclarationEvalFile`, only the declaration search uses a different network. The evaluation of the normal search does not change.
+
+- The network must have an architecture that the build can load. Otherwise `isready` fails with an error.
+- LayerStacks networks share the bucket settings such as `LS_BUCKET_MODE` with the main search. If the settings do not match, `isready` fails with an error.
 
 ## Allocation diagnostics
 
