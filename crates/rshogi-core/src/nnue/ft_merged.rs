@@ -140,14 +140,61 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         }
     }
 
+    /// 駒だけの値をキャッシュに残し、同じレジスタに列挙済みの利きを加える。
+    #[inline(always)]
+    fn refresh_with_threats(
+        &self,
+        pos: &Position,
+        perspective: Color,
+        output: &mut [i16; L1],
+        piece_cache: &mut AccumulatorCacheLayerStacks<L1>,
+        active: &IndexList<64>,
+    ) {
+        count_refresh!();
+        let king = pos.king_square(perspective);
+        let entry = piece_cache.refresh_entry(king, perspective);
+        let mut removed = IndexList::new();
+        let mut added = IndexList::new();
+        let valid = entry.begin(
+            piece_list(pos, perspective),
+            FT::feature_indexer(perspective, king),
+            &mut removed,
+            &mut added,
+        );
+        let bias = (!valid).then_some(self.initial_accumulation().as_slice());
+        let rem = removed.iter().map(|idx| self.piece_row(idx));
+        let add = added.iter().map(|idx| self.piece_row(idx));
+        let threat = active.iter().map(|idx| self.threat_weight_row(idx));
+
+        super::ft_pair::refresh_joined(&mut entry.accumulation, bias, output, rem, add, threat);
+
+        entry.finish();
+    }
+
     #[inline(never)]
     fn refresh_merged_perspective(
         &self,
         pos: &Position,
         perspective: Color,
         output: &mut [i16; L1],
-        cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
+        mut cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
     ) {
+        if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw"))
+            && L1 == 1536
+            && super::threat_width::width(L1) == 1536
+            && let Some(piece_cache) = cache.as_deref_mut()
+        {
+            let king = pos.king_square(perspective);
+            let mut active = IndexList::<64>::new();
+            let mut fits = true;
+            threat_features::for_each_active_threat_index(pos, perspective, king, |index| {
+                fits = fits && active.len() < 64 && active.push(index);
+            });
+            if fits {
+                self.refresh_with_threats(pos, perspective, output, piece_cache, &active);
+                return;
+            }
+        }
         self.refresh_merged_pieces(pos, perspective, output, cache);
         let king = pos.king_square(perspective);
         let mut batch = ThreatRefreshBatch::adding();
@@ -180,33 +227,14 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             });
             if fits {
                 for perspective in [Color::Black, Color::White] {
-                    count_refresh!();
                     let p = perspective.index();
-                    let king = pos.king_square(perspective);
-                    let entry = piece_cache.refresh_entry(king, perspective);
-                    let mut removed = IndexList::new();
-                    let mut added = IndexList::new();
-                    let valid = entry.begin(
-                        piece_list(pos, perspective),
-                        FT::feature_indexer(perspective, king),
-                        &mut removed,
-                        &mut added,
-                    );
-                    let bias = (!valid).then_some(self.initial_accumulation().as_slice());
-                    let rem = removed.iter().map(|idx| self.piece_row(idx));
-                    let add = added.iter().map(|idx| self.piece_row(idx));
-                    let threat = active[p].iter().map(|idx| self.threat_weight_row(idx));
-
-                    super::ft_pair::refresh_joined(
-                        &mut entry.accumulation,
-                        bias,
+                    self.refresh_with_threats(
+                        pos,
+                        perspective,
                         acc.get_mut(p),
-                        rem,
-                        add,
-                        threat,
+                        piece_cache,
+                        &active[p],
                     );
-
-                    entry.finish();
                 }
                 acc.computed_accumulation = true;
                 acc.computed_score = false;
