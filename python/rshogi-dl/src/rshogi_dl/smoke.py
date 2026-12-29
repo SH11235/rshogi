@@ -46,9 +46,14 @@ def _cycle_batches(data_path: str | Path) -> Iterator[Batch]:
 
 
 def _evaluate(model: SquareTransformer, batch: Batch) -> float:
-    with torch.no_grad():
-        policy, value = model(batch.tokens)
-        return policy_value_loss(policy, value, batch).total.item()
+    training = model.training
+    try:
+        model.eval()
+        with torch.no_grad():
+            policy, value = model(batch.tokens)
+            return policy_value_loss(policy, value, batch).total.item()
+    finally:
+        model.train(training)
 
 
 def _group_gradient_norm(name: str, parameters: list[torch.nn.Parameter]) -> float:
@@ -77,6 +82,8 @@ def run_smoke(data_path: str | Path, run_dir: str | Path, config: ModelConfig, s
     model.train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=SMOKE_LEARNING_RATE, weight_decay=0.0)
     groups = model.parameter_groups()
+    if not config.layers:
+        groups = {name: params for name, params in groups.items() if params}
     initial = {
         name: [parameter.detach().clone() for parameter in parameters]
         for name, parameters in groups.items()

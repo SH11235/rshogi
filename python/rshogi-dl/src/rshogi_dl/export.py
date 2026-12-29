@@ -17,6 +17,7 @@ import onnx
 import onnxruntime
 import torch
 
+from ._residual_conv import fold_batch_norm
 from .checkpoint import CheckpointError, load_checkpoint
 from .contract import (
     ARCHITECTURE,
@@ -144,6 +145,10 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     attention_count = depth - len(config.ffn_only_layers)
     softmax_count = attention_count + int(config.hl_gauss)
     convolution_count = (depth if config.ffn_depthwise_conv_kernel else 0) + int(bool(config.input_conv_kernel))
+    if config.residual_conv_blocks:
+        convolution_count += 2 * config.residual_conv_blocks + 1
+        if op_counts.get("BatchNormalization"):
+            raise ExportError("BatchNormalization must be folded before export")
     expected_convolutions = {"Conv": convolution_count} if convolution_count else {}
     if convolutions != expected_convolutions:
         raise ExportError(f"expected convolution operators {expected_convolutions}, got {convolutions}")
@@ -192,6 +197,8 @@ def onnx_bytes(model: SquareTransformer, *, ort_fusion: bool = False) -> bytes:
     """model を metadata 付きの ONNX に変換し、検査済みの bytes を返す。"""
     if ort_fusion and model.config.norm == "rmsnorm":
         raise ExportError("--ort-fusion does not support rmsnorm")
+    if model.config.residual_conv_blocks:
+        model = fold_batch_norm(model)
     wrapper = ExportModule(model).eval()
     buffer = io.BytesIO()
     with torch.no_grad():

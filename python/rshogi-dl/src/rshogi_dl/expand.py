@@ -67,6 +67,8 @@ class ExpandError(ValueError):
 
 def check_expansion(source: ModelConfig, target: ModelConfig) -> None:
     """``source`` から ``target`` へ出力を保って写せるかを確かめる。"""
+    if source.residual_conv_blocks or target.residual_conv_blocks:
+        raise ExpandError("residual_conv_blocks does not support expansion")
     for config in (source, target):
         if (config.ffn_activation == "mish" or config.dense_activation != "gelu" or config.norm_placement != "pre"
                 or config.norm_epsilon != 1e-5 or config.weight_init != "fan_in_uniform" or config.whole_board_channels
