@@ -508,7 +508,7 @@ python -m rshogi_dl.trainer \
 | `--gradient-accumulation-steps` | 1更新試行あたりのmicro-batch数。1..64、既定1。`--batch-size` を割り切る値。例えば4096行を16分割すると256行ずつ順逆伝播する |
 | `--config` | モデルのプリセット。`initial` または `test` |
 | `--model-config` | `layers`、`width`、`heads`、`ffn_width` を含む JSON object。`"packed_qkv": true` で Q・K・V の射影を1回の線形演算にまとめる。`"qk_norm": true` で注意の内積の前に Q と K をヘッドごとに RMS で割り、学習する重み（Q 用・K 用それぞれヘッドの次元の長さ、全ヘッド共通、初期値 1）を掛ける。この重みが注意のスコアの上限を決めるので、正の weight decay と使うときは `--selective-weight-decay` で外す。連結 Q・K・V の bias 勾配の融合（`--fuse-packed-qkv-bias-gradient`）は `qk_norm` では使われず、通常の packed attention で計算する。`"relative_position_bias": true` で、盤上の 2 マスの筋の差・段の差（17×17 = 289 通り）で引く値を注意の softmax 前のスコアに足す。値は層ごと・ヘッドごとに学習し（初期値は標準偏差 0.02 の切断正規分布）、持駒・手番の token との組には足さない。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプション（`--fuse-packed-attention-backward`、`--tile-packed-attention-*`、`--fuse-packed-qkv-bias-gradient`）は加算の無いスコアを前提にするので併用できない。ONNX では層ごとに定数の加算 1 個になる |
-| `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込み・相対位置バイアスの表・回転の周波数・FFN の盤上の畳み込みの重みに weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
+| `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込み・盤全体の埋め込みの乗算ゲートと加算ゲート・相対位置バイアスの表・回転の周波数・FFN の盤上の畳み込みの重みに weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
 | `--attention-backend` | `explicit` / `sdpa`。既定explicit |
 | `--execution` | `eager` / `compile` / `cuda-graph` / `cuda-graph-fused-norm`。既定eager。compileとgraph記録の初回費用も学習時間に含む |
 | `--compile-mode` | `default` / `reduce-overhead` / `max-autotune` / `max-autotune-no-cudagraphs`。既定default。非defaultはcompile時だけ指定可 |
@@ -624,7 +624,7 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 順序は dataset の行順で、暗黙の shuffle はしません。epoch 末尾から先頭に戻り、設定した optimizer と一定の learning rate で更新します。`metrics.jsonl` には loss、実 optimizer 更新数、policy head の更新数、AMP skip 数、epoch と sample cursor を記録します。policy のない batch では policy head の更新数は増えません。毎 step の全 parameter コピーや CPU への loss 同期は行いません。出力先は最初から `$SHOGI_DATA/runs/rshogi-dl/` 配下の新規 directory で、既存 run や checkpoint を上書き・削除しません。
 
-`muon` と `batched-muon` は CUDA・BF16・`--fused-optimizer` を指定して使います。attentionとFFNの二次元重みにMuonを使い、埋め込み・正規化・bias・各ヘッドはAdamWで更新します。`batched-muon` は同じ形状の行列でNewton–Schulz反復をまとめます。再開時は同じ方式と学習率を指定します。
+`muon` と `batched-muon` は CUDA・BF16・`--fused-optimizer` を指定して使います。attention と FFN の 2 次元の重みは Muon で更新します。盤全体の埋め込みでも、FFN の 2 次元の重みには Muon を使います。それ以外の埋め込み（盤全体の全結合、マスの射影、乗算・加算ゲートを含む）・正規化・bias・各ヘッドは AdamW で更新します。`batched-muon` は同じ形状の行列でNewton–Schulz反復をまとめます。再開時は同じ方式と学習率を指定します。
 
 `reduce-overhead`と`max-autotune`はCUDA graphを要求するcompile modeで、CPUでは拒否します。この2つをCUDAで使うときは更新試行の境界をcompilerへ通知します。`default`と`max-autotune-no-cudagraphs`はCPU compileでも使えます。compile時はmodelだけをcompileし、lossやoptimizer更新は通常の実行経路です。
 

@@ -1,11 +1,13 @@
 from collections import Counter
 from dataclasses import replace
+from hashlib import sha256
 import os
 from pathlib import Path
 import unittest
 from unittest import mock
 
 import cshogi
+import onnx
 import onnxruntime
 import torch
 from torch.nn import functional as F
@@ -48,12 +50,30 @@ class BoardTest(unittest.TestCase):
                            smolgen_norm=False, smolgen_shared_projection=False, value_square_channels=0,
                            from_to_policy=False)
         self.assertEqual(explicit.to_dict(), dict(layers=2, width=32, heads=4, ffn_width=128))
-        first, second = build(TEST_CONFIG), build(explicit)
+        first = build(TEST_CONFIG, seed=0)
+        self.assertEqual(sha256(torch.get_rng_state().numpy().tobytes()).hexdigest(),
+                         "4346d8445936f5fc91f354fe91b604c755327cb20ee528a8107a2d935bf776cf")
+        self.assertEqual(first.config.to_dict(), dict(layers=2, width=32, heads=4, ffn_width=128))
+        state = first.state_dict()
+        self.assertEqual(sha256("\n".join(state).encode()).hexdigest(),
+                         "68a3d07fdf6f62ff636e32c4c911cd79013a9f60978bae0787aa73d6ec09dae3")
+        self.assertEqual(sha256(b"".join(t.numpy().tobytes() for t in state.values())).hexdigest(),
+                         "25d998739ed7cc2ab983736b0e28250e89edf635168eb133391bdac3209fcc89")
+        second = build(explicit, seed=0)
         self.assertEqual(list(first.state_dict()), list(second.state_dict()))
         torch.testing.assert_close(first.state_dict(), second.state_dict(), rtol=0, atol=0)
         tokens = token_batch(13, 3)
         torch.testing.assert_close(first(tokens), second(tokens), rtol=0, atol=0)
-        self.assertEqual(export.onnx_bytes(first), export.onnx_bytes(second))
+        data = export.onnx_bytes(first)
+        self.assertEqual(data, export.onnx_bytes(second))
+        graph = onnx.load_from_string(data).graph
+        self.assertEqual(Counter(node.op_type for node in graph.node), Counter(
+            Constant=25, Add=21, MatMul=17, Reshape=9, Transpose=9, Identity=8, Mul=8,
+            LayerNormalization=5, Div=3, Erf=3, Gather=2, Softmax=2, Gemm=2, Slice=1, Sigmoid=1,
+        ))
+        if torch.__version__.split("+")[0] == "2.14.0" and onnx.__version__ == "1.23.2":
+            self.assertEqual(sha256(data).hexdigest(),
+                             "89ecc71281684eb2f46a83ce80e0e717a9aef1a51dafb724cf5694625c951fbb")
 
     def test_all_legal_sources(self):
         head = FromToPolicyHead(BOARD).double()
@@ -77,6 +97,44 @@ class BoardTest(unittest.TestCase):
                         seen.add("promotion")
                     self.assertEqual(moves[channel % 10, dest].item(), source * 81 + dest + 1, (sfen, usi))
         self.assertTrue({2, 3, 5, 6, 13, 14, "promotion"} <= seen)
+
+    @torch.no_grad()
+    def test_legal_policy_logits(self):
+        torch.manual_seed(37)
+        for length in (96, 84):
+            config = replace(TEST_CONFIG, from_to_policy=True, hand_token_pool=length == 84)
+            self.assertEqual(config.encoder_tokens, length)
+            head = FromToPolicyHead(config).double()
+            for side, hand in (("b", "RBGSNLP"), ("w", "rbgsnlp")):
+                sfen = f"4k4/9/9/3P5/9/5p3/9/9/4K4 {side} {hand} 1"
+                board = cshogi.Board(sfen)
+                tokens = torch.tensor([tokens_from_sfen(sfen)])
+                x = torch.randn(1, length, config.width, dtype=torch.double)
+                logits = head(x, tokens)
+                self.assertEqual(logits.shape, (1, 2187))
+                embedded = F.gelu(head.embed(x[0]))
+                query = head.query(embedded)
+                key = head.key(embedded[:81])
+                channels = set()
+                for usi, label in legal_labels_from_sfen(sfen).items():
+                    channel, dest = divmod(label, 81)
+                    channels.add(channel)
+                    if "*" in usi:
+                        piece = "PLNSBRG".index(usi[0])
+                        if length == 96:
+                            expected = query[81 + piece].dot(key[dest]) / config.width ** 0.5
+                        else:
+                            expected = head.drop.weight[piece].dot(key[dest])
+                    else:
+                        source = cshogi.move_from(board.move_from_usi(usi))
+                        if side == "w":
+                            source = 80 - source
+                        expected = query[source].dot(key[dest]) / config.width ** 0.5
+                        if usi.endswith("+"):
+                            expected += head.promotion.weight[channel - 10].dot(key[dest])
+                    torch.testing.assert_close(logits[0, label], expected, rtol=1e-10, atol=1e-11,
+                                               msg=f"{length} tokens, {sfen}, {usi}")
+                self.assertTrue({0, 10, *range(20, 27)} <= channels)
 
     def test_promotion_and_drop_channels(self):
         tokens = token_batch(23, 2)
@@ -178,6 +236,26 @@ class BoardTest(unittest.TestCase):
                 else:
                     self.assertIsNotNone(parameter.grad, name)
                     self.assertTrue(parameter.grad.isfinite().all(), name)
+
+    def test_fan_avg_uniform(self):
+        for shared in (True, False):
+            config = replace(BOARD, layers=1, whole_board_channels=4, smolgen_shared_projection=shared,
+                             linear_bias=True)
+            model = build(config, seed=41)
+            sm = model.blocks[0].attention.smolgen
+            projection = model.smolgen_projection if shared else sm.project
+            for layer in (model.whole_board_embedding.dense, sm.compress, sm.hidden, sm.generate, projection):
+                with self.subTest(shared=shared, layer=layer):
+                    weight = layer.weight.detach()
+                    bound = (6 / sum(weight.shape)) ** 0.5
+                    low, high = weight.aminmax()
+                    self.assertGreaterEqual(low.item(), -bound)
+                    self.assertLessEqual(high.item(), bound)
+                    std = (2 / sum(weight.shape)) ** 0.5
+                    self.assertAlmostEqual(weight.std().item(), std, delta=0.04 * std)
+            for name, layer in model.named_modules():
+                if isinstance(layer, torch.nn.Linear) and layer.bias is not None:
+                    self.assertEqual(layer.bias.count_nonzero().item(), 0, name)
 
     def test_groups_and_zero_weights(self):
         model = build(SMALL)
@@ -286,6 +364,18 @@ class BoardTest(unittest.TestCase):
                     torch.testing.assert_close(actual, expected)
                     gradients = torch.autograd.grad(sum(t.sum() for t in actual), tuple(model.parameters()))
                     self.assertTrue(all(g.isfinite().all() for g in gradients))
+
+    def test_value_square_logits(self):
+        for config in (SMALL, replace(SMALL, whole_board_channels=0, hl_gauss=True)):
+            model = build(config, seed=19).double()
+            x = torch.randn(2, config.encoder_tokens, config.width, dtype=torch.double)
+            square, hidden, output = (model.value_head[i] for i in (0, 3, 5))
+            features = F.mish(F.linear(x[:, :81], square.weight, square.bias))
+            flat = features.reshape(2, 81 * config.value_square_channels)
+            context = F.mish(F.linear(flat, hidden.weight, hidden.bias))
+            expected = F.linear(context, output.weight, output.bias)
+            self.assertEqual(expected.shape, (2, 81 if config.hl_gauss else 1))
+            torch.testing.assert_close(model._value_logits(x), expected, rtol=1e-10, atol=1e-11)
 
     def test_readouts(self):
         tokens = token_batch(19, 2)
