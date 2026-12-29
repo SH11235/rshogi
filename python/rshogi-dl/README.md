@@ -517,9 +517,9 @@ python -m rshogi_dl.trainer \
 | `--lookup-ffn-gelu-derivative` | FFN逆伝播でBF16の入力に対応するGELU微分をFP32の表から読む。`--fuse-ffn-expand-bias-gradient` が必要で、表に256 KiBのGPUメモリを使う。既定は無効 |
 | `--compile-attention` | 学習時の満杯batchでAttentionの射影を含む演算のCUDA kernelを探索。既定は無効 |
 | `--fuse-norm-cast` | attention残差側のLayerNormまたはRMSNormの出力を同じ処理内でBF16にする。既定は無効 |
-| `--fuse-attention-residual-norm` | 幅128、192、224、256のAttention残差加算とLayerNormの順伝播・逆伝播にCUDA Tritonを使う。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
-| `--fuse-final-residual-norm` | 幅128、192、224、256の最終FFN残差加算と出力LayerNormを順伝播・逆伝播で融合する。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
-| `--fuse-ffn-residual-norm` | 幅128、192、224、256の学習で、ブロック間のFFN残差加算とLayerNormの順伝播・逆伝播を融合する。既定は無効 |
+| `--fuse-attention-residual-norm` | 幅128、192、224、256、320、384、512のAttention残差加算とLayerNormの順伝播・逆伝播にCUDA Tritonを使う。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-final-residual-norm` | 幅128、192、224、256、320、384、512の最終FFN残差加算と出力LayerNormを順伝播・逆伝播で融合する。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-ffn-residual-norm` | 幅128、192、224、256、320、384、512の学習で、ブロック間のFFN残差加算とLayerNormの順伝播・逆伝播を融合する。既定は無効 |
 | `--fuse-ffn-residual-norm-backward` | FFN残差LayerNormの入力勾配とweight・bias勾配の部分和を融合する。`--fuse-ffn-residual-norm` が必要。丸め順が変わる。既定は無効 |
 | `--fuse-packed-attention` | 連結 QKV・ヘッド幅 32・SDPA で Attention を融合する。NVIDIA CUDA、Triton、BF16、融合 AdamW、`cuda-graph` または `cuda-graph-fused-norm` が必要。`rotary_position_2d` と `gated_attention` は併用できる。`nested_blocks` では内側のヘッド幅が 32 であること。`smolgen`、`whole_board_channels`、`hand_token_pool`、`relative_position_bias`、`move_geometry_bias`、`loop_steps`、`hl_gauss`、補助出力（`soft_policy_head`、`opponent_policy_head`、`moves_left_head`、`game_end_head`）とは併用できない。既定は無効 |
 | `--fuse-packed-attention-backward` | Q・K・Vの勾配でAttentionのスコアを共有します。`--fuse-packed-attention`、Ampere以降、ブロック当たり64 KiB以上の共有メモリが必要。既定は無効 |
@@ -650,7 +650,7 @@ Muon では対象行列数（`muon_matrices`）と対称行列カーネルを使
 
 `--fuse-norm-cast` は `--execution cuda-graph-fused-norm` で、FFNへの入力を正規化の融合処理内でBF16にします。残差の型は変えません。`--compile-ffn` と併用でき、途中再開では同じ設定を指定します。
 
-`--fuse-ffn-residual-norm` は幅128、192、224、256の連結QKVで、`--execution cuda-graph-fused-norm` とNVIDIA CUDA向けTritonを使用する学習で有効です。FP32のFFN残差加算と次ブロックのLayerNormをまとめます。正規化出力を使う射影が1つならBF16で返します。複数の射影で使う場合は、入力勾配をFP32で加算できるようにFP32で返し、射影ごとにBF16に変換します。評価とONNX出力には通常の演算を使い、途中再開では同じ設定を指定します。
+`--fuse-ffn-residual-norm` は幅128、192、224、256、320、384、512の連結QKVで、`--execution cuda-graph-fused-norm` とNVIDIA CUDA向けTritonを使用する学習で有効です。FP32のFFN残差加算と次ブロックのLayerNormをまとめます。正規化出力を使う射影が1つならBF16で返します。複数の射影で使う場合は、入力勾配をFP32で加算できるようにFP32で返し、射影ごとにBF16に変換します。評価とONNX出力には通常の演算を使い、途中再開では同じ設定を指定します。
 
 `--prefetch-input` は両方のCUDA Graph実行方式で使えます。Graphの対象外となるbatchは通常の転送を使います。途中再開で切り替えられます。
 

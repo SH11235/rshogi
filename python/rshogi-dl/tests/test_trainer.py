@@ -1866,6 +1866,18 @@ class TrainerTest(unittest.TestCase):
         with self.assertRaisesRegex(TrainingError, "packed QKV"):
             self.run_training("unpacked-qkv", config, model_config=replace(TEST_CONFIG, width=128))
 
+    def test_wide_residual_norm_passes_width_validation(self) -> None:
+        for width in (320, 384, 512):
+            model = replace(TEST_CONFIG, width=width, heads=width // 32, packed_qkv=True)
+            for option in ("fuse_ffn_residual_norm", "fuse_attention_residual_norm", "fuse_final_residual_norm"):
+                with self.subTest(width=width, option=option), mock.patch.object(torch.version, "cuda", None):
+                    config = replace(
+                        self.config, device="cuda", precision="bf16", fused_optimizer=True,
+                        execution="cuda-graph-fused-norm", fuse_norm_cast=True, **{option: True},
+                    )
+                    with self.assertRaisesRegex(TrainingError, f"{option} requires NVIDIA CUDA"):
+                        self.run_training("wide-norm", config, model_config=model)
+
     def test_muon_config_and_checkpoint_parameter_partition(self) -> None:
         with self.assertRaisesRegex(ValueError, "requires batched-muon"):
             replace(self.config, fuse_muon_symmetric_polynomial=True)
@@ -2908,6 +2920,46 @@ class TrainerTest(unittest.TestCase):
         from .test_block_execution import COMBINED
 
         self.check_compiled_encoder(**COMBINED)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_wide_residual_fusion_matches_native(self) -> None:
+        for width in (320, 384, 512):
+            for backward in (False, True):
+                for residual in (False, True):
+                    with self.subTest(width=width, fuse_backward=backward, return_residual=residual):
+                        self.check_wide_residual_fusion(width, backward, residual)
+
+    def check_wide_residual_fusion(self, width: int, fuse_backward: bool, return_residual: bool) -> None:
+        from rshogi_dl._ffn_residual_norm import ffn_residual_norm
+
+        rng = torch.Generator(device="cuda").manual_seed(111)
+        shape = (7, 97, width)
+        residual = torch.randn(shape, device="cuda", generator=rng).requires_grad_()
+        update = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=rng).requires_grad_()
+        weight, bias = (torch.randn(width, device="cuda", generator=rng).requires_grad_() for _ in range(2))
+        params = residual, update, weight, bias
+        added = residual + update
+        normalized = torch.nn.functional.layer_norm(added, (width,), weight, bias).bfloat16()
+        result = ffn_residual_norm(
+            *params, 1e-5, fuse_backward=fuse_backward, return_residual=return_residual,
+        )
+        if return_residual:
+            actual_added, output = result
+            reference, candidate = (added, normalized), result
+        else:
+            output = result
+            actual_added = output.grad_fn.saved_tensors[0]
+            reference, candidate = (normalized,), (output,)
+        torch.testing.assert_close(actual_added, added, rtol=0, atol=0)
+        self.assertEqual(output.dtype, torch.bfloat16)
+        upstream = tuple(torch.randn(x.shape, dtype=x.dtype, device="cuda", generator=rng) for x in reference)
+        expected = torch.autograd.grad(reference, params, upstream)
+        actual = torch.autograd.grad(candidate, params, upstream)
+        names = ("output", "residual_grad", "update_grad", "weight_grad", "bias_grad")
+        for name, left, right in zip(names, (normalized, *expected), (output, *actual), strict=True):
+            with self.subTest(tensor=name):
+                err = torch.linalg.vector_norm(left.float() - right.float()) / torch.linalg.vector_norm(left.float())
+                self.assertLessEqual(float(err), 1.5e-4)
 
     def check_cuda_graph_resume(self, execution: str, optimizer: str = "adamw", *,
                                 compile_ffn: bool = False, compile_attention: bool = False, fuse_norm_cast: bool = False,

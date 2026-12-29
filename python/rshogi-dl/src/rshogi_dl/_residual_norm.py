@@ -9,6 +9,8 @@ from torch.nn import functional
 
 from .model import FeedForward, SquareTransformer, _NestedBlock, _rms_normalize, _scaled
 
+RESIDUAL_NORM_WIDTHS = (128, 192, 224, 256, 320, 384, 512)
+
 
 def _add_normalize(residual, update, weight, bias, epsilon):
     residual = residual + update

@@ -36,7 +36,7 @@ from ._optimizers import (
     validate_optimizer_groups,
 )
 from ._policy_grad import clear_unused_policy_head_gradients, has_policy_targets
-from ._residual_norm import compiled_residual_forward
+from ._residual_norm import RESIDUAL_NORM_WIDTHS, compiled_residual_forward
 from ._step_graph import _WARMUP_STEPS as _GRAPH_WARMUP_STEPS
 from ._step_graph import AccumulatingStepGraph, StepGraph, tensor_norm
 from ._tuned_blocks import tuned_training_forward
@@ -1121,19 +1121,20 @@ def run_training(
             raise TrainingError("fuse_ffn_expand_bias_gradient requires width 256, FFN width 1024 and micro-batch size 256")
         if torch.version.cuda is None:
             raise TrainingError("fuse_ffn_expand_bias_gradient requires NVIDIA CUDA")
+    widths = ", ".join(map(str, RESIDUAL_NORM_WIDTHS[:-1])) + f" or {RESIDUAL_NORM_WIDTHS[-1]}"
     if config.fuse_ffn_residual_norm:
-        if model_config.width not in (128, 192, 224, 256) or not model_config.packed_qkv:
-            raise TrainingError("fuse_ffn_residual_norm requires width 128, 192, 224 or 256 and packed QKV")
+        if model_config.width not in RESIDUAL_NORM_WIDTHS or not model_config.packed_qkv:
+            raise TrainingError(f"fuse_ffn_residual_norm requires width {widths} and packed QKV")
         if torch.version.cuda is None:
             raise TrainingError("fuse_ffn_residual_norm requires NVIDIA CUDA")
     if config.fuse_attention_residual_norm:
-        if model_config.width not in (128, 192, 224, 256):
-            raise TrainingError("fuse_attention_residual_norm requires width 128, 192, 224 or 256")
+        if model_config.width not in RESIDUAL_NORM_WIDTHS:
+            raise TrainingError(f"fuse_attention_residual_norm requires width {widths}")
         if torch.version.cuda is None:
             raise TrainingError("fuse_attention_residual_norm requires NVIDIA CUDA")
     if config.fuse_final_residual_norm:
-        if model_config.width not in (128, 192, 224, 256):
-            raise TrainingError("fuse_final_residual_norm requires width 128, 192, 224 or 256")
+        if model_config.width not in RESIDUAL_NORM_WIDTHS:
+            raise TrainingError(f"fuse_final_residual_norm requires width {widths}")
         if torch.version.cuda is None:
             raise TrainingError("fuse_final_residual_norm requires NVIDIA CUDA")
     if config.fuse_packed_attention:
