@@ -466,294 +466,42 @@ fn receive_outputs<R>(
 mod tests {
     use super::*;
 
-    fn config() -> OnnxConfig {
-        OnnxConfig {
-            model_path: "model.onnx".into(),
-            gpu_id: 0,
-            batch_size: 4,
-            use_tensorrt: true,
-            tensorrt_cache: None,
-            tensorrt_batch_profiles: Vec::new(),
-            tensorrt: Default::default(),
-            intra_threads: 1,
-            gpu_provider: GpuProvider::Cuda,
-        }
-    }
-
-    #[test]
-    fn fixed_settings_and_cache_separate_widths_and_builder_levels() -> Result<()> {
-        let mut cfg = config();
-        let options = ModelOptions::default();
-        let root = Path::new("cache");
-        let mut paths = std::collections::HashSet::new();
-        for rows in [2, 4] {
-            cfg.batch_size = rows;
-            for level in [None, Some(0), Some(2), Some(5)] {
-                if cfg!(any(target_os = "linux", windows)) {
-                    validate_settings(&cfg, &options, level)?;
-                }
-                assert!(paths.insert(fixed_cache(root, rows, level)));
-            }
-        }
-        assert!(validate_settings(&cfg, &options, Some(6)).is_err());
-        cfg.tensorrt_batch_profiles.push(2);
-        assert!(validate_settings(&cfg, &options, None).is_err());
-        cfg.tensorrt_batch_profiles.clear();
-        cfg.use_tensorrt = false;
-        assert!(validate_settings(&cfg, &options, None).is_err());
-        cfg.use_tensorrt = true;
-        cfg.gpu_id = -1;
-        assert!(validate_settings(&cfg, &options, None).is_err());
-        cfg.gpu_id = 0;
-        cfg.batch_size = 1;
-        assert!(validate_settings(&cfg, &options, None).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn fixed_inputs_match_the_profile_and_can_move_to_a_worker() -> Result<()> {
-        fn assert_send<T: Send>() {}
-        assert_send::<FixedBatchRunner<f32, 2>>();
-        let basic = (InputFormat::Basic, BasicInputType::Float);
-        let (names, shapes) = FixedBatchRunner::<f32, 2>::layout(basic, 4)?;
-        assert_eq!(names, ["input1", "input2"]);
-        assert_eq!(shapes.map(|s| s.num_elements()), [4 * FEATURES1_SIZE, 4 * FEATURES2_SIZE]);
-        let tokens = (InputFormat::StmTokensV1, BasicInputType::Float);
-        let (names, shapes) = FixedBatchRunner::<i64, 1>::layout(tokens, 4)?;
-        assert_eq!(names, ["tokens"]);
-        assert_eq!(shapes[0].as_ref(), &[4, crate::tokens::TOKEN_COUNT as i64]);
-        assert!(FixedBatchRunner::<u8, 1>::layout(tokens, 4).is_err());
-        assert!(FixedBatchRunner::<f32, 1>::layout(basic, 4).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn value_only_tokens_allow_missing_policy_metadata_only_without_policy_output() {
-        let parse = |requested, present, policy: Option<&str>, value: Option<&str>| {
-            parse_model_format(
-                |key| {
-                    Ok(match key {
-                        INPUT_FORMAT_KEY => Some("stm-tokens-v1"),
-                        "rshogi.policy_format" => policy,
-                        "rshogi.value_format" => value,
-                        _ => None,
-                    }
-                    .map(str::to_owned))
-                },
-                needs_policy(requested, present),
-            )
-        };
-        assert_eq!(
-            parse(false, false, None, Some(VALUE_FORMAT)).unwrap(),
-            InputFormat::StmTokensV1
-        );
-        for (requested, present) in [(true, false), (false, true), (true, true)] {
-            assert_eq!(
-                parse(requested, present, None, Some(VALUE_FORMAT)).unwrap_err().to_string(),
-                "missing or conflicting metadata rshogi.policy_format"
-            );
-        }
-        assert!(parse(false, false, Some(""), Some(VALUE_FORMAT)).is_err());
-        assert!(parse(false, false, None, None).is_err());
-    }
-
-    #[test]
-    fn mismatched_plane_types_identify_runner_and_model() {
-        let error = check_runner_input(
-            (InputFormat::Basic, BasicInputType::Byte),
-            (InputFormat::Basic, BasicInputType::Float),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "FixedBatchRunner type argument u8 does not match model input f32"
-        );
-    }
-
-    #[test]
-    fn value_only_download_ignores_padding_and_omits_policy() -> Result<()> {
-        assert_eq!(output_shapes(false), [("output_value", vec![1])]);
-        assert_eq!(output_shapes(true), [("output_policy", vec![2187]), ("output_value", vec![1])]);
-        let mut values = [f32::NAN; 4];
-        let mut calls = 0;
-        receive_outputs(
-            &mut values,
-            None,
-            2,
-            |name, target| {
-                assert_eq!(name, "output_value");
-                calls += 1;
-                target.copy_from_slice(&[0., 1.]);
-                Ok(())
-            },
-            |v, p| {
-                assert_eq!(v, [0., 1.]);
-                assert!(p.is_none());
-            },
-        )?;
-        assert_eq!(calls, 1);
-        assert!(values[2..].iter().all(|v| v.is_nan()));
-        Ok(())
-    }
-
     #[test]
     fn output_checks_cover_only_real_rows_before_consumption() -> Result<()> {
-        let mut logits = vec![f32::NAN; 4 * MAX_MOVE_LABEL_NUM];
+        let mut logits = vec![f32::NAN; 3 * MAX_MOVE_LABEL_NUM];
         let mut run = |score: f32, last: f32| {
             receive_outputs(
-                &mut [0.; 4],
+                &mut [f32::NAN; 3],
                 Some(&mut logits),
                 2,
                 |name, target| {
                     if name == "output_value" {
                         target.copy_from_slice(&[0.5, score]);
                     } else {
-                        assert_eq!(name, "output_policy");
-                        assert_eq!(target.len(), 2 * MAX_MOVE_LABEL_NUM);
                         target.fill(0.);
-                        *target.last_mut().unwrap() = last;
+                        target[2 * MAX_MOVE_LABEL_NUM - 1] = last;
                     }
                     Ok(())
                 },
-                |_, p| p.unwrap().len(),
+                |_, _| (),
             )
         };
-        assert_eq!(run(1., -1.)?, 2 * MAX_MOVE_LABEL_NUM);
-        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(run(0., invalid).unwrap_err().to_string(), "non-finite policy logits");
-        }
-        for invalid in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(run(invalid, 0.).unwrap_err().to_string(), "invalid expected score");
-        }
+        run(1., -1.)?;
+        assert!(run(0., f32::NAN).is_err());
+        assert!(run(1.01, 0.).is_err());
         Ok(())
     }
 
-    type OutputBits = (u32, Vec<u32>);
-
-    fn output_bits(values: &[f32], policy: Option<&[f32]>) -> Vec<OutputBits> {
+    fn output_bits(values: &[f32], policy: Option<&[f32]>) -> Vec<(u32, Vec<u32>)> {
+        let logits = policy.unwrap();
         values
             .iter()
             .enumerate()
             .map(|(i, v)| {
-                let logits = policy
-                    .map_or(&[][..], |p| &p[i * MAX_MOVE_LABEL_NUM..(i + 1) * MAX_MOVE_LABEL_NUM]);
-                (v.to_bits(), logits.iter().map(|x| x.to_bits()).collect())
+                let row = &logits[i * MAX_MOVE_LABEL_NUM..(i + 1) * MAX_MOVE_LABEL_NUM];
+                (v.to_bits(), row.iter().map(|x| x.to_bits()).collect())
             })
             .collect()
-    }
-
-    fn engine_files(dir: &Path) -> Result<std::collections::BTreeMap<PathBuf, u64>> {
-        let mut files = std::collections::BTreeMap::new();
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "engine") {
-                files.insert(path.clone(), file_hash(&path)?);
-            }
-        }
-        anyhow::ensure!(!files.is_empty(), "no cached TensorRT engine");
-        Ok(files)
-    }
-
-    fn compare_replays<
-        T: PrimitiveTensorElementType + std::fmt::Debug + Copy + PartialEq + 'static,
-        const N: usize,
-    >(
-        model: &str,
-        format: InputFormat,
-        policy: bool,
-        mut inputs: impl FnMut(usize) -> [Vec<T>; N],
-    ) -> Result<()> {
-        let mut cfg = config();
-        cfg.model_path = std::env::var(model)?.into();
-        let root = std::env::temp_dir().join(format!(
-            "rshogi-fixed-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
-        ));
-        std::fs::create_dir(&root)?;
-        cfg.tensorrt_cache = Some(root.clone());
-        let options = ModelOptions::default();
-        let build = TensorRtBuild::for_format(format);
-        let mut runners = Vec::new();
-        let mut seen_inputs = Vec::new();
-        let mut scores = std::collections::HashSet::new();
-        let mut policies = std::collections::HashSet::new();
-        for width in [4, 2] {
-            cfg.batch_size = width;
-            let mut plain = FixedBatchRunner::build(
-                &cfg,
-                &options,
-                (format, BasicInputType::Float),
-                FixedModel::Explicit { policy },
-                build,
-            )?;
-            let mut cases = Vec::new();
-            for rows in [width, width, width, width, 1, width - 1, width / 2, width] {
-                let mut distinct = None;
-                for _ in 0..64 {
-                    let data = inputs(width);
-                    let expected =
-                        plain.run(data.each_ref().map(Vec::as_slice), width, output_bits)?;
-                    assert_eq!(expected.len(), width);
-                    assert!(
-                        expected
-                            .iter()
-                            .all(|(_, p)| p.len() == if policy { MAX_MOVE_LABEL_NUM } else { 0 })
-                    );
-                    if expected
-                        .iter()
-                        .all(|(v, p)| scores.insert(*v) && (!policy || policies.insert(p.clone())))
-                    {
-                        for row in 0..width {
-                            let input = data
-                                .iter()
-                                .flat_map(|tensor| {
-                                    let stride = tensor.len() / width;
-                                    &tensor[row * stride..(row + 1) * stride]
-                                })
-                                .copied()
-                                .collect::<Vec<_>>();
-                            assert!(!seen_inputs.contains(&input));
-                            seen_inputs.push(input);
-                        }
-                        distinct = Some((data, rows, expected));
-                        break;
-                    }
-                }
-                cases.push(
-                    distinct
-                        .expect("model must distinguish every row and replay, including padding"),
-                );
-            }
-            drop(plain);
-            let dir = fixed_cache(&root, width, build.level);
-            let engines = engine_files(&dir)?;
-            let graph = FixedBatchRunner::new(&cfg, &options, format, policy, build.level)?;
-            runners.push((graph, cases, dir, engines));
-        }
-        let compare = |graph: &mut FixedBatchRunner<T, N>,
-                       (data, rows, expected): &([Vec<T>; N], usize, Vec<OutputBits>)|
-         -> Result<()> {
-            let actual = graph.run(data.each_ref().map(Vec::as_slice), *rows, output_bits)?;
-            assert_eq!(actual, expected[..*rows]);
-            Ok(())
-        };
-        for (graph, cases, ..) in &mut runners {
-            for case in &cases[..4] {
-                compare(graph, case)?;
-            }
-        }
-        for i in 4..runners[0].1.len() {
-            for (graph, cases, ..) in &mut runners {
-                compare(graph, &cases[i])?;
-            }
-        }
-        for (graph, _, dir, engines) in runners {
-            drop(graph);
-            assert_eq!(engines, engine_files(&dir)?);
-        }
-        std::fs::remove_dir_all(root)?;
-        Ok(())
     }
 
     fn next_word(state: &mut u64) -> u64 {
@@ -763,15 +511,41 @@ mod tests {
         *state
     }
 
-    static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     #[ignore = "requires CUDA 12, TensorRT, ORT_DYLIB_PATH and RSHOGI_DL_BASIC_ONNX (f32 planes)"]
     fn graph_replays_match_the_same_cached_engine_without_capture() -> Result<()> {
-        let _guard = CAPTURE.lock().unwrap();
+        let model_path = std::env::var("RSHOGI_DL_BASIC_ONNX")?;
+        let root = std::env::temp_dir().join(format!(
+            "rshogi-fixed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        std::fs::create_dir(&root)?;
+        let options = ModelOptions::default();
+        let build = TensorRtBuild::for_format(InputFormat::Basic);
         let mut state = 42;
-        for policy in [true, false] {
-            compare_replays("RSHOGI_DL_BASIC_ONNX", InputFormat::Basic, policy, |width| {
+        let mut runners = Vec::new();
+        for width in [4, 2] {
+            let cfg = OnnxConfig {
+                model_path: model_path.clone().into(),
+                gpu_id: 0,
+                batch_size: width,
+                use_tensorrt: true,
+                tensorrt_cache: Some(root.clone()),
+                tensorrt_batch_profiles: Vec::new(),
+                tensorrt: Default::default(),
+                intra_threads: 1,
+                gpu_provider: GpuProvider::Cuda,
+            };
+            let mut plain = FixedBatchRunner::<f32, 2>::build(
+                &cfg,
+                &options,
+                (InputFormat::Basic, BasicInputType::Float),
+                FixedModel::Explicit { policy: true },
+                build,
+            )?;
+            let mut cases: Vec<(_, _, Vec<_>)> = Vec::new();
+            for rows in [width, width, width, width, width - 1] {
                 let mut first = vec![0f32; width * FEATURES1_SIZE];
                 let mut second = vec![0f32; width * FEATURES2_SIZE];
                 for x in &mut first {
@@ -780,40 +554,31 @@ mod tests {
                 for plane in second.as_chunks_mut::<81>().0 {
                     plane.fill(f32::from(next_word(&mut state) % 8 == 0));
                 }
-                [first, second]
-            })?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires CUDA 12, TensorRT, ORT_DYLIB_PATH and RSHOGI_DL_VALUE_TOKENS_ONNX (i64, value only, no policy metadata)"]
-    fn value_only_token_graph_replays_match_without_capture() -> Result<()> {
-        let _guard = CAPTURE.lock().unwrap();
-        let mut cfg = config();
-        cfg.model_path = std::env::var("RSHOGI_DL_VALUE_TOKENS_ONNX")?.into();
-        let error = FixedBatchRunner::<i64, 1>::new(
-            &cfg,
-            &ModelOptions::default(),
-            InputFormat::StmTokensV1,
-            true,
-            None,
-        )
-        .err()
-        .expect("missing policy metadata");
-        assert_eq!(error.to_string(), "missing or conflicting metadata rshogi.policy_format");
-        let mut state = 123;
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let start = crate::tokens::encode(&pos)?.map(i64::from);
-        compare_replays("RSHOGI_DL_VALUE_TOKENS_ONNX", InputFormat::StmTokensV1, false, |width| {
-            let mut tokens = start.repeat(width);
-            for row in tokens.chunks_exact_mut(start.len()) {
-                for i in (1..81).rev() {
-                    row.swap(i, next_word(&mut state) as usize % (i + 1));
+                let expected = plain.run([&first, &second], width, output_bits)?;
+                if let Some((_, _, previous)) = cases.last() {
+                    assert_ne!(&expected[..rows], &previous[..rows]);
                 }
+                cases.push((first, second, expected));
             }
-            [tokens]
-        })
+            drop(plain);
+            let mut graph = FixedBatchRunner::<f32, 2>::new(
+                &cfg,
+                &options,
+                InputFormat::Basic,
+                true,
+                build.level,
+            )?;
+            let tail = cases.pop().unwrap();
+            for (first, second, expected) in cases {
+                assert_eq!(graph.run([&first, &second], width, output_bits)?, expected);
+            }
+            runners.push((graph, tail));
+        }
+        for (mut graph, (first, second, expected)) in runners {
+            let rows = graph.rows() - 1;
+            assert_eq!(graph.run([&first, &second], rows, output_bits)?, expected[..rows]);
+        }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

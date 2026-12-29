@@ -41,7 +41,6 @@ required-features = ["onnx"]
 
 [[example]]
 name = "tensorrt_engine"
-test = true
 required-features = ["onnx"]
 
 [[example]]

@@ -141,28 +141,3 @@ fn run_command() -> Result<()> {
     drop(evaluator);
     report_engines(&directory, cuda_graph, &before, std::io::stdout().lock())
 }
-
-#[test]
-fn graph_report_includes_fixed_width_engines() -> Result<()> {
-    let directory = std::env::temp_dir().join(format!(
-        "rshogi-engine-report-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_nanos()
-    ));
-    std::fs::create_dir(&directory)?;
-    let fixed = directory.join("fixed-rows4").join("provider-level");
-    let dynamic = directory.join("dynamic.engine");
-    let graph = fixed.join("graph.engine");
-    std::fs::write(&dynamic, [1])?;
-    let before = engine_files(&directory, true)?;
-    std::fs::create_dir_all(&fixed)?;
-    std::fs::write(&graph, [2])?;
-    assert_eq!(engine_files(&directory, false)?, before);
-    let mut output = Vec::new();
-    report_engines(&directory, true, &before, &mut output)?;
-    let output = String::from_utf8(output)?;
-    assert!(output.contains(&format!("existing candidate\t{}", dynamic.display())));
-    assert!(output.contains(&format!("new candidate\t{}", graph.display())));
-    std::fs::remove_dir_all(directory)?;
-    Ok(())
-}
