@@ -57,8 +57,6 @@ class BoardTest(unittest.TestCase):
         state = first.state_dict()
         self.assertEqual(sha256("\n".join(state).encode()).hexdigest(),
                          "68a3d07fdf6f62ff636e32c4c911cd79013a9f60978bae0787aa73d6ec09dae3")
-        self.assertEqual(sha256(b"".join(t.numpy().tobytes() for t in state.values())).hexdigest(),
-                         "25d998739ed7cc2ab983736b0e28250e89edf635168eb133391bdac3209fcc89")
         second = build(explicit, seed=0)
         self.assertEqual(list(first.state_dict()), list(second.state_dict()))
         torch.testing.assert_close(first.state_dict(), second.state_dict(), rtol=0, atol=0)
@@ -72,8 +70,12 @@ class BoardTest(unittest.TestCase):
             LayerNormalization=5, Div=3, Erf=3, Gather=2, Softmax=2, Gemm=2, Slice=1, Sigmoid=1,
         ))
         if torch.__version__.split("+")[0] == "2.14.0" and onnx.__version__ == "1.23.2":
-            self.assertEqual(sha256(data).hexdigest(),
-                             "89ecc71281684eb2f46a83ce80e0e717a9aef1a51dafb724cf5694625c951fbb")
+            # normal_ の結果は CPU の命令セットに依存するため、バイト列の比較には二進分数を使う。
+            for i, tensor in enumerate(state.values()):
+                values = (torch.arange(tensor.numel()) + i) % 127 - 63
+                tensor.copy_(values.reshape_as(tensor) / 1024)
+            self.assertEqual(sha256(export.onnx_bytes(first)).hexdigest(),
+                             "dc21276337c46c74a122ad9921936c5ce26cdae07c17694762916034ee7676ba")
 
     def test_all_legal_sources(self):
         head = FromToPolicyHead(BOARD).double()
