@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::dfpn::{KeyMap, Win};
-use super::estimate::{Goal, legal_moves, play};
+use super::estimate::{Goal, has_legal_move, legal_moves, play};
 use crate::mate::dfpn::HELPER_STACK_SIZE;
 use crate::position::{EffectsPaused, Position};
 use crate::types::{Color, Hand, Move};
@@ -137,16 +137,20 @@ impl<'a> Verifier<'a> {
         if self.banned.contains(&key) {
             return Err(Failure::Broken);
         }
+        let attack = pos.side_to_move() == self.goal.who;
+        let declares = self.goal.declares(pos);
+        // 宣言で終わる局面は特に多いので、合法手を全部作らずに済ませる。
+        if attack && declares && has_legal_move(pos) {
+            return Ok(0);
+        }
         let id = identity(pos);
         if let Some(&distance) = self.shard(key).get(&id) {
             return Ok(distance);
         }
-        let attack = pos.side_to_move() == self.goal.who;
         let moves = legal_moves(pos);
-        let declares = self.goal.declares(pos);
         let distance = match (attack, moves.is_empty(), declares) {
-            (true, false, true) | (false, true, _) => 0,
-            (true, true, _) | (false, false, true) => return Err(Failure::Broken),
+            (false, true, _) => 0,
+            (true, true, _) | (_, false, true) => return Err(Failure::Broken),
             (attack, false, false) => {
                 let win = *self.wins.get(&key).ok_or(Failure::Broken)?;
                 let mut longest = None;

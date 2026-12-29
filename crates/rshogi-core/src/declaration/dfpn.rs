@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::estimate::{Goal, legal_moves, piece_points, play, points_on, transfer_move};
+use super::estimate::{
+    Goal, has_legal_move, legal_moves, piece_points, play, points_on, transfer_move,
+};
 use crate::bitboard::king_effect;
 use crate::position::Position;
 use crate::types::{Move, PieceType, Square};
@@ -189,10 +191,8 @@ impl<'a> Solver<'a> {
         if let Some(win) = self.wins.get(&key) {
             return Some(win.distance);
         }
-        (pos.side_to_move() == self.goal.who
-            && self.goal.declares(pos)
-            && !legal_moves(pos).is_empty())
-        .then_some(0)
+        (pos.side_to_move() == self.goal.who && self.goal.declares(pos) && has_legal_move(pos))
+            .then_some(0)
     }
 
     pub(super) fn proof_number(&self, key: u64) -> Option<u32> {

@@ -14,6 +14,21 @@ pub(super) fn legal_moves(pos: &Position) -> MoveList {
     moves
 }
 
+pub(super) fn has_legal_move(pos: &Position) -> bool {
+    // 空いた升は必ずあるので、行き所の制限が無い駒を持ち、王手でなければ必ず打てる。
+    let hand = pos.hand(pos.side_to_move());
+    let can_drop = !pos.in_check()
+        && [
+            PieceType::Gold,
+            PieceType::Silver,
+            PieceType::Bishop,
+            PieceType::Rook,
+        ]
+        .iter()
+        .any(|&piece| hand.count(piece) > 0);
+    can_drop || !legal_moves(pos).is_empty()
+}
+
 pub(super) fn play(pos: &mut Position, mv: Move) {
     let check = pos.gives_check(mv);
     pos.do_move(mv, check);

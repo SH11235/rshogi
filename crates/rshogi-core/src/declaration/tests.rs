@@ -5,7 +5,7 @@ use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoroshiro128Plus;
 
 use super::dfpn::Solver;
-use super::estimate::{play, points_on};
+use super::estimate::{has_legal_move, legal_moves, play, points_on};
 use super::*;
 use crate::eval::material::test_support::{MaterialGuard, lock_material};
 
@@ -81,6 +81,24 @@ fn halted_solver_does_not_replay_a_win() {
         assert!(solver.solve_slice(&mut solved.clone(), (10, 1)));
         halt.store(halted, Ordering::Relaxed);
         assert_eq!(solver.replay(&mut similar, &solved).is_some(), !halted);
+    }
+}
+
+#[test]
+fn finds_whether_any_move_is_legal() {
+    for sfen in [
+        ONE_STEP,
+        "4k4/9/9/9/9/9/9/9/4K4 b - 1",
+        "4k4/9/9/9/9/9/9/9/4K4 b G 1",
+        // 王手を受けられない玉。持駒があっても指せる手は無い。
+        "4k4/4G4/4P4/9/9/9/9/9/4K4 w - 1",
+        "4k4/4G4/4P4/9/9/9/9/9/4K4 w rbgs 1",
+        // 王手ではないが、動ける駒が無い玉。
+        "k8/2G6/1G7/9/9/9/9/9/4K4 w - 1",
+        "k8/2G6/1G7/9/9/9/9/9/4K4 w s 1",
+    ] {
+        let pos = position(sfen);
+        assert_eq!(has_legal_move(&pos), !legal_moves(&pos).is_empty(), "{sfen}");
     }
 }
 
