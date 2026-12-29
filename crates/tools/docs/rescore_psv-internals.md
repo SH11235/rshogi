@@ -62,7 +62,7 @@ ONNX の全出力形式と、NNUE の静的評価で `--out-scores` を指定し
 
 | 対象 | 設定の記録 |
 |---|---|
-| 共通 | `version=1`、`mode`、`model_kind`、入力とモデルの各パス・サイズ・更新時刻（ns）、`--limit` 適用後の `process_count`、`--out-scores`・`--skip-in-check`・`--score-clip` |
+| 共通 | `version=1`（CUDA Graph 有効時のみ `version=2`）、`mode`、`model_kind`、入力とモデルの各パス・サイズ・更新時刻（ns）、`--limit` 適用後の `process_count`、`--out-scores`・`--skip-in-check`・`--score-clip` |
 | ONNX | `mode=onnx`、`model_kind=dlshogi` または `aobazero`、`--onnx-eval-scale`（f32 のビット列を 16 進表記）、`--onnx-tensorrt`、CUDA Graph 有効時のみ `cuda_graph_rows`（固定行数）、拡張 plane の `--onnx-draw-ply`（ほかは 0）。PSV では `padding_preserved=true` |
 | 葉ラベル | `--qsearch-leaf-label` の有無。有効なら `--max-ply`、葉探索用 NNUE のパス・サイズ・更新時刻と振り分け設定 |
 | 展開 | 有無と、有効なら `--expand-threshold` を 100 で割った確率（既定は `0.1f32`。`to_bits()` の結果を `expand_threshold_bits` に 16 進表記で記録）、親と子の王手の除外設定、展開ファイルのパス。`--expand-links` を付けたときだけ `expand_links=true` と対応表のバイト数 `expand_links_size` |

@@ -4212,6 +4212,16 @@ impl ExpandLink {
 
 /// 完了マーカーのフォーマットバージョン
 const MARKER_VERSION: u32 = 1;
+const CUDA_GRAPH_MARKER_VERSION: u32 = 2;
+
+#[cfg(any(test, feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+fn onnx_marker_version(cuda_graph_rows: Option<usize>) -> u32 {
+    if cuda_graph_rows.is_some() {
+        CUDA_GRAPH_MARKER_VERSION
+    } else {
+        MARKER_VERSION
+    }
+}
 
 /// 完了マーカーの fingerprint 部（出力内容を一意に決める実行設定）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4511,8 +4521,10 @@ fn parse_marker(path: &std::path::Path) -> Result<DoneMarker> {
     };
 
     let version: u32 = get("version")?.parse().context("invalid version")?;
-    if version != MARKER_VERSION {
-        anyhow::bail!("Unsupported marker version: {version} (expected {MARKER_VERSION})");
+    if !matches!(version, MARKER_VERSION | CUDA_GRAPH_MARKER_VERSION) {
+        anyhow::bail!(
+            "Unsupported marker version: {version} (expected {MARKER_VERSION} or {CUDA_GRAPH_MARKER_VERSION})"
+        );
     }
     let expand = parse_bool(get("expand")?)?;
     // 後方互換: 旧 marker には無いキー。欠落時は false（葉ラベル未使用）扱い。
@@ -4980,8 +4992,9 @@ fn build_run_fingerprint(config: &OnnxPipelineConfig<'_>) -> Result<RunFingerpri
         } else {
             (None, None)
         };
+    let cuda_graph_rows = config.cuda_graph.then_some(config.batch_size);
     Ok(RunFingerprint {
-        version: MARKER_VERSION,
+        version: onnx_marker_version(cuda_graph_rows),
         mode: "onnx".to_string(),
         model_kind: config.model_kind.to_string(),
         model_path,
@@ -4996,7 +5009,7 @@ fn build_run_fingerprint(config: &OnnxPipelineConfig<'_>) -> Result<RunFingerpri
         score_clip: config.score_clip,
         eval_scale_bits: config.eval_scale.to_bits(),
         use_tensorrt: Some(config.use_tensorrt),
-        cuda_graph_rows: config.cuda_graph.then_some(config.batch_size),
+        cuda_graph_rows,
         padding_preserved: (!config.out_scores).then_some(true),
         onnx_draw_ply: config.onnx_draw_ply,
         qsearch_leaf_label: config.qsearch_leaf_label,
@@ -5233,7 +5246,8 @@ impl<T: OnnxInputElement> Drop for PinnedPool<T> {
 /// 引き当てて重みを見ない。キャッシュを残したまま再実行すると、古いモデルから作ったエンジンで推論する。
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 const RERUN_AFTER_MODEL_CHANGE: &str = "Rerun to load the new model. With --onnx-tensorrt-cache, \
-     first delete the cached *.engine and *.profile files or use another cache directory: \
+     first delete the cached *.engine and *.profile files (including those in subdirectories) \
+     or use another cache directory: \
      the TensorRT engine cache does not check the model weights.";
 
 /// ONNX セッションを作ったときのモデルファイル。
@@ -5448,6 +5462,18 @@ fn drive_pull_worker<B, D>(
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 #[path = "rescore_psv/graph.rs"]
 mod graph;
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+fn check_policy_output(session: &ort::session::Session, required: bool) -> Result<bool> {
+    let present = session.outputs().iter().any(|o| o.name() == "output_policy");
+    anyhow::ensure!(
+        present || !required,
+        "the ONNX model has no output_policy output (outputs: {:?}); value-only models are \
+         supported only with --dlshogi-onnx-model and without --expand-output-dir",
+        session.outputs().iter().map(|o| o.name()).collect::<Vec<_>>()
+    );
+    Ok(present)
+}
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 enum Inference<'a, T: OnnxInputElement> {
@@ -5877,9 +5903,11 @@ impl OnnxSessions {
         let num_sessions = session_gpus.len();
         let mut gpu_sessions: Vec<Session> = Vec::with_capacity(num_sessions);
         let signature = if config.cuda_graph {
-            Some(rshogi_dl::onnx::FixedBatchSignature::probe(
+            let expand = config.expand.is_some();
+            Some(rshogi_dl::onnx::FixedBatchSignature::probe_with_output_check(
                 &graph::settings(config, session_gpus[0]),
-                config.expand.is_some(),
+                expand,
+                |session| check_policy_output(session, expand).map(|_| ()),
             )?)
         } else {
             None
@@ -5903,7 +5931,10 @@ impl OnnxSessions {
             );
         }
 
-        eprintln!("{model_name} ONNX model loaded. Batch size: {batch_size}");
+        let log_loaded = || eprintln!("{model_name} ONNX model loaded. Batch size: {batch_size}");
+        if !config.cuda_graph {
+            log_loaded();
+        }
 
         let inputs = if let Some(rshogi_dl::InputFormat::StmTokensV2(features)) = token_inputs {
             let (slot_bufs, pinned_pool) = allocate_host_buffers::<u8>(
@@ -5966,6 +5997,9 @@ impl OnnxSessions {
             }
         };
 
+        if config.cuda_graph {
+            log_loaded();
+        }
         Ok(OnnxSessions {
             gpu_sessions,
             session_gpus,
@@ -6412,17 +6446,13 @@ where
         // 省略を認めるのは --dlshogi-onnx-model の基本 plane 形式だけ（stm-tokens-v1 は
         // token_input_contract が両出力を要求する）。
         let has_policy = if let Inference::Direct(session) = &inference {
-            let has_policy = session.outputs().iter().any(|o| o.name() == "output_policy");
-            if !has_policy && (expand.is_some() || model_kind != "dlshogi") {
-                let err = anyhow::anyhow!(
-                    "the ONNX model has no output_policy output (outputs: {:?}); value-only models are \
-                 supported only with --dlshogi-onnx-model and without --expand-output-dir",
-                    session.outputs().iter().map(|o| o.name()).collect::<Vec<_>>()
-                );
-                let _ = done_tx.send((u64::MAX, Err(err)));
-                return (t_run, t_write);
+            match check_policy_output(session, expand.is_some() || model_kind != "dlshogi") {
+                Ok(present) => present,
+                Err(err) => {
+                    let _ = done_tx.send((u64::MAX, Err(err)));
+                    return (t_run, t_write);
+                }
             }
-            has_policy
         } else {
             expand.is_some()
         };
@@ -6457,6 +6487,7 @@ where
                 let outputs;
                 let (values, policy) = match &mut inference {
                     Inference::Direct(session) => {
+                        // IoBinding の再利用は再バインド時に前回分の解放が入り、実測で毎回作るより遅い。
                         binding = session.create_binding().map_err(onnx_ort_err)?;
                         T::bind(
                             &mut binding,
@@ -7993,12 +8024,24 @@ mod marker_tests {
              replacement_output_path=/tmp/repl/in.psv\n\
              replacement_output_size=320\n"
         );
-        let marker = parse_text(&base_marker(&extra));
+        let mut marker = parse_text(&base_marker(&extra));
+        marker.fingerprint.version = onnx_marker_version(marker.fingerprint.cuda_graph_rows);
         let text = serialize_marker(&marker);
+        assert!(text.starts_with("version=2\n"));
         for line in extra.lines() {
             assert!(text.lines().any(|written| written == line), "{line}");
         }
         assert_eq!(marker, parse_text(&text));
+        let mut other = marker.clone();
+        other.fingerprint.cuda_graph_rows = Some(64);
+        assert_ne!(marker.fingerprint, other.fingerprint);
+        other.fingerprint.cuda_graph_rows = None;
+        other.fingerprint.version = onnx_marker_version(None);
+        let direct = serialize_marker(&other);
+        assert_eq!(
+            direct,
+            text.replacen("version=2", "version=1", 1).replace("cuda_graph_rows=32\n", "")
+        );
     }
 
     fn test_psv(score: i16) -> PackedSfenValue {

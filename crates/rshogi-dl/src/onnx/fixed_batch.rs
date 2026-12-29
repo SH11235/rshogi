@@ -469,7 +469,17 @@ pub struct FixedBatchSignature(InputFormat, BasicInputType);
 impl FixedBatchSignature {
     /// CPU セッションで入力形式を調べる。方策を使わない場合は値だけのモデルも許す。
     pub fn probe(cfg: &OnnxConfig, policy: bool) -> Result<Self> {
+        Self::probe_with_output_check(cfg, policy, |_| Ok(()))
+    }
+
+    /// 入力形式の判定に使う CPU セッションで、呼び出し側の出力要件も検査する。
+    pub fn probe_with_output_check(
+        cfg: &OnnxConfig,
+        policy: bool,
+        check: impl FnOnce(&Session) -> Result<()>,
+    ) -> Result<Self> {
         let session = input_probe_session(cfg)?.map_err(ort_err)?;
+        check(&session)?;
         let (format, kind) = input_signature(&session, policy || has_policy_output(&session))?;
         Ok(Self(format, kind))
     }
