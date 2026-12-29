@@ -650,7 +650,7 @@ Muon では対象行列数（`muon_matrices`）と対称行列カーネルを使
 
 `--fuse-norm-cast` は `--execution cuda-graph-fused-norm` で、FFNへの入力を正規化の融合処理内でBF16にします。残差の型は変えません。`--compile-ffn` と併用でき、途中再開では同じ設定を指定します。
 
-`--fuse-ffn-residual-norm` は幅128、192、224、256の連結QKVで、`--execution cuda-graph-fused-norm` とNVIDIA CUDA向けTritonを使用する学習で有効です。FP32のFFN残差加算と次ブロックのLayerNormをまとめ、正規化出力をBF16にします。評価とONNX出力には通常の演算を使い、途中再開では同じ設定を指定します。
+`--fuse-ffn-residual-norm` は幅128、192、224、256の連結QKVで、`--execution cuda-graph-fused-norm` とNVIDIA CUDA向けTritonを使用する学習で有効です。FP32のFFN残差加算と次ブロックのLayerNormをまとめます。正規化出力を使う射影が1つならBF16で返します。複数の射影で使う場合は、入力勾配をFP32で加算できるようにFP32で返し、射影ごとにBF16に変換します。評価とONNX出力には通常の演算を使い、途中再開では同じ設定を指定します。
 
 `--prefetch-input` は両方のCUDA Graph実行方式で使えます。Graphの対象外となるbatchは通常の転送を使います。途中再開で切り替えられます。
 

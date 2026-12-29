@@ -78,6 +78,15 @@ def _leading_norm(block):
     return block.ffn_norm if block.attention is None else block.attention_norm
 
 
+def _has_multiple_input_projections(block):
+    if isinstance(block, _NestedBlock):
+        return False
+    attention = block.attention
+    if attention is None:
+        return block.ffn.gate is not None
+    return attention.qkv is None or attention.gate is not None or attention.smolgen is not None
+
+
 def _after_attention(x, update, norm):
     x = x + update
     return x, norm(x)
@@ -197,8 +206,7 @@ def compiled_residual_forward(
             norm = _leading_norm(following)
             return ffn_residual_norm(x, update, norm.weight, norm.bias, norm.eps,
                                      fuse_backward=fuse_ffn_residual_norm_backward,
-                                     fp32_output=gated and not isinstance(following, _NestedBlock)
-                                     and following.attention is None)
+                                     fp32_output=_has_multiple_input_projections(following))
 
     finish = _finish
     if fuse_final_residual_norm:
