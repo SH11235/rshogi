@@ -95,6 +95,15 @@ fn check_numa_wiring() {
     assert!(!same(&main_replica.local, &global));
     assert!(!same(&helper_replica.local, &global));
     assert!(!same(&main_replica.local, &helper_replica.local), "node ごとに別の写し");
+    let placed = |search: &Search| {
+        let numa = search.numa.as_ref().unwrap();
+        numa.tt_plan.as_ref() == Some(&numa.plan)
+    };
+    assert!(placed(&numa), "置換表を今の割り当てで置いた");
+    numa.resize_tt(2);
+    assert!(!placed(&numa), "作り直した置換表は次の準備で置き直す");
+    assert!(numa.prepare_numa_networks().is_none());
+    assert!(placed(&numa));
 
     // go は呼んだスレッドを固定して探索し、抜けるときに元の CPU 集合へ戻す。
     search_nodes(&mut numa);

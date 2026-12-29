@@ -27,6 +27,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - 既定の universal edition で、LayerStacks の net の評価を速くした。Threat の累積値を駒とは独立に更新し、作り直すときは行をまとめて足す。L1・L2・出力層の積和は複数の行で入力のロードを共有する。評価値は変わらない。
 - universal edition の探索で、net が使わない盤面の利き数の表を更新しないようにした。
 - Linux で、探索の履歴表 (1 スレッドあたり約 60 MB と、スレッド間で共有する約 40 MB) に 2 MiB ページを要求するようにした。Transparent Huge Pages が `madvise` か `always` の環境で効く。
+- Linux の `NumaPolicy=auto` で、置換表を片方のソケットのメモリに偏らせず、スレッドのいる各 NUMA node に分けて置くようにした。置き直すのは最初の `isready` と、`USI_Hash`・`Threads`・`NumaPolicy` を変えた後の `isready` で、そのとき置換表は空になる。
 
 ### USI エンジン
 
