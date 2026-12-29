@@ -1,4 +1,4 @@
-"""96 token を入力にする pre-norm Transformer encoder。"""
+"""96 token を入力にする Transformer encoder。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,12 @@ from torch.nn import functional
 from . import token_features
 from .contract import (
     CONTEXT_POSITION,
+    CONTEXT_WHITE_TO_MOVE,
+    HAND_MAX_COUNTS,
+    HAND_OFFSETS,
+    OPPONENT_HAND_BASE,
+    OWN_HAND_BASE,
+    SQUARE_ID_MAX,
     INPUT_FORMAT,
     OPPONENT_HAND_POSITION,
     OWN_HAND_POSITION,
@@ -29,9 +35,15 @@ _OPTIONAL_FLAGS = (
     "packed_qkv", "qk_norm", "relative_position_bias", "rotary_position_2d", "soft_policy_head", *AUXILIARY_HEADS,
     "attack_features", "position_features", "move_geometry_bias", "hl_gauss",
     "value_mean_readout", "policy_hidden_layer", "smolgen", "gated_attention", "hand_token_pool",
+    "hand_count_broadcast", "residual_depth_scaling", "smolgen_norm", "smolgen_shared_projection", "from_to_policy",
 )
 _OPTIONAL_INTS = ("ffn_depthwise_conv_kernel", "loop_steps", "input_conv_kernel", "nested_blocks")
-_ARCH_DEFAULTS = {"ffn_activation": "gelu", "norm": "layernorm", "linear_bias": True}
+_SMOLGEN_SIZES = {"smolgen_channels": 4, "smolgen_hidden": 64, "smolgen_codes": 16}
+_ARCH_DEFAULTS = {
+    "ffn_activation": "gelu", "norm": "layernorm", "linear_bias": True, **_SMOLGEN_SIZES,
+    "dense_activation": "gelu", "norm_placement": "pre", "norm_epsilon": 1e-5,
+    "weight_init": "fan_in_uniform", "whole_board_channels": 0, "value_square_channels": 0,
+}
 MAX_DEPTHWISE_CONV_KERNEL = 17
 MAX_INPUT_CONV_KERNEL = 9
 
@@ -69,18 +81,73 @@ class ModelConfig:
     linear_bias: bool = True
     ffn_only_layers: tuple[int, ...] = ()
     hand_token_pool: bool = False
+    hand_count_broadcast: bool = False
+    dense_activation: str = "gelu"
+    norm_placement: str = "pre"
+    norm_epsilon: float = 1e-5
+    residual_depth_scaling: bool = False
+    weight_init: str = "fan_in_uniform"
+    whole_board_channels: int = 0
+    smolgen_channels: int = 4
+    smolgen_hidden: int = 64
+    smolgen_codes: int = 16
+    smolgen_norm: bool = False
+    smolgen_shared_projection: bool = False
+    value_square_channels: int = 0
+    from_to_policy: bool = False
+
+    @property
+    def update_scale(self) -> float:
+        return (2 * self.layers) ** -0.25 if self.residual_depth_scaling else 1.0
 
     @property
     def encoder_tokens(self) -> int:
+        if self.whole_board_channels:
+            return SQUARE_COUNT
         return SQUARE_COUNT + 3 if self.hand_token_pool else TOKEN_COUNT
 
     def __post_init__(self) -> None:
-        for name in ("layers", "width", "heads", "ffn_width"):
+        for name in ("layers", "width", "heads", "ffn_width", *_SMOLGEN_SIZES):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
         if any(type(getattr(self, name)) is not bool for name in _OPTIONAL_FLAGS):
             raise ValueError(f"{', '.join(_OPTIONAL_FLAGS)} must be booleans")
+        for name in ("whole_board_channels", "value_square_channels"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if type(self.norm_epsilon) is not float or not 0 < self.norm_epsilon < 1:
+            raise ValueError("norm_epsilon must be a float in (0, 1)")
+        if self.norm_epsilon != 1e-5 and self.norm == "rmsnorm":
+            raise ValueError("norm_epsilon requires layernorm")
+        for name, choices in (
+            ("ffn_activation", ("gelu", "swiglu", "mish")), ("dense_activation", ("gelu", "mish")),
+            ("norm_placement", ("pre", "post")), ("weight_init", ("fan_in_uniform", "fan_avg")),
+        ):
+            if type(getattr(self, name)) is not str or getattr(self, name) not in choices:
+                raise ValueError(f"{name} must be one of {choices}")
+        if not self.smolgen and (self.smolgen_norm or self.smolgen_shared_projection or any(
+            getattr(self, name) != size for name, size in _SMOLGEN_SIZES.items()
+        )):
+            raise ValueError("smolgen options require smolgen")
+        if self.residual_depth_scaling and self.weight_init != "fan_avg":
+            raise ValueError("residual_depth_scaling requires fan_avg")
+        if (self.nested_blocks or self.loop_steps) and (
+            self.norm_placement == "post" or self.residual_depth_scaling or self.smolgen_shared_projection
+        ):
+            raise ValueError("nested_blocks and loop_steps exclude post, residual_depth_scaling and smolgen_shared_projection")
+        if self.whole_board_channels:
+            for name in ("attack_features", "position_features", "hand_token_pool", "hand_count_broadcast",
+                         "input_conv_kernel", "relative_position_bias", "rotary_position_2d", "move_geometry_bias",
+                         "moves_left_head", "game_end_head", "nested_blocks", "loop_steps"):
+                if getattr(self, name):
+                    raise ValueError(f"whole_board_channels cannot be combined with {name}")
+            if not (self.value_square_channels or self.value_mean_readout):
+                raise ValueError("whole_board_channels requires value_square_channels or value_mean_readout")
+        if self.value_square_channels and self.value_mean_readout:
+            raise ValueError("value_square_channels cannot be combined with value_mean_readout")
+        if self.from_to_policy and self.policy_hidden_layer:
+            raise ValueError("from_to_policy cannot be combined with policy_hidden_layer")
         indices = self.ffn_only_layers
         if not isinstance(indices, (list, tuple)) or any(
             type(i) is not int or not 0 <= i < self.layers for i in indices
@@ -102,8 +169,6 @@ class ModelConfig:
             raise ValueError("width must be divisible by heads")
         if type(self.linear_bias) is not bool:
             raise ValueError("linear_bias must be boolean")
-        if self.ffn_activation not in ("gelu", "swiglu"):
-            raise ValueError("ffn_activation must be gelu or swiglu")
         if self.norm not in ("layernorm", "rmsnorm"):
             raise ValueError("norm must be layernorm or rmsnorm")
         if type(self.nested_blocks) is not int or self.nested_blocks not in (0, 2, 3):
@@ -146,7 +211,7 @@ class ModelConfig:
             + (token_features.SQUARE_BLOCK if self.attack_features else 0)
         )
 
-    def to_dict(self) -> dict[str, int | bool | str | list[int]]:
+    def to_dict(self) -> dict[str, float | int | bool | str | list[int]]:
         """checkpoint と ONNX metadata に入れる dict を返す。"""
         result = asdict(self)
         if self.ffn_only_layers:
@@ -186,8 +251,15 @@ ATTENTION_BACKENDS = ("explicit", "sdpa")
 GAME_END_OUTPUTS = 2
 
 
-def _context_head(width: int, outputs: int, bias: bool) -> nn.Sequential:
-    return nn.Sequential(nn.Linear(width, width, bias=bias), nn.GELU(), nn.Linear(width, outputs, bias=bias))
+def _activation(name: str) -> nn.Module:
+    return nn.Mish() if name == "mish" else nn.GELU()
+
+
+def _context_head(config: ModelConfig, outputs: int) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Linear(config.width, config.width, bias=config.linear_bias), _activation(config.dense_activation),
+        nn.Linear(config.width, outputs, bias=config.linear_bias),
+    )
 
 
 def flatten_policy(per_square: torch.Tensor) -> torch.Tensor:
@@ -296,24 +368,40 @@ class _RMSNorm(nn.Module):
 
 
 def _norm(config: ModelConfig) -> nn.Module:
-    return _RMSNorm(config.width) if config.norm == "rmsnorm" else nn.LayerNorm(config.width, eps=1e-5)
+    return _RMSNorm(config.width) if config.norm == "rmsnorm" else nn.LayerNorm(config.width, eps=config.norm_epsilon)
 
 
 class _Smolgen(nn.Module):
-    def __init__(self, width: int, heads: int, bias: bool) -> None:
+    def __init__(
+        self, width: int, heads: int, bias: bool, token_count: int = TOKEN_COUNT, *,
+        channels: int = 4, hidden: int = 64, codes: int = 16, norm: bool = False,
+        epsilon: float = 1e-5, shared: bool = False,
+    ) -> None:
         super().__init__()
         self.heads = heads
-        self.compress = nn.Linear(width, 4, bias=False)
-        self.hidden = nn.Linear(TOKEN_COUNT * 4, 64, bias=bias)
-        self.generate = nn.Linear(64, heads * 16, bias=bias)
-        self.project = nn.Linear(16, TOKEN_COUNT ** 2, bias=False)
-        nn.init.zeros_(self.project.weight)
+        self.token_count = token_count
+        self.codes = codes
+        self.compress = nn.Linear(width, channels, bias=False)
+        self.hidden = nn.Linear(token_count * channels, hidden, bias=bias)
+        self.hidden_norm = nn.LayerNorm(hidden, eps=epsilon) if norm else None
+        self.generate = nn.Linear(hidden, heads * codes, bias=bias)
+        self.generate_norm = nn.LayerNorm(heads * codes, eps=epsilon) if norm else None
+        self.project = None if shared else nn.Linear(codes, token_count ** 2, bias=False)
+        if self.project is not None:
+            nn.init.zeros_(self.project.weight)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        flat = self.compress(x).reshape(-1, TOKEN_COUNT * 4)
+    def forward(self, x: torch.Tensor, projection: nn.Linear | None = None) -> torch.Tensor:
+        flat = self.compress(x).reshape(-1, self.hidden.in_features)
         hidden = functional.silu(self.hidden(flat))
-        codes = functional.silu(self.generate(hidden)).reshape(-1, self.heads, 16)
-        return self.project(codes).reshape(-1, self.heads, TOKEN_COUNT, TOKEN_COUNT)
+        if self.hidden_norm is not None:
+            hidden = self.hidden_norm(hidden)
+        codes = functional.silu(self.generate(hidden))
+        if self.generate_norm is not None:
+            codes = self.generate_norm(codes)
+        project = self.project if projection is None else projection
+        return project(codes.reshape(-1, self.heads, self.codes)).reshape(
+            -1, self.heads, self.token_count, self.token_count,
+        )
 
 
 class SelfAttention(nn.Module):
@@ -405,7 +493,7 @@ class SelfAttention(nn.Module):
         # batch 軸だけを -1 にすると、export した graph に動的な shape 計算が入らない。
         return x.view(-1, self.token_count, self.heads, self.head_width).transpose(1, 2)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, projection: nn.Linear | None = None) -> torch.Tensor:
         if self.qkv is None:
             projections = self.query(x), self.key(x), self.value(x)
         else:
@@ -422,7 +510,7 @@ class SelfAttention(nn.Module):
         if self.relative_position_bias_table is not None:
             bias = self.relative_position_bias().to(query.dtype)
         if self.smolgen is not None:
-            dynamic = self.smolgen(x).to(query.dtype)
+            dynamic = self.smolgen(x, projection).to(query.dtype)
             bias = dynamic if bias is None else bias + dynamic
         # 配備 graph は実行方式に依存させず、標準 MatMul / Softmax の ONNX 契約を保つ。
         if self.attention_backend == "sdpa" and not torch.jit.is_tracing():
@@ -450,12 +538,13 @@ class FeedForward(nn.Module):
     畳み込みは恒等写像から始め、有効にした直後の出力が畳み込みの無い MLP と同じになるようにする。
     """
 
-    def __init__(self, width: int, ffn_width: int, depthwise_conv_kernel: int = 0, *, bias: bool = True) -> None:
+    def __init__(self, width: int, ffn_width: int, depthwise_conv_kernel: int = 0, *, bias: bool = True,
+                 activation: str = "gelu") -> None:
         """SwiGLU は up と gate の両方に ffn_width をそのまま使う。"""
         super().__init__()
         self.expand = nn.Linear(width, ffn_width, bias=bias)
         self.gate: nn.Linear | None = None
-        self.activation = nn.GELU()
+        self.activation = _activation(activation)
         # 乱数を使わずに作り、他の重みの初期値を畳み込みの無い構成と同じに保つ。
         self.board_conv_weight: nn.Parameter | None = None
         if depthwise_conv_kernel:
@@ -500,20 +589,23 @@ class InputConv(nn.Module):
 
 
 class EncoderBlock(nn.Module):
-    """pre-norm の encoder block。"""
+    """Attention と FFN の残差ブロック。"""
 
     def __init__(
         self, config: ModelConfig, attention_backend: str = "explicit", *, defer_options: bool = False,
         ffn_only: bool = False,
     ) -> None:
         super().__init__()
+        self.post_norm = config.norm_placement == "post"
+        self.update_scale = config.update_scale
         self.attention_norm = None if ffn_only else _norm(config)
         self.attention = None if ffn_only else SelfAttention(
             config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias,
             config.rotary_position_2d, config.move_geometry_bias, config.linear_bias, config.encoder_tokens,
         )
         self.ffn_norm = _norm(config)
-        self.ffn = FeedForward(config.width, config.ffn_width, config.ffn_depthwise_conv_kernel, bias=config.linear_bias)
+        self.ffn = FeedForward(config.width, config.ffn_width, config.ffn_depthwise_conv_kernel,
+                               bias=config.linear_bias, activation=config.ffn_activation)
         if not defer_options:
             self._init_options(config)
 
@@ -524,14 +616,27 @@ class EncoderBlock(nn.Module):
         if self.attention is None:
             return
         if config.smolgen:
-            self.attention.smolgen = _Smolgen(width, config.heads, config.linear_bias)
+            self.attention.smolgen = _Smolgen(
+                width, config.heads, config.linear_bias, token_count=self.attention.token_count,
+                channels=config.smolgen_channels, hidden=config.smolgen_hidden, codes=config.smolgen_codes,
+                norm=config.smolgen_norm, epsilon=config.norm_epsilon, shared=config.smolgen_shared_projection,
+            )
         if config.gated_attention:
             self.attention.gate = nn.Linear(width, width, bias=config.linear_bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, projection: nn.Linear | None = None) -> torch.Tensor:
         if self.attention is not None:
-            x = x + self.attention(self.attention_norm(x))
-        return x + self.ffn(self.ffn_norm(x))
+            update = self.attention(x if self.post_norm else self.attention_norm(x), projection)
+            x = x + _scaled(update, self.update_scale)
+            if self.post_norm:
+                x = self.attention_norm(x)
+        update = self.ffn(x if self.post_norm else self.ffn_norm(x))
+        x = x + _scaled(update, self.update_scale)
+        return self.ffn_norm(x) if self.post_norm else x
+
+
+def _scaled(x: torch.Tensor, scale: float) -> torch.Tensor:
+    return x if scale == 1 else x * scale
 
 
 class _NestedBlock(nn.Module):
@@ -551,12 +656,111 @@ class _NestedBlock(nn.Module):
         return x + self.up(self.up_norm(hidden))
 
 
+_HAND_FEATURES = 2 * sum(HAND_MAX_COUNTS)
+
+
+class _HandCounts(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        positions, thresholds = [], []
+        for start, base in ((OWN_HAND_POSITION, OWN_HAND_BASE), (OPPONENT_HAND_POSITION, OPPONENT_HAND_BASE)):
+            for i, (limit, offset) in enumerate(zip(HAND_MAX_COUNTS, HAND_OFFSETS, strict=True)):
+                positions.extend([start + i] * limit)
+                thresholds.extend(range(base + offset, base + offset + limit))
+        self.register_buffer("hand_positions", torch.tensor(positions), persistent=False)
+        self.register_buffer("hand_thresholds", torch.tensor(thresholds), persistent=False)
+
+    def forward(self, tokens: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        return (tokens.index_select(1, self.hand_positions) > self.hand_thresholds).to(dtype)
+
+
+class _WholeBoardEmbedding(nn.Module):
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.channels = config.whole_board_channels
+        self.update_scale = config.update_scale
+        self.register_buffer("piece_table", functional.pad(torch.eye(SQUARE_ID_MAX), (0, 0, 1, 0)), persistent=False)
+        self.register_buffer("ones", torch.ones(1, SQUARE_COUNT, 1), persistent=False)
+        self.dense = nn.Linear(
+            SQUARE_COUNT * SQUARE_ID_MAX + _HAND_FEATURES, SQUARE_COUNT * self.channels, bias=config.linear_bias,
+        )
+        self.square = nn.Linear(SQUARE_ID_MAX + _HAND_FEATURES + 1 + self.channels, config.width, bias=config.linear_bias)
+        self.activation = _activation(config.dense_activation)
+        self.norm = _norm(config)
+        self.mult_gate = nn.Parameter(torch.ones(SQUARE_COUNT, config.width))
+        self.add_gate = nn.Parameter(torch.zeros(SQUARE_COUNT, config.width))
+        self.ffn = FeedForward(config.width, config.ffn_width, bias=config.linear_bias, activation=config.ffn_activation)
+        if config.ffn_activation == "swiglu":
+            self.ffn.gate = nn.Linear(config.width, config.ffn_width, bias=config.linear_bias)
+        self.ffn_norm = _norm(config)
+
+    def forward(self, tokens: torch.Tensor, hand: torch.Tensor) -> torch.Tensor:
+        pieces = self.piece_table[tokens[:, :SQUARE_COUNT]]
+        turn = (tokens[:, CONTEXT_POSITION:CONTEXT_POSITION + 1] == CONTEXT_WHITE_TO_MOVE).to(hand.dtype)
+        dense = self.dense(torch.cat((pieces.flatten(1), hand), dim=1)).reshape(-1, SQUARE_COUNT, self.channels)
+        context = torch.cat((hand, turn), dim=1)[:, None] * self.ones
+        x = self.norm(self.activation(self.square(torch.cat((pieces, context, dense), dim=-1))))
+        x = x * self.mult_gate.relu() + self.add_gate
+        return self.ffn_norm(x + _scaled(self.ffn(x), self.update_scale))
+
+
+class FromToPolicyHead(nn.Module):
+    """移動元と移動先の内積を方向別の方策に写す。"""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.scale = config.width ** -0.5
+        self.embed = nn.Linear(config.width, config.width, bias=config.linear_bias)
+        self.activation = _activation(config.dense_activation)
+        self.query = nn.Linear(config.width, config.width, bias=config.linear_bias)
+        self.key = nn.Linear(config.width, config.width, bias=config.linear_bias)
+        self.promotion = nn.Linear(config.width, 10, bias=False)
+        self.drop = None if config.encoder_tokens == TOKEN_COUNT else nn.Linear(config.width, 7, bias=False)
+        directions = ((0, -1), (-1, -1), (1, -1), (-1, 0), (1, 0),
+                      (0, 1), (-1, 1), (1, 1), (-1, -2), (1, -2))
+        dest = torch.arange(SQUARE_COUNT)[:, None]
+        distance = torch.arange(1, BOARD_SIDE)
+        rays = []
+        for dx, dy in directions:
+            file = dest // BOARD_SIDE + dx * distance
+            rank = dest % BOARD_SIDE - dy * distance
+            valid = (file >= 0) & (file < BOARD_SIDE) & (rank >= 0) & (rank < BOARD_SIDE)
+            if dy == -2:
+                valid &= distance == 1
+            rays.append(torch.where(valid, file * BOARD_SIDE + rank, SQUARE_COUNT))
+        ray = torch.stack(rays)
+        pair = (ray * SQUARE_COUNT + dest).clamp_max(SQUARE_COUNT ** 2)
+        self.register_buffer("ray", ray, persistent=False)
+        self.register_buffer("pair", pair, persistent=False)
+        self.register_buffer("preceding", torch.ones(8, 8).triu(1), persistent=False)
+
+    def _direction_scores(self, scores: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+        occupied = (tokens[:, :SQUARE_COUNT] != 0).to(scores.dtype)
+        occupied = torch.cat((occupied, torch.zeros_like(occupied[:, :1])), dim=1)
+        occupied = occupied.index_select(1, self.ray.flatten()).reshape(-1, 10, SQUARE_COUNT, 8)
+        first = occupied * ((occupied @ self.preceding.to(scores.dtype)) == 0)
+        flat = scores.reshape(-1, SQUARE_COUNT ** 2)
+        padded = torch.cat((flat, torch.zeros_like(flat[:, :1])), dim=1)
+        candidates = padded.index_select(1, self.pair.flatten()).reshape(-1, 10, SQUARE_COUNT, 8)
+        return (first * candidates).sum(dim=-1)
+
+    def forward(self, x: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+        end = OPPONENT_HAND_POSITION if self.drop is None else SQUARE_COUNT
+        embedded = self.activation(self.embed(x[:, :end]))
+        key = self.key(embedded[:, :SQUARE_COUNT])
+        scores = (self.query(embedded) @ key.transpose(1, 2)) * self.scale
+        moves = self._direction_scores(scores[:, :SQUARE_COUNT], tokens)
+        promoted = moves + self.promotion(key).transpose(1, 2)
+        drops = scores[:, SQUARE_COUNT:] if self.drop is None else self.drop(key).transpose(1, 2)
+        return torch.cat((moves, promoted, drops), dim=1).reshape(-1, POLICY_SIZE)
+
+
 class SquareTransformer(nn.Module):
     """token 列から policy logit と value logit を出す。
 
-    policy はマス token 0..80 に共有の線形層を掛け、value は最後の token (元の手番) から読む。
+    既定では policy はマス token 0..80 に共有の線形層を掛け、value は最後の token (元の手番) から読む。
     ``value_mean_readout`` では value を encoder の全 token の平均から読む。``policy_hidden_layer`` では policy の
-    線形層の前に幅を保つ線形層と GELU を挟む。``input_conv_kernel`` が正なら、埋め込みの後のマス token を
+    線形層の前に幅を保つ線形層と活性化を挟む。``input_conv_kernel`` が正なら、埋め込みの後のマス token を
     9×9 に並べた全 channel の畳み込みを残差として足す (重みは 0 から始め、持駒・手番の token は通さない)。
     """
 
@@ -564,26 +768,39 @@ class SquareTransformer(nn.Module):
         super().__init__()
         self.config = config
         self.attention_backend = attention_backend
-        self.token_embedding = nn.Embedding(VOCAB_SIZE, config.width)
-        self.position_embedding = nn.Parameter(torch.empty(TOKEN_COUNT, config.width))
+        self.whole_board_embedding = None
+        self.hand_counts = _HandCounts() if config.whole_board_channels or config.hand_count_broadcast else None
+        if config.whole_board_channels:
+            self.token_embedding = self.position_embedding = None
+            self.whole_board_embedding = _WholeBoardEmbedding(config)
+        else:
+            self.token_embedding = nn.Embedding(VOCAB_SIZE, config.width)
+            self.position_embedding = nn.Parameter(torch.empty(TOKEN_COUNT, config.width))
         self.blocks = nn.ModuleList(
             _NestedBlock(config, attention_backend) if config.nested_blocks else EncoderBlock(
                 config, attention_backend, defer_options=True, ffn_only=i in config.ffn_only_layers,
             )
             for i in range(config.layers)
         )
-        self.final_norm = _norm(config)
-        self.policy_head = nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias)
-        self.value_head = nn.Sequential(
-            nn.Linear(config.width, config.width, bias=config.linear_bias),
-            nn.GELU(),
-            nn.Linear(config.width, 81 if config.hl_gauss else 1, bias=config.linear_bias),
-        )
+        self.final_norm = _norm(config) if config.norm_placement == "pre" else None
+        self.policy_head = (FromToPolicyHead(config) if config.from_to_policy else
+                            nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias))
+        outputs = 81 if config.hl_gauss else 1
+        if config.value_square_channels:
+            self.value_head = nn.Sequential(
+                nn.Linear(config.width, config.value_square_channels, bias=config.linear_bias),
+                _activation(config.dense_activation), nn.Flatten(),
+                nn.Linear(SQUARE_COUNT * config.value_square_channels, 128, bias=config.linear_bias),
+                _activation(config.dense_activation), nn.Linear(128, outputs, bias=config.linear_bias),
+            )
+        else:
+            self.value_head = _context_head(config, outputs)
         if config.loop_steps:
             self.step_embedding = nn.Parameter(torch.empty(5, config.width))
             nn.init.normal_(self.step_embedding, std=0.02)
-        nn.init.normal_(self.token_embedding.weight, std=0.02)
-        nn.init.normal_(self.position_embedding, std=0.02)
+        if self.token_embedding is not None:
+            nn.init.normal_(self.token_embedding.weight, std=0.02)
+            nn.init.normal_(self.position_embedding, std=0.02)
         if config.packed_qkv:
             for attention in self._attentions():
                 attention.pack_qkv()
@@ -593,8 +810,8 @@ class SquareTransformer(nn.Module):
         self.opponent_policy_head = (
             nn.Linear(config.width, POLICY_CHANNELS, bias=config.linear_bias) if config.opponent_policy_head else None
         )
-        self.moves_left_head = _context_head(config.width, 1, config.linear_bias) if config.moves_left_head else None
-        self.game_end_head = _context_head(config.width, GAME_END_OUTPUTS, config.linear_bias) if config.game_end_head else None
+        self.moves_left_head = _context_head(config, 1) if config.moves_left_head else None
+        self.game_end_head = _context_head(config, GAME_END_OUTPUTS) if config.game_end_head else None
         # 0 から始め、有効にした直後の出力を追加特徴の無い構成と同じにする。
         self.square_feature_projection: nn.Linear | None = None
         if config.attack_features:
@@ -611,7 +828,7 @@ class SquareTransformer(nn.Module):
             self.register_buffer("feature_between", between.clone(), persistent=False)
         # 既存の重みの後に作り、無効のときの初期値と state_dict を変えない。
         self.policy_hidden = (
-            nn.Sequential(nn.Linear(config.width, config.width, bias=config.linear_bias), nn.GELU())
+            nn.Sequential(nn.Linear(config.width, config.width, bias=config.linear_bias), _activation(config.dense_activation))
             if config.policy_hidden_layer else None
         )
         self.input_conv = InputConv(config.width, config.input_conv_kernel) if config.input_conv_kernel else None
@@ -619,6 +836,58 @@ class SquareTransformer(nn.Module):
         # 追加の射影で既存の重みの乱数列をずらさない。
         for block in self._encoders():
             block._init_options(config)
+
+        self.smolgen_projection = None
+        if config.smolgen_shared_projection:
+            self.smolgen_projection = nn.Linear(config.smolgen_codes, config.encoder_tokens ** 2, bias=False)
+            nn.init.zeros_(self.smolgen_projection.weight)
+        if config.weight_init == "fan_avg":
+            self._initialize_fan_avg()
+        self.hand_feature_projection = None
+        if config.hand_count_broadcast:
+            self.hand_feature_projection = nn.Linear(_HAND_FEATURES, config.width, bias=False)
+            nn.init.zeros_(self.hand_feature_projection.weight)
+            mask = (torch.arange(TOKEN_COUNT) < SQUARE_COUNT).float().view(1, TOKEN_COUNT, 1)
+            self.register_buffer("square_mask", mask, persistent=False)
+
+    @torch.no_grad()
+    def _initialize_fan_avg(self) -> None:
+        beta = (8 * self.config.layers) ** -0.25 if self.config.residual_depth_scaling else 1.0
+
+        def normal(weight, factor=1.0):
+            std = math.sqrt(factor * 2 / sum(weight.shape)) / 0.87962566
+            nn.init.trunc_normal_(weight, std=std, a=-2 * std, b=2 * std)
+
+        uniform = {self.smolgen_projection}
+        if self.whole_board_embedding is not None:
+            uniform.add(self.whole_board_embedding.dense)
+        scaled = set()
+        projections = set()
+        for module in self.modules():
+            if isinstance(module, _Smolgen):
+                uniform.update(module.children())
+            elif isinstance(module, FeedForward):
+                scaled.update((module.expand, module.gate, module.project))
+            elif isinstance(module, SelfAttention):
+                scaled.add(module.output)
+                if module.qkv is None:
+                    layers = (module.query, module.key, module.value)
+                    projections.update(layers)
+                    weights = [layer.weight for layer in layers]
+                else:
+                    projections.add(module.qkv)
+                    weights = module.qkv.weight.chunk(3)
+                for weight, factor in zip(weights, (1.0, 1.0, beta), strict=True):
+                    normal(weight, factor)
+        for layer in self.modules():
+            if not isinstance(layer, nn.Linear) or layer in (self.square_feature_projection, self.position_feature_projection):
+                continue
+            if layer.bias is not None:
+                nn.init.zeros_(layer.bias)
+            if layer in uniform:
+                nn.init.xavier_uniform_(layer.weight)
+            elif layer not in projections:
+                normal(layer.weight, beta if layer in scaled else 1.0)
 
     def _encoders(self):
         for block in self.blocks:
@@ -637,8 +906,11 @@ class SquareTransformer(nn.Module):
             width = self.config.input_width
             if tokens.dim() != 2 or tokens.shape[1] != width:
                 raise ValueError(f"tokens must have shape [B, {width}]")
+        if self.whole_board_embedding is not None:
+            hand = self.hand_counts(tokens, self.whole_board_embedding.dense.weight.dtype)
+            return self.whole_board_embedding(tokens, hand)
         if not (self.config.attack_features or self.config.position_features):
-            return self._finish_embedding(self.token_embedding(tokens) + self.position_embedding)
+            return self._finish_embedding(self.token_embedding(tokens) + self.position_embedding, tokens)
         position = squares = None
         with torch.no_grad(), torch.autocast(tokens.device.type, enabled=False):
             board = tokens[:, :TOKEN_COUNT]
@@ -649,9 +921,12 @@ class SquareTransformer(nn.Module):
                 position = token_features.position_features(board, tokens[:, TOKEN_COUNT:], attacks)
             if self.config.attack_features:
                 squares = token_features.square_features(board, attacks)
-        return self._finish_embedding(self._embed_features(tokens[:, :TOKEN_COUNT], position, squares))
+        return self._finish_embedding(self._embed_features(tokens[:, :TOKEN_COUNT], position, squares), tokens)
 
-    def _finish_embedding(self, x: torch.Tensor) -> torch.Tensor:
+    def _finish_embedding(self, x: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
+        if self.hand_feature_projection is not None:
+            counts = self.hand_counts(tokens, self.hand_feature_projection.weight.dtype)
+            x = x + self.hand_feature_projection(counts)[:, None] * self.square_mask
         if self.input_conv is not None:
             x = self.input_conv(x)
         if not self.config.hand_token_pool:
@@ -676,6 +951,8 @@ class SquareTransformer(nn.Module):
     def forward_rows(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """engine と同じ u8 の行 ``[B, row_width]`` から policy logit と value logit を返す。"""
         tokens = rows[:, :TOKEN_COUNT].long()
+        if self.whole_board_embedding is not None:
+            return self(tokens)
         offset = TOKEN_COUNT
         position = squares = None
         if self.config.position_features:
@@ -683,10 +960,18 @@ class SquareTransformer(nn.Module):
             offset += token_features.POSITION_FEATURES
         if self.config.attack_features:
             squares = rows[:, offset:].reshape(-1, SQUARE_COUNT, token_features.SQUARE_FEATURES)
-        x = self._finish_embedding(self._embed_features(tokens, position, squares))
-        return self._readout(self._run_blocks(x))
+        x = self._finish_embedding(self._embed_features(tokens, position, squares), tokens)
+        return self._readout(self._run_blocks(x), tokens)
 
-    def _policy_logits(self, x: torch.Tensor) -> torch.Tensor:
+    def policy_progress_parameter(self) -> nn.Parameter:
+        """方策の更新回数を読む重み。"""
+        return self.policy_head.query.weight if self.config.from_to_policy else self.policy_head.weight
+
+    def _policy_logits(self, x: torch.Tensor, tokens: torch.Tensor | None = None) -> torch.Tensor:
+        if self.config.from_to_policy:
+            if tokens is None:
+                raise ValueError("from_to_policy requires tokens")
+            return self.policy_head(x, tokens)
         squares = x[:, :SQUARE_COUNT]
         if self.policy_hidden is not None:
             squares = self.policy_hidden(squares)
@@ -694,10 +979,12 @@ class SquareTransformer(nn.Module):
 
     def _value_logits(self, x: torch.Tensor) -> torch.Tensor:
         """平滑化前の価値 logit。"""
+        if self.config.value_square_channels:
+            return self.value_head(x[:, :SQUARE_COUNT])
         return self.value_head(x.mean(dim=1) if self.config.value_mean_readout else x[:, self.config.encoder_tokens - 1])
 
-    def _readout(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        policy = self._policy_logits(x)
+    def _readout(self, x: torch.Tensor, tokens: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        policy = self._policy_logits(x, tokens)
         value = self._value_logits(x)
         if self.config.hl_gauss:
             centers = (torch.arange(81, device=value.device, dtype=torch.float32) + 0.5) / 81
@@ -707,7 +994,7 @@ class SquareTransformer(nn.Module):
 
     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``tokens`` は int64 の ``[B, 96]``。``([B, 2187] policy logit, [B, 1] value logit)`` を返す。"""
-        return self._readout(self._encode(tokens))
+        return self._readout(self._encode(tokens), tokens)
 
     def _encode(self, tokens: torch.Tensor) -> torch.Tensor:
         return self._run_blocks(self._embed(tokens))
@@ -729,19 +1016,19 @@ class SquareTransformer(nn.Module):
                         exits.append(output)
             return output
         for block in self.blocks:
-            x = block(x)
-        return self.final_norm(x)
+            x = block(x) if self.smolgen_projection is None else block(x, self.smolgen_projection)
+        return x if self.final_norm is None else self.final_norm(x)
 
     def training_exits(self, tokens: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """各出口の方策と平滑化前の価値 logit。"""
         exits = []
         last = self._run_blocks(self._embed(tokens), exits)
-        return [(self._policy_logits(x), self._value_logits(x)) for x in exits or [last]]
+        return [(self._policy_logits(x, tokens), self._value_logits(x)) for x in exits or [last]]
 
     def forward_with_soft_policy(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """主方策・価値と同じ盤面表現から補助方策の logit を返す。"""
         x = self._encode(tokens)
-        policy, value = self._readout(x)
+        policy, value = self._readout(x, tokens)
         return policy, value, flatten_policy(self.soft_policy_head(x[:, :SQUARE_COUNT]))
 
     def forward_with_auxiliary(
@@ -753,7 +1040,7 @@ class SquareTransformer(nn.Module):
         ``[B, 2]`` の logit。
         """
         x = self._encode(tokens)
-        policy, value = self._readout(x)
+        policy, value = self._readout(x, tokens)
         squares, context = x[:, :SQUARE_COUNT], x[:, self.config.encoder_tokens - 1]
         outputs = {}
         if self.soft_policy_head is not None:
@@ -794,7 +1081,9 @@ class SquareTransformer(nn.Module):
 
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         """2 次元以上でも weight decay を掛けない位置の parameter。"""
-        positions = [self.position_embedding]
+        positions = [] if self.position_embedding is None else [self.position_embedding]
+        if self.whole_board_embedding is not None:
+            positions.extend((self.whole_board_embedding.mult_gate, self.whole_board_embedding.add_gate))
         if self.config.loop_steps:
             positions.append(self.step_embedding)
         return [*positions, *self.relative_position_parameters(), *self.rotary_position_parameters()]
@@ -810,7 +1099,9 @@ class SquareTransformer(nn.Module):
         position_ids = {id(parameter) for parameter in (*relative_position, *rotary_position)}
         attention: list[nn.Parameter] = []
         ffn: list[nn.Parameter] = []
-        norm: list[nn.Parameter] = list(self.final_norm.parameters())
+        norm = [] if self.final_norm is None else list(self.final_norm.parameters())
+        if self.smolgen_projection is not None:
+            attention.extend(self.smolgen_projection.parameters())
         for block in self.blocks:
             if isinstance(block, _NestedBlock):
                 ffn.extend(block.down.parameters())
@@ -823,17 +1114,27 @@ class SquareTransformer(nn.Module):
                 norm.extend(block.attention_norm.parameters())
             ffn.extend(block.ffn.parameters())
             norm.extend(block.ffn_norm.parameters())
-        groups = {
-            "token_embedding": [self.token_embedding.weight],
-            "position_embedding": [self.position_embedding] + ([self.step_embedding] if self.config.loop_steps else []),
+        groups = {}
+        board = self.whole_board_embedding
+        if board is None:
+            groups["token_embedding"] = [self.token_embedding.weight]
+            groups["position_embedding"] = [self.position_embedding] + ([self.step_embedding] if self.config.loop_steps else [])
+        else:
+            groups["whole_board_embedding"] = [
+                *board.dense.parameters(), *board.square.parameters(), board.mult_gate, board.add_gate,
+            ]
+            ffn.extend(board.ffn.parameters())
+            norm.extend(board.norm.parameters())
+            norm.extend(board.ffn_norm.parameters())
+        groups.update({
             "attention": attention,
             "ffn": ffn,
             "norm": norm,
             "policy_head": self.policy_parameters(),
             "value_head": list(self.value_head.parameters()),
-        }
-        features = [layer.weight for layer in (self.square_feature_projection, self.position_feature_projection)
-                    if layer is not None]
+        })
+        projections = (self.square_feature_projection, self.position_feature_projection, self.hand_feature_projection)
+        features = [layer.weight for layer in projections if layer is not None]
         if features:
             groups["input_features"] = features
         if self.input_conv is not None:

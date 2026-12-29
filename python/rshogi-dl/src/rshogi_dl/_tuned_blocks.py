@@ -6,8 +6,8 @@ from functools import partial
 import torch
 
 from .contract import TOKEN_COUNT
-from .model import FeedForward, SelfAttention, SquareTransformer
-from ._residual_norm import compiled_residual_forward
+from .model import FeedForward, SelfAttention, SquareTransformer, _scaled
+from ._residual_norm import _attention, compiled_residual_forward, run_post_norm_blocks
 
 
 def tuned_training_forward(
@@ -30,15 +30,17 @@ def tuned_training_forward(
             return None
         tuned = torch.compile(operation, fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
 
-        def execute(layer, inputs):
+        def execute(layer, inputs, *args):
             if inputs.shape[0] == batch_size:
-                return tuned(layer, inputs)
-            return layer(inputs)
+                return tuned(layer, inputs, *args)
+            return layer(inputs, *args)
 
         return execute
 
     ffn_forward = FeedForward.forward
     if fuse_ffn_expand_bias_gradient:
+        if model.config.ffn_activation != "gelu" or model.config.encoder_tokens != TOKEN_COUNT:
+            raise ValueError("fuse_ffn_expand_bias_gradient requires GELU and 96 encoder tokens")
         try:
             from ._ffn_expand_bias import fused_ffn_forward, gelu_derivative_table
         except ImportError as error:
@@ -49,6 +51,8 @@ def tuned_training_forward(
     run_ffn = select_forward(ffn_forward, compile_ffn)
     attention_operation = SelfAttention.forward
     if fuse_packed_attention:
+        if model.config.smolgen or model.config.gated_attention:
+            raise ValueError("fuse_packed_attention does not support smolgen or gated_attention")
         if model.config.encoder_tokens != TOKEN_COUNT:
             raise ValueError(f"fuse_packed_attention requires {TOKEN_COUNT} encoder tokens")
         try:
@@ -75,18 +79,21 @@ def tuned_training_forward(
             fuse_final_residual_norm=fuse_final_residual_norm,
         )
 
+    scale = model.config.update_scale
+    if model.config.norm_placement == "post":
+        return run_post_norm_blocks(model, run_attention, run_ffn, compile_norm=False,
+                                    residual_scale=1.0, update_scale=scale)
+
     def forward(tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         residual = model._embed(tokens)
         for block in model.blocks:
             if block.attention is not None:
                 attention_input = block.attention_norm(residual)
-                attention = (
-                    block.attention(attention_input) if run_attention is None else run_attention(block.attention, attention_input)
-                )
-                residual = residual + attention
+                attention = _attention(model, run_attention, block.attention, attention_input)
+                residual = residual + _scaled(attention, scale)
             ffn_input = block.ffn_norm(residual)
             update = block.ffn(ffn_input) if run_ffn is None else run_ffn(block.ffn, ffn_input)
-            residual = residual + update
-        return model._readout(model.final_norm(residual))
+            residual = residual + _scaled(update, scale)
+        return model._readout(model.final_norm(residual), tokens)
 
     return forward

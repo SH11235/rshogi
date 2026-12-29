@@ -329,7 +329,7 @@ def run_benchmark(
             step(next_batch())
         _synchronize(device)
         warmup_seconds = time.perf_counter() - warmup_started
-        updates_before = _optimizer_steps(optimizer, model.position_embedding)
+        updates_before = _optimizer_steps(optimizer, model.value_head[-1].weight)
         losses = torch.empty(config.steps, device=device)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -361,7 +361,7 @@ def run_benchmark(
         )
         if not parameters_finite:
             raise BenchmarkError("final parameters are not all finite")
-        updates = _optimizer_steps(optimizer, model.position_embedding) - updates_before
+        updates = _optimizer_steps(optimizer, model.value_head[-1].weight) - updates_before
         final_digest = _digest(model)
         with torch.no_grad(), _autocast(config):
             policy, value = model(diagnostic_batch.tokens)

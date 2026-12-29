@@ -635,7 +635,7 @@ def _update_progress(optimizer, model, progress) -> None:
     if isinstance(optimizer, TrainerSGD):
         progress["policy_optimizer_updates"] = optimizer.policy_updates
         return
-    policy = optimizer.state.get(model.policy_head.weight, {})
+    policy = optimizer.state.get(model.policy_progress_parameter(), {})
     progress["policy_optimizer_updates"] = int(policy["step"].item()) if "step" in policy else 0
 
 
@@ -979,7 +979,7 @@ def _initialize_weights(model: SquareTransformer, checkpoint_path: str | Path) -
     except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError, TypeError) as error:
         raise TrainingError(f"cannot load init_weights checkpoint {path}: {error}") from error
     # 入力の特徴だけを足した構成では元の重みをそのまま読み、新しい射影は 0 のまま始める。
-    without_features = replace(model.config, attack_features=False, position_features=False)
+    without_features = replace(model.config, attack_features=False, position_features=False, hand_count_broadcast=False)
     if checkpoint.model.config not in (model.config, without_features):
         raise TrainingError(f"init_weights checkpoint model config differs from the run model config: {path}")
     missing, unexpected = model.load_state_dict(checkpoint.model.state_dict(), strict=False)
@@ -1048,8 +1048,15 @@ def run_training(
         raise TrainingError("cuda-graph-fused-norm requires LayerNorm, not rmsnorm")
     if config.fuse_packed_attention and (model_config.smolgen or model_config.gated_attention):
         raise TrainingError("fuse_packed_attention does not support smolgen or gated_attention")
-    if config.fuse_ffn_expand_bias_gradient and model_config.ffn_activation == "swiglu":
-        raise TrainingError("fuse_ffn_expand_bias_gradient does not support swiglu")
+    if model_config.norm_placement == "post" and (
+        config.fuse_norm_cast or config.fuse_attention_residual_norm
+        or config.fuse_ffn_residual_norm or config.fuse_final_residual_norm
+    ):
+        raise TrainingError("post-norm cannot be combined with fuse_norm_cast or fuse_*_residual_norm")
+    if config.fuse_ffn_expand_bias_gradient and model_config.ffn_activation != "gelu":
+        raise TrainingError(f"fuse_ffn_expand_bias_gradient does not support {model_config.ffn_activation}")
+    if model_config.whole_board_channels and (config.fuse_packed_attention or config.fuse_ffn_expand_bias_gradient):
+        raise TrainingError("whole_board_channels cannot be combined with fuse_packed_attention or fuse_ffn_expand_bias_gradient")
     if not model_config.linear_bias:
         for option in ("fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient"):
             if getattr(config, option):

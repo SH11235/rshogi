@@ -419,7 +419,7 @@ manifest の `dataset_content_sha256` は、shard 順の metadata digest（各�
 
 ## モデル
 
-token の埋め込み (語彙 121) と位置の埋め込み (96) を足し、pre-LayerNorm の encoder を通します。
+既定では token の埋め込み (語彙 121) と位置の埋め込み (96) を足し、pre-LayerNorm の encoder を通します。
 既定の attention は全 96 token 間の双方向です。既定の構成は畳み込みを使いません
 (`--model-config` の `ffn_depthwise_conv_kernel` で FFN に盤上の畳み込みを足せます)。
 
@@ -433,7 +433,7 @@ token の埋め込み (語彙 121) と位置の埋め込み (96) を足し、pre
 - value: 末尾の手番 token から 1 個の logit を出します。学習時は logit のまま BCE に渡し、ONNX では
   sigmoid を付けて `[0, 1]` にします。
 - 既定で無効の読み出し・入力の設定 (`--model-config`): `value_mean_readout` は value を encoder の全 token の平均から
-  読みます。`policy_hidden_layer` は policy の線形層の前に幅を保つ線形層と GELU を挟みます。
+  読みます。`policy_hidden_layer` は policy の線形層の前に幅を保つ線形層と `dense_activation`（既定は GELU）を挟みます。
   `input_conv_kernel` (K) は埋め込みの後のマス token を 9×9 に並べ、全 channel の K×K の畳み込みを残差として
   足してから encoder に入れます。どれも出力の形は変わりません。
 - loss: policy は合法手の中だけで softmax を取る soft-target cross entropy (`policy` が `null` で
@@ -537,11 +537,11 @@ python -m rshogi_dl.trainer \
 | `--sgd-momentum M` / `--sgd-nesterov` | SGD の momentum（0以上1未満、既定0）と Nesterov 加速。Nesterov 加速には正の momentum が必要 |
 | `--clip-grad-norm N` | 逆伝播後に全パラメータの勾配を L2 ノルム N でクリップ。0 で無効 |
 | `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。ONNX は主方策と価値の 2 出力。 |
-| `--model-config` の `"ffn_only_layers": [2, 4, 6]` | 指定した層から attention とその直前の正規化を除き、FFN とその正規化・残差加算だけを残す。層番号は 0 始まりで重複なく昇順に並べ、少なくとも 1 層は attention を残す。`nested_blocks`、`loop_steps`、モデルの拡張とは併用できない。既定は空配列で無効 |
+| `--model-config` の `"ffn_only_layers": [2, 4, 6]` | 指定した層から attention と対になる正規化を除き、FFN とその正規化・残差加算だけを残す。層番号は 0 始まりで重複なく昇順に並べ、少なくとも 1 層は attention を残す。`nested_blocks`、`loop_steps`、モデルの拡張とは併用できない。既定は空配列で無効 |
 | `--model-config` の `"hand_token_pool": true` | 埋め込みと入力畳み込みの後で持駒の 7 token を自分と相手で別々に合計し、それぞれ 1 token にまとめる。入力は変えず、encoder は盤上 81、持駒 2、手番 1 の 84 token を使う。`relative_position_bias`、`rotary_position_2d`、`move_geometry_bias`、`smolgen`、`nested_blocks`、`loop_steps`、`--fuse-packed-attention`、`--fuse-ffn-expand-bias-gradient` とこれらに依存する設定は併用できない。既定は無効 |
 | `--model-config` の `"ffn_depthwise_conv_kernel": K` | FFN の活性化の後の中間層を 9×9 の盤に並べ、channel ごとの K×K の畳み込み (bias なし、盤の外は 0) を掛けてから射影する。K は 17 以下の奇数、0 (既定) で無効。持駒・手番の token は畳み込まない。重みは中央だけ 1 の恒等写像から始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-ffn-expand-bias-gradient` とは併用できない。ONNX では層ごとに Conv が 1 個 |
 | `--model-config` の `"value_mean_readout": true` | value head の入力を末尾の手番 token から encoder の全 token の平均に替える。重みの形は変わらない。既定は無効 |
-| `--model-config` の `"policy_hidden_layer": true` | policy の線形層 (`policy_head`) の前に、マスごとの幅 → 幅の線形層と GELU (`policy_hidden`) を挟む。`policy_hidden` は `policy_head` の群に入り、方策教師の無い更新では勾配を持たない。Muon では AdamW 側で更新する。`expand` とは併用できない。既定は無効 |
+| `--model-config` の `"policy_hidden_layer": true` | policy の線形層 (`policy_head`) の前に、マスごとの幅 → 幅の線形層と `dense_activation`（既定は GELU） (`policy_hidden`) を挟む。`policy_hidden` は `policy_head` の群に入り、方策教師の無い更新では勾配を持たない。Muon では AdamW 側で更新する。`expand` とは併用できない。既定は無効 |
 | `--model-config` の `"input_conv_kernel": K` | 埋め込み (追加の特徴を含む) の後、最初の層の前にマス token を 9×9 に並べ、全 channel の K×K の畳み込み (bias なし、盤の外は 0) を残差として足す。持駒・手番の token は通さない。K は 9 以下の奇数、0 (既定) で無効。重みは 0 から始めるので、有効にした直後の出力は畳み込みの無い構成と同じ。重みは `input_conv` の群に入り、Muon では AdamW 側で更新する。`expand` とは併用できない。ONNX では Conv が 1 個増える |
 | `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの筋・段 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに筋方向と段方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプションとは併用できない。既定は無効 |
 | `--model-config` の `"opponent_policy_head": true`・`"moves_left_head": true`・`"game_end_head": true` | 学習用の補助出力を、それぞれ相手の次の手（2187 ラベル、次の手番の側の向き）・終局までの手数・千日手と入玉宣言で終わるかとして追加する。既定は無効。教師は `auxiliary_targets` の HCPE3 ストリームか `--auxiliary-targets` の shard が必要で、次の手や対局の情報が無い行（最後の手、PSV の行）は損失から外す。ONNX は主方策と価値の 2 出力。ブロック単位のコンパイル・融合 forward とは併用できない |
@@ -576,12 +576,37 @@ Q・K・V の連結の有無で重みのキーが変わるため、再開時に�
 
 | 項目 | 既定値 | 効果 |
 | --- | --- | --- |
-| `smolgen` | `false` | 全 96 token からヘッド別の 96×96 の値を生成し、softmax の直前に加算。最終射影は 0 から学習する |
-| `ffn_activation` | `"gelu"` | `"swiglu"` では up に SiLU(gate) を掛ける。up と gate の両方に `ffn_width` を使うため、FFN のパラメータ数と計算量は GELU の約 1.5 倍。同じ計算量で比べるなら `ffn_width` を 2/3 にする |
+| `smolgen` | `false` | 全 token からヘッドごとに token 間のスコアを生成し、softmax の直前に加算。最終射影の初期値は `fan_in_uniform` では 0 |
+| `ffn_activation` | `"gelu"` | `"mish"` で Mish を使う。`"swiglu"` では up に SiLU(gate) を掛ける。up と gate の両方に `ffn_width` を使うため、FFN のパラメータ数と計算量は GELU の約 1.5 倍。同じ計算量で比べるなら `ffn_width` を 2/3 にする |
 | `norm` | `"layernorm"` | `"rmsnorm"` で幹の正規化を RMSNorm にする。`--ort-fusion` との併用は不可。Q と K の正規化は `qk_norm` で別に指定する |
 | `linear_bias` | `true` | `false` で出力ヘッドを含む全線形層から学習する bias を除く |
 | `gated_attention` | `false` | 出力射影の前に、各 query の入力から求めた sigmoid ゲートを各ヘッドの SDPA 出力に要素ごとに掛ける。通常の線形層の初期化を使い、固定オフセットを加えないため、有効にした直後から出力が変わる |
 | `nested_blocks` | `0` | `2` または `3` で各層の残差経路内に指定個数のブロックを置く。ヘッド数を保ち、幹と FFN の幅を半分にする。元のヘッド幅と FFN 幅は偶数、2 次元回転を併用する場合は元のヘッド幅が 8 の倍数であること |
+| `dense_activation` | `"gelu"` | 盤全体の埋め込み、方策と価値、補助ヘッドの活性化。`"mish"` も選べる。FFN は別に設定し、smolgen は SiLU 固定 |
+| `norm_placement` | `"pre"` | `"post"` では attention と FFN の各残差加算後に正規化し、幹の末尾の正規化を省く |
+| `norm_epsilon` | `1e-5` | 全 LayerNorm の ε。0 より大きく 1 未満の浮動小数。`rmsnorm` では変更不可 |
+| `residual_depth_scaling` | `false` | 各更新に (2 × 層数) の −1/4 乗を掛け、V・attention 出力・FFN の初期分散に (8 × 層数) の −1/4 乗を掛ける。`fan_avg` が必要 |
+| `weight_init` | `"fan_in_uniform"` | `"fan_avg"` では線形層を入出力幅に応じた切断正規分布で初期化。盤全体の射影と smolgen は一様分布、bias と追加特徴の射影は 0 |
+| `whole_board_channels` | `0` | 正なら盤上の駒と持駒を全マス分に射影し、各マスの駒・持駒・手番と連結。マスごとのゲートと FFN を通して 81 token にする。値は射影後のマスごとの幅 |
+| `hand_count_broadcast` | `false` | 両者の持駒を枚数のしきい値で 76 次元に表し、0 初期化の線形層を通して全マスに加算。歩は 18 枚まで区別。持駒と手番には加算せず、入力畳み込みと持駒の集約より前に適用 |
+| `smolgen_channels` / `smolgen_hidden` / `smolgen_codes` | `4` / `64` / `16` | token ごとの圧縮幅、中間幅、ヘッドごとの射影前の幅。いずれも正の整数 |
+| `smolgen_norm` | `false` | smolgen の各 SiLU の後に LayerNorm を掛ける |
+| `smolgen_shared_projection` | `false` | smolgen の最後の射影を全層で共有 |
+| `value_square_channels` | `0` | 正なら各マスを指定幅に写し、81 マスを連結して幅 128 の中間層を通す。`value_mean_readout` と併用不可 |
+| `from_to_policy` | `false` | 移動先から各方向を見て最初の駒との内積を使い、成りには移動先ごとの補正を加える。打ちは持駒との内積、81・84 token では移動先の射影。`policy_hidden_layer` と併用不可 |
+
+`whole_board_channels` を使う場合も入力は 96 token です。`value_square_channels` を正にするか
+`value_mean_readout` を有効にしてください。`attack_features`、`position_features`、`hand_token_pool`、
+`hand_count_broadcast`、`input_conv_kernel`、`relative_position_bias`、`rotary_position_2d`、
+`move_geometry_bias`、`moves_left_head`、`game_end_head` と、96 token 固定の
+`--fuse-packed-attention`、`--fuse-ffn-expand-bias-gradient` は使えません。
+
+`smolgen_*` の変更には `smolgen` が必要です。共有射影、盤全体の埋め込み、post-norm、
+`residual_depth_scaling` はそれぞれ `loop_steps`、`nested_blocks` と併用できません。
+Mish と post-norm は `--compile-ffn`、`--compile-attention`、`cuda-graph-fused-norm` に対応します。
+post-norm では `--fuse-norm-cast` と `--fuse-*-residual-norm` を無効にしてください。
+`expand` は持駒の加算に対応します。Mish や、この表の `dense_activation` 以降で
+`hand_count_broadcast` 以外の設定を変更した構成には対応しません。
 
 補助方策の目標は、合法手内で正規化した教師確率 `p` に対し、各合法手で
 `q_i = (p_i + 1e-7)^(1/4) / Σ合法手 (p_j + 1e-7)^(1/4)` とする。

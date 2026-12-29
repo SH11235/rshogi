@@ -183,7 +183,7 @@ class TrainerSGD(torch.optim.SGD):
             nesterov=nesterov, fused=False,
         )
         self._value_parameter = model.value_head[-1].weight
-        self._policy_parameter = model.policy_head.weight
+        self._policy_parameter = model.policy_progress_parameter()
         self.updates = 0
         self.policy_updates = 0
 
