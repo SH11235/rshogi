@@ -419,7 +419,7 @@ manifest の `dataset_content_sha256` は、shard 順の metadata digest（各�
 
 ## モデル
 
-token の埋め込み (語彙 121) と位置の埋め込み (96) を足し、pre-LayerNorm の encoder を通します。
+既定では token の埋め込み (語彙 121) と位置の埋め込み (96) を足し、pre-LayerNorm の encoder を通します。
 既定の attention は全 96 token 間の双方向です。既定の構成は畳み込みを使いません
 (`--model-config` の `ffn_depthwise_conv_kernel` で FFN に盤上の畳み込みを足せます)。
 
@@ -433,7 +433,7 @@ token の埋め込み (語彙 121) と位置の埋め込み (96) を足し、pre
 - value: 末尾の手番 token から 1 個の logit を出します。学習時は logit のまま BCE に渡し、ONNX では
   sigmoid を付けて `[0, 1]` にします。
 - 既定で無効の読み出し・入力の設定 (`--model-config`): `value_mean_readout` は value を encoder の全 token の平均から
-  読みます。`policy_hidden_layer` は policy の線形層の前に幅を保つ線形層と GELU を挟みます。
+  読みます。`policy_hidden_layer` は policy の線形層の前に幅を保つ線形層と `dense_activation`（既定は GELU）を挟みます。
   `input_conv_kernel` (K) は埋め込みの後のマス token を 9×9 に並べ、全 channel の K×K の畳み込みを残差として
   足してから encoder に入れます。どれも出力の形は変わりません。
 - loss: policy は合法手の中だけで softmax を取る soft-target cross entropy (`policy` が `null` で
@@ -508,25 +508,25 @@ python -m rshogi_dl.trainer \
 | `--gradient-accumulation-steps` | 1更新試行あたりのmicro-batch数。1..64、既定1。`--batch-size` を割り切る値。例えば4096行を16分割すると256行ずつ順逆伝播する |
 | `--config` | モデルのプリセット。`initial` または `test` |
 | `--model-config` | `layers`、`width`、`heads`、`ffn_width` を含む JSON object。`"packed_qkv": true` で Q・K・V の射影を1回の線形演算にまとめる。`"qk_norm": true` で注意の内積の前に Q と K をヘッドごとに RMS で割り、学習する重み（Q 用・K 用それぞれヘッドの次元の長さ、全ヘッド共通、初期値 1）を掛ける。この重みが注意のスコアの上限を決めるので、正の weight decay と使うときは `--selective-weight-decay` で外す。連結 Q・K・V の bias 勾配の融合（`--fuse-packed-qkv-bias-gradient`）は `qk_norm` では使われず、通常の packed attention で計算する。`"relative_position_bias": true` で、盤上の 2 マスの筋の差・段の差（17×17 = 289 通り）で引く値を注意の softmax 前のスコアに足す。値は層ごと・ヘッドごとに学習し（初期値は標準偏差 0.02 の切断正規分布）、持駒・手番の token との組には足さない。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプション（`--fuse-packed-attention-backward`、`--tile-packed-attention-*`、`--fuse-packed-qkv-bias-gradient`）は加算の無いスコアを前提にするので併用できない。ONNX では層ごとに定数の加算 1 個になる |
-| `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込み・相対位置バイアスの表・回転の周波数・FFN の盤上の畳み込みの重みに weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
+| `--selective-weight-decay` | 1 次元以下の parameter（bias・正規化の重み・Q と K の正規化の重み）と位置埋め込み・盤全体の埋め込みの乗算ゲートと加算ゲート・相対位置バイアスの表・回転の周波数・FFN の盤上の畳み込みの重みに weight decay を掛けない。AdamW か Muon で、正の `--weight-decay` と併用する |
 | `--attention-backend` | `explicit` / `sdpa`。既定explicit |
 | `--execution` | `eager` / `compile` / `cuda-graph` / `cuda-graph-fused-norm`。既定eager。compileとgraph記録の初回費用も学習時間に含む |
 | `--compile-mode` | `default` / `reduce-overhead` / `max-autotune` / `max-autotune-no-cudagraphs`。既定default。非defaultはcompile時だけ指定可 |
 | `--compile-ffn` | 学習時の満杯batchでFFNのCUDA kernelを探索。既定は無効 |
-| `--fuse-ffn-expand-bias-gradient` | FFNのGELU逆伝播に展開射影のbias勾配の部分和を融合する。幅256・FFN幅1024・micro-batch256で、`--compile-ffn` と `--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-ffn-expand-bias-gradient` | FFNのGELU逆伝播に展開射影のbias勾配の部分和を融合する。幅256・FFN幅1024・micro-batch256で、`--compile-ffn` と `--fuse-norm-cast` が必要。`linear_bias=true` と GELU が必要で、入れ子と FFN 内の畳み込みには使えない。丸め順が変わる場合がある。既定は無効 |
 | `--lookup-ffn-gelu-derivative` | FFN逆伝播でBF16の入力に対応するGELU微分をFP32の表から読む。`--fuse-ffn-expand-bias-gradient` が必要で、表に256 KiBのGPUメモリを使う。既定は無効 |
 | `--compile-attention` | 学習時の満杯batchでAttentionの射影を含む演算のCUDA kernelを探索。既定は無効 |
-| `--fuse-norm-cast` | attention残差側のLayerNormの出力を同じ処理内でBF16にする。既定は無効 |
-| `--fuse-attention-residual-norm` | 幅128、192、224、256のAttention残差加算とLayerNormの順伝播・逆伝播にCUDA Tritonを使う。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
-| `--fuse-final-residual-norm` | 幅128、192、224、256の最終FFN残差加算と出力LayerNormを順伝播・逆伝播で融合する。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
-| `--fuse-ffn-residual-norm` | 幅128、192、224、256の学習で、ブロック間のFFN残差加算とLayerNormの順伝播・逆伝播を融合する。既定は無効 |
+| `--fuse-norm-cast` | attention残差側のLayerNormまたはRMSNormの出力を同じ処理内でBF16にする。既定は無効 |
+| `--fuse-attention-residual-norm` | 幅128、192、224、256、320、384、512のAttention残差加算とLayerNormの順伝播・逆伝播にCUDA Tritonを使う。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-final-residual-norm` | 幅128、192、224、256、320、384、512の最終FFN残差加算と出力LayerNormを順伝播・逆伝播で融合する。`--fuse-norm-cast` が必要。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-ffn-residual-norm` | 幅128、192、224、256、320、384、512の学習で、ブロック間のFFN残差加算とLayerNormの順伝播・逆伝播を融合する。既定は無効 |
 | `--fuse-ffn-residual-norm-backward` | FFN残差LayerNormの入力勾配とweight・bias勾配の部分和を融合する。`--fuse-ffn-residual-norm` が必要。丸め順が変わる。既定は無効 |
-| `--fuse-packed-attention` | 連結QKV・ヘッド幅32・SDPAで、CUDA Graph学習のAttentionを融合する。NVIDIA CUDAとTritonが必要。既定は無効 |
+| `--fuse-packed-attention` | 連結 QKV・ヘッド幅 32・SDPA で Attention を融合する。NVIDIA CUDA、Triton、BF16、融合 AdamW、`cuda-graph` または `cuda-graph-fused-norm` が必要。`rotary_position_2d` と `gated_attention` は併用できる。`nested_blocks` では内側のヘッド幅が 32 であること。`smolgen`、`whole_board_channels`、`hand_token_pool`、`relative_position_bias`、`move_geometry_bias`、`loop_steps`、`hl_gauss`、補助出力（`soft_policy_head`、`opponent_policy_head`、`moves_left_head`、`game_end_head`）とは併用できない。既定は無効 |
 | `--fuse-packed-attention-backward` | Q・K・Vの勾配でAttentionのスコアを共有します。`--fuse-packed-attention`、Ampere以降、ブロック当たり64 KiB以上の共有メモリが必要。既定は無効 |
 | `--tile-packed-attention-backward` | 逆伝播で96トークンを64行と32行に分けてパディングを省きます。`--fuse-packed-attention-backward` が必要。丸め順が変わる場合があります。既定は無効 |
 | `--tile-packed-attention-short-key-first` | Attentionの逆伝播で32行側のK・V勾配を先に確定する。`--tile-packed-attention-backward` が必要。丸め順が変わる。既定は無効 |
 | `--tile-packed-attention-forward` | 順伝播で96トークンを64行と32行に分けてパディングを省きます。`--fuse-packed-attention` が必要。丸め順が変わる場合があります。既定は無効 |
-| `--fuse-packed-qkv-bias-gradient` | Attention逆伝播に連結QKV射影のbias勾配の部分和を融合する。幅256・micro-batch256・2層以上で、Attention順逆のタイル化、`--fuse-ffn-residual-norm`、`--compile-attention` が必要。先頭層と端数micro-batchは通常経路を使う。丸め順が変わる場合がある。既定は無効 |
+| `--fuse-packed-qkv-bias-gradient` | Attention逆伝播に連結QKV射影のbias勾配の部分和を融合する。幅256・micro-batch256・2層以上で、Attention順逆のタイル化、`--fuse-ffn-residual-norm`、`--compile-attention` が必要。`linear_bias=true` が必要で、入れ子・2 次元回転・`gated_attention` には使えない。先頭層と端数micro-batchは通常経路を使う。丸め順が変わる場合がある。既定は無効 |
 | `--prefetch-input` | CUDA Graph学習で次のbatchをCPUで先読みし、固定バッファ経由でGPUへ非同期転送する。既定は無効 |
 | `--save-input-state` | 比例混合の HCPE3 入力（PSV に混ぜる場合を含む）で、checkpoint の横に読み出しの状態を書く。再開時の読み捨てを省く。既定は無効。再開時にも切り替えられ、状態の file がある checkpoint からの再開では指定が無くても使う |
 | `--precision` | `fp32` / `tf32` / `fp16` / `bf16`。既定fp32。FP16はGradScalerを使用 |
@@ -537,13 +537,13 @@ python -m rshogi_dl.trainer \
 | `--sgd-momentum M` / `--sgd-nesterov` | SGD の momentum（0以上1未満、既定0）と Nesterov 加速。Nesterov 加速には正の momentum が必要 |
 | `--clip-grad-norm N` | 逆伝播後に全パラメータの勾配を L2 ノルム N でクリップ。0 で無効 |
 | `--model-config` の `"soft_policy_head": true` | 学習用の補助方策ヘッドを追加する。既定は無効。ONNX は主方策と価値の 2 出力。 |
-| `--model-config` の `"ffn_only_layers": [2, 4, 6]` | 指定した層から attention とその直前の正規化を除き、FFN とその正規化・残差加算だけを残す。層番号は 0 始まりで重複なく昇順に並べ、少なくとも 1 層は attention を残す。`nested_blocks`、`loop_steps`、モデルの拡張とは併用できない。既定は空配列で無効 |
+| `--model-config` の `"ffn_only_layers": [2, 4, 6]` | 指定した層から attention と対になる正規化を除き、FFN とその正規化・残差加算だけを残す。層番号は 0 始まりで重複なく昇順に並べ、少なくとも 1 層は attention を残す。`nested_blocks`、`loop_steps`、モデルの拡張とは併用できない。既定は空配列で無効 |
 | `--model-config` の `"hand_token_pool": true` | 埋め込みと入力畳み込みの後で持駒の 7 token を自分と相手で別々に合計し、それぞれ 1 token にまとめる。入力は変えず、encoder は盤上 81、持駒 2、手番 1 の 84 token を使う。`relative_position_bias`、`rotary_position_2d`、`move_geometry_bias`、`smolgen`、`nested_blocks`、`loop_steps`、`--fuse-packed-attention`、`--fuse-ffn-expand-bias-gradient` とこれらに依存する設定は併用できない。既定は無効 |
 | `--model-config` の `"ffn_depthwise_conv_kernel": K` | FFN の活性化の後の中間層を 9×9 の盤に並べ、channel ごとの K×K の畳み込み (bias なし、盤の外は 0) を掛けてから射影する。K は 17 以下の奇数、0 (既定) で無効。持駒・手番の token は畳み込まない。重みは中央だけ 1 の恒等写像から始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-ffn-expand-bias-gradient` とは併用できない。ONNX では層ごとに Conv が 1 個 |
 | `--model-config` の `"value_mean_readout": true` | value head の入力を末尾の手番 token から encoder の全 token の平均に替える。重みの形は変わらない。既定は無効 |
-| `--model-config` の `"policy_hidden_layer": true` | policy の線形層 (`policy_head`) の前に、マスごとの幅 → 幅の線形層と GELU (`policy_hidden`) を挟む。`policy_hidden` は `policy_head` の群に入り、方策教師の無い更新では勾配を持たない。Muon では AdamW 側で更新する。`expand` とは併用できない。既定は無効 |
+| `--model-config` の `"policy_hidden_layer": true` | policy の線形層 (`policy_head`) の前に、マスごとの幅 → 幅の線形層と `dense_activation`（既定は GELU） (`policy_hidden`) を挟む。`policy_hidden` は `policy_head` の群に入り、方策教師の無い更新では勾配を持たない。Muon では AdamW 側で更新する。`expand` とは併用できない。既定は無効 |
 | `--model-config` の `"input_conv_kernel": K` | 埋め込み (追加の特徴を含む) の後、最初の層の前にマス token を 9×9 に並べ、全 channel の K×K の畳み込み (bias なし、盤の外は 0) を残差として足す。持駒・手番の token は通さない。K は 9 以下の奇数、0 (既定) で無効。重みは 0 から始めるので、有効にした直後の出力は畳み込みの無い構成と同じ。重みは `input_conv` の群に入り、Muon では AdamW 側で更新する。`expand` とは併用できない。ONNX では Conv が 1 個増える |
-| `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの筋・段 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに筋方向と段方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-attention` とそれを前提にするオプションとは併用できない。既定は無効 |
+| `--model-config` の `"rotary_position_2d": true` | 注意の Q と K の次元の組を、マスの筋・段 (盤の中央が原点) と学習する周波数 (層・ヘッド・組ごとに筋方向と段方向の 2 つ) の内積の角度だけ回す。持駒・手番の token は回さない。ヘッドの幅は 4 の倍数が必要。周波数は組の半分を幾何級数の大きさでヘッドごとに向きを変えて、残り半分をそれと直交する向きに置いて始める。Muon では AdamW 側で更新し、`--selective-weight-decay` では weight decay を掛けない。`--fuse-packed-qkv-bias-gradient` とは併用できない。既定は無効 |
 | `--model-config` の `"opponent_policy_head": true`・`"moves_left_head": true`・`"game_end_head": true` | 学習用の補助出力を、それぞれ相手の次の手（2187 ラベル、次の手番の側の向き）・終局までの手数・千日手と入玉宣言で終わるかとして追加する。既定は無効。教師は `auxiliary_targets` の HCPE3 ストリームか `--auxiliary-targets` の shard が必要で、次の手や対局の情報が無い行（最後の手、PSV の行）は損失から外す。ONNX は主方策と価値の 2 出力。ブロック単位のコンパイル・融合 forward とは併用できない |
 | `--opponent-policy-loss-weight W`・`--moves-left-loss-weight W`・`--game-end-loss-weight W` | 補助出力の損失係数。既定はそれぞれ 0.15・0.1・0.1。終局までの手数は 20 手を 1 とする尺度の Huber 損失（閾値 0.5）、終局理由は 2 出力の BCE の平均。学習ログに `opponent_policy_loss`・`moves_left_loss`・`game_end_loss`、補助の教師を持つ検証データでは `opponent_policy_ce`・`moves_left_mae`（手数）・`game_end_bce` を記録する。勾配を蓄積するときは、補助の損失を micro-batch ごとの教師のある行数の比で重み付けする。ただし CUDA Graph で蓄積するときは micro-batch で等分して重み付けし、教師のある行数の比を使うのは graph の最初の数更新 (warm-up) だけ |
 | `--soft-policy-weight-scale S` | 補助損失の係数は `S × --policy-loss-weight`。S は正で既定は 8。`--extra-metrics` と補助ヘッドを併用すると、係数を掛ける前の損失を学習ログの `soft_policy_loss` と検証の `soft_policy_ce` に記録する |
@@ -569,17 +569,47 @@ python -m rshogi_dl.trainer \
 | `--extra-metrics` | 検証の一致率・エントロピー・KL と学習ログのノルムを追加する。既定は無効。再開時にも切り替えられる |
 | `--deterministic` | 決定的アルゴリズムを要求。CUDAでは起動前に`CUBLAS_WORKSPACE_CONFIG=:4096:8`等を設定 |
 
-次の `--model-config` の項目は個別に指定できます。どれかを既定値から変更するときは
-`packed_qkv` を無効にし、attention は `explicit`、実行方式は `eager` または `compile` を使ってください。
+次の `--model-config` の項目はいずれも `packed_qkv`、`sdpa`、`cuda-graph` と併用できます。
+Q・K・V の連結の有無で重みのキーが変わるため、再開時には同じ設定を使ってください。
+RMSNorm と入れ子でも `cuda-graph-fused-norm`、`--compile-ffn`、`--compile-attention` が使えます。
+`--fuse-attention-residual-norm`、`--fuse-ffn-residual-norm`、`--fuse-final-residual-norm` は pre-norm の LayerNorm 専用です。
+入れ子では attention が内側にしかなく、残差が BF16 のため、FP32 の残差を必要とする `--fuse-attention-residual-norm` は使えません。
+ブロック間と最後の残差加算は外側の幅で対応を判定します。入れ子で `--fuse-ffn-residual-norm` とその逆伝播の融合を使うには外側が 2 層以上必要です。
+内側は BF16 の残差を保ち、attention 直後の加算と正規化は `cuda-graph-fused-norm` でコンパイルします。
 
 | 項目 | 既定値 | 効果 |
 | --- | --- | --- |
-| `smolgen` | `false` | 全 96 token からヘッド別の 96×96 の値を生成し、softmax の直前に加算。最終射影は 0 から学習する |
-| `ffn_activation` | `"gelu"` | `"swiglu"` では up に SiLU(gate) を掛ける。up と gate の両方に `ffn_width` を使うため、FFN のパラメータ数と計算量は GELU の約 1.5 倍。同じ計算量で比べるなら `ffn_width` を 2/3 にする |
+| `smolgen` | `false` | 全 token からヘッドごとに token 間のスコアを生成し、softmax の直前に加算。最終射影の初期値は `fan_in_uniform` では 0 |
+| `ffn_activation` | `"gelu"` | `"mish"` で Mish を使う。`"swiglu"` では up に SiLU(gate) を掛ける。up と gate の両方に `ffn_width` を使うため、FFN のパラメータ数と計算量は GELU の約 1.5 倍。同じ計算量で比べるなら `ffn_width` を 2/3 にする |
 | `norm` | `"layernorm"` | `"rmsnorm"` で幹の正規化を RMSNorm にする。`--ort-fusion` との併用は不可。Q と K の正規化は `qk_norm` で別に指定する |
 | `linear_bias` | `true` | `false` で出力ヘッドを含む全線形層から学習する bias を除く |
 | `gated_attention` | `false` | 出力射影の前に、各 query の入力から求めた sigmoid ゲートを各ヘッドの SDPA 出力に要素ごとに掛ける。通常の線形層の初期化を使い、固定オフセットを加えないため、有効にした直後から出力が変わる |
 | `nested_blocks` | `0` | `2` または `3` で各層の残差経路内に指定個数のブロックを置く。ヘッド数を保ち、幹と FFN の幅を半分にする。元のヘッド幅と FFN 幅は偶数、2 次元回転を併用する場合は元のヘッド幅が 8 の倍数であること |
+| `dense_activation` | `"gelu"` | 盤全体の埋め込み、方策と価値、補助ヘッドの活性化。`"mish"` も選べる。FFN は別に設定し、smolgen は SiLU 固定 |
+| `norm_placement` | `"pre"` | `"post"` では attention と FFN の各残差加算後に正規化し、幹の末尾の正規化を省く |
+| `norm_epsilon` | `1e-5` | 全 LayerNorm の ε。0 より大きく 1 未満の浮動小数。`rmsnorm` では変更不可 |
+| `residual_depth_scaling` | `false` | 各更新に (2 × 層数) の −1/4 乗を掛け、V・attention 出力・FFN の初期分散に (8 × 層数) の −1/4 乗を掛ける。`fan_avg` が必要 |
+| `weight_init` | `"fan_in_uniform"` | `"fan_avg"` では線形層を入出力幅に応じた切断正規分布で初期化。盤全体の射影と smolgen は一様分布、bias と追加特徴の射影は 0 |
+| `whole_board_channels` | `0` | 正なら盤上の駒と持駒を全マス分に射影し、各マスの駒・持駒・手番と連結。マスごとのゲートと FFN を通して 81 token にする。値は射影後のマスごとの幅 |
+| `hand_count_broadcast` | `false` | 両者の持駒を枚数のしきい値で 76 次元に表し、0 初期化の線形層を通して全マスに加算。歩は 18 枚まで区別。持駒と手番には加算せず、入力畳み込みと持駒の集約より前に適用 |
+| `smolgen_channels` / `smolgen_hidden` / `smolgen_codes` | `4` / `64` / `16` | token ごとの圧縮幅、中間幅、ヘッドごとの射影前の幅。いずれも正の整数 |
+| `smolgen_norm` | `false` | smolgen の各 SiLU の後に LayerNorm を掛ける |
+| `smolgen_shared_projection` | `false` | smolgen の最後の射影を全層で共有 |
+| `value_square_channels` | `0` | 正なら各マスを指定幅に写し、81 マスを連結して幅 128 の中間層を通す。`value_mean_readout` と併用不可 |
+| `from_to_policy` | `false` | 移動先から各方向を見て最初の駒との内積を使い、成りには移動先ごとの補正を加える。打ちは持駒との内積、81・84 token では移動先の射影。`policy_hidden_layer` と併用不可 |
+
+`whole_board_channels` を使う場合も入力は 96 token です。`value_square_channels` を正にするか
+`value_mean_readout` を有効にしてください。`attack_features`、`position_features`、`hand_token_pool`、
+`hand_count_broadcast`、`input_conv_kernel`、`relative_position_bias`、`rotary_position_2d`、
+`move_geometry_bias`、`moves_left_head`、`game_end_head` と、96 token 固定の
+`--fuse-packed-attention`、`--fuse-ffn-expand-bias-gradient` は使えません。
+
+`smolgen_*` の変更には `smolgen` が必要です。共有射影、盤全体の埋め込み、post-norm、
+`residual_depth_scaling` はそれぞれ `loop_steps`、`nested_blocks` と併用できません。
+Mish と post-norm は `--compile-ffn`、`--compile-attention`、`cuda-graph-fused-norm` に対応します。
+post-norm では `--fuse-norm-cast` と `--fuse-*-residual-norm` を無効にしてください。
+`expand` は持駒の加算に対応します。Mish や、この表の `dense_activation` 以降で
+`hand_count_broadcast` 以外の設定を変更した構成には対応しません。
 
 補助方策の目標は、合法手内で正規化した教師確率 `p` に対し、各合法手で
 `q_i = (p_i + 1e-7)^(1/4) / Σ合法手 (p_j + 1e-7)^(1/4)` とする。
@@ -597,7 +627,7 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 順序は dataset の行順で、暗黙の shuffle はしません。epoch 末尾から先頭に戻り、設定した optimizer と一定の learning rate で更新します。`metrics.jsonl` には loss、実 optimizer 更新数、policy head の更新数、AMP skip 数、epoch と sample cursor を記録します。policy のない batch では policy head の更新数は増えません。毎 step の全 parameter コピーや CPU への loss 同期は行いません。出力先は最初から `$SHOGI_DATA/runs/rshogi-dl/` 配下の新規 directory で、既存 run や checkpoint を上書き・削除しません。
 
-`muon` と `batched-muon` は CUDA・BF16・`--fused-optimizer` を指定して使います。attentionとFFNの二次元重みにMuonを使い、埋め込み・正規化・bias・各ヘッドはAdamWで更新します。`batched-muon` は同じ形状の行列でNewton–Schulz反復をまとめます。再開時は同じ方式と学習率を指定します。
+`muon` と `batched-muon` は CUDA・BF16・`--fused-optimizer` を指定して使います。attention と FFN の 2 次元の重みは Muon で更新します。盤全体の埋め込みでも、FFN の 2 次元の重みには Muon を使います。それ以外の埋め込み（盤全体の全結合、マスの射影、乗算・加算ゲートを含む）・正規化・bias・各ヘッドは AdamW で更新します。`batched-muon` は同じ形状の行列でNewton–Schulz反復をまとめます。再開時は同じ方式と学習率を指定します。
 
 `reduce-overhead`と`max-autotune`はCUDA graphを要求するcompile modeで、CPUでは拒否します。この2つをCUDAで使うときは更新試行の境界をcompilerへ通知します。`default`と`max-autotune-no-cudagraphs`はCPU compileでも使えます。compile時はmodelだけをcompileし、lossやoptimizer更新は通常の実行経路です。
 
@@ -606,15 +636,21 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 対象の更新を4回実行して準備した後、勾配累積時はmicro-batchの順逆伝播と勾配加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。端数batchなど条件を満たさない更新はeagerで実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
 開始・再開後の最初の256更新を終えた時点で、graphを使用した更新が準備の4回を除く252回の半分（126回）に満たなければ、標準エラーに一度だけ警告を出して学習を続けます。
 
-`--execution cuda-graph-fused-norm` は上記と同じ条件で、attention直後の残差加算とLayerNormもInductorでまとめます。起動時にコンパイルがかかるため、学習時間全体で効果を確認してください。評価・ONNX出力には通常のモデル演算を使います。
+CUDA Graph の両実行方式では、`report.json` の `resolved_execution` に設定サイズの micro-batch で選ぶ経路を記録します。
+`attention` と `ffn` は演算の種類、`attention_compiled` と `ffn_compiled` はコンパイルの有無を示します。
+`attention_residual_norm`、`ffn_residual_norm`、`final_residual_norm` と入れ子の `inner_attention_residual_norm` は
+通常演算（`native`）、コンパイル（`compiled`）、専用カーネル（`kernel`）のいずれかです。
+Muon では対象行列数（`muon_matrices`）と対称行列カーネルを使う行列数（`muon_symmetric_matrices`）も記録します。
+
+`--execution cuda-graph-fused-norm` は上記と同じ条件で、attention直後の残差加算とLayerNormまたはRMSNormもInductorでまとめます。起動時にコンパイルがかかるため、学習時間全体で効果を確認してください。評価・ONNX出力には通常のモデル演算を使います。
 
 `--compile-ffn` は上記2つのCUDA Graph実行方式で併用できます。設定micro-batchサイズを満たす学習入力に対してFFNをコンパイルし、カーネル候補を計測します。端数micro-batchのFFN、評価およびONNX出力は通常の演算を使います。短い学習では初回の探索費用が大きくなるため、実データの全体時間で選んでください。途中再開では同じ `--compile-ffn` 設定を指定します。
 
 `--compile-attention` は両方のCUDA Graph実行方式で使えます。満杯の学習micro-batchでQKV射影から出力射影までをコンパイルします。端数micro-batch、評価、ONNX出力には通常の演算を使います。初回の追加入力処理に時間がかかるため、長い学習で全体時間を比較してください。`--compile-ffn` と併用でき、途中再開では同じ `--compile-attention` 設定を指定します。
 
-`--fuse-norm-cast` は `--execution cuda-graph-fused-norm` で、FFNへの入力をLayerNormの融合処理内でBF16にします。残差はFP32で保持します。`--compile-ffn` と併用でき、途中再開では同じ設定を指定します。
+`--fuse-norm-cast` は `--execution cuda-graph-fused-norm` で、FFNへの入力を正規化の融合処理内でBF16にします。残差の型は変えません。`--compile-ffn` と併用でき、途中再開では同じ設定を指定します。
 
-`--fuse-ffn-residual-norm` は幅128、192、224、256の連結QKVで、`--execution cuda-graph-fused-norm` とNVIDIA CUDA向けTritonを使用する学習で有効です。FP32のFFN残差加算と次ブロックのLayerNormをまとめ、正規化出力をBF16にします。評価とONNX出力には通常の演算を使い、途中再開では同じ設定を指定します。
+`--fuse-ffn-residual-norm` は幅128、192、224、256、320、384、512の連結QKVで、`--execution cuda-graph-fused-norm` とNVIDIA CUDA向けTritonを使用する学習で有効です。FP32のFFN残差加算と次ブロックのLayerNormをまとめます。正規化出力を使う射影が1つならBF16で返します。複数の射影で使う場合は、入力勾配をFP32で加算できるようにFP32で返し、射影ごとにBF16に変換します。評価とONNX出力には通常の演算を使い、途中再開では同じ設定を指定します。
 
 `--prefetch-input` は両方のCUDA Graph実行方式で使えます。Graphの対象外となるbatchは通常の転送を使います。途中再開で切り替えられます。
 

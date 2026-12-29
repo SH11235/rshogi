@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ._residual_norm import _add_normalize
+from ._residual_norm import RESIDUAL_NORM_WIDTHS, _add_normalize
 
 
 @triton.jit
@@ -104,6 +104,46 @@ def _forward(
 
 
 @triton.jit
+def _wide_forward(
+    residual, update, weight, bias, added, normalized, means, inverse_devs, eps: tl.constexpr, width: tl.constexpr,
+):
+    lane = tl.arange(0, 32)
+    row = tl.program_id(0)
+    col = 4 * lane
+    start = width * row + col
+    chunks: tl.constexpr = (width + 127) // 128
+    values = ()
+    for i in tl.static_range(chunks):
+        if 128 * (i + 1) <= width:
+            block, block_mean, block_squares = _warp_stats(residual, update, added, start + 128 * i, True, True)
+        else:
+            block, block_mean, block_squares = _warp_stats(
+                residual, update, added, start + 128 * i, col + 128 * i < width, False,
+            )
+        values += block
+        block_mean = _lane_zero(block_mean)
+        block_squares = _lane_zero(block_squares)
+        if i == 0:
+            mean, squares = block_mean, block_squares
+        else:
+            mean, squares, _ = _combine_stats(
+                mean, squares, 128.0 * i, block_mean, block_squares, min(128, width - 128 * i) * 1.0,
+            )
+    variance = tl.div_rn(squares, width * 1.0)
+    inverse = tl.rsqrt(variance + eps)
+    tl.store(means + row + lane, mean, lane == 0)
+    tl.store(inverse_devs + row + lane, inverse, lane == 0)
+    for i in tl.static_range(chunks):
+        valid = col + 128 * i < width
+        for j in tl.static_range(4):
+            offset = 128 * i + j
+            scale = tl.load(weight + col + offset, valid, 0)
+            shift = tl.load(bias + col + offset, valid, 0)
+            output = tl.fma(scale, inverse * (values[4 * i + j] - mean), shift)
+            tl.store(normalized + start + offset, output, valid)
+
+
+@triton.jit
 def _input_gradient(
     data, means, inverse_devs, scale, residual_upstream, norm_upstream, residual_grad, update_grad, width: tl.constexpr,
     block_width: tl.constexpr, has_residual_upstream: tl.constexpr = True,
@@ -175,13 +215,14 @@ def _input_and_affine_grad(
 
 class _ResidualNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, residual, update, weight, bias, eps, fuse_backward, return_residual):
+    def forward(ctx, residual, update, weight, bias, eps, fuse_backward, return_residual, fp32_output):
         added = torch.empty_like(residual)
-        normalized = torch.empty_like(update)
+        normalized = torch.empty_like(residual if fp32_output else update)
         means = torch.empty(residual.shape[:-1], device=residual.device, dtype=torch.float32)
         inverse = torch.empty_like(means)
         width = weight.numel()
-        _forward[(means.numel(),)](
+        forward = _wide_forward if width > 256 else _forward
+        forward[(means.numel(),)](
             residual, update, weight, bias, added, normalized, means, inverse, eps, width,
             num_warps=1, enable_fp_fusion=width in (128, 256),
         )
@@ -210,7 +251,7 @@ class _ResidualNorm(torch.autograd.Function):
                 data, means, inverse, weight, residual_upstream, norm_upstream, residual_grad, update_grad,
                 width, block_width, ctx.return_residual, num_warps=4,
             )
-        tile_rows = 16 if ctx.fuse_backward else 64
+        tile_rows = (8 if width > 256 else 16) if ctx.fuse_backward else 64
         tiles = triton.cdiv(rows, tile_rows)
         partial = torch.empty((tiles, 2 * width), dtype=torch.float32, device=data.device)
         if ctx.fuse_backward:
@@ -222,14 +263,15 @@ class _ResidualNorm(torch.autograd.Function):
         else:
             _affine_partial[(tiles, width // 32)](data, means, inverse, norm_upstream, partial, rows, width, num_warps=4)
         scale, shift = partial.sum(0).chunk(2)
-        return residual_grad, update_grad, scale, shift, None, None, None
+        return residual_grad, update_grad, scale, shift, None, None, None, None
 
 
-def ffn_residual_norm(residual, update, weight, bias, eps, *, fuse_backward=False, return_residual=True):
+def ffn_residual_norm(residual, update, weight, bias, eps, *, fuse_backward=False, return_residual=True,
+                      fp32_output=False):
     width = residual.shape[-1] if residual.ndim else 0
     if (
         not residual.is_cuda
-        or width not in (128, 192, 224, 256)
+        or width not in RESIDUAL_NORM_WIDTHS
         or not residual.numel()
         or update.shape != residual.shape
         or weight.shape != (width,)
@@ -243,4 +285,4 @@ def ffn_residual_norm(residual, update, weight, bias, eps, *, fuse_backward=Fals
     ):
         added, normalized = _add_normalize(residual, update, weight, bias, eps)
         return (added, normalized) if return_residual else normalized
-    return _ResidualNorm.apply(residual, update, weight, bias, eps, fuse_backward, return_residual)
+    return _ResidualNorm.apply(residual, update, weight, bias, eps, fuse_backward, return_residual, fp32_output)

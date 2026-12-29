@@ -11,7 +11,6 @@ import cshogi
 import torch
 
 from rshogi_dl import export
-from rshogi_dl.trainer import TrainerConfig, TrainingError, run_training
 from rshogi_dl.contract import CONTEXT_BLACK_TO_MOVE, CONTEXT_POSITION, POLICY_SIZE, SQUARE_COUNT, TOKEN_COUNT
 from rshogi_dl.data import collate, validate_record
 from rshogi_dl.loss import policy_value_loss
@@ -1129,7 +1128,8 @@ class EncoderOptionsTest(unittest.TestCase):
         torch.testing.assert_close(gated(x), expected)
 
     def test_training_and_export(self) -> None:
-        combined = dict(self.options[-1], value_mean_readout=True, policy_hidden_layer=True, input_conv_kernel=3)
+        combined = dict(self.options[-1], packed_qkv=True, value_mean_readout=True,
+                        policy_hidden_layer=True, input_conv_kernel=3)
         for options in (*self.options, combined):
             with self.subTest(options=options):
                 config = replace(TEST_CONFIG, **options)
@@ -1174,19 +1174,38 @@ class EncoderOptionsTest(unittest.TestCase):
         for layer in (inner.attention.gate, inner.attention.smolgen):
             self.assertTrue(all(groups[id(p)] == "attention" for p in layer.parameters()))
 
+    def test_attention_outputs_and_gradients(self) -> None:
+        tokens = token_batch(8, 2)
+
+        def evaluate(packed):
+            config = replace(TEST_CONFIG, layers=1, nested_blocks=2, packed_qkv=packed, smolgen=True,
+                             gated_attention=True, ffn_activation="swiglu", norm="rmsnorm", linear_bias=False,
+                             qk_norm=True, relative_position_bias=True, rotary_position_2d=True)
+            backend = "sdpa" if packed else "explicit"
+            torch.manual_seed(0)
+            model = SquareTransformer(config, attention_backend=backend).double()
+            self.assertTrue(all(a.attention_backend == backend for a in model._attentions()))
+            with torch.no_grad():
+                for attention in model._attentions():
+                    attention.smolgen.project.weight.normal_(std=0.1)
+            outputs = model(tokens)
+            sum(output.square().mean() for output in outputs).backward()
+            gradients = {}
+            for name, parameter in model.named_parameters():
+                self.assertIsNotNone(parameter.grad, name)
+                if ".attention.qkv." in name:
+                    for part, grad in zip(("query", "key", "value"), parameter.grad.chunk(3), strict=True):
+                        gradients[name.replace(".qkv.", f".{part}.")] = grad
+                else:
+                    gradients[name] = parameter.grad
+            return outputs, gradients
+
+        expected, reference = evaluate(False)
+        actual, gradients = evaluate(True)
+        torch.testing.assert_close(actual, expected, rtol=1e-8, atol=1e-10)
+        torch.testing.assert_close(gradients, reference, rtol=1e-6, atol=1e-10)
+
     def test_incompatible_paths(self) -> None:
-        trainer = TrainerConfig(max_steps=1, device="cuda", precision="bf16", fused_optimizer=True,
-                                execution="cuda-graph-fused-norm")
-        for options in self.options:
-            config = replace(TEST_CONFIG, **options)
-            with self.assertRaisesRegex(ValueError, "packed_qkv"):
-                replace(config, packed_qkv=True)
-            with self.assertRaisesRegex(ValueError, "explicit"):
-                SquareTransformer(config, attention_backend="sdpa")
-            for mode in (trainer, replace(trainer, execution="cuda-graph"),
-                         replace(trainer, execution="eager", attention_backend="sdpa")):
-                with self.assertRaisesRegex(TrainingError, "explicit"):
-                    run_training("", "", "", config, mode)
         for options in (dict(nested_blocks=1), dict(nested_blocks=2, width=28),
                         dict(nested_blocks=2, width=16, rotary_position_2d=True),
                         dict(norm="other"), dict(ffn_activation="other"), dict(linear_bias=0)):

@@ -819,14 +819,6 @@ class TrainerTest(unittest.TestCase):
             self.run_training("board-mismatch", config, resume=self.root / "board-part" / "resume-final.pt")
 
     def test_board_options_reject_kernels_that_skip_them(self) -> None:
-        attention = replace(
-            self.config, device="cuda", precision="bf16", fused_optimizer=True,
-            execution="cuda-graph-fused-norm", attention_backend="sdpa", fuse_packed_attention=True,
-        )
-        model_config = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True,
-                               rotary_position_2d=True)
-        with self.assertRaisesRegex(TrainingError, "rotary_position_2d"):
-            self.run_training("rotary-packed", attention, model_config=model_config)
         ffn = replace(
             self.config, device="cuda", precision="bf16", fused_optimizer=True, batch_size=256,
             execution="cuda-graph-fused-norm", fuse_norm_cast=True, compile_ffn=True,
@@ -835,7 +827,6 @@ class TrainerTest(unittest.TestCase):
         model_config = replace(TEST_CONFIG, width=256, heads=8, ffn_width=1024, ffn_depthwise_conv_kernel=3)
         with self.assertRaisesRegex(TrainingError, "without the board convolution"):
             self.run_training("conv-fused-ffn", ffn, model_config=model_config)
-        self.assertFalse((self.root / "rotary-packed").exists())
         self.assertFalse((self.root / "conv-fused-ffn").exists())
 
     def test_readout_options_train_and_resume(self) -> None:
@@ -2669,6 +2660,7 @@ class TrainerTest(unittest.TestCase):
             for fuse_backward in (False, True):
                 with self.subTest(width=width, fuse_backward=fuse_backward):
                     self.check_ffn_residual_fusion(width, fuse_backward)
+        self.check_ffn_residual_fusion(320, True)
 
     def check_ffn_residual_fusion(self, width: int, fuse_backward: bool) -> None:
         from rshogi_dl._ffn_residual_norm import ffn_residual_norm
@@ -2684,14 +2676,27 @@ class TrainerTest(unittest.TestCase):
         added = residual + update
         reference = added, torch.nn.functional.layer_norm(added, (width,), weight, bias).bfloat16()
         candidate = ffn_residual_norm(*params, 1e-5, fuse_backward=fuse_backward)
-        for expected, actual in zip(reference, candidate, strict=True):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(candidate[0], reference[0], rtol=0, atol=0)
+        if width > 256:
+            left, right = reference[1].float(), candidate[1].float()
+            self.assertLessEqual(float((left - right).norm() / left.norm()), 1.5e-4)
+        else:
+            torch.testing.assert_close(candidate[1], reference[1], rtol=0, atol=0)
         upstream = tuple(torch.randn(x.shape, dtype=x.dtype, device="cuda", generator=rng) for x in reference)
         expected = torch.autograd.grad(reference, params, upstream)
         actual = torch.autograd.grad(candidate, params, upstream)
         for left, right in zip(expected, actual, strict=True):
             err = torch.linalg.vector_norm(left.float() - right.float()) / torch.linalg.vector_norm(left.float())
             self.assertLessEqual(float(err), 0.00015)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_combined_encoder_matches_eager_and_resumes(self) -> None:
+        model = replace(
+            TEST_CONFIG, packed_qkv=True, nested_blocks=2,
+            smolgen=True, gated_attention=True, rotary_position_2d=True, input_conv_kernel=3,
+            ffn_activation="swiglu", norm="rmsnorm", linear_bias=False,
+        )
+        self.check_cuda_graph_resume("cuda-graph", model_config=model)
 
     def check_cuda_graph_resume(self, execution: str, optimizer: str = "adamw", *,
                                 compile_ffn: bool = False, compile_attention: bool = False, fuse_norm_cast: bool = False,

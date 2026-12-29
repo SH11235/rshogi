@@ -36,7 +36,7 @@ from ._optimizers import (
     validate_optimizer_groups,
 )
 from ._policy_grad import clear_unused_policy_head_gradients, has_policy_targets
-from ._residual_norm import compiled_residual_forward
+from ._residual_norm import RESIDUAL_NORM_WIDTHS, compiled_residual_forward
 from ._step_graph import _WARMUP_STEPS as _GRAPH_WARMUP_STEPS
 from ._step_graph import AccumulatingStepGraph, StepGraph, tensor_norm
 from ._tuned_blocks import tuned_training_forward
@@ -635,7 +635,7 @@ def _update_progress(optimizer, model, progress) -> None:
     if isinstance(optimizer, TrainerSGD):
         progress["policy_optimizer_updates"] = optimizer.policy_updates
         return
-    policy = optimizer.state.get(model.policy_head.weight, {})
+    policy = optimizer.state.get(model.policy_progress_parameter(), {})
     progress["policy_optimizer_updates"] = int(policy["step"].item()) if "step" in policy else 0
 
 
@@ -979,7 +979,7 @@ def _initialize_weights(model: SquareTransformer, checkpoint_path: str | Path) -
     except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError, TypeError) as error:
         raise TrainingError(f"cannot load init_weights checkpoint {path}: {error}") from error
     # 入力の特徴だけを足した構成では元の重みをそのまま読み、新しい射影は 0 のまま始める。
-    without_features = replace(model.config, attack_features=False, position_features=False)
+    without_features = replace(model.config, attack_features=False, position_features=False, hand_count_broadcast=False)
     if checkpoint.model.config not in (model.config, without_features):
         raise TrainingError(f"init_weights checkpoint model config differs from the run model config: {path}")
     missing, unexpected = model.load_state_dict(checkpoint.model.state_dict(), strict=False)
@@ -995,6 +995,36 @@ def _graph_replay_warning(replays: int, steps: int) -> str | None:
         f"CUDA graph replayed only {replays} of the first {steps} updates in this run. "
         "Batch size, missing policy targets or too many legal moves may have caused eager fallback."
     )
+
+
+def _resolved_execution(model: ModelConfig, config: TrainerConfig, optimizer) -> dict:
+    """検証済みの CUDA Graph 設定から指定サイズの micro-batch で使う経路を求める。"""
+    compiled = config.execution == "cuda-graph-fused-norm"
+    attention = config.attention_backend
+    packed_elements = config.micro_batch_size * model.encoder_tokens * 3 * model.attention_width
+    if config.fuse_packed_attention and packed_elements < 2**31:
+        attention = "packed-kernel"
+        if (config.fuse_packed_qkv_bias_gradient and not model.qk_norm
+                and any(i not in model.ffn_only_layers for i in range(1, model.layers))):
+            attention = "packed-kernel-bias-gradient"
+    norm = "compiled" if compiled else "native"
+    result = {
+        "attention": attention,
+        "attention_compiled": config.compile_attention,
+        "ffn_compiled": config.compile_ffn,
+        "ffn": "bias-gradient-kernel" if config.fuse_ffn_expand_bias_gradient else "native",
+        "attention_residual_norm": "kernel" if config.fuse_attention_residual_norm else norm,
+        "ffn_residual_norm": "kernel" if config.fuse_ffn_residual_norm and model.layers > 1 else "native",
+        "final_residual_norm": "kernel" if config.fuse_final_residual_norm else "native",
+    }
+    if model.norm_placement == "post":
+        result["ffn_residual_norm"] = norm
+    if model.nested_blocks:
+        result["attention_residual_norm"] = "native"
+        result["inner_attention_residual_norm"] = norm
+    if isinstance(optimizer, MuonAdamW):
+        result["muon_matrices"], result["muon_symmetric_matrices"] = optimizer.matrix_counts()
+    return result
 
 
 def run_training(
@@ -1015,10 +1045,6 @@ def run_training(
     重みの平均は引き継がず、新しい設定で始め直す。
     init_weights は export checkpoint の重みから、入力の先頭で新しい学習を始める。
     """
-    if model_config.requires_explicit_attention and (
-        config.attention_backend != "explicit" or config.execution in _STEP_GRAPH_EXECUTIONS
-    ):
-        raise TrainingError("these encoder options require explicit attention and eager or compile execution")
     if resume is not None and branch_from is not None:
         raise TrainingError("resume and branch_from are mutually exclusive")
     if init_weights is not None and (resume is not None or branch_from is not None):
@@ -1036,23 +1062,54 @@ def run_training(
     use_exits = bool(model_config.loop_steps or model_config.hl_gauss)
     if use_exits and (model_config.soft_policy_head or model_config.auxiliary_heads()):
         raise TrainingError("loop_steps and hl_gauss require main heads only")
-    for head in ("soft_policy_head", "loop_steps", "hl_gauss", "move_geometry_bias", *model_config.auxiliary_heads()):
-        if getattr(model_config, head) and (
+    for option in (
+        "soft_policy_head", "loop_steps", "hl_gauss", "move_geometry_bias",
+        *model_config.auxiliary_heads(),
+    ):
+        if getattr(model_config, option) and (
             config.execution == "cuda-graph-fused-norm" or config.compile_ffn
             or config.compile_attention or config.fuse_packed_attention
         ):
             raise TrainingError(
-                f"{head} does not support block compilation or fused forward passes; "
+                f"{option} does not support block compilation or fused forward passes; "
                 "use eager, compile, or plain cuda-graph"
             )
+    if model_config.norm == "rmsnorm":
+        for option in ("fuse_ffn_residual_norm", "fuse_attention_residual_norm", "fuse_final_residual_norm"):
+            if getattr(config, option):
+                raise TrainingError(f"{option} cannot be used with rmsnorm")
+    if config.fuse_packed_attention and model_config.smolgen:
+        raise TrainingError("fuse_packed_attention cannot be used with smolgen")
+    if model_config.nested_blocks:
+        if config.fuse_attention_residual_norm:
+            raise TrainingError("fuse_attention_residual_norm requires FP32 residuals, but nested_blocks "
+                                "runs attention only inside blocks with BF16 residuals")
+        if config.fuse_ffn_residual_norm and model_config.layers == 1:
+            raise TrainingError("fuse_ffn_residual_norm requires at least two outer layers with nested_blocks")
+        for option in ("fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient"):
+            if getattr(config, option):
+                raise TrainingError(f"{option} cannot be used with nested_blocks")
+    if config.fuse_packed_qkv_bias_gradient:
+        for option in ("rotary_position_2d", "gated_attention"):
+            if getattr(model_config, option):
+                raise TrainingError(f"fuse_packed_qkv_bias_gradient cannot be used with {option}")
+    if model_config.norm_placement == "post" and (
+        config.fuse_norm_cast or config.fuse_attention_residual_norm
+        or config.fuse_ffn_residual_norm or config.fuse_final_residual_norm
+    ):
+        raise TrainingError("post-norm cannot be combined with fuse_norm_cast or fuse_*_residual_norm")
+    if config.fuse_ffn_expand_bias_gradient and model_config.ffn_activation != "gelu":
+        raise TrainingError(f"fuse_ffn_expand_bias_gradient does not support {model_config.ffn_activation}")
+    if model_config.whole_board_channels and (config.fuse_packed_attention or config.fuse_ffn_expand_bias_gradient):
+        raise TrainingError("whole_board_channels cannot be combined with fuse_packed_attention or fuse_ffn_expand_bias_gradient")
+    if not model_config.linear_bias:
+        for option in ("fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient"):
+            if getattr(config, option):
+                raise TrainingError(f"{option} requires linear_bias")
     if model_config.hand_token_pool and (config.fuse_packed_attention or config.fuse_ffn_expand_bias_gradient):
         raise TrainingError("hand_token_pool cannot be combined with fuse_packed_attention or fuse_ffn_expand_bias_gradient")
-    if config.fuse_packed_attention and (model_config.relative_position_bias or model_config.rotary_position_2d):
-        raise TrainingError(
-            "fuse_packed_attention and the options that build on it (fuse_packed_attention_backward, "
-            "tile_packed_attention_*, fuse_packed_qkv_bias_gradient) compute softmax(QK^T) from the plain "
-            "projections, so they cannot be used with relative_position_bias or rotary_position_2d"
-        )
+    if config.fuse_packed_attention and model_config.relative_position_bias:
+        raise TrainingError("fuse_packed_attention cannot be used with relative_position_bias")
     if config.fuse_ffn_expand_bias_gradient and model_config.ffn_depthwise_conv_kernel:
         raise TrainingError("fuse_ffn_expand_bias_gradient computes the FFN without the board convolution")
     if config.fuse_packed_qkv_bias_gradient and (
@@ -1064,23 +1121,24 @@ def run_training(
             raise TrainingError("fuse_ffn_expand_bias_gradient requires width 256, FFN width 1024 and micro-batch size 256")
         if torch.version.cuda is None:
             raise TrainingError("fuse_ffn_expand_bias_gradient requires NVIDIA CUDA")
+    widths = ", ".join(map(str, RESIDUAL_NORM_WIDTHS[:-1])) + f" or {RESIDUAL_NORM_WIDTHS[-1]}"
     if config.fuse_ffn_residual_norm:
-        if model_config.width not in (128, 192, 224, 256) or not model_config.packed_qkv:
-            raise TrainingError("fuse_ffn_residual_norm requires width 128, 192, 224 or 256 and packed QKV")
+        if model_config.width not in RESIDUAL_NORM_WIDTHS or not model_config.packed_qkv:
+            raise TrainingError(f"fuse_ffn_residual_norm requires width {widths} and packed QKV")
         if torch.version.cuda is None:
             raise TrainingError("fuse_ffn_residual_norm requires NVIDIA CUDA")
     if config.fuse_attention_residual_norm:
-        if model_config.width not in (128, 192, 224, 256):
-            raise TrainingError("fuse_attention_residual_norm requires width 128, 192, 224 or 256")
+        if model_config.width not in RESIDUAL_NORM_WIDTHS:
+            raise TrainingError(f"fuse_attention_residual_norm requires width {widths}")
         if torch.version.cuda is None:
             raise TrainingError("fuse_attention_residual_norm requires NVIDIA CUDA")
     if config.fuse_final_residual_norm:
-        if model_config.width not in (128, 192, 224, 256):
-            raise TrainingError("fuse_final_residual_norm requires width 128, 192, 224 or 256")
+        if model_config.width not in RESIDUAL_NORM_WIDTHS:
+            raise TrainingError(f"fuse_final_residual_norm requires width {widths}")
         if torch.version.cuda is None:
             raise TrainingError("fuse_final_residual_norm requires NVIDIA CUDA")
     if config.fuse_packed_attention:
-        if not model_config.packed_qkv or model_config.width != 32 * model_config.heads:
+        if not model_config.packed_qkv or model_config.attention_width != 32 * model_config.heads:
             raise TrainingError("fuse_packed_attention requires packed QKV with a head width of 32")
         if torch.version.cuda is None:
             raise TrainingError("fuse_packed_attention requires NVIDIA CUDA")
@@ -1260,6 +1318,8 @@ def run_training(
             )
         else:
             execution = forward
+        if uses_step_graph:
+            resolved_execution = _resolved_execution(model_config, config, optimizer)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.mkdir()
         parent = output.parent
@@ -1649,6 +1709,7 @@ def run_training(
         }
         if uses_step_graph:
             report["cuda_graph_replayed_steps"] = graph_replays
+            report["resolved_execution"] = resolved_execution
         if average is not None:
             report["weight_average_samples"] = average.samples
             if average.samples:

@@ -40,6 +40,7 @@ _RESIDUAL_WRITERS = {
     "position_embedding": 1,
     "token_embedding.weight": 1,
     "square_feature_projection.weight": 0,
+    "hand_feature_projection.weight": 0,
     "position_feature_projection.weight": 0,
 }
 _BLOCK_WRITERS = ("attention.output.weight", "attention.output.bias", "ffn.project.weight", "ffn.project.bias")
@@ -66,14 +67,19 @@ class ExpandError(ValueError):
 
 def check_expansion(source: ModelConfig, target: ModelConfig) -> None:
     """``source`` から ``target`` へ出力を保って写せるかを確かめる。"""
+    for config in (source, target):
+        if (config.ffn_activation == "mish" or config.dense_activation != "gelu" or config.norm_placement != "pre"
+                or config.norm_epsilon != 1e-5 or config.weight_init != "fan_in_uniform" or config.whole_board_channels
+                or config.value_square_channels or config.from_to_policy or config.smolgen):
+            raise ExpandError("these embedding, encoder or head options do not support expansion")
     if source.ffn_only_layers or target.ffn_only_layers:
         raise ExpandError("ffn_only_layers does not support expansion")
     if source.loop_steps or source.move_geometry_bias or source.hl_gauss:
         raise ExpandError("loop_steps, move_geometry_bias and hl_gauss do not support expansion")
     if source.policy_hidden_layer or source.input_conv_kernel:
         raise ExpandError("policy_hidden_layer and input_conv_kernel do not support expansion")
-    if source.smolgen or source.gated_attention or source.ffn_activation == "swiglu" or source.nested_blocks:
-        raise ExpandError("smolgen, gated_attention, SwiGLU and nested_blocks do not support expansion")
+    if source.gated_attention or source.ffn_activation == "swiglu" or source.nested_blocks:
+        raise ExpandError("gated_attention, SwiGLU and nested_blocks do not support expansion")
     others = [field.name for field in fields(ModelConfig) if field.name not in _SIZES
               and getattr(source, field.name) != getattr(target, field.name)]
     if others:

@@ -7,7 +7,7 @@ import torch
 
 from .contract import TOKEN_COUNT
 from .model import FeedForward, SelfAttention, SquareTransformer
-from ._residual_norm import compiled_residual_forward
+from ._residual_norm import compiled_residual_forward, pre_norm_forward, run_post_norm_blocks
 
 
 def tuned_training_forward(
@@ -30,15 +30,20 @@ def tuned_training_forward(
             return None
         tuned = torch.compile(operation, fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
 
-        def execute(layer, inputs):
-            if inputs.shape[0] == batch_size:
-                return tuned(layer, inputs)
-            return layer(inputs)
+        def execute(layer, inputs, *args):
+            batch = inputs[0] if isinstance(inputs, tuple) else inputs
+            if batch.shape[0] == batch_size:
+                return tuned(layer, inputs, *args)
+            return layer(inputs, *args)
 
         return execute
 
     ffn_forward = FeedForward.forward
     if fuse_ffn_expand_bias_gradient:
+        if model.config.ffn_depthwise_conv_kernel or not model.config.linear_bias or model.config.nested_blocks:
+            raise ValueError("fuse_ffn_expand_bias_gradient requires biased, non-nested FFNs without convolution")
+        if model.config.ffn_activation != "gelu" or model.config.encoder_tokens != TOKEN_COUNT:
+            raise ValueError("fuse_ffn_expand_bias_gradient requires GELU and 96 encoder tokens")
         try:
             from ._ffn_expand_bias import fused_ffn_forward, gelu_derivative_table
         except ImportError as error:
@@ -51,6 +56,15 @@ def tuned_training_forward(
     if fuse_packed_attention:
         if model.config.encoder_tokens != TOKEN_COUNT:
             raise ValueError(f"fuse_packed_attention requires {TOKEN_COUNT} encoder tokens")
+        config = model.config
+        if config.smolgen or config.relative_position_bias or config.move_geometry_bias:
+            raise ValueError("fuse_packed_attention cannot apply an additive attention bias")
+        if not config.packed_qkv or config.attention_width != 32 * config.heads:
+            raise ValueError("fuse_packed_attention requires packed QKV with a head width of 32")
+        if fuse_packed_qkv_bias_gradient and (
+            config.rotary_position_2d or config.gated_attention or config.nested_blocks or not config.linear_bias
+        ):
+            raise ValueError("fuse_packed_qkv_bias_gradient requires biased, non-nested QKV without rotation or gate")
         try:
             from ._packed_attention import packed_attention_forward
         except ImportError as error:
@@ -75,18 +89,9 @@ def tuned_training_forward(
             fuse_final_residual_norm=fuse_final_residual_norm,
         )
 
-    def forward(tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        residual = model._embed(tokens)
-        for block in model.blocks:
-            if block.attention is not None:
-                attention_input = block.attention_norm(residual)
-                attention = (
-                    block.attention(attention_input) if run_attention is None else run_attention(block.attention, attention_input)
-                )
-                residual = residual + attention
-            ffn_input = block.ffn_norm(residual)
-            update = block.ffn(ffn_input) if run_ffn is None else run_ffn(block.ffn, ffn_input)
-            residual = residual + update
-        return model._readout(model.final_norm(residual))
+    scale = model.config.update_scale
+    if model.config.norm_placement == "post":
+        return run_post_norm_blocks(model, run_attention, run_ffn, compile_norm=False,
+                                    residual_scale=1.0, update_scale=scale)
 
-    return forward
+    return pre_norm_forward(model, run_attention, run_ffn)
