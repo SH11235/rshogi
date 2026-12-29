@@ -7,11 +7,13 @@ import torch
 
 from .contract import TOKEN_COUNT
 from .model import FeedForward, SelfAttention, SquareTransformer
+from ._residual_conv import ResidualConvStage
 from ._residual_norm import compiled_residual_forward, pre_norm_forward, run_post_norm_blocks
 
 
 def tuned_training_forward(
     model: SquareTransformer, batch_size: int, *, fused_norm: bool, cast_norm: bool = False,
+    compile_residual_conv: bool = False,
     compile_ffn: bool = False, compile_attention: bool = False, fuse_ffn_residual_norm: bool = False,
     fuse_ffn_residual_norm_backward: bool = False,
     fuse_packed_attention: bool = False,
@@ -51,6 +53,7 @@ def tuned_training_forward(
         ffn_forward = fused_ffn_forward
         if lookup_ffn_gelu_derivative:
             ffn_forward = partial(ffn_forward, gelu_derivatives=gelu_derivative_table(model.position_embedding.device))
+    run_conv = select_forward(ResidualConvStage.forward, compile_residual_conv)
     run_ffn = select_forward(ffn_forward, compile_ffn)
     attention_operation = SelfAttention.forward
     if fuse_packed_attention:
@@ -92,6 +95,6 @@ def tuned_training_forward(
     scale = model.config.update_scale
     if model.config.norm_placement == "post":
         return run_post_norm_blocks(model, run_attention, run_ffn, compile_norm=False,
-                                    residual_scale=1.0, update_scale=scale)
+                                    residual_scale=1.0, update_scale=scale, run_conv=run_conv)
 
-    return pre_norm_forward(model, run_attention, run_ffn)
+    return pre_norm_forward(model, run_attention, run_ffn, run_conv=run_conv)

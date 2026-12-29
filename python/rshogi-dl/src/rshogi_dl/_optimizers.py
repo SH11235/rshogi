@@ -256,6 +256,7 @@ class MuonAdamW:
     ):
         groups = model.parameter_groups()
         selected = {p for key in ("attention", "ffn") for p in groups[key] if p.ndim == 2}
+        selected.update(p for p in groups.get("residual_conv", []) if p.ndim == 2)
         adamw, muon = [], []
         for name, parameter in model.named_parameters():
             (muon if parameter in selected else adamw).append((name, parameter))

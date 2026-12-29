@@ -164,7 +164,7 @@ def load_resume(path: str | Path) -> dict:
         payload = torch.load(path, map_location="cpu", weights_only=True)
     except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError, TypeError) as error:
         raise ResumeError(f"cannot read resume checkpoint: {error}") from error
-    if type(payload) is not dict or not _KEYS <= payload.keys() <= _KEYS | {"averaging_state"}:
+    if type(payload) is not dict or not _KEYS <= payload.keys() <= _KEYS | {"averaging_state", "norm_statistics_tokens"}:
         raise ResumeError("unexpected resume checkpoint layout")
     if any(type(payload[key]) is not str or payload[key] != value for key, value in CONTRACT.items()):
         raise ResumeError("unexpected resume checkpoint contract")

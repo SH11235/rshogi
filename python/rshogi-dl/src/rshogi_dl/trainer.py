@@ -31,6 +31,7 @@ from .loss import AUXILIARY_LOSSES, exit_loss, game_end_targets, policy_value_lo
 from .model import ATTENTION_BACKENDS, NAMED_CONFIGS, ModelConfig, SquareTransformer
 from .paths import ArtifactPathError, resolve_new_artifact, shogi_data_root
 from .psv_stream import FORMAT as PSV_STREAM_FORMAT, is_psv_manifest, iter_psv_batches, psv_cursor, psv_dataset_info
+from ._norm_statistics import RecentTokens, recompute_batch_norm
 from ._optimizers import (
     NADAM_MOMENTUM_DECAY, MuonAdamW, decay_groups, TrainerSGD, load_nadam_state, validate_adamw_state, validate_nadam_state,
     validate_optimizer_groups,
@@ -162,6 +163,7 @@ class TrainerConfig:
     gradient_accumulation_steps: int = 1
     max_game_ply: int = _OPTIONAL_SETTINGS["max_game_ply"]
     entering_king_rule: str = _OPTIONAL_SETTINGS["entering_king_rule"]
+    compile_residual_conv: bool = False
 
     def __post_init__(self) -> None:
         limits = {
@@ -184,8 +186,8 @@ class TrainerConfig:
             raise ValueError("batch_size must be divisible by gradient_accumulation_steps")
         for name in (
             "fused_optimizer", "deterministic", "validation_only", "selective_weight_decay", "mirror_augmentation",
-            "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "save_input_state",
-            "fuse_ffn_residual_norm",
+            "compile_ffn", "compile_attention", "compile_residual_conv", "fuse_norm_cast", "prefetch_input",
+            "save_input_state", "fuse_ffn_residual_norm",
             "fuse_packed_attention", "fuse_packed_attention_backward",
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
             "fuse_muon_symmetric_polynomial",
@@ -320,7 +322,7 @@ class TrainerConfig:
             raise ValueError("CPU requires fp32 and an unfused optimizer")
         if self.execution != "compile" and self.compile_mode != "default":
             raise ValueError("non-default compile_mode requires compiled execution")
-        for name in ("compile_ffn", "compile_attention", "prefetch_input", "fuse_packed_attention"):
+        for name in ("compile_ffn", "compile_attention", "compile_residual_conv", "prefetch_input", "fuse_packed_attention"):
             if getattr(self, name) and self.execution not in _STEP_GRAPH_EXECUTIONS:
                 raise ValueError(f"{name} requires whole-step CUDA Graph execution")
         if self.fuse_packed_attention and self.attention_backend != "sdpa":
@@ -400,8 +402,8 @@ def _config_dict(config: TrainerConfig) -> dict:
         del payload["learning_rate_steps"]
     if config.optimizer == "adamw":
         del payload["optimizer"], payload["muon_learning_rate"]
-    for name in ("compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "save_input_state",
-                 "fuse_ffn_residual_norm",
+    for name in ("compile_ffn", "compile_attention", "compile_residual_conv", "fuse_norm_cast", "prefetch_input",
+                 "save_input_state", "fuse_ffn_residual_norm",
                  "fuse_packed_attention", "fuse_packed_attention_backward",
                  "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
                  "fuse_muon_symmetric_polynomial", "tile_packed_attention_forward", "fuse_attention_residual_norm",
@@ -656,8 +658,9 @@ def _validate_resume(payload, config, model_config, datasets, *, branch=False) -
         optimizer_fields = {"optimizer", "muon_learning_rate"}
         required = expected - optimizer_fields - _OPTIONAL_SETTINGS.keys() - {
             "learning_rate_steps", "warmup_steps", "cosine_end_step", "cosine_min_ratio",
-            "linear_decay_start_step", "linear_decay_end_step", "compile_ffn", "compile_attention", "fuse_norm_cast", "prefetch_input", "save_input_state",
-            "fuse_ffn_residual_norm",
+            "linear_decay_start_step", "linear_decay_end_step",
+            "compile_ffn", "compile_attention", "compile_residual_conv", "fuse_norm_cast", "prefetch_input",
+            "save_input_state", "fuse_ffn_residual_norm",
             "fuse_packed_attention", "fuse_packed_attention_backward",
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
             "fuse_muon_symmetric_polynomial",
@@ -804,7 +807,7 @@ def _parse_learning_rate_step(argument: str) -> tuple[int, float]:
         raise argparse.ArgumentTypeError("expected STEP:RATE") from error
 
 
-def _checkpoint(path, model, optimizer, scaler, config, datasets, progress, average) -> None:
+def _checkpoint(path, model, optimizer, scaler, config, datasets, progress, average, recent) -> None:
     scaler_state = scaler.state_dict()
     validate_scaler_state(scaler_state, enabled=config.precision == "fp16")
     payload = {
@@ -817,6 +820,8 @@ def _checkpoint(path, model, optimizer, scaler, config, datasets, progress, aver
     }
     if average is not None:
         payload["averaging_state"] = average.state_dict()
+    if recent is not None:
+        payload["norm_statistics_tokens"] = recent.snapshot()
     atomic_save(path, payload)
 
 
@@ -997,6 +1002,10 @@ def _graph_replay_warning(replays: int, steps: int) -> str | None:
     )
 
 
+def _model_is_finite(model: SquareTransformer) -> bool:
+    return all(bool(torch.isfinite(tensor).all()) for tensor in model.state_dict().values())
+
+
 def _resolved_execution(model: ModelConfig, config: TrainerConfig, optimizer) -> dict:
     """検証済みの CUDA Graph 設定から指定サイズの micro-batch で使う経路を求める。"""
     compiled = config.execution == "cuda-graph-fused-norm"
@@ -1016,7 +1025,9 @@ def _resolved_execution(model: ModelConfig, config: TrainerConfig, optimizer) ->
         "attention_residual_norm": "kernel" if config.fuse_attention_residual_norm else norm,
         "ffn_residual_norm": "kernel" if config.fuse_ffn_residual_norm and model.layers > 1 else "native",
         "final_residual_norm": "kernel" if config.fuse_final_residual_norm else "native",
-    }
+    } if model.layers else {}
+    if model.residual_conv_blocks:
+        result["residual_conv_compiled"] = config.compile_residual_conv
     if model.norm_placement == "post":
         result["ffn_residual_norm"] = norm
     if model.nested_blocks:
@@ -1045,6 +1056,16 @@ def run_training(
     重みの平均は引き継がず、新しい設定で始め直す。
     init_weights は export checkpoint の重みから、入力の先頭で新しい学習を始める。
     """
+    if config.compile_residual_conv and not model_config.residual_conv_blocks:
+        raise TrainingError("compile_residual_conv requires residual_conv_blocks")
+    if model_config.residual_conv_blocks:
+        for name in ("fuse_packed_attention", "fuse_ffn_expand_bias_gradient"):
+            if getattr(config, name):
+                raise TrainingError(f"residual_conv_blocks cannot be combined with {name}")
+        if config.execution == "cuda-graph-fused-norm":
+            raise TrainingError("residual_conv_blocks cannot be combined with cuda-graph-fused-norm")
+        if not model_config.layers and (config.compile_attention or config.compile_ffn):
+            raise TrainingError("layers=0 cannot be combined with compile_attention or compile_ffn")
     if resume is not None and branch_from is not None:
         raise TrainingError("resume and branch_from are mutually exclusive")
     if init_weights is not None and (resume is not None or branch_from is not None):
@@ -1067,7 +1088,7 @@ def run_training(
         *model_config.auxiliary_heads(),
     ):
         if getattr(model_config, option) and (
-            config.execution == "cuda-graph-fused-norm" or config.compile_ffn
+            config.execution == "cuda-graph-fused-norm" or config.compile_ffn or config.compile_residual_conv
             or config.compile_attention or config.fuse_packed_attention
         ):
             raise TrainingError(
@@ -1187,6 +1208,9 @@ def run_training(
         model = SquareTransformer(model_config, attention_backend=config.attention_backend).to(device)
         init_weights_info = _initialize_weights(model, init_weights) if init_weights is not None else None
         average = None
+        recent = None
+        if model_config.residual_conv_blocks and config.weight_average:
+            recent = RecentTokens.for_training(config.micro_batch_size, model_config.input_width)
         if config.weight_average is not None:
             average = WeightAverage(
                 model, start_step=config.weight_average_start_step, every=config.weight_average_every,
@@ -1232,6 +1256,13 @@ def run_training(
                         raise ResumeError("weight average state differs from trainer configuration")
                     if average is not None:
                         average.load_state_dict(payload["averaging_state"], progress["step"])
+                    if ("norm_statistics_tokens" in payload) != (recent is not None):
+                        raise ResumeError("norm_statistics_tokens differs from trainer configuration")
+                    if recent is not None:
+                        recent.restore(
+                            payload["norm_statistics_tokens"], samples_seen=progress["samples_seen"],
+                            average_samples=average.samples,
+                        )
                 saved_optimizer = payload["optimizer_state"]
                 # 保存された optimizer の param group は保存時の学習率と一致しないと読み込めない。
                 saved_rate = _learning_rate_for_checkpoint(saved_config, progress["step"])
@@ -1281,7 +1312,7 @@ def run_training(
             rate_tensor.fill_(rate)
             if muon_rate_tensor is not None:
                 muon_rate_tensor.fill_(config.muon_learning_rate * (rate / config.learning_rate))
-        if any(not bool(torch.isfinite(parameter).all()) for parameter in model.parameters()):
+        if not _model_is_finite(model):
             raise TrainingError("model parameters are non-finite")
         auxiliary_heads = tuple(name.removesuffix("_head") for name in model_config.auxiliary_heads())
         if use_exits:
@@ -1292,10 +1323,11 @@ def run_training(
             forward = model.forward_with_soft_policy if model_config.soft_policy_head else model
         if config.execution == "compile":
             execution = torch.compile(forward, backend="inductor", mode=config.compile_mode)
-        elif config.compile_ffn or config.compile_attention or config.fuse_packed_attention:
+        elif config.compile_residual_conv or config.compile_ffn or config.compile_attention or config.fuse_packed_attention:
             execution = tuned_training_forward(
                 model, config.micro_batch_size, fused_norm=config.execution == "cuda-graph-fused-norm",
                 cast_norm=config.fuse_norm_cast, compile_ffn=config.compile_ffn, compile_attention=config.compile_attention,
+                compile_residual_conv=config.compile_residual_conv,
                 fuse_ffn_residual_norm=config.fuse_ffn_residual_norm,
                 fuse_ffn_residual_norm_backward=config.fuse_ffn_residual_norm_backward,
                 fuse_packed_attention=config.fuse_packed_attention,
@@ -1583,6 +1615,8 @@ def run_training(
                         write_metrics()
                     break
                 samples = batch.tokens.shape[0]
+                if recent is not None:
+                    recent.append(batch.tokens)
                 if config.cosine_end_step or config.linear_decay_end_step or progress["step"] < config.warmup_steps:
                     rate = _learning_rate_for_checkpoint(config, progress["step"] + 1)
                     if rate != active_rate:
@@ -1654,14 +1688,14 @@ def run_training(
                     write_metrics()
                     rolling_steps = 0
                 if checkpoint:
-                    if any(not bool(torch.isfinite(parameter).all()) for parameter in model.parameters()):
+                    if not _model_is_finite(model):
                         raise TrainingError("non-finite model parameters at checkpoint")
                     _check_optimizer(optimizer, model, progress)
                     step = progress["step"]
                     path = output / f"resume-{step:010d}.pt"
                     if input_marks is not None:
                         _save_input_state(path, input_marks, progress)
-                    _checkpoint(path, model, optimizer, scaler, config, datasets, progress, average)
+                    _checkpoint(path, model, optimizer, scaler, config, datasets, progress, average, recent)
                     if config.checkpoint_keep_latest is not None:
                         recent_checkpoints.append((step, path))
                         if len(recent_checkpoints) > config.checkpoint_keep_latest:
@@ -1679,14 +1713,12 @@ def run_training(
         _update_progress(optimizer, model, progress)
         if progress["step"] > initial_step and progress["optimizer_updates"] == initial_updates:
             raise TrainingError("no optimizer update completed in this segment")
-        if not bool(finite.item()) or any(
-            not bool(torch.isfinite(parameter).all()) for parameter in model.parameters()
-        ):
+        if not bool(finite.item()) or not _model_is_finite(model):
             raise TrainingError("final loss or model parameters are non-finite")
         _check_optimizer(optimizer, model, progress)
         if input_marks is not None:
             _save_input_state(output / "resume-final.pt", input_marks, progress)
-        _checkpoint(output / "resume-final.pt", model, optimizer, scaler, config, datasets, progress, average)
+        _checkpoint(output / "resume-final.pt", model, optimizer, scaler, config, datasets, progress, average, recent)
         export_checkpoint(output / "checkpoint.pt", model, optimizer, step=progress["step"], seed=config.seed)
         validation = evaluate(model, datasets["validation"]["path"], config, device, extra_metrics=extra_metrics)
         segment_samples = progress["samples_seen"] - initial_samples
@@ -1714,6 +1746,13 @@ def run_training(
             report["weight_average_samples"] = average.samples
             if average.samples:
                 model.load_state_dict(average.weights)
+                if recent is not None:
+                    recompute_batch_norm(
+                        model, recent.snapshot(), config.micro_batch_size, _autocast(config),
+                        mirror=config.mirror_augmentation,
+                    )
+                    if not _model_is_finite(model):
+                        raise TrainingError("averaged model parameters or statistics are non-finite")
                 export_checkpoint(output / "checkpoint-averaged.pt", model, None, step=average.last_step,
                                   seed=config.seed)
                 report["averaged_checkpoint"] = "checkpoint-averaged.pt"
@@ -1794,6 +1833,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--execution", choices=_EXECUTIONS, default="eager")
     parser.add_argument("--compile-mode", choices=COMPILE_MODES, default="default")
     parser.add_argument("--compile-ffn", action="store_true")
+    parser.add_argument("--compile-residual-conv", action="store_true")
     parser.add_argument("--fuse-ffn-expand-bias-gradient", action="store_true")
     parser.add_argument("--lookup-ffn-gelu-derivative", action="store_true")
     parser.add_argument("--compile-attention", action="store_true")

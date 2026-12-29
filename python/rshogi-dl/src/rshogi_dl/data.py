@@ -285,6 +285,12 @@ def iter_batches(path: str | Path, batch_size: int, *, drop_last: bool = False) 
         yield collate(pending)
 
 
+def mirror_tokens(tokens: torch.Tensor, selected: torch.Tensor) -> torch.Tensor:
+    """選んだ行の盤だけ筋を反転し、持駒・手番と追加の列は保つ。"""
+    board = tokens[:, :81].reshape(-1, 9, 9).flip(1).flatten(1)
+    return torch.cat((torch.where(selected[:, None], board, tokens[:, :81]), tokens[:, 81:]), dim=1)
+
+
 def mirror_batch(batch: Batch, selected: torch.Tensor) -> Batch:
     """選んだ行だけ筋を反転する。合法手の列順と各列の教師重みは保つ。"""
     def labels(index):
@@ -296,12 +302,10 @@ def mirror_batch(batch: Batch, selected: torch.Tensor) -> Batch:
         reflected = (channel + delta) * 81 + 72 - (square // 9) * 9 + square % 9
         return torch.where(index >= 0, reflected, index)
 
-    tokens = batch.tokens
-    board = tokens[:, :81].reshape(-1, 9, 9).flip(1).flatten(1)
     opponent = batch.opponent_label
     return replace(
         batch,
-        tokens=torch.cat((torch.where(selected[:, None], board, tokens[:, :81]), tokens[:, 81:]), dim=1),
+        tokens=mirror_tokens(batch.tokens, selected),
         legal_index=torch.where(selected[:, None], labels(batch.legal_index), batch.legal_index),
         opponent_label=None if opponent is None else torch.where(selected, labels(opponent), opponent),
     )

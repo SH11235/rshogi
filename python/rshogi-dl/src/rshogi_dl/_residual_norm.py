@@ -7,6 +7,7 @@ from functools import partial
 import torch
 from torch.nn import functional
 
+from ._residual_conv import ResidualConvStage
 from .model import FeedForward, SquareTransformer, _NestedBlock, _rms_normalize, _scaled
 
 RESIDUAL_NORM_WIDTHS = (128, 192, 224, 256, 320, 384, 512)
@@ -54,7 +55,11 @@ def _post_norm(norm, residual, update):
     return norm(residual + update)
 
 
-def run_post_norm_blocks(model, run_attention, run_ffn, *, compile_norm, residual_scale, update_scale):
+def _stage(layer, x, operation):
+    return layer(x) if operation is None else operation(layer, x)
+
+
+def run_post_norm_blocks(model, run_attention, run_ffn, *, compile_norm, residual_scale, update_scale, run_conv=None):
     add_norm = torch.compile(_post_norm, fullgraph=True, dynamic=True) if compile_norm else _post_norm
 
     def normalize(norm, residual, update):
@@ -64,6 +69,9 @@ def run_post_norm_blocks(model, run_attention, run_ffn, *, compile_norm, residua
     def forward(tokens):
         x = model._embed(tokens)
         for block in model.blocks:
+            if isinstance(block, ResidualConvStage):
+                x = _stage(block, x, run_conv)
+                continue
             if block.attention is not None:
                 attention = _attention(model, run_attention, block.attention, x)
                 x = normalize(block.attention_norm, x, attention)
@@ -110,12 +118,16 @@ class _BlockOps:
     after_update: Callable = _after_update
     finish: Callable = _finish
     cast_ffn_input: bool = False
+    conv: Callable | None = None
 
 
 def run_blocks(blocks, x, closing_norm, ops, inner_ops):
     """最後の残差加算と closing_norm までを処理する。"""
     normalized = None
     for index, block in enumerate(blocks):
+        if isinstance(block, ResidualConvStage):
+            x = _stage(block, x, ops.conv)
+            continue
         head = _leading_norm(block)(x) if normalized is None else normalized
         if isinstance(block, _NestedBlock):
             hidden = run_blocks(block.inner, block.down(head), block.up_norm, inner_ops, None)
@@ -132,14 +144,15 @@ def run_blocks(blocks, x, closing_norm, ops, inner_ops):
         if index + 1 == len(blocks):
             return ops.finish(x, update, closing_norm)
         x, normalized = ops.after_update(x, update, blocks[index + 1])
+    return closing_norm(x)
 
 
 def pre_norm_forward(model, run_attention, run_ffn, *, after_attention=_after_attention,
                      after_update=_after_update, finish=_finish, cast_ffn_input=False,
-                     inner_after_attention=_after_attention):
+                     inner_after_attention=_after_attention, run_conv=None):
     ops = _BlockOps(
         partial(_attention, model, run_attention), run_ffn or (lambda layer, x: layer(x)),
-        after_attention, after_update, finish, cast_ffn_input,
+        after_attention, after_update, finish, cast_ffn_input, run_conv,
     )
     inner_ops = replace(ops, after_attention=inner_after_attention, after_update=_after_update, finish=_finish)
 
@@ -180,6 +193,8 @@ def compiled_residual_forward(
     fuse_attention_residual_norm: bool = False,
     fuse_final_residual_norm: bool = False,
 ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    if model.config.residual_conv_blocks:
+        raise ValueError("residual_conv_blocks cannot be combined with fused normalization")
     scale = model.config.update_scale
     if model.config.norm_placement == "post":
         if cast_output or fuse_ffn_residual_norm or fuse_attention_residual_norm or fuse_final_residual_norm:
