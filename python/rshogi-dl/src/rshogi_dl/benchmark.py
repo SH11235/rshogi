@@ -147,7 +147,7 @@ def _to_device(
 
 def _digest(model: SquareTransformer) -> str:
     digest = hashlib.sha256()
-    for name, parameter in model.state_dict().items():
+    for name, parameter in model.named_parameters():
         digest.update(name.encode())
         digest.update(parameter.detach().cpu().contiguous().numpy().tobytes())
     return digest.hexdigest()
@@ -288,9 +288,18 @@ def run_benchmark(
             return batch
 
         diagnostic_batch, _ = next_batch()
-        with torch.no_grad(), _autocast(config):
-            policy, value = model(diagnostic_batch.tokens)
-            initial_loss = policy_value_loss(policy, value, diagnostic_batch).total.item()
+
+        def diagnostic_loss() -> float:
+            training = model.training
+            model.eval()
+            try:
+                with torch.no_grad(), _autocast(config):
+                    policy, value = model(diagnostic_batch.tokens)
+                    return policy_value_loss(policy, value, diagnostic_batch).total.item()
+            finally:
+                model.train(training)
+
+        initial_loss = diagnostic_loss()
         if not math.isfinite(initial_loss):
             raise BenchmarkError("initial loss is not finite")
         # 診断で消費した先頭 batch は、計測する両入力方式でも同じ順序に戻す。
@@ -363,9 +372,7 @@ def run_benchmark(
             raise BenchmarkError("final parameters are not all finite")
         updates = _optimizer_steps(optimizer, model.value_head[-1].weight) - updates_before
         final_digest = _digest(model)
-        with torch.no_grad(), _autocast(config):
-            policy, value = model(diagnostic_batch.tokens)
-            final_loss = policy_value_loss(policy, value, diagnostic_batch).total.item()
+        final_loss = diagnostic_loss()
         if not math.isfinite(final_loss) or final_digest == initial_digest:
             raise BenchmarkError("final diagnostics are non-finite or weights were not updated")
         if wall_seconds <= 0 or not math.isfinite(wall_seconds):

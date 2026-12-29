@@ -115,7 +115,8 @@ class StepGraph:
         if self._warm_steps < _WARMUP_STEPS:
             current = torch.cuda.current_stream(self._device)
             self._warm_stream.wait_stream(current)
-            with torch.cuda.stream(self._warm_stream):
+            # cuDNN の実行計画はスレッドごとに保存されるため、準備と記録の逆伝播を同じスレッドで行う。
+            with torch.cuda.stream(self._warm_stream), torch.autograd.set_multithreading_enabled(False):
                 self._unclipped_norm = self._update(self._transfer(batch, self._device), None)
             current.wait_stream(self._warm_stream)
             self._warm_steps += 1
@@ -197,7 +198,8 @@ class AccumulatingStepGraph:
         if self._warm_steps < _WARMUP_STEPS:
             current = torch.cuda.current_stream(self._device)
             self._warm_stream.wait_stream(current)
-            with torch.cuda.stream(self._warm_stream):
+            # cuDNN の実行計画はスレッドごとに保存されるため、準備と記録の逆伝播を同じスレッドで行う。
+            with torch.cuda.stream(self._warm_stream), torch.autograd.set_multithreading_enabled(False):
                 self._unclipped_norm = self._warm_update(tuple(_pad(batch) for batch in batches))
             current.wait_stream(self._warm_stream)
             self._warm_steps += 1

@@ -940,6 +940,9 @@ class SquareTransformer(nn.Module):
                 for weight, factor in zip(weights, (1.0, 1.0, beta), strict=True):
                     normal(weight, factor)
         for layer in self.modules():
+            if isinstance(layer, SquareReadout):
+                normal(layer.weight)
+                continue
             if not isinstance(layer, nn.Linear) or layer in (self.square_feature_projection, self.position_feature_projection):
                 continue
             if layer.bias is not None:

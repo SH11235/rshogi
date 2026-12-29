@@ -592,7 +592,7 @@ RMSNorm と入れ子でも `cuda-graph-fused-norm`、`--compile-ffn`、`--compil
 | `norm_placement` | `"pre"` | `"post"` では attention と FFN の各残差加算後に正規化し、幹の末尾の正規化を省く |
 | `norm_epsilon` | `1e-5` | 全 LayerNorm の ε。0 より大きく 1 未満の浮動小数。`rmsnorm` では変更不可 |
 | `residual_depth_scaling` | `false` | 各更新に (2 × 層数) の −1/4 乗を掛け、V・attention 出力・FFN の初期分散に (8 × 層数) の −1/4 乗を掛ける。`fan_avg` が必要 |
-| `weight_init` | `"fan_in_uniform"` | `"fan_avg"` では線形層を入出力幅に応じた切断正規分布で初期化。盤全体の射影と smolgen は一様分布、bias と追加特徴の射影は 0 |
+| `weight_init` | `"fan_in_uniform"` | `"fan_avg"` では線形層を入出力幅に応じた切断正規分布で初期化。残差畳み込みの 3x3 は対象外。盤全体の射影と smolgen は一様分布、bias と追加特徴の射影は 0 |
 | `whole_board_channels` | `0` | 正なら盤上の駒と持駒を全マス分に射影し、各マスの駒・持駒・手番と連結。マスごとのゲートと FFN を通して 81 token にする。値は射影後のマスごとの幅 |
 | `hand_count_broadcast` | `false` | 両者の持駒を枚数のしきい値で 76 次元に表し、0 初期化の線形層を通して全マスに加算。歩は 18 枚まで区別。持駒と手番には加算せず、入力畳み込みと持駒の集約より前に適用 |
 | `smolgen_channels` / `smolgen_hidden` / `smolgen_codes` | `4` / `64` / `16` | token ごとの圧縮幅、中間幅、ヘッドごとの射影前の幅。いずれも正の整数 |
@@ -649,7 +649,7 @@ warmup・cosine・線形減衰の回数は、再開前のバッチも含めて�
 
 `--execution cuda-graph` は `--device cuda --precision bf16 --fused-optimizer` と併用します。設定batchサイズを満たし、各micro-batchの合法手列が512以下の更新が対象です。方策を付けた PSV または PSV と HCPE3 の混合 manifest では、更新全体に方策教師が1行以上あれば、教師あり行の数が変わっても同じgraphでリプレイできます。全行に方策教師があるbatchも対象です。その他の入力では全行に方策教師がある更新が対象です。
 
-対象の更新を4回実行して準備した後、勾配累積時はmicro-batchの順逆伝播と勾配加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。端数batchなど条件を満たさない更新はeagerで実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
+対象の更新を4回実行して準備します。cuDNN の実行計画を再利用できるよう、準備時と記録時の逆伝播は同じスレッドで実行します。勾配累積時はmicro-batchの順逆伝播と勾配加算を繰り返しリプレイし、optimizer更新を一度リプレイします。累積なしでは学習更新全体を一度にリプレイします。端数batchなど条件を満たさない更新はeagerで実行します。記録は実行開始・再開ごとに作り直します。reportの`cudagraphs_requested`は要求した設定を示し、`cuda_graph_replayed_steps`はこの実行区間でgraphを使用した更新数を示します。
 開始・再開後の最初の256更新を終えた時点で、graphを使用した更新が準備の4回を除く252回の半分（126回）に満たなければ、標準エラーに一度だけ警告を出して学習を続けます。
 
 CUDA Graph の両実行方式では、`report.json` の `resolved_execution` に設定サイズの micro-batch で選ぶ経路を記録します。

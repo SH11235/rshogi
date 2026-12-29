@@ -53,6 +53,8 @@ def expected_metadata(config: ModelConfig) -> dict[str, str]:
     inference_config = config.to_dict()
     for name in ("soft_policy_head", *AUXILIARY_HEADS):
         inference_config.pop(name, None)
+    if config.residual_conv_blocks and not (config.from_to_policy or config.policy_hidden_layer):
+        inference_config.pop("dense_activation", None)
     return {
         METADATA_INPUT_FORMAT: config.input_format,
         METADATA_POLICY_FORMAT: POLICY_FORMAT,

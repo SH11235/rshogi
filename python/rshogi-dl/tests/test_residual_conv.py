@@ -1,5 +1,6 @@
 """残差畳み込みの幹・更新対象・推論用の融合。"""
 
+import json
 import os
 import unittest
 from contextlib import nullcontext
@@ -16,7 +17,7 @@ from rshogi_dl._optimizers import MuonAdamW
 from rshogi_dl._residual_conv import ChannelBatchNorm
 from rshogi_dl._tuned_blocks import tuned_training_forward
 from rshogi_dl.checkpoint import load_checkpoint
-from rshogi_dl.contract import CPU_PARITY_ATOL, CPU_PARITY_RTOL, ONNX_INPUT_NAME
+from rshogi_dl.contract import CPU_PARITY_ATOL, CPU_PARITY_RTOL, METADATA_MODEL_CONFIG, ONNX_INPUT_NAME
 from rshogi_dl.model import (
     TEST_CONFIG,
     ExportModule,
@@ -50,6 +51,11 @@ class ResidualConvTest(unittest.TestCase):
         policy, value = model(inputs())
         self.assertTrue((policy[0] != policy[1]).view(27, 81).any(0).all())
         self.assertNotEqual(value[0].item(), value[2].item())
+
+    def test_inference_config_without_auxiliary_activation(self):
+        config = replace(CONV, moves_left_head=True, dense_activation="mish")
+        metadata = export.expected_metadata(config)
+        self.assertEqual(ModelConfig.from_dict(json.loads(metadata[METADATA_MODEL_CONFIG])), CONV)
 
     def test_groups(self):
         model = SquareTransformer(MIXED)
