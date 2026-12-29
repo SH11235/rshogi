@@ -72,6 +72,7 @@ struct GraphInput<T: PrimitiveTensorElementType + std::fmt::Debug> {
 }
 
 /// 固定幅の TensorRT セッションと CUDA Graph の入出力を所有する。幅ごとに独立して構築する。
+/// 実行を担当するスレッドで CUDA Graph の捕捉を済ませ、その後は別のスレッドに移さずに使うことを推奨する。
 pub struct FixedBatchRunner<T: PrimitiveTensorElementType + std::fmt::Debug, const N: usize> {
     binding: IoBinding,
     inputs: [GraphInput<T>; N],
@@ -280,14 +281,19 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
             FixedModel::Probed { .. } => true,
         };
         // 入力名が違うと TensorRT のプロファイル作成で失敗し、実際の型を取得できない。
-        if load.is_err()
-            && matches!(model, FixedModel::Explicit { .. })
-            && let Ok(Ok(probe)) = input_probe_session(cfg)
-        {
-            let actual = input_signature(&probe, needs_policy(policy, has_policy_output(&probe)))?;
-            check_runner_input(signature, actual)?;
-        }
-        let session = load?.inner;
+        let session = load
+            .map_err(|error| {
+                if matches!(model, FixedModel::Explicit { .. })
+                    && let Ok(Ok(probe)) = input_probe_session(cfg)
+                    && let Err(mismatch) =
+                        input_signature(&probe, needs_policy(policy, has_policy_output(&probe)))
+                            .and_then(|actual| check_runner_input(signature, actual))
+                {
+                    return error.context(mismatch);
+                }
+                error
+            })?
+            .inner;
         let has_policy = has_policy_output(&session);
         let require_policy = needs_policy(policy, has_policy);
         let actual = input_signature(&session, require_policy)?;

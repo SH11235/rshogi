@@ -1,4 +1,4 @@
-<!-- i18n-source: 428255ddd5befd00ad57c63c085a7840f6261acd -->
+<!-- i18n-source: e2b02b73c932c22b1900dfbda75346db1e659338 -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi-dl-usi
