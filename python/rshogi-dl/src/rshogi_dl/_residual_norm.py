@@ -163,7 +163,7 @@ def _compiled_add_norm(config, cast):
 def _has_shared_readout(config) -> bool:
     """最終の正規化出力を平均するか、同じ token を複数のヘッドが読むか。BF16 で受けると平均と勾配の和が丸められる。"""
     return bool(
-        config.value_mean_readout or config.value_square_channels or config.from_to_policy
+        config.value_mean_readout or config.value_square_channels
         or config.soft_policy_head or config.opponent_policy_head
         or config.moves_left_head or config.game_end_head
     )
