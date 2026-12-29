@@ -1,4 +1,4 @@
-<!-- i18n-source: 73347d17f7523b3d75257f4b58e54f7c8e791336 -->
+<!-- i18n-source: a2a2e966dec9699aa82e60f002a2c78cb0c3d71e -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi tools
@@ -23,6 +23,7 @@
 | 量測詰將棋的解題時間，檢查作品的餘詰、非限定與變同 | [mate_bench](docs/mate_bench.md) |
 | 檢查 DL 策略/價值一致率及與訓練資料的重疊 | [dl_accuracy](docs/dl_accuracy.md) |
 | 診斷或轉換 NNUE 模型 | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
+| 保留原始分值並反覆編輯開局庫 | [book_merge](docs/book_merge.md) |
 | 搜尋開局庫樹並登錄至來源資料 | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
 | 減少多台機器對同一局面的同時搜尋 | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
 | 輸出搜尋中的樹快照與接下來要搜尋的局面（可透過 `--memo-dir` 重複使用判定結果） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
@@ -52,7 +53,7 @@ cargo run --release -p tools --bin benchmark -- --help
 |---|---|
 | 移除 TUI、ONNX 與 CSA 重播相依進行建置 | `--no-default-features --features nnue-arch`（不包含 `kifu_player`、`ek_testset`、`nyugyoku_metrics` 及 ONNX 相關工具） |
 | 建置 `prepack_nnue` | `--features prepacked-nnue` |
-| 採集搜尋樹內的局面 | `--features search-tree-sample`，詳見 [gensfen](docs/gensfen.md) |
+| 採集搜尋樹內的局面及其靜態評估值 | `--features search-tree-sample`，詳見 [gensfen](docs/gensfen.md) |
 | 針對單一 NNUE 架構高速建置 | [單一架構建置](docs/rescore_psv.md#単一構成の-build) |
 | 在診斷工具中讀取非預設尺寸的 LayerStacks | `--features layerstacks-<尺寸>`，尺寸對應請參閱[NNUE 對應表](../../docs/nnue-supported-architectures.zh-TW.md#layerstacks) |
 | 指定 LayerStacks 路由方式與進度係數 | [LayerStacks routing 對應表](docs/nnue-routing.md) |
@@ -122,7 +123,7 @@ cargo run --release -p tools --bin shuffle_psv -- \
 | 目的 | 參考 |
 |---|---|
 | 透過 MCTS 自我對局產生 HCPE3 訓練資料 | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| 重新評估 PSV 中的局面 | [rescore_psv](docs/rescore_psv.md) |
+| 重新評估 PSV 中的局面（支援 TensorRT 的 CUDA Graph） | [rescore_psv](docs/rescore_psv.md) |
 | 擷取入玉局面並替換評估值 | [psv_entered](docs/psv_entered.md) |
 | 將 PSV 或 HCPE3 轉換為 DL 訓練樣本 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | 將 ONNX 模型的預測融入 HCPE3 的策略與評估值，保留將死評分（絕對值大於或等於 30,000） | [relabel_hcpe3](docs/relabel_hcpe3.md) |

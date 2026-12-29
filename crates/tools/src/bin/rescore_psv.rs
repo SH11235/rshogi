@@ -289,6 +289,10 @@ struct Cli {
     #[arg(long)]
     onnx_tensorrt: bool,
 
+    /// TensorRT の固定幅 CUDA Graph で基本 plane・トークンのモデルを推論する
+    #[arg(long)]
+    onnx_cuda_graph: bool,
+
     /// TensorRT エンジンキャッシュの保存先ディレクトリ
     #[arg(long)]
     onnx_tensorrt_cache: Option<PathBuf>,
@@ -450,6 +454,10 @@ const JOB_SPEC: ToolSpec = ToolSpec {
             .range(Some(1.0), Some(4.0))
             .unavailable(NEEDS_ANY_ONNX),
         ArgSpec::new("onnx_tensorrt").unavailable(NEEDS_ANY_ONNX),
+        ArgSpec::new("onnx_cuda_graph")
+            .requires(&["dlshogi_onnx_model", "onnx_tensorrt"])
+            .conflicts_with(&["onnx_model", "ort_profile"])
+            .unavailable(NEEDS_DLSHOGI_ONNX),
         ArgSpec::new("onnx_tensorrt_cache")
             .role(Role::OutputDir)
             .unavailable(NEEDS_ANY_ONNX),
@@ -1154,6 +1162,7 @@ fn onnx_marker_decide(
         gpu_ids: cli.onnx_gpu_id.ids(),
         sessions: cli.onnx_sessions as usize,
         use_tensorrt: cli.onnx_tensorrt,
+        cuda_graph: cli.onnx_cuda_graph,
         tensorrt_cache: cli.onnx_tensorrt_cache.as_deref(),
         score_clip: cli.score_clip,
         eval_scale: cli.onnx_eval_scale,
@@ -1601,6 +1610,27 @@ fn validate(cli: &Cli, validation: &mut Validation) -> Result<Prepared> {
             "--dlshogi-onnx-model is mutually exclusive with --engine, --use-qsearch, --search-depth"
         );
     }
+    if cli.onnx_cuda_graph {
+        if use_onnx {
+            validation.blame(ErrorCode::Conflict, &["onnx_cuda_graph", "onnx_model"]);
+            anyhow::bail!("--onnx-cuda-graph is mutually exclusive with --onnx-model");
+        }
+        if !use_dlshogi_onnx || !cli.onnx_tensorrt {
+            validation.blame(
+                ErrorCode::Missing,
+                &["onnx_cuda_graph", "dlshogi_onnx_model", "onnx_tensorrt"],
+            );
+            anyhow::bail!("--onnx-cuda-graph requires --dlshogi-onnx-model and --onnx-tensorrt");
+        }
+        if cli.ort_profile.is_some() {
+            validation.blame(ErrorCode::Conflict, &["onnx_cuda_graph", "ort_profile"]);
+            anyhow::bail!("--onnx-cuda-graph is mutually exclusive with --ort-profile");
+        }
+        if cli.onnx_batch_size < 2 {
+            validation.blame(ErrorCode::InvalidValue, &["onnx_cuda_graph", "onnx_batch_size"]);
+            anyhow::bail!("--onnx-cuda-graph requires --onnx-batch-size >= 2");
+        }
+    }
     if cli.onnx_tensorrt && cli.onnx_gpu_id.is_cpu() {
         validation.blame(ErrorCode::InvalidValue, &["onnx_tensorrt", "onnx_gpu_id"]);
         anyhow::bail!("--onnx-tensorrt requires a GPU (--onnx-gpu-id >= 0)");
@@ -1891,12 +1921,16 @@ fn run(cli: &Cli, prepared: Prepared, job: &Job, report_progress: bool) -> Resul
     eprintln!(
         "Mode: {}",
         if use_onnx || use_dlshogi_onnx {
-            let ep = if cli.onnx_tensorrt {
+            let ep = if cli.onnx_cuda_graph {
+                "TensorRT+FP16+CUDA Graph"
+            } else if cli.onnx_tensorrt {
                 "TensorRT+FP16"
             } else {
                 "CUDA"
             };
-            let model = if use_onnx {
+            let model = if cli.onnx_cuda_graph {
+                "basic plane or stm-tokens"
+            } else if use_onnx {
                 "extended plane"
             } else {
                 "basic plane or stm-tokens-v1"
@@ -2413,6 +2447,7 @@ fn build_nnue_scores_fingerprint(
         score_clip: cli.score_clip,
         eval_scale_bits: 0,
         use_tensorrt: None,
+        cuda_graph_rows: None,
         padding_preserved: None,
         onnx_draw_ply: 0,
         qsearch_leaf_label: false,
@@ -4093,6 +4128,7 @@ struct OnnxPipelineConfig<'a> {
     /// 変わらず、構成を変えても完了済みの出力は作り直さずに再利用する（単一 GPU のマーカーとも互換）。
     sessions: usize,
     use_tensorrt: bool,
+    cuda_graph: bool,
     tensorrt_cache: Option<&'a std::path::Path>,
     score_clip: i16,
     eval_scale: f32,
@@ -4197,6 +4233,7 @@ struct RunFingerprint {
     // 旧 marker のキー欠落は unknown (`None`)。現行実行は常に `Some` を設定するため、
     // CUDA / TensorRT のどちらとも一致せず一度だけ再生成される。
     use_tensorrt: Option<bool>,
+    cuda_graph_rows: Option<usize>,
     // PSV 出力が探索木標本の印 (padding) を引き継ぐか。印を 0 で書いた旧 PSV 出力の marker には
     // このキーが無く、現行の ONNX 実行と一致しないので一度だけ再生成される。スコアだけを書く
     // sidecar (`--out-scores`) は印を持たないので None のままにし、旧 sidecar の再開を保つ。
@@ -4308,6 +4345,9 @@ fn serialize_marker(marker: &DoneMarker) -> String {
     let _ = writeln!(out, "skip_in_check={}", f.skip_in_check);
     let _ = writeln!(out, "score_clip={}", f.score_clip);
     let _ = writeln!(out, "eval_scale_bits=0x{:08x}", f.eval_scale_bits);
+    if let Some(rows) = f.cuda_graph_rows {
+        let _ = writeln!(out, "cuda_graph_rows={rows}");
+    }
     if let Some(use_tensorrt) = f.use_tensorrt {
         let _ = writeln!(out, "use_tensorrt={use_tensorrt}");
     }
@@ -4507,6 +4547,7 @@ fn parse_marker(path: &std::path::Path) -> Result<DoneMarker> {
         // 旧 marker は実行 backend を追跡していなかった。欠落は unknown として保持し、
         // 現行の CUDA / TensorRT のどちらとも fingerprint が一致しないようにする。
         use_tensorrt: map.get("use_tensorrt").map(|v| parse_bool(v)).transpose()?,
+        cuda_graph_rows: map.get("cuda_graph_rows").map(|v| v.parse()).transpose()?,
         padding_preserved: map.get("padding_preserved").map(|v| parse_bool(v)).transpose()?,
         onnx_draw_ply: get("onnx_draw_ply")?.parse().context("invalid onnx_draw_ply")?,
         qsearch_leaf_label,
@@ -4955,6 +4996,7 @@ fn build_run_fingerprint(config: &OnnxPipelineConfig<'_>) -> Result<RunFingerpri
         score_clip: config.score_clip,
         eval_scale_bits: config.eval_scale.to_bits(),
         use_tensorrt: Some(config.use_tensorrt),
+        cuda_graph_rows: config.cuda_graph.then_some(config.batch_size),
         padding_preserved: (!config.out_scores).then_some(true),
         onnx_draw_ply: config.onnx_draw_ply,
         qsearch_leaf_label: config.qsearch_leaf_label,
@@ -5404,16 +5446,29 @@ fn drive_pull_worker<B, D>(
 }
 
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+#[path = "rescore_psv/graph.rs"]
+mod graph;
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
+enum Inference<'a, T: OnnxInputElement> {
+    Direct(&'a mut ort::session::Session),
+    Graph(&'a mut graph::Worker<T>),
+}
+
+#[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 enum OnnxHostInputs {
     Basic {
+        graphs: Vec<graph::Worker<f32>>,
         slot_bufs: Vec<(HostBuf<f32>, HostBuf<f32>)>,
         pinned_pool: Option<PinnedPool<f32>>,
     },
     Tokens {
+        graphs: Vec<graph::Worker<i64>>,
         slot_bufs: Vec<(HostBuf<i64>, HostBuf<i64>)>,
         pinned_pool: Option<PinnedPool<i64>>,
     },
     TokenRows {
+        graphs: Vec<graph::Worker<u8>>,
         slot_bufs: Vec<(HostBuf<u8>, HostBuf<u8>)>,
         pinned_pool: Option<PinnedPool<u8>>,
         features: rshogi_dl::TokenFeatures,
@@ -5423,6 +5478,7 @@ enum OnnxHostInputs {
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 struct OnnxPipelineState<'a, T: OnnxInputElement> {
     gpu_sessions: &'a mut Vec<ort::session::Session>,
+    graphs: &'a mut [graph::Worker<T>],
     session_gpus: &'a [i32],
     warmup_leaders: usize,
     slot_bufs: &'a mut Vec<(HostBuf<T>, HostBuf<T>)>,
@@ -5606,9 +5662,9 @@ fn token_input_contract(
 #[cfg(any(feature = "aobazero-onnx", feature = "dlshogi-onnx"))]
 struct OnnxSessions {
     gpu_sessions: Vec<ort::session::Session>,
-    /// `gpu_sessions` と同じ並びの、各セッションの GPU 番号 (CPU 推論は -1)。
+    /// 通常のセッションまたは固定幅のワーカーと同じ並びの GPU 番号 (CPU 推論は -1)。
     session_gpus: Vec<i32>,
-    /// `gpu_sessions` の先頭からこの本数が、最初のバッチを 1 本ずつ順に推論する (`WarmupGate`)。
+    /// 最初のバッチを順に推論するセッション数。捕捉済みなら 0。
     warmup_leaders: usize,
     inputs: OnnxHostInputs,
     model: OnnxModelIdentity,
@@ -5816,19 +5872,31 @@ impl OnnxSessions {
             Ok(session)
         };
 
-        // 2 本目以降は同じ TensorRT engine cache を読むだけなので構築は軽い。
         let session_gpus = session_gpu_ids(gpu_ids, sessions);
         let warmup_leaders = warmup_leader_count(gpu_ids);
         let num_sessions = session_gpus.len();
         let mut gpu_sessions: Vec<Session> = Vec::with_capacity(num_sessions);
-        let mut token_inputs = None;
-        for (i, &gpu_id) in session_gpus.iter().enumerate() {
-            let session = build_session(gpu_id, i == 0, i < warmup_leaders)?;
-            if i == 0 {
-                token_inputs = token_input_contract(&session, config)?;
+        let signature = if config.cuda_graph {
+            Some(rshogi_dl::onnx::FixedBatchSignature::probe(
+                &graph::settings(config, session_gpus[0]),
+                config.expand.is_some(),
+            )?)
+        } else {
+            None
+        };
+        let mut token_inputs =
+            signature.map(|s| s.format()).filter(|format| format.token_row_len().is_some());
+        if !config.cuda_graph {
+            for (i, &gpu_id) in session_gpus.iter().enumerate() {
+                let session = build_session(gpu_id, i == 0, i < warmup_leaders)?;
+                if i == 0 {
+                    token_inputs = token_input_contract(&session, config)?;
+                }
+                gpu_sessions.push(session);
             }
-            gpu_sessions.push(session);
         }
+        let warmup_leaders = if config.cuda_graph { 0 } else { warmup_leaders };
+        let use_pinned = use_gpu && !config.cuda_graph;
         if num_sessions > 1 {
             eprintln!(
                 "ONNX sessions: {num_sessions} (in-flight multiplexing; outputs re-ordered by batch)"
@@ -5841,12 +5909,22 @@ impl OnnxSessions {
             let (slot_bufs, pinned_pool) = allocate_host_buffers::<u8>(
                 &gpu_sessions,
                 &session_gpus,
-                use_gpu,
+                use_pinned,
                 batch_size,
                 features.row_len(),
                 0,
             )?;
             OnnxHostInputs::TokenRows {
+                graphs: graph::start_sessions(
+                    config,
+                    &session_gpus,
+                    signature,
+                    |cfg, signature, policy| {
+                        graph::tokens(cfg, signature.format(), policy, move |pos, row| {
+                            rshogi_dl::token_features::encode_row_with_ply(pos, 1, features, row)
+                        })
+                    },
+                )?,
                 slot_bufs,
                 pinned_pool,
                 features,
@@ -5855,12 +5933,20 @@ impl OnnxSessions {
             let (slot_bufs, pinned_pool) = allocate_host_buffers::<i64>(
                 &gpu_sessions,
                 &session_gpus,
-                use_gpu,
+                use_pinned,
                 batch_size,
                 rshogi_dl::tokens::TOKEN_COUNT,
                 0,
             )?;
             OnnxHostInputs::Tokens {
+                graphs: graph::start_sessions(
+                    config,
+                    &session_gpus,
+                    signature,
+                    |cfg, signature, policy| {
+                        graph::tokens(cfg, signature.format(), policy, build_token_input)
+                    },
+                )?,
                 slot_bufs,
                 pinned_pool,
             }
@@ -5868,12 +5954,13 @@ impl OnnxSessions {
             let (slot_bufs, pinned_pool) = allocate_host_buffers::<f32>(
                 &gpu_sessions,
                 &session_gpus,
-                use_gpu,
+                use_pinned,
                 batch_size,
                 f1_size,
                 f2_size,
             )?;
             OnnxHostInputs::Basic {
+                graphs: graph::start_sessions(config, &session_gpus, signature, graph::planes)?,
                 slot_bufs,
                 pinned_pool,
             }
@@ -5964,6 +6051,7 @@ where
     } = onnx_sessions;
     match inputs {
         OnnxHostInputs::Basic {
+            graphs,
             slot_bufs,
             pinned_pool,
         } => process_file_with_typed_onnx_pipeline(
@@ -5975,6 +6063,7 @@ where
             },
             progress,
             OnnxPipelineState {
+                graphs,
                 gpu_sessions,
                 session_gpus,
                 warmup_leaders: *warmup_leaders,
@@ -5985,6 +6074,7 @@ where
             },
         ),
         OnnxHostInputs::Tokens {
+            graphs,
             slot_bufs,
             pinned_pool,
         } => process_file_with_typed_onnx_pipeline(
@@ -5993,6 +6083,7 @@ where
             |position, tokens, _, _| build_token_input(position, tokens),
             progress,
             OnnxPipelineState {
+                graphs,
                 gpu_sessions,
                 session_gpus,
                 warmup_leaders: *warmup_leaders,
@@ -6003,6 +6094,7 @@ where
             },
         ),
         OnnxHostInputs::TokenRows {
+            graphs,
             slot_bufs,
             pinned_pool,
             features,
@@ -6021,6 +6113,7 @@ where
                 },
                 progress,
                 OnnxPipelineState {
+                    graphs,
                     gpu_sessions,
                     session_gpus,
                     warmup_leaders: *warmup_leaders,
@@ -6059,6 +6152,7 @@ where
         gpu_ids: _,
         sessions: _,
         use_tensorrt,
+        cuda_graph,
         tensorrt_cache: _,
         score_clip,
         eval_scale,
@@ -6093,7 +6187,6 @@ where
         None
     };
     use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
-    use ort::session::Session;
     use rshogi_core::movegen::{MoveList, generate_legal};
     // ONNX パイプライン専用のため fn 内 use（top-level だと non-ONNX ビルドで unused-import）。
     use tools::dlshogi_features::{MAX_MOVE_LABEL_NUM, make_move_label};
@@ -6114,6 +6207,7 @@ where
     }
 
     let OnnxPipelineState {
+        graphs,
         gpu_sessions,
         session_gpus,
         warmup_leaders,
@@ -6128,7 +6222,7 @@ where
         (f1_size, f2_size)
     };
     let pinned_ok = pinned_pool.is_some();
-    let num_sessions = gpu_sessions.len();
+    let num_sessions = session_gpus.len();
     // TensorRT EP は、推論の入力形がそれまでに見た範囲より小さいとエンジンを作り直す
     // (セッションごと。数十秒かかり、作り直したエンジンでは最下位 bit が変わりうる)。
     // 最後の端数バッチも batch_size 行に揃え、ファイルをまたいで同じエンジンを使う。
@@ -6277,7 +6371,7 @@ where
     // 遊ばせず、総スレッド数を最小に保つ）。2 本目以降のセッションのみスレッドを spawn する。
     let run_gpu_worker = |worker_idx: usize,
                           gpu_id: i32,
-                          session: &mut Session,
+                          mut inference: Inference<'_, T>,
                           done_tx: mpsc::Sender<(u64, Result<DoneBatch<'s, T>>)>,
                           ready_rx: &Mutex<mpsc::Receiver<(u64, PreparedBatch<'s, T>)>>|
      -> (u128, u128) {
@@ -6317,16 +6411,21 @@ where
         // TensorRTは使われないpolicy headを推論せず、そのD2Hもなくなる。expandはpolicyが要る。
         // 省略を認めるのは --dlshogi-onnx-model の基本 plane 形式だけ（stm-tokens-v1 は
         // token_input_contract が両出力を要求する）。
-        let has_policy = session.outputs().iter().any(|o| o.name() == "output_policy");
-        if !has_policy && (expand.is_some() || model_kind != "dlshogi") {
-            let err = anyhow::anyhow!(
-                "the ONNX model has no output_policy output (outputs: {:?}); value-only models are \
+        let has_policy = if let Inference::Direct(session) = &inference {
+            let has_policy = session.outputs().iter().any(|o| o.name() == "output_policy");
+            if !has_policy && (expand.is_some() || model_kind != "dlshogi") {
+                let err = anyhow::anyhow!(
+                    "the ONNX model has no output_policy output (outputs: {:?}); value-only models are \
                  supported only with --dlshogi-onnx-model and without --expand-output-dir",
-                session.outputs().iter().map(|o| o.name()).collect::<Vec<_>>()
-            );
-            let _ = done_tx.send((u64::MAX, Err(err)));
-            return (t_run, t_write);
-        }
+                    session.outputs().iter().map(|o| o.name()).collect::<Vec<_>>()
+                );
+                let _ = done_tx.send((u64::MAX, Err(err)));
+                return (t_run, t_write);
+            }
+            has_policy
+        } else {
+            expand.is_some()
+        };
         drive_pull_worker(warmup_turn, ready_rx, &done_tx, |batch| {
             if batch.actual_batch == 0 {
                 // EOF / 中断 sentinel はそのまま writer へ中継（最終 seq なので writer
@@ -6354,45 +6453,77 @@ where
             // writer が seq 待ちのままデッドロックするため）。
             let result = (|| -> Result<DoneBatch<T>> {
                 let mut phase_t = Instant::now();
-                // IoBinding で推論（Python の run_with_iobinding に対応）
-                // session.run() より ORT 内部のメモリ管理が効率的
-                //
-                // 最適化検証で得られた知見:
-                // - create_binding() のループ外化（再利用）は逆効果（4.6〜36% 悪化）。
-                //   rebind 時に ORT 内部で前回バインドのクリーンアップコストが発生する
-                //   ため、毎回新規作成の方が速い。
-                // - output_policy のバインド省略も逆効果（10% 悪化）。
-                //   ORT が未バインド出力の処理にオーバーヘッドを生じる。
-                // - 旧実装は pageable な Vec から H2D していたため cudaMemcpyAsync が
-                //   実質同期 (CPU staging 介在) となり全体の ~96% を占めていた (nsys)。
-                //   入力 host バッファを pinned (page-locked) 化することでこの staging を
-                //   消し、真の async H2D にしている (HostBuf / PinnedPool 参照)。
-                let mut binding = session.create_binding().map_err(onnx_ort_err)?;
-                T::bind(
-                    &mut binding,
-                    infer_rows,
-                    &batch.f1.as_slice()[..infer_rows * f1_size],
-                    &batch.f2.as_slice()[..infer_rows * f2_size],
-                    config,
-                )?;
-                // output_policy: スコアリングには不使用だが、省略すると ORT 内部処理で
-                // オーバーヘッドが増加するため全出力をバインドする（valueだけのモデルを除く）
-                if has_policy {
-                    binding
-                        .bind_output_to_device("output_policy", output_mem)
-                        .map_err(onnx_ort_err)?;
-                }
-                binding
-                    .bind_output_to_device("output_value", output_mem)
-                    .map_err(onnx_ort_err)?;
+                let mut binding;
+                let outputs;
+                let (values, policy) = match &mut inference {
+                    Inference::Direct(session) => {
+                        binding = session.create_binding().map_err(onnx_ort_err)?;
+                        T::bind(
+                            &mut binding,
+                            infer_rows,
+                            &batch.f1.as_slice()[..infer_rows * f1_size],
+                            &batch.f2.as_slice()[..infer_rows * f2_size],
+                            config,
+                        )?;
+                        // output_policy: スコアリングには不使用だが、省略すると ORT 内部処理で
+                        // オーバーヘッドが増加するため全出力をバインドする（valueだけのモデルを除く）
+                        if has_policy {
+                            binding
+                                .bind_output_to_device("output_policy", output_mem)
+                                .map_err(onnx_ort_err)?;
+                        }
+                        binding
+                            .bind_output_to_device("output_value", output_mem)
+                            .map_err(onnx_ort_err)?;
 
-                let outputs = session.run_binding(&binding).map_err(onnx_ort_err)?;
+                        outputs = session.run_binding(&binding).map_err(onnx_ort_err)?;
 
-                let (value_shape, values) =
-                    outputs["output_value"].try_extract_tensor::<f32>().map_err(onnx_ort_err)?;
-                if T::TOKENS {
-                    validate_token_values(&value_shape[..], values, infer_rows, actual_batch)?;
-                }
+                        let (value_shape, values) = outputs["output_value"]
+                            .try_extract_tensor::<f32>()
+                            .map_err(onnx_ort_err)?;
+                        if T::TOKENS {
+                            validate_token_values(
+                                &value_shape[..],
+                                values,
+                                infer_rows,
+                                actual_batch,
+                            )?;
+                        }
+                        let policy = if expand.is_some() {
+                            let (policy_shape, policy_data) = outputs["output_policy"]
+                                .try_extract_tensor::<f32>()
+                                .map_err(onnx_ort_err)?;
+                            if T::TOKENS {
+                                validate_token_policy(
+                                    &policy_shape[..],
+                                    policy_data,
+                                    infer_rows,
+                                    actual_batch,
+                                )?;
+                            }
+                            let expected_len = infer_rows * MAX_MOVE_LABEL_NUM;
+                            if policy_data.len() != expected_len {
+                                anyhow::bail!(
+                                    "Policy output shape mismatch: expected [{infer_rows}, \
+                                     {MAX_MOVE_LABEL_NUM}] ({expected_len} elements), got shape \
+                                     {:?} ({} elements). Is the ONNX model a compatible policy \
+                                     network?",
+                                    policy_shape,
+                                    policy_data.len()
+                                );
+                            }
+
+                            Some(policy_data)
+                        } else {
+                            None
+                        };
+                        (values, policy)
+                    }
+                    Inference::Graph(worker) => {
+                        let result = worker.run(batch.f1, batch.f2, actual_batch)?;
+                        (result.values.as_slice(), expand.map(|_| result.policy.as_slice()))
+                    }
+                };
                 if phase_timing {
                     t_run += phase_t.elapsed().as_nanos();
                     phase_t = Instant::now();
@@ -6470,30 +6601,7 @@ where
                 let mut expanded = 0u64;
                 let mut expand_bytes = Vec::new();
                 let mut links_bytes = Vec::new();
-                if let Some(expand_cfg) = expand {
-                    let (policy_shape, policy_data) = outputs["output_policy"]
-                        .try_extract_tensor::<f32>()
-                        .map_err(onnx_ort_err)?;
-                    if T::TOKENS {
-                        validate_token_policy(
-                            &policy_shape[..],
-                            policy_data,
-                            infer_rows,
-                            actual_batch,
-                        )?;
-                    }
-                    let expected_len = infer_rows * MAX_MOVE_LABEL_NUM;
-                    if policy_data.len() != expected_len {
-                        anyhow::bail!(
-                            "Policy output shape mismatch: expected [{infer_rows}, \
-                                     {MAX_MOVE_LABEL_NUM}] ({expected_len} elements), got shape \
-                                     {:?} ({} elements). Is the ONNX model a compatible policy \
-                                     network?",
-                            policy_shape,
-                            policy_data.len()
-                        );
-                    }
-
+                if let (Some(expand_cfg), Some(policy_data)) = (expand, policy) {
                     for (i, (psv, parts)) in batch.records.iter().enumerate() {
                         if expand_cfg.skip_parent_in_check && batch.in_checks[i] {
                             continue;
@@ -6753,8 +6861,7 @@ where
                     } = &mut slot;
                     let f1 = f1.as_mut_slice();
                     let f2 = f2.as_mut_slice();
-                    // 埋める行も推論に渡すので、前のバッチの特徴量を残さずゼロにする。
-                    let zero_rows = if pad_to_batch {
+                    let zero_rows = if pad_to_batch && !cuda_graph {
                         batch_size
                     } else {
                         actual_batch
@@ -6923,15 +7030,10 @@ where
                     let _ = producer_done_tx.send((seq, Err(error)));
                     return t_build;
                 }
-                if T::TOKENS && pad_to_batch && actual_batch > 0 {
-                    // 全ゼロの token 行は入力の契約外 (持駒・手番の欄に 0 は無い) で、FP16 では
-                    // 非有限値を出し得る。埋める行には先頭の実データ行を写して推論させる。
-                    let tokens = slot.f1.as_mut_slice();
-                    let (real, padded) =
-                        tokens[..batch_size * f1_size].split_at_mut(actual_batch * f1_size);
-                    for row in padded.chunks_exact_mut(f1_size) {
-                        row.copy_from_slice(&real[..f1_size]);
-                    }
+                if (T::TOKENS || cuda_graph) && pad_to_batch && actual_batch < batch_size {
+                    // 全ゼロの token 行は契約外なので、実データの先頭行を複製する。
+                    graph::pad(slot.f1.as_mut_slice(), f1_size, actual_batch);
+                    graph::pad(slot.f2.as_mut_slice(), f2_size, actual_batch);
                 }
                 slot.actual_batch = actual_batch;
                 slot.errors = errs + batch_errors.load(Ordering::Relaxed);
@@ -6948,7 +7050,11 @@ where
 
         // 2 本目以降のセッション用 worker スレッドを spawn（worker 0 は後で主スレッドで実行）。
         let mut worker_handles = Vec::with_capacity(num_sessions - 1);
-        let mut sessions_iter = gpu_sessions.iter_mut().zip(session_gpus.iter().copied());
+        let mut sessions_iter = gpu_sessions
+            .iter_mut()
+            .map(Inference::Direct)
+            .chain(graphs.iter_mut().map(Inference::Graph))
+            .zip(session_gpus.iter().copied());
         let (session0, gpu0) = sessions_iter.next().expect("num_sessions >= 1");
         for (i, (session, gpu_id)) in sessions_iter.enumerate() {
             let done_tx = done_tx.clone();
@@ -7293,6 +7399,7 @@ fn process_file_with_onnx(
         gpu_ids: cli.onnx_gpu_id.ids(),
         sessions: cli.onnx_sessions as usize,
         use_tensorrt: cli.onnx_tensorrt,
+        cuda_graph: cli.onnx_cuda_graph,
         tensorrt_cache: cli.onnx_tensorrt_cache.as_deref(),
         score_clip: cli.score_clip,
         eval_scale: cli.onnx_eval_scale,
@@ -7354,7 +7461,11 @@ fn process_file_with_dlshogi_onnx(
         links: cli.expand_links,
     });
     let config = OnnxPipelineConfig {
-        model_name: "basic plane or stm-tokens-v1",
+        model_name: if cli.onnx_cuda_graph {
+            "basic plane or stm-tokens"
+        } else {
+            "basic plane or stm-tokens-v1"
+        },
         model_kind: "dlshogi",
         onnx_path: cli.dlshogi_onnx_model.as_ref().unwrap(),
         input_path,
@@ -7365,6 +7476,7 @@ fn process_file_with_dlshogi_onnx(
         gpu_ids: cli.onnx_gpu_id.ids(),
         sessions: cli.onnx_sessions as usize,
         use_tensorrt: cli.onnx_tensorrt,
+        cuda_graph: cli.onnx_cuda_graph,
         tensorrt_cache: cli.onnx_tensorrt_cache.as_deref(),
         score_clip: cli.score_clip,
         eval_scale: cli.onnx_eval_scale,
@@ -7864,6 +7976,7 @@ mod marker_tests {
         let extra = format!(
             "{LEAF_LABEL_KEYS}\
              out_scores=true\n\
+             cuda_graph_rows=32\n\
              use_tensorrt=true\n\
              qsearch_ls_bucket_mode=progresskpabs\n\
              qsearch_ls_progress_buckets=8\n\
@@ -8282,6 +8395,85 @@ mod marker_tests {
 mod onnx_sessions_tests {
     use super::*;
 
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    #[ignore = "requires CUDA 12, TensorRT, ORT_DYLIB_PATH and RSHOGI_DL_BASIC_ONNX (f32 planes)"]
+    fn graph_preserves_psv_order_and_fp16_values_across_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let model = std::env::var("RSHOGI_DL_BASIC_ONNX")?;
+        let mut cli = Cli::try_parse_from([
+            "rescore_psv",
+            "--input",
+            "input.psv",
+            "--output-dir",
+            "output",
+            "--dlshogi-onnx-model",
+            &model,
+            "--onnx-tensorrt",
+            "--onnx-batch-size",
+            "4",
+            "--onnx-sessions",
+            "2",
+        ])?;
+        cli.onnx_tensorrt_cache = Some(dir.path().join("cache"));
+        fs::create_dir(dir.path().join("cache"))?;
+        let protection = OutputProtection {
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+        let progress = MultiFileProgress::new(22, 4, "graph");
+        let mut reference = Vec::new();
+        for graph in [false, true] {
+            cli.onnx_cuda_graph = graph;
+            let mut sessions = None;
+            for (index, count) in [9, 2].into_iter().enumerate() {
+                let input = dir.path().join(format!("{index}.psv"));
+                let output = dir.path().join(format!("output-{graph}-{index}.psv"));
+                let records = super::search_pipeline_tests::random_positions(index as u64, count);
+                if !graph {
+                    fs::write(&input, &records)?;
+                }
+                assert!(process_file_with_dlshogi_onnx(
+                    &protection,
+                    &cli,
+                    &input,
+                    &output,
+                    (None, None),
+                    count as u64,
+                    &progress.start_file("input", index + 1 + 2 * usize::from(graph), count as u64),
+                    &mut sessions,
+                )?);
+                let data = fs::read(output)?;
+                assert_eq!(data.len(), records.len());
+                if !graph {
+                    reference.push(data);
+                    continue;
+                }
+                let probability =
+                    |cp: i16| 1.0 / (1.0 + (-f32::from(cp) / cli.onnx_eval_scale).exp());
+                for (row, (a, b)) in reference[index]
+                    .as_chunks::<{ PackedSfenValue::SIZE }>()
+                    .0
+                    .iter()
+                    .zip(data.as_chunks::<{ PackedSfenValue::SIZE }>().0)
+                    .enumerate()
+                {
+                    let a = PackedSfenValue::from_bytes(a).unwrap();
+                    let mut b = PackedSfenValue::from_bytes(b).unwrap();
+                    assert!(
+                        (probability(a.score) - probability(b.score)).abs() <= 0.005,
+                        "file {index} row {row}: {} vs {}",
+                        a.score,
+                        b.score
+                    );
+                    b.score = a.score;
+                    assert_eq!(a.to_bytes(), b.to_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn token_outputs_reject_nonfinite_probabilities_logits_and_wrong_shapes() {
         assert!(validate_token_values(&[3, 1], &[0.0, 0.5, 1.0], 3, 3).is_ok());
@@ -8518,7 +8710,7 @@ mod search_pipeline_tests {
     }
 
     /// 平手から乱数で指し進めた局面の PSV 列。
-    fn random_positions(seed: u64, count: usize) -> Vec<u8> {
+    pub(super) fn random_positions(seed: u64, count: usize) -> Vec<u8> {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut input = Vec::new();
         while input.len() < count * PackedSfenValue::SIZE {
