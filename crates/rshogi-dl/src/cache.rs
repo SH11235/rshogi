@@ -535,7 +535,9 @@ impl<K: BatchKey> BatchState<K> {
                 &mut self.output.values[..count],
                 &mut self.output.policies[..count * MAX_MOVE_LABEL_NUM],
             )?;
-            self.output.validate_outputs(count)?;
+            if !inner.validates_batch_outputs() {
+                self.output.validate_outputs(count)?;
+            }
             // miss 行は昇順かつ row >= compact index。逆順コピーなら未読の結果を壊さない。
             for compact in (0..count).rev() {
                 let row = self.miss_rows[compact];
@@ -697,6 +699,10 @@ impl<E: Evaluator> TracedEvaluator<'_, E> {
 }
 
 impl<E: Evaluator> Evaluator for TracedEvaluator<'_, E> {
+    fn validates_batch_outputs(&self) -> bool {
+        self.0.validates_batch_outputs()
+    }
+
     fn input_format(&self) -> Option<InputFormat> {
         self.0.input_format()
     }
@@ -900,6 +906,10 @@ impl<E: Evaluator> CachedEvaluator<E> {
 }
 
 impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
+    fn validates_batch_outputs(&self) -> bool {
+        true
+    }
+
     #[cfg(feature = "inference-diagnostics")]
     fn inference_timings(&self) -> Option<crate::InferenceTimings> {
         self.inner.inference_timings()
@@ -984,7 +994,9 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
                     &mut out.values[..input.len()],
                     &mut out.policies[..policies.len()],
                 )?;
-                out.validate_outputs(input.len())?;
+                if !self.inner.validates_batch_outputs() {
+                    out.validate_outputs(input.len())?;
+                }
                 values.copy_from_slice(&out.values[..values.len()]);
                 policies.copy_from_slice(&out.policies[..policies.len()]);
             }

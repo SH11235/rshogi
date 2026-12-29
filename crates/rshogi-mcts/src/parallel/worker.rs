@@ -487,6 +487,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
         self.queue_delay += queued.elapsed();
         self.batches += 1;
         let slot = lease.slot.as_mut().expect("borrowed inference slot");
+        let validated = slot.validates_batch_outputs();
         let result = if TRACE && let Some(trace) = run.turn_start {
             let submitted = Instant::now();
             let result = slot.evaluate(batch);
@@ -506,7 +507,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
             packet.timing.started = timing.received;
             packet.timing.ready = timing.ready;
         }
-        packet.complete(run.cache, batch)?;
+        packet.complete(run.cache, batch, validated)?;
         self.apply::<TRACE>(run, packet, true);
         Ok(())
     }

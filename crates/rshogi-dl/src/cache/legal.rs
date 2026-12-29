@@ -344,7 +344,9 @@ impl<K: RingKey> LegalTable<K> {
                 &mut state.output.values[..count],
                 &mut state.output.policies[..count * MAX_MOVE_LABEL_NUM],
             )?;
-            state.output.validate_outputs(count)?;
+            if !inner.validates_batch_outputs() {
+                state.output.validate_outputs(count)?;
+            }
         }
         // hit を読み終えてから登録する。登録が環を進めると、読む前の hit を上書きし得る。
         let mut miss = 0;

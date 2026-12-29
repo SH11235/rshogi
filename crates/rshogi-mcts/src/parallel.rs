@@ -179,11 +179,18 @@ impl Packet {
         self.batch.as_mut().expect("worker inference buffer")
     }
 
-    fn complete(&mut self, cache: &ParallelCache<'_>, batch: InferenceBatch) -> Result<()> {
+    fn complete(
+        &mut self,
+        cache: &ParallelCache<'_>,
+        batch: InferenceBatch,
+        validated: bool,
+    ) -> Result<()> {
         let count = batch.inputs.len();
         let values = &batch.values[..count];
         let logits = &batch.logits[..count * MAX_MOVE_LABEL_NUM];
-        batch::validate_outputs(values, logits)?;
+        if !validated {
+            batch::validate_outputs(values, logits)?;
+        }
         let labels = LegalLabels::new(&self.labels[..count * MAX_MOVES], MAX_MOVES)?;
         cache.store(batch.inputs.view(), labels, values, logits)?;
         self.batch = Some(batch);
@@ -332,7 +339,7 @@ impl Coordinator<'_, '_> {
             };
             let Request { id, mut packet, .. } = entry.take().expect("pending inference");
             let result = reply.and_then(|batch| {
-                packet.complete(self.cache, batch)?;
+                packet.complete(self.cache, batch, self.slots.validates_batch_outputs(slot))?;
                 Ok((packet, true))
             });
             let _ = self.responses[id].send(result);
@@ -904,6 +911,31 @@ pub(super) mod tests {
 
     fn fixed(visits: u64) -> Limits {
         Limits { visits, time: None }
+    }
+
+    #[test]
+    fn unchecked_slot_outputs_are_rejected_before_cache_storage() -> Result<()> {
+        let mut slots = slots(Dummy::default())?;
+        let validated = slots.validates_batch_outputs(0);
+        assert!(!validated);
+        assert!(slots.borrow_slots().all(|slot| !slot.validates_batch_outputs()));
+        let inference = slots.parallel_inference().unwrap();
+        let mut packet = Packet::new(InputFormat::StmTokensV1, 2)?;
+        for (value, logit, message) in [
+            (1.1, 0., "invalid batch value probability"),
+            (f32::NAN, 0., "invalid batch value probability"),
+            (0.5, f32::INFINITY, "non-finite batch policy logit"),
+        ] {
+            let mut batch = InferenceBatch::new(InputFormat::StmTokensV1, 2)?;
+            batch.inputs.push(&startpos()?.0)?;
+            batch.values[0] = value;
+            batch.logits[MAX_MOVE_LABEL_NUM - 1] = logit;
+            assert_eq!(
+                packet.complete(&inference.cache, batch, validated).unwrap_err().to_string(),
+                message
+            );
+        }
+        Ok(())
     }
 
     #[test]

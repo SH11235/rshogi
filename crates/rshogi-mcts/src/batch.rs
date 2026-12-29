@@ -811,7 +811,9 @@ fn run_inner<const TRACE: bool>(
                     values,
                     logits,
                 )?;
-                validate_outputs(values, logits)?;
+                if !evaluator.validates_batch_outputs() {
+                    validate_outputs(values, logits)?;
+                }
                 search.evaluations += count as u64;
             }
             commit::<TRACE>(search, workspace, reservations, Some(&control));

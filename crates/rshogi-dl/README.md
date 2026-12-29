@@ -159,6 +159,14 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 先頭の局面を複製して最大 batch まで埋め、実局面の policy と value だけを返します。
 `ModelOptions::min_batch` でも最小実行幅を指定できます。追加の TensorRT batch プロファイルと CUDA Graph の併用はエラーになります。
 
+入力を自分で固定幅まで埋める場合は、`onnx::FixedBatchRunner<T, N>::new` に設定、モデルオプション、入力形式、
+方策を受け取るかどうか、builder の最適化レベル（`None` または `Some(0)`〜`Some(5)`）を渡します。
+基本形式は `<f32, 2>` または詰めていない `<u8, 2>`、token 形式は `<i64, 1>` または `<u8, 1>` を使います。
+方策を受け取らない設定では、値だけを出力するモデルも使えます。
+`run` は固定幅の入力スライスの配列と実際の行数を受け取り、実際の行だけを転送・検証してコールバックに渡します。
+幅ごとにセッションを作り、CUDA Graph の capture が終わるまで各セッションを直列に実行してください。
+固定幅のエンジンはキャッシュ内で可変幅のものと分け、行数と最適化レベルごとに保存します。
+
 ## policy 出力の検査方式
 
 ONNX policy 出力の有限性検査は既定で 64 要素ずつ走査し、異常値を含むブロックで打ち切ります。

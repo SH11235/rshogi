@@ -46,6 +46,11 @@ impl InputFormat {
 
 /// 合法手の生成や終局判定を含まない、局面単独の推論。
 pub trait Evaluator {
+    /// 両方の encoded batch API が成功時に全 value の有限性と 0〜1 の範囲、
+    /// 全 logit の有限性を保証するか。構築後は変わらない。
+    fn validates_batch_outputs(&self) -> bool {
+        false
+    }
     /// evaluator 構築以降の累積 forward 診断。未対応なら None。cache の統計 reset とは独立。
     #[cfg(feature = "inference-diagnostics")]
     fn inference_timings(&self) -> Option<InferenceTimings> {
