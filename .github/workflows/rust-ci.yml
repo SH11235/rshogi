@@ -41,8 +41,8 @@ env:
   RUSTFLAGS: "-C target-cpu=x86-64-v2"
 
 concurrency:
-  # 定期監査と通常 CI が互いの run を中断しないようにする。
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'audit' || 'ci' }}
+  # 定期実行と通常 CI が互いの run を中断しないようにする。
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'schedule' || 'ci' }}
   cancel-in-progress: true
 
 jobs:
@@ -60,7 +60,6 @@ jobs:
       engine: ${{ steps.filter.outputs.engine == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
       dl: ${{ steps.filter.outputs.dl == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
       windows: ${{ steps.filter.outputs.windows == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
-      macos: ${{ steps.filter.outputs.macos == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && steps.filter.outputs.rust_code == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
@@ -126,13 +125,6 @@ jobs:
               # lib のテストが読む fixture。
               - 'crates/tools/tests/{fixtures,golden}/**'
               - 'crates/rshogi-dl-usi/**'
-              - *docs
-            macos:
-              - *workspace
-              - *tools_lib
-              - 'crates/tools/src/bin/{tournament,shuffle_psv}.rs'
-              - 'crates/tools/src/bin/{tournament,shuffle_psv}/**'
-              - 'crates/rshogi-usi/**'
               - *docs
 
   lint:
@@ -245,10 +237,11 @@ jobs:
     # `#[cfg(target_arch = "aarch64")]` の経路 (プリフェッチ等) は x86_64 の job では compile されない。
     # tools は依存の ring が対象 OS の C ヘッダを要し Linux からの cross check ができないため、
     # arm64 の macOS 実行機で native に build する (check でなく build で codegen と link まで通す)。
+    # macOS の実行機は混雑すると割り当てられないまま job が打ち切られ、変更と関係なく run が
+    # 失敗するため、PR と push では動かさず、定期実行と手動実行だけにする。
     name: macOS aarch64 Build
     runs-on: macos-latest
-    needs: changes
-    if: needs.changes.outputs.macos == 'true'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     timeout-minutes: 30
     env:
       # workflow 上位の `-C target-cpu=x86-64-v2` は aarch64 では無効な CPU 名になるため上書きする。
