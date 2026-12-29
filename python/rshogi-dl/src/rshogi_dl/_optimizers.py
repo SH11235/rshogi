@@ -1,6 +1,6 @@
 """Muon updates for hidden linear weights with AdamW for the remainder."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from functools import lru_cache
 from struct import Struct
@@ -8,6 +8,10 @@ from struct import Struct
 import torch
 
 from .trainer_checkpoint import ResumeError
+
+
+def _symmetric_shape(shape, count):
+    return min(shape) == 256 and max(shape) % 32 == 0 and count * 256 * 256 < 2**31
 
 
 class BatchedMuon(torch.optim.Muon):
@@ -48,8 +52,7 @@ class BatchedMuon(torch.optim.Muon):
                 update.div_(norm.clamp_min_(group["eps"]))
                 symmetric = self._symmetric_polynomial
                 if symmetric is not None and (
-                    not update.is_cuda or min(shape) != 256 or max(shape) % 32 != 0
-                    or len(parameters) * 256 * 256 >= 2**31
+                    not update.is_cuda or not _symmetric_shape(shape, len(parameters))
                 ):
                     symmetric = None
                 for _ in range(group["ns_steps"]):
@@ -280,6 +283,14 @@ class MuonAdamW:
     @property
     def state(self):
         return self._adamw.state
+
+    def matrix_counts(self) -> tuple[int, int]:
+        """Muon の対象行列数と対称行列カーネルで更新する行列数を返す。"""
+        total = len(self._muon_parameters)
+        if not isinstance(self._muon, BatchedMuon) or self._muon._symmetric_polynomial is None:
+            return total, 0
+        shapes = Counter(p.shape for p in self._muon_parameters if p.is_cuda)
+        return total, sum(count for shape, count in shapes.items() if _symmetric_shape(shape, count))
 
     def set_learning_rates(self, adamw_rate, muon_rate):
         for optimizer, rate in ((self._adamw, adamw_rate), (self._muon, muon_rate)):

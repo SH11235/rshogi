@@ -1276,14 +1276,15 @@ class EncoderOptionsTest(unittest.TestCase):
             tile_packed_attention_forward=True, fuse_packed_qkv_bias_gradient=True,
         )
         model = replace(TEST_CONFIG, width=256, heads=8, ffn_width=1024, packed_qkv=True)
-        for mode in (fused, replace(graph, compile_ffn=True), replace(graph, compile_attention=True),
-                     attention, expand, qkv):
+        for mode in (expand, qkv):
             with self.subTest(mode=mode), self.assertRaisesRegex(TrainingError, "nested_blocks"):
                 run_training("", "", "", replace(model, nested_blocks=2), mode)
         for mode, options, message in (
-            (fused, dict(norm="rmsnorm"), "rmsnorm"),
+            (replace(fused, fuse_ffn_residual_norm=True), dict(norm="rmsnorm"), "rmsnorm"),
+            (replace(fused, fuse_norm_cast=True, fuse_attention_residual_norm=True), dict(norm="rmsnorm"), "rmsnorm"),
+            (replace(fused, fuse_norm_cast=True, fuse_final_residual_norm=True), dict(norm="rmsnorm"), "rmsnorm"),
             (attention, dict(smolgen=True), "smolgen"),
-            (attention, dict(gated_attention=True), "gated_attention"),
+            (qkv, dict(gated_attention=True), "gated_attention"),
             (expand, dict(ffn_activation="swiglu"), "swiglu"),
             (expand, dict(linear_bias=False), "linear_bias"),
             (qkv, dict(linear_bias=False), "linear_bias"),

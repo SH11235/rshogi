@@ -101,6 +101,11 @@ class ModelConfig:
         return (2 * self.layers) ** -0.25 if self.residual_depth_scaling else 1.0
 
     @property
+    def attention_width(self) -> int:
+        """入れ子の内側を含めた attention の射影幅。"""
+        return self.width // 2 if self.nested_blocks else self.width
+
+    @property
     def encoder_tokens(self) -> int:
         if self.whole_board_channels:
             return SQUARE_COUNT
@@ -187,7 +192,7 @@ class ModelConfig:
         kernel = self.input_conv_kernel
         if type(kernel) is not int or kernel < 0 or kernel > MAX_INPUT_CONV_KERNEL or (kernel and kernel % 2 == 0):
             raise ValueError(f"input_conv_kernel must be 0 (disabled) or an odd integer up to {MAX_INPUT_CONV_KERNEL}")
-        if self.rotary_position_2d and (self.width // self.heads // (2 if self.nested_blocks else 1)) % 4 != 0:
+        if self.rotary_position_2d and (self.attention_width // self.heads) % 4 != 0:
             raise ValueError("rotary_position_2d requires a head width divisible by 4")
 
     @property
@@ -478,6 +483,17 @@ class SelfAttention(nn.Module):
         normalized = _rms_normalize(parts[:, :, :2], weight)
         return torch.cat((normalized, parts[:, :, 2:]), dim=2).view(-1, self.token_count, 3 * self.heads * self.head_width)
 
+    def rotate_packed(self, packed: torch.Tensor) -> torch.Tensor:
+        """連結した射影の Q と K を回転し、V はそのまま返す。"""
+        if self.rotary_frequencies is None:
+            return packed
+        parts = packed.view(-1, self.token_count, 3, self.heads, self.head_width)
+        angles = self.rotary_angles()
+        cos = angles.cos().to(packed.dtype).transpose(0, 1).unsqueeze(1)
+        sin = angles.sin().to(packed.dtype).transpose(0, 1).unsqueeze(1)
+        rotated = self._rotate(parts[:, :, :2], cos, sin)
+        return torch.cat((rotated, parts[:, :, 2:]), dim=2).view(packed.shape)
+
     def pack_qkv(self) -> None:
         projections = (self.query, self.key, self.value)
         width = self.query.in_features
@@ -561,9 +577,10 @@ class FeedForward(nn.Module):
         mixed = mixed.permute(0, 2, 3, 1).reshape(-1, SQUARE_COUNT, channels)
         return torch.cat((mixed, hidden[:, SQUARE_COUNT:]), dim=1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        up = self.expand(x)
-        hidden = self.activation(up) if self.gate is None else functional.silu(self.gate(x)) * up
+    def forward(self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        inputs, gate_inputs = x if isinstance(x, tuple) else (x, x)
+        up = self.expand(inputs)
+        hidden = self.activation(up) if self.gate is None else functional.silu(self.gate(gate_inputs)) * up
         if self.board_conv_weight is not None:
             hidden = self._mix_board(hidden)
         return self.project(hidden)

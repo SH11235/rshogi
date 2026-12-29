@@ -819,10 +819,7 @@ class TrainerTest(unittest.TestCase):
             self.run_training("board-mismatch", config, resume=self.root / "board-part" / "resume-final.pt")
 
     def test_board_options_reject_kernels_that_skip_them(self) -> None:
-        attention = replace(
-            self.config, device="cuda", precision="bf16", fused_optimizer=True,
-            execution="cuda-graph-fused-norm", attention_backend="sdpa", fuse_packed_attention=True,
-        )
+        attention = self.packed_qkv_bias_config()
         model_config = replace(TEST_CONFIG, layers=2, width=256, heads=8, ffn_width=512, packed_qkv=True,
                                rotary_position_2d=True)
         with self.assertRaisesRegex(TrainingError, "rotary_position_2d"):
@@ -2761,6 +2758,72 @@ class TrainerTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_nested_encoder_matches_eager_and_resumes(self) -> None:
         self.check_encoder_graph(nested_blocks=2)
+
+    def check_compiled_encoder(self, **options):
+        from .test_block_execution import randomize_projections
+
+        torch.compiler.reset()
+        model = replace(TEST_CONFIG, width=128, heads=2 if options.get("nested_blocks") else 4,
+                        ffn_width=256, packed_qkv=True, **options)
+        packed = not model.smolgen
+        graph = replace(
+            self.config, max_steps=8, batch_size=2, log_every=1, device="cuda", precision="bf16",
+            fused_optimizer=True, execution="cuda-graph-fused-norm", attention_backend="sdpa",
+            compile_attention=True, compile_ffn=True, fuse_norm_cast=True, fuse_packed_attention=packed,
+        )
+        records = synthetic_records(seed=11, count=16)
+        for record in records:
+            record["policy"] = [[record["legal_labels"][0], 1]]
+        self.train = self.make_dataset("compiled-encoder", records)
+
+        def initialize(*args, **kwargs):
+            network = SquareTransformer(*args, **kwargs)
+            randomize_projections(network)
+            return network
+
+        with mock.patch("rshogi_dl.trainer.SquareTransformer", side_effect=initialize):
+            report = self.run_training("compiled-graph", graph, model_config=model)
+            self.assertGreater(report["cuda_graph_replayed_steps"], 0)
+            paths = report["resolved_execution"]
+            self.assertEqual(paths["attention"], "packed-kernel" if packed else "sdpa")
+            self.assertTrue(paths["attention_compiled"] and paths["ffn_compiled"])
+            if model.nested_blocks:
+                self.assertEqual(paths["inner_attention_residual_norm"], "compiled")
+            with mock.patch("rshogi_dl._step_graph._WARMUP_STEPS", graph.max_steps):
+                eager = self.run_training("compiled-eager", graph, model_config=model)
+            self.assertEqual(eager["cuda_graph_replayed_steps"], 0)
+            actual, expected = self.root / "compiled-graph", self.root / "compiled-eager"
+            metrics, baseline = (
+                [json.loads(line) for line in (path / "metrics.jsonl").read_text().splitlines()]
+                for path in (actual, expected)
+            )
+            self.assertEqual(len(metrics), graph.max_steps)
+            for left, right in zip(metrics, baseline, strict=True):
+                for key in ("loss", "policy_loss", "value_loss"):
+                    self.assertAlmostEqual(left[key], right[key], delta=2e-4)
+            result, reference = (load_resume(path / "resume-final.pt") for path in (actual, expected))
+            self.assertNotIn("resolved_execution", result)
+            torch.testing.assert_close(result["model_state"], reference["model_state"], rtol=5e-3, atol=5e-5)
+            torch.testing.assert_close(result["optimizer_state"]["state"], reference["optimizer_state"]["state"],
+                                       rtol=5e-3, atol=5e-5)
+            self.check_cuda_graph_resume(
+                graph.execution, model_config=model, compile_attention=True, compile_ffn=True,
+                fuse_norm_cast=True, fuse_packed_attention=packed,
+            )
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_compiled_nested_graph(self):
+        self.check_compiled_encoder(nested_blocks=2, rotary_position_2d=True, gated_attention=True)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_compiled_smolgen_graph(self):
+        self.check_compiled_encoder(smolgen=True)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_compiled_combined_graph(self):
+        from .test_block_execution import COMBINED
+
+        self.check_compiled_encoder(**COMBINED)
 
     def check_cuda_graph_resume(self, execution: str, optimizer: str = "adamw", *,
                                 compile_ffn: bool = False, compile_attention: bool = False, fuse_norm_cast: bool = False,
