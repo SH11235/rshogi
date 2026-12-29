@@ -2262,9 +2262,21 @@ class TrainerTest(unittest.TestCase):
             reference = want.detach().float()
             return float((reference - got.detach().float()).norm() / reference.norm())
 
+        def check_backend(attention, tokens, *, expect_sdpa):
+            functional = torch.nn.functional
+            operation = functional.scaled_dot_product_attention
+            with mock.patch.object(functional, "scaled_dot_product_attention", wraps=operation) as call:
+                output = attention(tokens)
+            self.assertEqual(call.called, expect_sdpa, "eager SDPA")
+            graph = torch._dynamo.export(attention, assume_static_by_default=True)(tokens).graph_module.graph
+            uses_sdpa = any(node.op == "call_function" and node.target is operation for node in graph.nodes)
+            self.assertEqual(uses_sdpa, expect_sdpa, "Dynamo SDPA")
+            return output
+
         for options in (
             dict(smolgen=True), dict(gated_attention=True), dict(rotary_position_2d=True),
             dict(rotary_position_2d=True, gated_attention=True),
+            dict(smolgen=True, gated_attention=True, rotary_position_2d=True),
         ):
             with self.subTest(options=options):
                 torch.manual_seed(73)
@@ -2280,8 +2292,11 @@ class TrainerTest(unittest.TestCase):
                 sdpa.attention_backend = "sdpa"
                 tokens = torch.randn((7, TOKEN_COUNT, 256), device=device, generator=rng).requires_grad_()
                 with torch.autocast(device, dtype=torch.bfloat16):
-                    expected = explicit(tokens)
-                    outputs = {"sdpa": sdpa(tokens), "compiled": compiled(sdpa, tokens)}
+                    expected = check_backend(explicit, tokens, expect_sdpa=False)
+                    outputs = {
+                        "sdpa": check_backend(sdpa, tokens, expect_sdpa=True),
+                        "compiled": compiled(sdpa, tokens),
+                    }
                 self.assertEqual(expected.dtype, torch.bfloat16)
                 upstream = torch.randn(expected.shape, device=device, dtype=expected.dtype, generator=rng)
                 # 回転なしでは key の bias 勾配が理論上 0 なので、qkv.bias は分割せずに比較する。
