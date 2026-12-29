@@ -260,6 +260,15 @@ impl<const L1: usize> AccumulatorCacheLayerStacks<L1> {
         entry.finish();
     }
 
+    #[cfg(ls_merged_threat)]
+    pub(super) fn refresh_entry(
+        &mut self,
+        king: Square,
+        perspective: Color,
+    ) -> &mut AccCacheEntry<L1> {
+        &mut self.entries[king.raw() as usize][perspective.index()]
+    }
+
     /// 玉が別の升へ動いた視点について、移動前後のキャッシュの項目を順に返す。
     #[cfg(ls_merged_threat)]
     pub(super) fn king_entries(

@@ -163,6 +163,56 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
         acc: &mut AccumulatorLayerStacks<L1>,
         mut cache: Option<&mut AccumulatorCacheLayerStacks<L1>>,
     ) {
+        if cfg!(all(target_feature = "avx512f", target_feature = "avx512bw"))
+            && L1 == 1536
+            && super::threat_width::width(L1) == 1536
+            && let Some(piece_cache) = cache.as_deref_mut()
+        {
+            // 駒だけの中間結果を探索スタックに書いて読み直す手間を省く。
+            // 片側でも 64 行を超えたら、キャッシュを更新する前に従来の分割処理に戻す。
+            let mut active = [IndexList::<64>::new(); 2];
+            let mut fits = true;
+            threat_features::for_each_active_threat_index_both(pos, |side, index| {
+                let list = &mut active[side.index()];
+                if fits {
+                    fits = list.len() < 64 && list.push(index);
+                }
+            });
+            if fits {
+                for perspective in [Color::Black, Color::White] {
+                    count_refresh!();
+                    let p = perspective.index();
+                    let king = pos.king_square(perspective);
+                    let entry = piece_cache.refresh_entry(king, perspective);
+                    let mut removed = IndexList::new();
+                    let mut added = IndexList::new();
+                    let valid = entry.begin(
+                        piece_list(pos, perspective),
+                        FT::feature_indexer(perspective, king),
+                        &mut removed,
+                        &mut added,
+                    );
+                    let bias = (!valid).then_some(self.initial_accumulation().as_slice());
+                    let rem = removed.iter().map(|idx| self.piece_row(idx));
+                    let add = added.iter().map(|idx| self.piece_row(idx));
+                    let threat = active[p].iter().map(|idx| self.threat_weight_row(idx));
+
+                    super::ft_pair::refresh_joined(
+                        &mut entry.accumulation,
+                        bias,
+                        acc.get_mut(p),
+                        rem,
+                        add,
+                        threat,
+                    );
+
+                    entry.finish();
+                }
+                acc.computed_accumulation = true;
+                acc.computed_score = false;
+                return;
+            }
+        }
         for perspective in [Color::Black, Color::White] {
             let output = acc.get_mut(perspective.index());
             self.refresh_merged_pieces(pos, perspective, output, cache.as_deref_mut());
