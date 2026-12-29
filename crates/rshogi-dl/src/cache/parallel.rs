@@ -142,7 +142,8 @@ impl<'a> ParallelCache<'a> {
         cached: &'a mut CachedEvaluator<E>,
     ) -> Option<crate::inference::ParallelInference<'a>> {
         let slots = cached.inner.inference_slots()?;
-        cached.rows.ensure_capacity(slots.layout().2).ok()?;
+        // 配列に収まらない行数は overflow で数えるため、拡張に失敗しても借用できる。
+        let _ = cached.rows.ensure_capacity(slots.layout().2);
         let entries = match (cached.cache.as_deref_mut(), cached.legal.as_deref_mut()) {
             (Some(Cache::Basic(table)), _) => Entries::Basic(Shards::new(table)),
             (Some(Cache::Tokens(table)), _) => Entries::Tokens(Shards::new(table)),
