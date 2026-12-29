@@ -245,6 +245,20 @@ fn warm_up_evaluator(
     evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)
 }
 
+fn batch_histogram(
+    batch_size: usize,
+    counts: impl Iterator<Item = (usize, u64)>,
+) -> Option<String> {
+    use std::fmt::Write;
+    (batch_size > 1).then(|| {
+        let mut line = String::from("info string nn_batch_rows");
+        for (rows, count) in counts {
+            write!(line, " {rows}:{count}").expect("writing to string");
+        }
+        line
+    })
+}
+
 fn batch_info(
     batch_size: usize,
     nn_calls: u64,
@@ -889,6 +903,7 @@ impl Engine {
                                 evaluator.batch_allocated_bytes(),
                             )
                             .into_iter()
+                            .chain(batch_histogram(batch_size, evaluator.batch_row_histogram()))
                             .chain(
                                 evaluator
                                     .duplicate_misses()
@@ -1481,6 +1496,27 @@ mod tests {
         ))?;
         install_mate_test_runtime(&mut engine)?;
         Ok(engine)
+    }
+
+    #[test]
+    fn batch_statistics_include_only_dispatched_rows() -> Result<()> {
+        assert_eq!(batch_histogram(1, std::iter::empty()), None);
+        assert_eq!(batch_histogram(4, std::iter::empty()).unwrap(), "info string nn_batch_rows");
+        for worker_batches in [1, 2] {
+            let mut engine = shared_tree_test_engine(true)?;
+            engine.option(&format!("setoption name WorkerBatches value {worker_batches}"))?;
+            engine.option("setoption name MaxBatchRows value 1")?;
+            install_mate_test_runtime(&mut engine)?;
+            let rx = capture_search_output(&mut engine);
+            engine.command("go nodes 17")?;
+            engine.join(false)?;
+            let lines: Vec<_> = rx.try_iter().collect();
+            only_line(&lines, |s| {
+                s.starts_with("info string nn_positions 17 nn_batch_limit 4 nn_batch_mean 1.000 ")
+            });
+            only_line(&lines, |s| s == "info string nn_batch_rows 1:17");
+        }
+        Ok(())
     }
 
     #[test]

@@ -8,7 +8,9 @@ use std::mem::size_of;
 use anyhow::{Result, ensure};
 use rshogi_core::position::Position;
 
-use super::{BasicKey, BatchKey, BatchState, CacheStats, KEY_WORDS, TokenKey, TokenRowKey};
+use super::{
+    BasicKey, BatchKey, BatchRows, BatchState, CacheStats, KEY_WORDS, TokenKey, TokenRowKey,
+};
 use crate::features::MAX_MOVE_LABEL_NUM;
 use crate::input::zeroed;
 use crate::{EncodedBatch, Evaluator, InputBuffer, InputFormat, LegalLabels, tokens};
@@ -300,10 +302,10 @@ impl<K: RingKey> LegalTable<K> {
         input: EncodedBatch<'_>,
         legal: LegalLabels<'_>,
         outputs: (&mut [f32], &mut [f32]),
-        counters: (&mut CacheStats, &mut u64, Option<&mut u64>),
+        counters: (&mut CacheStats, &mut BatchRows, Option<&mut u64>),
     ) -> Result<()> {
         let (values, policies) = outputs;
-        let (stats, nn_positions, duplicates) = counters;
+        let (stats, rows, duplicates) = counters;
         let n = input.len();
         let row_labels = |row| {
             legal
@@ -338,7 +340,7 @@ impl<K: RingKey> LegalTable<K> {
                 state.misses.view()
             };
             stats.nn_calls += 1;
-            *nn_positions += count as u64;
+            rows.record(count);
             inner.evaluate_encoded_batch(
                 backend_input,
                 &mut state.output.values[..count],

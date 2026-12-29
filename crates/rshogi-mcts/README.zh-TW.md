@@ -35,7 +35,9 @@
 
 透過 `Config { batch_size: 16, ..Config::default() }` 可指定單一批次合併葉節點的上限（1～1024）。
 若為預設值 1，或 evaluator 未同時宣告輸入格式與 `encoded_batch_capacity`，則改用原本的 scalar loop。若後端的最大容量更小，則會限制在該容量以內。
-在 Rust 中若以指定所有欄位的方式建構 `Config`，請加上 `batch_size: 1`。
+在 Rust 中若以指定所有欄位的方式建構 `Config`，請加上 `batch_size: 1, max_batch_rows: 0`。
+
+`max_batch_rows` 限制每次推論的輸入列數，含預讀，不含填補列。0 表示停用。啟用時須滿足 `batch_size ≥ 2` 且 `prefetch_rows < max_batch_rows ≤ batch_size`。啟用 `discard_pending_leaf_collisions` 後，`batch_size` 限制嘗試次數，`max_batch_rows` 限制輸入列數。
 
 在批次處理中，每次處理葉節點都會對單一局面與歷史紀錄進行 undo / truncate 以重複使用。系統會預留尚未完成的葉節點，並在已完成走訪次數之外，另外保存一個整數 inflight。PUCT 的 Q 僅使用已完成部分的平均值，並透過搜尋項中的 `sqrt(parent visits + parent inflight)` 與 `1 + edge visits + edge inflight` 將預留納入考量。不會重複預留同一個未展開節點；若所有分支皆因預留而被佔滿，則立即處理該部分批次。根節點的首次評估會單獨進行。在預設設定下，遇到終局、已確定或達到深度上限的葉節點時，也會處理部分批次。
 

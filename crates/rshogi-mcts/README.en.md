@@ -36,7 +36,9 @@ To benchmark short-ply checkmate detection on CPU, run `cargo run -j 4 --release
 You can specify the upper limit for grouping leaves with `Config { batch_size: 16, ..Config::default() }` (1–1024).
 When set to the default of 1, or if the evaluator does not declare both the input format and `encoded_batch_capacity`,
 the traditional scalar loop is used. If the backend's maximum capacity is smaller, the batch size is capped to that capacity.
-If constructing Rust's `Config` with all fields specified, add `batch_size: 1`.
+If constructing Rust's `Config` with all fields specified, add `batch_size: 1, max_batch_rows: 0`.
+
+`max_batch_rows` limits input rows per inference call, including prefetch and excluding padding. Zero disables it. A positive limit requires `batch_size ≥ 2` and `prefetch_rows < max_batch_rows ≤ batch_size`. With `discard_pending_leaf_collisions` enabled, `batch_size` limits attempts and `max_batch_rows` limits input rows.
 
 In batch mode, a single position and history are reused by undoing / truncating them for each leaf. Unfinished leaves are reserved,
 tracked with an integer inflight count separate from completed visit counts. PUCT's Q uses only the average of completed visits, while the exploration term accounts for reservations via

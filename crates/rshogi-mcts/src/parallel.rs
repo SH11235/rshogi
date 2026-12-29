@@ -907,6 +907,159 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn real_rows_stop_collection_without_consuming_extra_visits() -> Result<()> {
+        fn check_rows(
+            search: &mut Search,
+            mut evaluator: CachedEvaluator<impl Evaluator>,
+        ) -> Result<()> {
+            let (mut pos, mut history) = startpos()?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(65),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 65);
+            assert!(history.matches(&pos));
+            assert_eq!(
+                evaluator.batch_row_histogram().map(|(_, n)| n).sum::<u64>(),
+                evaluator.stats().nn_calls
+            );
+            assert_eq!(
+                evaluator.batch_row_histogram().map(|(rows, n)| rows as u64 * n).sum::<u64>(),
+                evaluator.nn_positions()
+            );
+            evaluator.reset_stats();
+            assert_eq!(evaluator.batch_row_histogram().next(), None);
+            Ok(())
+        }
+
+        for limit in [1, 3, 8] {
+            for (threads, worker_batches) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+                let mut search = Search::new(Config {
+                    threads,
+                    worker_batches,
+                    max_batch_rows: limit,
+                    ..config()
+                })?;
+                let backend = Dummy::default();
+                let max = backend.max_batch.clone();
+                let calls = backend.calls.clone();
+                if threads == 1 && worker_batches == 1 {
+                    check_rows(&mut search, CachedEvaluator::with_batch_capacity(backend, 0, 8)?)?;
+                } else {
+                    check_rows(&mut search, CachedEvaluator::new(slots(backend)?, 0)?)?;
+                }
+                assert!(max.load(Relaxed) <= limit);
+                if threads == 1 {
+                    assert_eq!(max.load(Relaxed), limit);
+                }
+                assert!(calls.load(Relaxed) > 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefetch_respects_real_row_limit_with_deferred_hits() -> Result<()> {
+        for worker_batches in [1, 2] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                worker_batches,
+                discard_pending_leaf_collisions: false,
+                max_batch_rows: 3,
+                prefetch_rows: 1,
+                ..config()
+            })?;
+            let mut evaluator = CachedEvaluator::new(slots(Dummy::default())?, 1)?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(129),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 129);
+            assert!(search.parallel_stats().prefetched_rows > 0);
+            assert!(evaluator.batch_row_histogram().all(|(rows, _)| rows <= 3));
+            assert_eq!(
+                evaluator.nn_positions(),
+                evaluator.stats().requests - evaluator.stats().hits
+                    + search.parallel_stats().prefetched_rows
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_children_do_not_fill_real_rows() -> Result<()> {
+        for (threads, worker_batches) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            let (mut pos, mut history) = startpos()?;
+            let mut search = Search::new(Config {
+                threads,
+                worker_batches,
+                max_batch_rows: 1,
+                max_game_ply: 1,
+                ..config()
+            })?;
+            let mut backend = Dummy::default();
+            let calls = backend.calls.clone();
+            let stop = AtomicBool::new(false);
+            let result = if threads == 1 && worker_batches == 1 {
+                search.run(&mut pos, &mut history, &mut backend, fixed(17), &stop)?
+            } else {
+                search.run(&mut pos, &mut history, &mut slots(backend)?, fixed(17), &stop)?
+            };
+            assert_eq!(result.visits, 17);
+            assert_eq!(calls.load(Relaxed), 1);
+            assert_eq!(search.root_move_visits().map(|(_, v)| v).sum::<u64>(), 16);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_row_limit_drains_on_stop_and_ponder_deadline() -> Result<()> {
+        for (threads, worker_batches) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            for stop_during_inference in [false, true] {
+                let (mut pos, mut history) = startpos()?;
+                let mut search = Search::new(Config {
+                    threads,
+                    worker_batches,
+                    max_batch_rows: 2,
+                    ..config()
+                })?;
+                let stop = Arc::new(AtomicBool::new(false));
+                let deadline = Arc::new(OnceLock::new());
+                search.set_ponder_deadline(deadline.clone());
+                let mut backend = Dummy {
+                    stop: stop_during_inference.then(|| stop.clone()),
+                    ponder_deadline: (!stop_during_inference).then_some(deadline.clone()),
+                    ..Dummy::default()
+                };
+                let result = if threads == 1 && worker_batches == 1 {
+                    let result =
+                        search.run(&mut pos, &mut history, &mut backend, fixed(1000), &stop)?;
+                    assert!(search.batch.as_ref().unwrap().is_idle());
+                    result
+                } else {
+                    search.run(&mut pos, &mut history, &mut slots(backend)?, fixed(1000), &stop)?
+                };
+                assert!(result.visits < 1000);
+                assert!(stop.load(Relaxed) || deadline.get().is_some());
+                assert!(history.matches(&pos));
+                stop.store(false, Relaxed);
+                let mut evaluator = slots(Dummy::default())?;
+                assert_eq!(
+                    search.run(&mut pos, &mut history, &mut evaluator, fixed(17), &stop)?.visits,
+                    17
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn progress_panic_collects_the_submitted_batch() -> Result<()> {
         for worker_batches in [1, 2] {
             let (mut pos, mut history) = startpos()?;

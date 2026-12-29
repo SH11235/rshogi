@@ -45,6 +45,7 @@ go nodes 128
 | TensorRTCacheDir | 空 | TensorRT 引擎的快取存放目錄 |
 | NNCacheMiB | 0 | raw policy/value 快取上限（MiB）。0 為停用，最大 1024 |
 | DNN_Batch_Size | 1 | 單次推論合併的葉節點上限。在 `DiscardPendingLeafCollisions=true` 下為收集嘗試次數的上限。1〜256。1 為 scalar 搜尋 |
+| MaxBatchRows | 0 | 每次推論的實際輸入列數上限，含預讀，不含填補列。0 表示停用。啟用時須滿足 `DNN_Batch_Size ≥ 2`, `PrefetchRows < MaxBatchRows ≤ DNN_Batch_Size` |
 | InferenceSlots | 1 | 推論槽數量。1〜8。設為 2 以上時，會並行執行葉節點收集與多個批次推論 |
 | TreeMemoryMB | 0 | 搜尋樹上限（MiB，0〜65536）。共用搜尋設為 0 時自動決定，序列搜尋設為 0 時為 4096 MiB |
 | C_init | 150 | PUCT 初始係數的百分比。150 代表 1.5。1〜10000 |
@@ -214,6 +215,8 @@ go nodes 128
 若在收集批次期間根節點結果已確定，則會取消尚未送出的推論列。此外，在 `DrawValueMode=Fixed` 下內部和局也會確定結果，因此可能會早於 `go nodes` 的上限結束搜尋。
 
 僅在啟用批次時，會另起一行 `info string` 輸出 `nn_positions`（傳遞給 backend 的局面數）、`nn_batch_limit`（設定上限）、`nn_batch_mean`（nn_positions / nn_calls；若呼叫 0 次則為 0）、`mcts_batch_workspace_bytes`（預約與輸入輸出 buffer）、`cache_batch_workspace_bytes`（快取包裝層的批次用 buffer）。快取命中次數以局面數計算。現有的 `info string nn_calls ... cache_hits ... cache_bytes ...` 行格式維持不變。
+
+`DNN_Batch_Size > 1` 時， `info string nn_batch_rows 1:2 3:5` 依列數遞增列出所有插槽合計的「列數:推論次數」。快取命中、終局和碰撞不佔列。沒有推論時僅顯示欄位名稱。設定`DiscardPendingLeafCollisions=true`, `DNN_Batch_Size=48`, `MaxBatchRows=32`後，嘗試 48 次或收集到 32 列就結束收集，預讀列從這 32 列中預留。執行寬度和填補設定不變。
 
 `NNCacheStorage=LegalMoves` 在維持完整輸入比對的前提下，將單筆資料精簡為合法棋步的 label、乘上溫度前的 logit 與 value，使相同的 `NNCacheMiB` 能保存更多筆數。搜尋讀取到的數值與 FullPolicy 相同，但因替換方式（依寫入順序的環形緩衝區）不同，hit 數不會與 FullPolicy 一致。
 

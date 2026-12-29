@@ -44,6 +44,7 @@ go nodes 128
 | TensorRTCacheDir | 空 | TensorRT 引擎的缓存目录 |
 | NNCacheMiB | 0 | raw policy/value 缓存上限（MiB）。0 表示禁用，最大 1024 |
 | DNN_Batch_Size | 1 | 单次推理合并的叶节点数上限。当 `DiscardPendingLeafCollisions=true` 时表示收集尝试次数的上限。范围 1~256，1 表示标量搜索 |
+| MaxBatchRows | 0 | 每次推理的实际输入行数上限，含预读，不含补齐行。0 表示禁用。启用时要求 `DNN_Batch_Size ≥ 2`, `PrefetchRows < MaxBatchRows ≤ DNN_Batch_Size` |
 | InferenceSlots | 1 | 推理槽位数。范围 1~8。设为 2 及以上时并行执行叶节点收集与多批次推理 |
 | TreeMemoryMB | 0 | 搜索树内存上限（MiB，范围 0~65536）。共享搜索中 0 表示自动，串行搜索中 0 表示 4096 MiB |
 | C_init | 150 | PUCT 初始系数的百分比（150 表示 1.5）。范围 1~10000 |
@@ -218,6 +219,8 @@ go nodes 128
 在批次收集期间，若根节点结果已确定，则会取消尚未提交的推理行。此外，由于在 `DrawValueMode=Fixed` 下内部节点的和棋也会被确定，搜索可能会早于 `go nodes` 上限提前结束。
 
 仅在启用批量推理时，会额外输出一行 `info string`，包含 `nn_positions`（送入 backend 的局面数）、`nn_batch_limit`（设定的上限）、`nn_batch_mean`（nn_positions / nn_calls，调用 0 次时为 0）、`mcts_batch_workspace_bytes`（预约、输入、输出缓冲区）及 `cache_batch_workspace_bytes`（cache wrapper 的批次缓冲区）。缓存命中次数按局面数统计。原有的 `info string nn_calls ... cache_hits ... cache_bytes ...` 输出格式保持不变。
+
+`DNN_Batch_Size > 1` 时， `info string nn_batch_rows 1:2 3:5` 按行数升序列出所有槽位合计的「行数:推理次数」。缓存命中、终局和冲突不占行。没有推理时仅显示字段名。设置`DiscardPendingLeafCollisions=true`, `DNN_Batch_Size=48`, `MaxBatchRows=32`后，尝试 48 次或收集到 32 行就结束收集，预读行从这 32 行中预留。执行宽度和补齐设置不变。
 
 `NNCacheStorage=LegalMoves` 在保持完整输入比对的前提下，将每条缓存压缩为合法着法的 label、乘以温度前的 logit 及 value，在相同的 `NNCacheMiB` 下可容纳更多条目。搜索读取到的数值与 FullPolicy 一致，但由于按写入顺序进行的环形缓冲区替换行为会发生变化，命中次数不会与 FullPolicy 完全一致。
 

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -495,10 +496,10 @@ impl<K: BatchKey> BatchState<K> {
         inner: &mut E,
         input: EncodedBatch<'_>,
         outputs: (&mut [f32], &mut [f32]),
-        counters: (&mut CacheStats, &mut u64, Option<&mut u64>),
+        counters: (&mut CacheStats, &mut BatchRows, Option<&mut u64>),
     ) -> Result<()> {
         let (values, policies) = outputs;
-        let (stats, nn_positions, duplicates) = counters;
+        let (stats, rows, duplicates) = counters;
         let n = input.len();
         let mut count = 0;
         for row in 0..n {
@@ -529,7 +530,7 @@ impl<K: BatchKey> BatchState<K> {
                 self.misses.view()
             };
             stats.nn_calls += 1;
-            *nn_positions += count as u64;
+            rows.record(count);
             inner.evaluate_encoded_batch(
                 backend_input,
                 &mut self.output.values[..count],
@@ -664,6 +665,32 @@ pub enum PolicyStorage {
     LegalMoves,
 }
 
+#[derive(Default)]
+struct BatchRows {
+    positions: u64,
+    histogram: Vec<AtomicU64>,
+}
+
+impl BatchRows {
+    fn new(capacity: usize) -> Result<Self> {
+        let mut histogram = Vec::new();
+        let bins = capacity.checked_add(1).context("batch histogram size overflow")?;
+        histogram.try_reserve_exact(bins)?;
+        histogram.resize_with(bins, AtomicU64::default);
+        Ok(Self {
+            positions: 0,
+            histogram,
+        })
+    }
+
+    fn record(&mut self, rows: usize) {
+        self.positions += rows as u64;
+        if let Some(count) = self.histogram.get_mut(rows) {
+            *count.get_mut() += 1;
+        }
+    }
+}
+
 /// 宣言した入力だけに依存する決定的な evaluator を所有し、生の出力を再利用する。
 /// モデル・provider を変えるときは新しく構築し、対局境界では clear を呼ぶ。
 pub struct CachedEvaluator<E> {
@@ -671,7 +698,7 @@ pub struct CachedEvaluator<E> {
     cache: Option<Box<Cache>>,
     legal: Option<Box<legal::LegalCache>>,
     stats: CacheStats,
-    nn_positions: u64,
+    rows: BatchRows,
     duplicate_misses: Option<u64>,
     batch: Option<Box<BatchWorkspace>>,
 }
@@ -747,7 +774,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
     /// `with_storage` に加え、1 つの局面を置ける枠の数 (1〜[`MAX_CACHE_WAYS`]) を選ぶ。
     /// 1 は 1 か所に決まる直接写像。
     pub fn with_storage_and_ways(
-        inner: E,
+        mut inner: E,
         mib: usize,
         storage: PolicyStorage,
         ways: usize,
@@ -769,12 +796,16 @@ impl<E: Evaluator> CachedEvaluator<E> {
                 }
             }
         }
+        let rows = match inner.inference_slots() {
+            Some(slots) => BatchRows::new(slots.layout().2)?,
+            None => BatchRows::default(),
+        };
         Ok(Self {
             inner,
             cache,
             legal,
             stats: CacheStats::default(),
-            nn_positions: 0,
+            rows,
             duplicate_misses: None,
             batch: None,
         })
@@ -813,13 +844,22 @@ impl<E: Evaluator> CachedEvaluator<E> {
             .ok_or_else(|| anyhow::anyhow!("batch requires an input format"))?;
         let mut evaluator = Self::with_storage_and_ways(inner, mib, storage, ways)?;
         let batch = BatchWorkspace::new(format, capacity, mib != 0)?;
+        evaluator.rows = BatchRows::new(capacity)?;
         evaluator.batch = Some(Box::new(batch));
         Ok(evaluator)
     }
 
     /// backend に渡した局面数。失敗した試行も含み、reset_stats と clear でゼロになる。
     pub fn nn_positions(&self) -> u64 {
-        self.nn_positions
+        self.rows.positions
+    }
+
+    /// バッチ用領域または推論スロットを持つ評価器で、穴埋め前の行数と呼び出し回数を行数順に返す。
+    pub fn batch_row_histogram(&self) -> impl Iterator<Item = (usize, u64)> {
+        self.rows.histogram.iter().enumerate().filter_map(|(rows, count)| {
+            let count = count.load(Relaxed);
+            (count != 0).then_some((rows, count))
+        })
     }
 
     /// キャッシュを使う batch の重複 miss の計数を切り替え、件数をリセットする。
@@ -851,7 +891,10 @@ impl<E: Evaluator> CachedEvaluator<E> {
     /// 保存済みの出力を保ち、計数だけをリセットする。
     pub fn reset_stats(&mut self) {
         self.stats = CacheStats::default();
-        self.nn_positions = 0;
+        self.rows.positions = 0;
+        for count in &mut self.rows.histogram {
+            *count.get_mut() = 0;
+        }
         self.duplicate_misses = self.duplicate_misses.map(|_| 0);
     }
 
@@ -872,7 +915,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
             cache,
             legal,
             stats,
-            nn_positions,
+            rows,
             duplicate_misses,
             batch,
         } = self;
@@ -881,7 +924,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
             cache,
             legal,
             stats,
-            nn_positions,
+            rows,
             duplicate_misses,
             batch,
         }
@@ -924,7 +967,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
     fn record_inference_batch(&mut self, input: EncodedBatch<'_>) {
         self.stats.requests += input.len() as u64;
         self.stats.nn_calls += 1;
-        self.nn_positions += input.len() as u64;
+        self.rows.record(input.len());
         if let Some(duplicates) = &mut self.duplicate_misses
             && (self.cache.is_some() || self.legal.is_some())
         {
@@ -978,7 +1021,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
             (None, workspace) => {
                 let out = workspace.output_mut();
                 self.stats.nn_calls += 1;
-                self.nn_positions += input.len() as u64;
+                self.rows.record(input.len());
                 self.inner.evaluate_encoded_batch(
                     input,
                     &mut out.values[..input.len()],
@@ -993,14 +1036,14 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
                 &mut self.inner,
                 input,
                 (values, policies),
-                (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
+                (&mut self.stats, &mut self.rows, self.duplicate_misses.as_mut()),
             )?,
             (Some(Cache::Tokens(table)), BatchWorkspace::Tokens(state)) => state.evaluate(
                 table,
                 &mut self.inner,
                 input,
                 (values, policies),
-                (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
+                (&mut self.stats, &mut self.rows, self.duplicate_misses.as_mut()),
             )?,
             (Some(Cache::TokenRows(table, _)), BatchWorkspace::TokenRows(state)) => state
                 .evaluate(
@@ -1008,7 +1051,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
                     &mut self.inner,
                     input,
                     (values, policies),
-                    (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut()),
+                    (&mut self.stats, &mut self.rows, self.duplicate_misses.as_mut()),
                 )?,
             _ => anyhow::bail!("batch workspace format mismatch"),
         }
@@ -1019,13 +1062,15 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         self.stats.requests += 1;
         let Some(cache) = &mut self.cache else {
             self.stats.nn_calls += 1;
-            self.nn_positions += 1;
+            self.rows.record(1);
             return self.inner.evaluate(pos, logits);
         };
         ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
         let previous = self.stats.nn_calls;
         let result = cache.evaluate(&mut self.inner, pos, logits, &mut self.stats);
-        self.nn_positions += self.stats.nn_calls - previous;
+        if self.stats.nn_calls != previous {
+            self.rows.record(1);
+        }
         result
     }
 
@@ -1067,7 +1112,9 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
         ensure!(logits.len() == MAX_MOVE_LABEL_NUM, "incorrect policy buffer length");
         let previous = self.stats.nn_calls;
         let result = legal.evaluate(&mut self.inner, pos, labels, logits, &mut self.stats);
-        self.nn_positions += self.stats.nn_calls - previous;
+        if self.stats.nn_calls != previous {
+            self.rows.record(1);
+        }
         result
     }
 
@@ -1088,7 +1135,7 @@ impl<E: Evaluator> Evaluator for CachedEvaluator<E> {
             return Ok(());
         }
         let outputs = (values, policies);
-        let counters = (&mut self.stats, &mut self.nn_positions, self.duplicate_misses.as_mut());
+        let counters = (&mut self.stats, &mut self.rows, self.duplicate_misses.as_mut());
         match (legal, batch) {
             (legal::LegalCache::Basic(table), BatchWorkspace::Basic(state)) => {
                 table.evaluate_batch(state, &mut self.inner, input, labels, outputs, counters)
@@ -1283,6 +1330,7 @@ mod tests {
                 evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
                 assert_eq!(evaluator.inner.calls, 2);
                 assert_eq!(evaluator.stats().hits, 7);
+                assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(1, 1), (3, 1)]);
                 assert_eq!(evaluator.allocated_bytes(), cache_bytes);
                 assert_eq!(evaluator.batch_allocated_bytes(), batch_bytes);
                 evaluator.clear();
@@ -1290,6 +1338,7 @@ mod tests {
                 assert_eq!(evaluator.stats(), CacheStats::default());
                 evaluator.evaluate_encoded_batch(input.view(), &mut values, &mut policy)?;
                 assert_eq!(evaluator.inner.rows, [1, 3, 5]);
+                assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(5, 1)]);
                 assert_eq!(evaluator.duplicate_misses(), enabled.then_some(2));
             }
         }

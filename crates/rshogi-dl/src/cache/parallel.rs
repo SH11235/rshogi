@@ -108,7 +108,7 @@ enum Entries<'a> {
 
 struct Counters<'a> {
     stats: &'a mut CacheStats,
-    nn_positions: &'a mut u64,
+    rows: &'a mut super::BatchRows,
     duplicate_misses: &'a mut Option<u64>,
 }
 
@@ -151,7 +151,7 @@ impl<'a> ParallelCache<'a> {
         cache.entries = entries;
         cache.counters = Some(Counters {
             stats: &mut cached.stats,
-            nn_positions: &mut cached.nn_positions,
+            rows: &mut cached.rows,
             duplicate_misses: &mut cached.duplicate_misses,
         });
         Some(crate::inference::ParallelInference { slots, cache })
@@ -209,6 +209,10 @@ impl<'a> ParallelCache<'a> {
 
     /// 推論スロットへ送る batch の要求を計数する。
     pub fn record(&self, input: EncodedBatch<'_>) {
+        if let Some(count) = self.counters.as_ref().and_then(|c| c.rows.histogram.get(input.len()))
+        {
+            count.fetch_add(1, Relaxed);
+        }
         self.nn_calls.fetch_add(1, Relaxed);
         self.nn_positions.fetch_add(input.len() as u64, Relaxed);
         if !matches!(self.entries, Entries::Off)
@@ -256,7 +260,7 @@ impl Drop for ParallelCache<'_> {
             counters.stats.requests += hits + positions - *self.prefetched.get_mut();
             counters.stats.hits += hits;
             counters.stats.nn_calls += *self.nn_calls.get_mut();
-            *counters.nn_positions += positions;
+            counters.rows.positions += positions;
             if let Some(duplicates) = counters.duplicate_misses.as_mut() {
                 *duplicates += *self.duplicate_misses.get_mut();
             }

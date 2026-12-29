@@ -212,6 +212,7 @@ fn prepare<const TRACE: bool>(
     let mut known = 0;
     let mut cached = 0;
     while batch.pending.len() + immediate < limit
+        && !batch.reached_row_limit(search.config.max_batch_rows)
         && reservations.pending_visits()
             < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
     {
@@ -258,24 +259,6 @@ fn prepare<const TRACE: bool>(
         }
     }
     Ok(Collection::Complete)
-}
-
-fn defer_cache_hit(batch: &mut Batch, cached: usize) {
-    // 推論が使う先頭の miss 行と重ならないよう、cache hit は末尾から格納する。
-    let buffer = batch.inference.as_mut().expect("collected batch");
-    let from = buffer.inputs.len();
-    let to = batch.capacity - cached;
-    buffer.values[to] = buffer.values[from];
-    let pending = batch.pending.last_mut().expect("cache hit");
-    let legal_len = usize::from(pending.legal_len);
-    for &label in &batch.labels[from * MAX_MOVES..from * MAX_MOVES + legal_len] {
-        buffer.logits[to * MAX_MOVE_LABEL_NUM + label] =
-            buffer.logits[from * MAX_MOVE_LABEL_NUM + label];
-    }
-    batch
-        .labels
-        .copy_within(from * MAX_MOVES..from * MAX_MOVES + legal_len, to * MAX_MOVES);
-    pending.value = LeafValue::Neural(to);
 }
 
 fn receive<const TRACE: bool>(
@@ -525,6 +508,7 @@ mod tests {
                     start: Instant::now(),
                     history_len: 1,
                     turn_start: None,
+                    ponder_deadline: None,
                 },
                 &mut |_| {},
             );

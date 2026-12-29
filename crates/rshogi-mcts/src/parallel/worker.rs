@@ -257,6 +257,11 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
         } else {
             0
         };
+        let row_limit = match c.max_batch_rows {
+            0 => self.batch.workspace.capacity,
+            rows => rows.min(self.batch.workspace.capacity),
+        };
+        let leaf_limit = row_limit - prefetch_rows;
         let mut current = 0;
         let mut first_leaf = run.turn_start;
         while !run.stop_collecting() {
@@ -356,7 +361,9 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                         self.batch.paths.extend_from_slice(&self.path);
                         self.batch.rows.push(row);
                         attempts += 1;
-                        if ptr::eq(row.node, run.root) && row.claimed {
+                        if ptr::eq(row.node, run.root) && row.claimed
+                            || matches!(row.leaf, Leaf::Neural { row, cached: false, .. } if row + 1 == leaf_limit)
+                        {
                             break;
                         }
                     }
@@ -392,7 +399,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                     self.finish::<TRACE>(run, true);
                 } else {
                     if prefetch_rows > 0 {
-                        self.prefetch(run, capacity - deferred_hits)?;
+                        self.prefetch(run, row_limit.min(capacity - deferred_hits))?;
                     }
                     let packet = self.batch.workspace.packet.take().expect("collected batch");
                     let queued = Instant::now();

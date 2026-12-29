@@ -229,6 +229,10 @@ impl ReservationState {
 }
 
 impl Batch {
+    fn reached_row_limit(&self, limit: usize) -> bool {
+        limit != 0 && self.inference.as_ref().expect("collecting batch").inputs.len() >= limit
+    }
+
     fn reserve(
         &mut self,
         reservations: &mut ReservationState,
@@ -310,6 +314,7 @@ pub(super) struct Control<'a> {
     pub start: Instant,
     pub history_len: usize,
     pub turn_start: Option<&'a TurnStart>,
+    pub ponder_deadline: Option<&'a OnceLock<Option<Instant>>>,
 }
 
 #[cfg(test)]
@@ -359,9 +364,19 @@ mod expiry_poll {
 }
 
 impl Control<'_> {
+    fn ponder_expired(&self) -> bool {
+        self.ponder_deadline
+            .and_then(OnceLock::get)
+            .copied()
+            .flatten()
+            .is_some_and(|d| Instant::now() >= d)
+    }
+
     fn search_expired(&mut self, search: &mut Search, pos: &mut Position) -> bool {
         if self.budget.clock.is_some() {
-            self.stop.load(Ordering::Relaxed) || self.budget.expired(search, pos, self.start)
+            self.stop.load(Ordering::Relaxed)
+                || self.ponder_expired()
+                || self.budget.expired(search, pos, self.start)
         } else {
             if search.config.futile_visits_threshold_milli > 0 && self.budget.limits.time.is_some()
             {
@@ -379,6 +394,7 @@ impl Control<'_> {
             self.stop.store(true, Ordering::Relaxed);
         }
         self.stop.load(Ordering::Relaxed)
+            || self.ponder_expired()
             || self.budget.polling_limit().is_some_and(|limit| {
                 #[cfg(test)]
                 if injected == Some(expiry_poll::Cause::Deadline) {
@@ -457,9 +473,10 @@ fn collect(
             }
             let mut legal = MoveList::new();
             search.generate_moves(pos, &mut legal);
+            let expired = || control.ponder_expired();
             let probe = mate::ProbeControl {
                 cancel: None,
-                interrupt: None,
+                interrupt: control.ponder_deadline.map(|_| &expired as &dyn Fn() -> bool),
                 stop: control.stop,
                 clock: Some((control.start, &control.budget)),
             };
@@ -649,6 +666,24 @@ fn commit<const TRACE: bool>(
     workspace.clear(reservations);
 }
 
+fn defer_cache_hit(batch: &mut Batch, cached: usize) {
+    // 推論が使う先頭の miss 行と重ならないよう、cache hit は末尾から格納する。
+    let buffer = batch.inference.as_mut().expect("collected batch");
+    let from = buffer.inputs.len();
+    let to = batch.capacity - cached;
+    buffer.values[to] = buffer.values[from];
+    let pending = batch.pending.last_mut().expect("cache hit");
+    let legal_len = usize::from(pending.legal_len);
+    for &label in &batch.labels[from * MAX_MOVES..from * MAX_MOVES + legal_len] {
+        buffer.logits[to * MAX_MOVE_LABEL_NUM + label] =
+            buffer.logits[from * MAX_MOVE_LABEL_NUM + label];
+    }
+    batch
+        .labels
+        .copy_within(from * MAX_MOVES..from * MAX_MOVES + legal_len, to * MAX_MOVES);
+    pending.value = LeafValue::Neural(to);
+}
+
 fn read_cached_row(workspace: &mut Batch, evaluator: &mut impl Evaluator) -> Result<bool> {
     let pending = workspace.pending.last().expect("collected neural leaf");
     let inference = workspace.inference.as_mut().expect("collecting batch");
@@ -736,7 +771,9 @@ fn run_inner<const TRACE: bool>(
             let limit = batch_limit(search, workspace.capacity);
             let mut immediate = 0;
             let mut known = 0;
+            let mut cached = 0;
             while workspace.pending.len() + immediate < limit
+                && !workspace.reached_row_limit(search.config.max_batch_rows)
                 && reservations.pending_visits()
                     < control.budget.limits.visits.saturating_sub(search.nodes[0].visits)
             {
@@ -748,11 +785,21 @@ fn run_inner<const TRACE: bool>(
                     collect_from_root(search, workspace, reservations, pos, history, &control);
                 match collected? {
                     Collected::Neural
-                        if (count_attempts || search.config.immediate_cache_hits)
+                        if (count_attempts
+                            || search.config.immediate_cache_hits
+                            || search.config.max_batch_rows != 0)
                             && read_cached_row(workspace, evaluator)? =>
                     {
-                        immediate += 1;
                         search.evaluations += 1;
+                        if !count_attempts && !search.config.immediate_cache_hits {
+                            cached += 1;
+                            defer_cache_hit(workspace, cached);
+                            if !root_expanded {
+                                break;
+                            }
+                            continue;
+                        }
+                        immediate += 1;
                     }
                     Collected::Known if count_attempts || search.config.immediate_known_leaves => {
                         known += 1;
@@ -890,18 +937,23 @@ mod tests {
     #[test]
     fn tree_limited_collection_counts_cache_hits_alongside_pending_virtual_losses() -> Result<()> {
         for count_attempts in [false, true] {
-            check_collection_with_known_and_cached_leaves(count_attempts)?;
+            check_collection_with_known_and_cached_leaves(count_attempts, 0)?;
+            check_collection_with_known_and_cached_leaves(count_attempts, 2)?;
         }
         Ok(())
     }
 
-    fn check_collection_with_known_and_cached_leaves(count_attempts: bool) -> Result<()> {
+    fn check_collection_with_known_and_cached_leaves(
+        count_attempts: bool,
+        max_batch_rows: usize,
+    ) -> Result<()> {
         let mut pos = Position::new();
         pos.set_hirate();
         let mut history = History::new(&pos);
         let mut search = Search::new(Config {
+            max_batch_rows,
             immediate_known_leaves: !count_attempts,
-            immediate_cache_hits: !count_attempts,
+            immediate_cache_hits: !count_attempts && max_batch_rows == 0,
             discard_pending_leaf_collisions: count_attempts,
             virtual_loss: true,
             batch_tree_percent: if count_attempts { 0 } else { 50 },
@@ -942,6 +994,7 @@ mod tests {
                 start: Instant::now(),
                 history_len: 1,
                 turn_start: None,
+                ponder_deadline: None,
             },
             &mut |search| visits.push(search.nodes[0].visits),
         )?;
@@ -1122,6 +1175,7 @@ mod tests {
             start: Instant::now(),
             history_len: 1,
             turn_start: None,
+            ponder_deadline: None,
         };
         let batch = &mut workspace.batch;
         let reservations = &mut workspace.reservations;
@@ -1478,6 +1532,7 @@ mod tests {
                     start: Instant::now(),
                     history_len: history.len(),
                     turn_start: None,
+                    ponder_deadline: None,
                 };
                 let mv = search.edges[1].mv;
                 pos.do_move(mv, pos.gives_check(mv));
@@ -1575,6 +1630,7 @@ mod tests {
             start: Instant::now(),
             history_len: history.len(),
             turn_start: None,
+            ponder_deadline: None,
         };
         let mut workspace = Workspace::new(InputFormat::StmTokensV1, 4, &search)?;
         for (row, path) in [&[0, 2, 3][..], &[0, 2, 4][..], &[1][..]].into_iter().enumerate() {
@@ -1675,6 +1731,7 @@ mod tests {
                 start: Instant::now(),
                 history_len,
                 turn_start: None,
+                ponder_deadline: None,
             };
             let mut evaluator = Recorder::default();
             assert!(!run(

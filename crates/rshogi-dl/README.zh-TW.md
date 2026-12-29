@@ -32,6 +32,8 @@ basic 的 batch 輸入會保留每列的完整鍵值，重複使用時僅更新�
 
 `CachedEvaluator::allocated_bytes()` 為計入 scalar cache MiB 預算的區域。額外的完整輸出 staging、miss 輸入、鍵值與索引，可另外透過 `CachedEvaluator::batch_allocated_bytes()` 確認。呼叫端持有的輸入區域可透過 `InputBatchBuffer::allocated_bytes()` 確認，不包含在這些 wrapper 的計數中。`CacheStats.requests` 與 `hits` 為局面數，`nn_calls` 則為實際的 backend 呼叫次數。在 batch 模式下，`requests = hits + nn_calls` 並不成立。`nn_positions()` 為傳給 backend 的局面數，失敗的呼叫也會計入。`reset_stats()` 與 `clear()` 會將上述所有項目重設。發生失敗時，`requests` 會計入通過驗證的嘗試局面數，而 `hits` 僅計入正常回傳的局面。
 
+使用批次工作區或推論插槽時，`batch_row_histogram()` 依列數遞增傳回填補前的列數與呼叫次數，省略次數為零的項目。各列數與呼叫次數的乘積總和等於 `nn_positions()`。
+
 預設 feature 不依賴 GPU 或 ONNX Runtime。啟用 `onnx` feature 即可使用 ORT backend。請在 `ORT_DYLIB_PATH` 指定相容於 ONNX Runtime API 24 的共用函式庫。若 `OnnxConfig` 的 device 為非負數則使用 CUDA，為負數則使用 CPU。若將 `gpu_provider` 設為 `GpuProvider::DirectMl`，非負數的 device 會在 Windows 上透過 DirectML 執行。TensorRT 須明確選取，並請將 engine cache 儲存於對應所使用模型與執行環境的位置。
 
 指定 `--features onnx,cuda-pinned-output` 時，CUDA EP 的 policy 與 value 輸出會使用 pinned host memory。預設為停用。CPU 與 TensorRT 則使用一般的主機記憶體。

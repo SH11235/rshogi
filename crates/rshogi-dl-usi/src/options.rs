@@ -500,6 +500,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("NNCacheWays", 1, 1, rshogi_dl::cache::MAX_CACHE_WAYS as i64, |e, v| {
         e.cache_ways = v as usize
     }),
+    spin("MaxBatchRows", 0, 0, 256, |e, v| e.config.max_batch_rows = v as usize)
+        .with_spin_parser(parse_spin::<usize>),
 ];
 
 impl OptionSpec {
@@ -845,6 +847,7 @@ mod tests {
         for line in [
             "Unknown=1",
             "DNN_Batch_Size=257",
+            "MaxBatchRows=257",
             "DebugMessage=invalid",
             "DNN_Model=x",
             "LoadModelOptions=false",
@@ -936,6 +939,7 @@ mod tests {
             ("Random_Ply", "2", |e| e.config.random_ply == 2),
             ("Random_Cutoff_Drop", "2", |e| e.config.random_cutoff_drop == 2),
             ("BatchTreePercent", "2", |e| e.config.batch_tree_percent == 2),
+            ("MaxBatchRows", "2", |e| e.config.max_batch_rows == 2),
             ("PrefetchRows", "2", |e| e.config.prefetch_rows == 2),
             ("ReuseSubtreeMaxNodes", "2", |e| e.config.reuse_subtree_max_nodes == 2),
             ("LeafDfpnNodesLimit", "2", |e| e.config.leaf_dfpn_nodes_limit == 2),
@@ -955,6 +959,38 @@ mod tests {
             let mut engine = Engine::new()?;
             engine.option(&format!("setoption name {name} value {value}"))?;
             assert!(reached(&engine), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_row_limit_is_checked_before_model_loading() -> Result<()> {
+        for command in ["isready", "go nodes 1"] {
+            let mut engine = Engine::new()?;
+            for invalid in ["-1", "257", "x"] {
+                assert!(
+                    engine.option(&format!("setoption name MaxBatchRows value {invalid}")).is_err()
+                );
+                assert_eq!(engine.config.max_batch_rows, 0);
+            }
+            engine.option("setoption name MaxBatchRows value 3")?;
+            assert_eq!(
+                engine.command(command).unwrap_err().to_string(),
+                "MaxBatchRows requires DNN_Batch_Size > 1"
+            );
+            engine.option("setoption name DNN_Batch_Size value 2")?;
+            assert_eq!(
+                engine.command(command).unwrap_err().to_string(),
+                "MaxBatchRows must not exceed DNN_Batch_Size"
+            );
+            engine.option("setoption name DNN_Batch_Size value 3")?;
+            engine.validate_search_options()?;
+            engine.option("setoption name DNN_Batch_Size value 8")?;
+            engine.option("setoption name PrefetchRows value 3")?;
+            assert_eq!(
+                engine.command(command).unwrap_err().to_string(),
+                "PrefetchRows must be less than MaxBatchRows"
+            );
         }
         Ok(())
     }
