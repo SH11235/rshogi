@@ -74,13 +74,6 @@ class ModelConfig:
     def encoder_tokens(self) -> int:
         return SQUARE_COUNT + 3 if self.hand_token_pool else TOKEN_COUNT
 
-    @property
-    def requires_explicit_attention(self) -> bool:
-        """専用カーネルが前提とする構造から外れるか。"""
-        return bool(self.smolgen or self.gated_attention or self.nested_blocks or any(
-            getattr(self, name) != default for name, default in _ARCH_DEFAULTS.items()
-        ))
-
     def __post_init__(self) -> None:
         for name in ("layers", "width", "heads", "ffn_width"):
             value = getattr(self, name)
@@ -117,8 +110,6 @@ class ModelConfig:
             raise ValueError("nested_blocks must be 0, 2 or 3")
         if self.nested_blocks and (self.width % (2 * self.heads) or self.ffn_width % 2):
             raise ValueError("nested_blocks requires even FFN and per-head widths")
-        if self.requires_explicit_attention and self.packed_qkv:
-            raise ValueError("packed_qkv requires the standard encoder")
         if type(self.loop_steps) is not int or not 0 <= self.loop_steps <= 5 or (self.loop_steps and self.layers != 8):
             raise ValueError("loop_steps must be 0 (disabled) or 1..5 with layers=8")
         if self.move_geometry_bias and self.relative_position_bias:
@@ -402,9 +393,11 @@ class SelfAttention(nn.Module):
     def pack_qkv(self) -> None:
         projections = (self.query, self.key, self.value)
         width = self.query.in_features
-        packed = nn.Linear(width, 3 * width, device="meta")
+        bias = self.query.bias is not None
+        packed = nn.Linear(width, 3 * width, bias=bias, device="meta")
         packed.weight = nn.Parameter(torch.cat([layer.weight.detach() for layer in projections]))
-        packed.bias = nn.Parameter(torch.cat([layer.bias.detach() for layer in projections]))
+        if bias:
+            packed.bias = nn.Parameter(torch.cat([layer.bias.detach() for layer in projections]))
         self.qkv = packed
         del self.query, self.key, self.value
 
@@ -514,8 +507,6 @@ class EncoderBlock(nn.Module):
         ffn_only: bool = False,
     ) -> None:
         super().__init__()
-        if config.requires_explicit_attention and attention_backend != "explicit":
-            raise ValueError("these encoder options require explicit attention")
         self.attention_norm = None if ffn_only else _norm(config)
         self.attention = None if ffn_only else SelfAttention(
             config.width, config.heads, attention_backend, config.qk_norm, config.relative_position_bias,
@@ -544,12 +535,14 @@ class EncoderBlock(nn.Module):
 
 
 class _NestedBlock(nn.Module):
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, attention_backend: str) -> None:
         super().__init__()
         inner = replace(config, width=config.width // 2, ffn_width=config.ffn_width // 2, nested_blocks=0)
         self.down_norm = _norm(config)
         self.down = nn.Linear(config.width, inner.width, bias=config.linear_bias)
-        self.inner = nn.Sequential(*(EncoderBlock(inner, defer_options=True) for _ in range(config.nested_blocks)))
+        self.inner = nn.Sequential(*(
+            EncoderBlock(inner, attention_backend, defer_options=True) for _ in range(config.nested_blocks)
+        ))
         self.up_norm = _norm(inner)
         self.up = nn.Linear(inner.width, config.width, bias=config.linear_bias)
 
@@ -569,14 +562,12 @@ class SquareTransformer(nn.Module):
 
     def __init__(self, config: ModelConfig, *, attention_backend: str = "explicit") -> None:
         super().__init__()
-        if config.nested_blocks and attention_backend != "explicit":
-            raise ValueError("nested_blocks requires explicit attention")
         self.config = config
         self.attention_backend = attention_backend
         self.token_embedding = nn.Embedding(VOCAB_SIZE, config.width)
         self.position_embedding = nn.Parameter(torch.empty(TOKEN_COUNT, config.width))
         self.blocks = nn.ModuleList(
-            _NestedBlock(config) if config.nested_blocks else EncoderBlock(
+            _NestedBlock(config, attention_backend) if config.nested_blocks else EncoderBlock(
                 config, attention_backend, defer_options=True, ffn_only=i in config.ffn_only_layers,
             )
             for i in range(config.layers)

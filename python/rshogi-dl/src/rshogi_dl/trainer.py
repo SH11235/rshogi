@@ -1015,10 +1015,6 @@ def run_training(
     重みの平均は引き継がず、新しい設定で始め直す。
     init_weights は export checkpoint の重みから、入力の先頭で新しい学習を始める。
     """
-    if model_config.requires_explicit_attention and (
-        config.attention_backend != "explicit" or config.execution in _STEP_GRAPH_EXECUTIONS
-    ):
-        raise TrainingError("these encoder options require explicit attention and eager or compile execution")
     if resume is not None and branch_from is not None:
         raise TrainingError("resume and branch_from are mutually exclusive")
     if init_weights is not None and (resume is not None or branch_from is not None):
@@ -1036,15 +1032,28 @@ def run_training(
     use_exits = bool(model_config.loop_steps or model_config.hl_gauss)
     if use_exits and (model_config.soft_policy_head or model_config.auxiliary_heads()):
         raise TrainingError("loop_steps and hl_gauss require main heads only")
-    for head in ("soft_policy_head", "loop_steps", "hl_gauss", "move_geometry_bias", *model_config.auxiliary_heads()):
-        if getattr(model_config, head) and (
+    for option in (
+        "nested_blocks", "soft_policy_head", "loop_steps", "hl_gauss", "move_geometry_bias",
+        *model_config.auxiliary_heads(),
+    ):
+        if getattr(model_config, option) and (
             config.execution == "cuda-graph-fused-norm" or config.compile_ffn
             or config.compile_attention or config.fuse_packed_attention
         ):
             raise TrainingError(
-                f"{head} does not support block compilation or fused forward passes; "
+                f"{option} does not support block compilation or fused forward passes; "
                 "use eager, compile, or plain cuda-graph"
             )
+    if model_config.norm == "rmsnorm" and config.execution == "cuda-graph-fused-norm":
+        raise TrainingError("cuda-graph-fused-norm requires LayerNorm, not rmsnorm")
+    if config.fuse_packed_attention and (model_config.smolgen or model_config.gated_attention):
+        raise TrainingError("fuse_packed_attention does not support smolgen or gated_attention")
+    if config.fuse_ffn_expand_bias_gradient and model_config.ffn_activation == "swiglu":
+        raise TrainingError("fuse_ffn_expand_bias_gradient does not support swiglu")
+    if not model_config.linear_bias:
+        for option in ("fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient"):
+            if getattr(config, option):
+                raise TrainingError(f"{option} requires linear_bias")
     if model_config.hand_token_pool and (config.fuse_packed_attention or config.fuse_ffn_expand_bias_gradient):
         raise TrainingError("hand_token_pool cannot be combined with fuse_packed_attention or fuse_ffn_expand_bias_gradient")
     if config.fuse_packed_attention and (model_config.relative_position_bias or model_config.rotary_position_2d):

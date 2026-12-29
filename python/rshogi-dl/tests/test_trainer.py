@@ -987,6 +987,21 @@ class TrainerTest(unittest.TestCase):
         with self.assertRaisesRegex(TrainingError, "distinct datasets"):
             run_training(self.train, train, self.root / "duplicate", TEST_CONFIG, self.config)
 
+    def test_nested_packed_sdpa_resume_requires_matching_projections(self) -> None:
+        model = replace(
+            TEST_CONFIG, packed_qkv=True, nested_blocks=2, smolgen=True, gated_attention=True,
+            ffn_activation="swiglu", norm="rmsnorm", linear_bias=False,
+        )
+        config = replace(self.config, attention_backend="sdpa", max_steps=3, checkpoint_every=2)
+        self.run_training("nested", config, model_config=model)
+        checkpoint = self.root / "nested" / "resume-0000000002.pt"
+        self.run_training("resumed", config, model_config=model, resume=checkpoint)
+        full, resumed = (load_resume(self.root / name / "resume-final.pt") for name in ("nested", "resumed"))
+        for field in ("model_state", "optimizer_state", "progress", "rng"):
+            self.assert_nested_equal(full[field], resumed[field])
+        with self.assertRaisesRegex(ResumeError, "configuration differs"):
+            self.run_training("split", config, model_config=replace(model, packed_qkv=False), resume=checkpoint)
+
     def test_packed_projection_resume_and_export(self) -> None:
         packed = replace(TEST_CONFIG, packed_qkv=True)
         first, resumed, full = (self.root / name for name in ("packed-first", "packed-resumed", "packed-full"))
@@ -2692,6 +2707,60 @@ class TrainerTest(unittest.TestCase):
         for left, right in zip(expected, actual, strict=True):
             err = torch.linalg.vector_norm(left.float() - right.float()) / torch.linalg.vector_norm(left.float())
             self.assertLessEqual(float(err), 0.00015)
+
+    def check_encoder_graph(self, **options) -> None:
+        model = replace(TEST_CONFIG, width=128, heads=4, ffn_width=256, packed_qkv=True, **options)
+        graph = replace(
+            self.config, max_steps=8, batch_size=2, log_every=1, device="cuda", precision="bf16",
+            fused_optimizer=True, execution="cuda-graph", attention_backend="sdpa",
+        )
+        records = synthetic_records(seed=11, count=16)
+        for record in records:
+            record["policy"] = [[record["legal_labels"][0], 1]]
+        self.train = self.make_dataset("encoder", records)
+
+        def initialized_model(*args, **kwargs):
+            network = SquareTransformer(*args, **kwargs)
+            with torch.no_grad():
+                for attention in network._attentions():
+                    if attention.smolgen is not None:
+                        attention.smolgen.project.weight.normal_(std=0.1)
+            return network
+
+        with mock.patch("rshogi_dl.trainer.SquareTransformer", side_effect=initialized_model):
+            report = self.run_training("encoder-graph", graph, model_config=model)
+            self.assertGreater(report["cuda_graph_replayed_steps"], 0)
+            self.run_training("encoder-eager", replace(graph, execution="eager"), model_config=model)
+        actual, expected = self.root / "encoder-graph", self.root / "encoder-eager"
+        metrics, baseline = (
+            [json.loads(line) for line in (path / "metrics.jsonl").read_text().splitlines()]
+            for path in (actual, expected)
+        )
+        self.assertEqual(len(metrics), graph.max_steps)
+        for left, right in zip(metrics, baseline, strict=True):
+            for key in ("loss", "policy_loss", "value_loss"):
+                self.assertAlmostEqual(left[key], right[key], delta=2e-4)
+        result, reference = (load_resume(path / "resume-final.pt") for path in (actual, expected))
+        torch.testing.assert_close(result["model_state"], reference["model_state"], rtol=5e-3, atol=5e-5)
+        torch.testing.assert_close(
+            result["optimizer_state"]["state"], reference["optimizer_state"]["state"], rtol=5e-3, atol=5e-5,
+        )
+        self.check_cuda_graph_resume("cuda-graph", model_config=model)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_smolgen_matches_eager_and_resumes(self) -> None:
+        self.check_encoder_graph(smolgen=True)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_combined_encoder_matches_eager_and_resumes(self) -> None:
+        self.check_encoder_graph(
+            smolgen=True, gated_attention=True, rotary_position_2d=True, input_conv_kernel=3,
+            ffn_activation="swiglu", norm="rmsnorm", linear_bias=False,
+        )
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_graph_nested_encoder_matches_eager_and_resumes(self) -> None:
+        self.check_encoder_graph(nested_blocks=2)
 
     def check_cuda_graph_resume(self, execution: str, optimizer: str = "adamw", *,
                                 compile_ffn: bool = False, compile_attention: bool = False, fuse_norm_cast: bool = False,
