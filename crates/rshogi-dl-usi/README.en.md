@@ -45,6 +45,7 @@ go nodes 128
 | TensorRTCacheDir | Empty | Cache directory for TensorRT engines |
 | NNCacheMiB | 0 | Upper limit in MiB for the raw policy/value cache. 0 disables it; maximum 1024 |
 | DNN_Batch_Size | 1 | Maximum number of leaves grouped into a single inference call. With `DiscardPendingLeafCollisions=true`, the maximum number of collection attempts. 1–256. 1 uses scalar search |
+| MaxBatchRows | 0 | Maximum input rows per call including prefetch and excluding padding. 0 disables the limit. When enabled, requires `DNN_Batch_Size ≥ 2`, `PrefetchRows < MaxBatchRows ≤ DNN_Batch_Size` |
 | InferenceSlots | 1 | Number of inference slots. 1–8. 2 or more runs leaf collection and multiple batch inferences concurrently |
 | TreeMemoryMB | 0 | Upper limit in MiB for the search tree (0–65536). 0 means automatic for shared search and 4096 MiB for serial search |
 | C_init | 150 | Initial PUCT coefficient as a percentage. 150 means 1.5. 1–10000 |
@@ -226,6 +227,8 @@ Only when batching is enabled, a separate `info string` line outputs `nn_positio
 `mcts_batch_workspace_bytes` (reservation, input, and output buffers), and `cache_batch_workspace_bytes`
 (batch buffers for the cache wrapper). Cache hit count is measured in positions.
 The format of the existing `info string nn_calls ... cache_hits ... cache_bytes ...` line does not change.
+
+With `DNN_Batch_Size > 1`, `info string nn_batch_rows 1:2 3:5` reports rows:calls across all slots in ascending row order. Cache hits, terminal leaves and collisions add no rows. With no calls, only the field name appears. With `DiscardPendingLeafCollisions=true`, `DNN_Batch_Size=48`, and `MaxBatchRows=32`, collection ends after 48 attempts or 32 input rows, whichever comes first. Prefetch space comes out of those 32 rows. Execution width and padding settings stay unchanged.
 
 `NNCacheStorage=LegalMoves` keeps full-input matching intact while shrinking each entry to legal-move labels, pre-temperature logits, and value.
 This increases the number of entries that fit within the same `NNCacheMiB`. Although the values read by the search are identical to FullPolicy,

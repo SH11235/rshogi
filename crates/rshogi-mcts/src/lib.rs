@@ -356,6 +356,8 @@ pub struct Config {
     pub move_path_subtree_reuse: bool,
     /// 同期推論へまとめる葉の上限。1 は従来の scalar 探索。
     pub batch_size: usize,
+    /// 穴埋めを除く推論 1 回の行数上限。先読みを含む。0 で無効。
+    pub max_batch_rows: usize,
     /// 木のノード数に対する収集幅の上限（百分率、0 で無効）。
     pub batch_tree_percent: u8,
     /// 各 batch で先読みに取っておく行数。0 で無効。
@@ -392,6 +394,17 @@ impl Config {
     pub fn validate_threads(&self) -> Result<()> {
         ensure!((1..=8).contains(&self.threads), "UCT_Threads must be 1..=8");
         ensure!((1..=2).contains(&self.worker_batches), "WorkerBatches must be 1..=2");
+        if self.max_batch_rows != 0 {
+            ensure!(self.batch_size > 1, "MaxBatchRows requires DNN_Batch_Size > 1");
+            ensure!(
+                self.max_batch_rows <= self.batch_size,
+                "MaxBatchRows must not exceed DNN_Batch_Size"
+            );
+            ensure!(
+                self.prefetch_rows < self.max_batch_rows,
+                "PrefetchRows must be less than MaxBatchRows"
+            );
+        }
         if self.prefetch_rows > 0 {
             ensure!(self.threads > 1, "PrefetchRows requires UCT_Threads > 1");
             // 先読みは候補を選択済みの範囲に絞る席の配分を再現しない。
@@ -489,6 +502,7 @@ impl Default for Config {
             reuse_subtree_max_nodes: 0,
             move_path_subtree_reuse: false,
             batch_size: 1,
+            max_batch_rows: 0,
             max_depth: 128,
             max_game_ply: 512,
             leaf_dfpn_nodes_limit: 0,
@@ -1980,6 +1994,8 @@ impl Search {
             start,
             history_len: initial_history_len,
             turn_start: turn_start.as_deref(),
+            // 行数制限で細分化した束の再収集前に ponderhit の期限を確認し、無効時の停止位置は保つ。
+            ponder_deadline: ponder_deadline.as_deref().filter(|_| self.config.max_batch_rows != 0),
         };
         if can_batch && self.shared_tree.is_some() {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

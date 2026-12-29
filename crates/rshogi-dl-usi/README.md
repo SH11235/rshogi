@@ -44,6 +44,7 @@ go nodes 128
 | TensorRTCacheDir | 空 | TensorRT エンジンのキャッシュ先ディレクトリ |
 | NNCacheMiB | 0 | raw policy/value キャッシュの上限 MiB。0 は無効、最大1024 |
 | DNN_Batch_Size | 1 | 1 回の推論にまとめる葉の上限。`DiscardPendingLeafCollisions=true` では収集する試行数の上限。1〜256。1 は scalar 探索 |
+| MaxBatchRows | 0 | 推論 1 回の入力行数の上限。先読みを含み、穴埋めは除く。0 は無効。有効時は `DNN_Batch_Size ≥ 2` かつ `PrefetchRows < MaxBatchRows ≤ DNN_Batch_Size` |
 | InferenceSlots | 1 | 推論スロット数。1〜8。2 以上で葉の収集と複数のバッチ推論を並行実行 |
 | TreeMemoryMB | 0 | 探索木の上限 MiB（0〜65536）。共有探索の 0 は自動、直列探索の 0 は 4096 MiB |
 | C_init | 150 | PUCT の初期係数の百分率。150 は 1.5。1〜10000 |
@@ -225,6 +226,10 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 `mcts_batch_workspace_bytes`（予約・入力・出力 buffer）、`cache_batch_workspace_bytes`
 （cache wrapper の batch 用 buffer）を出力します。cache hit 数は局面数です。
 既存の `info string nn_calls ... cache_hits ... cache_bytes ...` 行の形式は変わりません。
+
+`DNN_Batch_Size > 1` では、全スロットの推論回数を入力行数ごとに集計し、行数の昇順で表示します。たとえば `info string nn_batch_rows 1:2 3:5` は、1 行の推論が 2 回、3 行の推論が 5 回です。キャッシュ命中・終局・衝突は行数に含めません。推論がなければ項目名だけを表示します。
+
+`DiscardPendingLeafCollisions=true`、`DNN_Batch_Size=48`、`MaxBatchRows=32` なら、48 試行または入力 32 行のどちらかに達した時点で収集を終えます。先読み用の行はこの 32 行の中に確保します。モデルの実行幅や穴埋めの設定は変わりません。
 
 `NNCacheStorage=LegalMoves` は、完全入力の照合はそのままに、1 件を合法手の label と温度を掛ける前の logit と value に
 縮めます。同じ `NNCacheMiB` で保持できる件数が増えます。探索が読む値は FullPolicy と同じですが、

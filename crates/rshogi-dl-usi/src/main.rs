@@ -249,6 +249,20 @@ fn warm_up_evaluator(
     evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)
 }
 
+fn batch_histogram(
+    batch_size: usize,
+    counts: impl Iterator<Item = (usize, u64)>,
+) -> Option<String> {
+    use std::fmt::Write;
+    (batch_size > 1).then(|| {
+        let mut line = String::from("info string nn_batch_rows");
+        for (rows, count) in counts {
+            write!(line, " {rows}:{count}").expect("writing to string");
+        }
+        line
+    })
+}
+
 fn batch_info(
     batch_size: usize,
     nn_calls: u64,
@@ -893,6 +907,7 @@ impl Engine {
                                 evaluator.batch_allocated_bytes(),
                             )
                             .into_iter()
+                            .chain(batch_histogram(batch_size, evaluator.batch_row_histogram()))
                             .chain(
                                 evaluator
                                     .duplicate_misses()

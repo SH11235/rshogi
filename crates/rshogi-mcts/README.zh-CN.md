@@ -33,7 +33,9 @@
 
 ## 叶节点批处理
 
-可以通过 `Config { batch_size: 16, ..Config::default() }` 指定合并叶节点的数量上限（1~1024）。如果使用默认值 1，或 evaluator 未同时声明输入格式和 `encoded_batch_capacity`，则会使用原有的 scalar loop。如果后端的最大容量更小，则上限会限制在该容量以内。在 Rust 中通过指定全部字段来构造 `Config` 时，请加上 `batch_size: 1`。
+可以通过 `Config { batch_size: 16, ..Config::default() }` 指定合并叶节点的数量上限（1~1024）。如果使用默认值 1，或 evaluator 未同时声明输入格式和 `encoded_batch_capacity`，则会使用原有的 scalar loop。如果后端的最大容量更小，则上限会限制在该容量以内。在 Rust 中通过指定全部字段来构造 `Config` 时，请加上 `batch_size: 1, max_batch_rows: 0`。
+
+`max_batch_rows` 限制每次推理的输入行数，含预读，不含补齐行。0 表示禁用。启用时要求 `batch_size ≥ 2` 且 `prefetch_rows < max_batch_rows ≤ batch_size`。开启 `discard_pending_leaf_collisions` 后，`batch_size` 限制尝试次数，`max_batch_rows` 限制输入行数。
 
 批处理会对每个叶节点执行 undo / truncate，以复用同一个局面与历史记录。它会预留未完成的叶节点，并在已完成访问次数之外另行维护一个整数 inflight。PUCT 中的 Q 仅使用已完成部分的平均值，而搜索项则通过 `sqrt(parent visits + parent inflight)` 和 `1 + edge visits + edge inflight` 计入预留次数。同一个未展开节点不会被重复预留；如果所有分支都被预留占满，则会立即处理当前的部分批次。根节点的首次评估会单独执行。在默认设置下，遇到终局、结果已确定或达到深度上限的叶节点时，也会处理部分批次。
 

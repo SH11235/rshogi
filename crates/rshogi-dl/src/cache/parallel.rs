@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -108,7 +109,8 @@ enum Entries<'a> {
 
 struct Counters<'a> {
     stats: &'a mut CacheStats,
-    nn_positions: &'a mut u64,
+    rows: &'a mut super::BatchRows,
+    overflow: Mutex<BTreeMap<usize, u64>>,
     duplicate_misses: &'a mut Option<u64>,
 }
 
@@ -140,6 +142,8 @@ impl<'a> ParallelCache<'a> {
         cached: &'a mut CachedEvaluator<E>,
     ) -> Option<crate::inference::ParallelInference<'a>> {
         let slots = cached.inner.inference_slots()?;
+        // 配列に収まらない行数は overflow で数えるため、拡張に失敗しても借用できる。
+        let _ = cached.rows.ensure_capacity(slots.layout().2);
         let entries = match (cached.cache.as_deref_mut(), cached.legal.as_deref_mut()) {
             (Some(Cache::Basic(table)), _) => Entries::Basic(Shards::new(table)),
             (Some(Cache::Tokens(table)), _) => Entries::Tokens(Shards::new(table)),
@@ -151,7 +155,8 @@ impl<'a> ParallelCache<'a> {
         cache.entries = entries;
         cache.counters = Some(Counters {
             stats: &mut cached.stats,
-            nn_positions: &mut cached.nn_positions,
+            rows: &mut cached.rows,
+            overflow: Mutex::default(),
             duplicate_misses: &mut cached.duplicate_misses,
         });
         Some(crate::inference::ParallelInference { slots, cache })
@@ -209,6 +214,14 @@ impl<'a> ParallelCache<'a> {
 
     /// 推論スロットへ送る batch の要求を計数する。
     pub fn record(&self, input: EncodedBatch<'_>) {
+        if let Some(counters) = &self.counters {
+            if let Some(count) = counters.rows.histogram.get(input.len()) {
+                count.fetch_add(1, Relaxed);
+            } else {
+                let mut overflow = counters.overflow.lock().expect("batch histogram");
+                *overflow.entry(input.len()).or_default() += 1;
+            }
+        }
         self.nn_calls.fetch_add(1, Relaxed);
         self.nn_positions.fetch_add(input.len() as u64, Relaxed);
         if !matches!(self.entries, Entries::Off)
@@ -256,7 +269,10 @@ impl Drop for ParallelCache<'_> {
             counters.stats.requests += hits + positions - *self.prefetched.get_mut();
             counters.stats.hits += hits;
             counters.stats.nn_calls += *self.nn_calls.get_mut();
-            *counters.nn_positions += positions;
+            counters.rows.positions += positions;
+            for (&rows, &calls) in counters.overflow.get_mut().expect("batch histogram").iter() {
+                counters.rows.add_calls(rows, calls);
+            }
             if let Some(duplicates) = counters.duplicate_misses.as_mut() {
                 *duplicates += *self.duplicate_misses.get_mut();
             }

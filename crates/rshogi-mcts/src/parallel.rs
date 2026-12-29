@@ -914,6 +914,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn real_rows_stop_collection_without_consuming_extra_visits() -> Result<()> {
+        fn check_rows(
+            search: &mut Search,
+            mut evaluator: CachedEvaluator<impl Evaluator>,
+        ) -> Result<()> {
+            let (mut pos, mut history) = startpos()?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(65),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 65);
+            assert_eq!(
+                evaluator.batch_row_histogram().map(|(rows, n)| rows as u64 * n).sum::<u64>(),
+                evaluator.nn_positions()
+            );
+            Ok(())
+        }
+
+        for (threads, worker_batches) in [(1, 1), (1, 2), (2, 2)] {
+            let mut search = Search::new(Config {
+                threads,
+                worker_batches,
+                max_batch_rows: 3,
+                ..config()
+            })?;
+            let backend = Dummy::default();
+            let max = backend.max_batch.clone();
+            if threads == 1 && worker_batches == 1 {
+                check_rows(&mut search, CachedEvaluator::with_batch_capacity(backend, 0, 8)?)?;
+            } else {
+                check_rows(&mut search, CachedEvaluator::new(slots(backend)?, 0)?)?;
+            }
+            if threads == 1 {
+                assert_eq!(max.load(Relaxed), 3);
+            } else {
+                assert!(max.load(Relaxed) <= 3);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn progress_panic_collects_the_submitted_batch() -> Result<()> {
         for worker_batches in [1, 2] {
             let (mut pos, mut history) = startpos()?;

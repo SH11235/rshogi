@@ -257,6 +257,11 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
         } else {
             0
         };
+        let row_limit = match c.max_batch_rows {
+            0 => self.batch.workspace.capacity,
+            rows => rows.min(self.batch.workspace.capacity),
+        };
+        let leaf_limit = row_limit - prefetch_rows;
         let mut current = 0;
         let mut first_leaf = run.turn_start;
         while !run.stop_collecting() {
@@ -266,12 +271,16 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
             let generation = run.leaf_progress.as_ref().map(super::LeafProgress::generation);
             let packet = self.batch.workspace.packet.as_ref().expect("idle worker");
             let capacity = packet.batch().inputs.capacity();
-            let limit = match c.batch_tree_percent {
+            let tree_limit = match c.batch_tree_percent {
                 0 => capacity,
                 percent => (run.tree.live_node_count().saturating_mul(usize::from(percent)) / 100)
                     .clamp(1, capacity),
-            }
-            .min(capacity.saturating_sub(prefetch_rows).max(1));
+            };
+            let limit = if count_attempts && c.max_batch_rows != 0 {
+                tree_limit
+            } else {
+                tree_limit.min(capacity.saturating_sub(prefetch_rows).max(1))
+            };
             let mut attempts = 0;
             let mut immediate = 0;
             let mut immediate_claimed = false;
@@ -356,7 +365,9 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                         self.batch.paths.extend_from_slice(&self.path);
                         self.batch.rows.push(row);
                         attempts += 1;
-                        if ptr::eq(row.node, run.root) && row.claimed {
+                        if ptr::eq(row.node, run.root) && row.claimed
+                            || matches!(row.leaf, Leaf::Neural { row, cached: false, .. } if row + 1 == leaf_limit)
+                        {
                             break;
                         }
                     }
@@ -392,7 +403,7 @@ impl<'tree, 'workspace> WorkerRun<'tree, 'workspace> {
                     self.finish::<TRACE>(run, true);
                 } else {
                     if prefetch_rows > 0 {
-                        self.prefetch(run, capacity - deferred_hits)?;
+                        self.prefetch(run, row_limit.min(capacity - deferred_hits))?;
                     }
                     let packet = self.batch.workspace.packet.take().expect("collected batch");
                     let queued = Instant::now();
@@ -1470,6 +1481,53 @@ mod tests {
         }
         assert_eq!(root.state().outcome, Some(Outcome::Loss));
         assert_eq!(root.state().proof.distance, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn collisions_leave_the_last_attempt_available_with_prefetch() -> Result<()> {
+        let (pos, history) = startpos()?;
+        let mut search = Search::new(Config {
+            batch_size: 4,
+            max_batch_rows: 3,
+            prefetch_rows: 1,
+            cpuct: 100.0,
+            ..config()
+        })?;
+        search.push_node();
+        search.nodes[0].expanded = true;
+        search.nodes[0].edge_count = 3;
+        let mut legal = MoveList::new();
+        generate_legal(&pos, &mut legal);
+        // 先頭の辺を 3 回選ぶと、仮訪問で 0.70 / 4 が次の辺の 0.20 を下回る。
+        for (&mv, prior) in legal.as_slice().iter().zip([0.70, 0.20, 0.10]) {
+            search.edges.push(Edge {
+                mv,
+                child: None,
+                visits: 0,
+                value_sum: 0.0,
+                prior,
+            });
+        }
+        let tree = Tree::from_search(&search)?;
+        let slots = InferenceSlots::new(2, || Ok(Dummy::default()))?;
+        let mut evaluator = rshogi_dl::cache::CachedEvaluator::new(slots, 1)?;
+        let stop = AtomicBool::new(false);
+        {
+            let inference = evaluator.parallel_inference().unwrap();
+            let run = test_run(&tree, &search, &inference.cache, &stop);
+            let mut worker = Worker::new(run.config, &pos, &history, InputFormat::StmTokensV1, 4)?;
+            let slots = DirectSlots::new(inference.slots);
+            let (result, stats) = worker.run(&run, Transport::Direct(&slots), None);
+            result?;
+            assert_eq!(stats.collisions, 2);
+            assert_eq!(stats.batches, 1);
+            assert_eq!(stats.prefetched_rows, 1);
+            assert_eq!(run.root.stats.visits(), 2);
+            assert_eq!(run.root.stats.pending.load(Relaxed), 0);
+            assert!(run.root.edges().iter().all(|edge| edge.pending.load(Relaxed) == 0));
+        }
+        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(3, 1)]);
         Ok(())
     }
 

@@ -35,7 +35,9 @@ arena が上限へ達した場合は、完了した探索結果を返します�
 `Config { batch_size: 16, ..Config::default() }` で葉をまとめる上限を指定できます (1〜1024)。
 既定の1、または evaluator が入力形式と `encoded_batch_capacity` の両方を宣言していない場合は、
 従来の scalar loop を使います。backend の最大容量が小さければ、その容量までに制限します。
-Rust の `Config` を全 field 指定で構築する場合は `batch_size: 1` を加えてください。
+Rust の `Config` を全 field 指定で構築する場合は `batch_size: 1, max_batch_rows: 0` を加えてください。
+
+`max_batch_rows` は 1 回の推論に渡す入力行数を制限します。0 で無効です。有効時は `batch_size ≥ 2` かつ `prefetch_rows < max_batch_rows ≤ batch_size` が必要です。先読みを含み、穴埋めを除きます。`discard_pending_leaf_collisions` を有効にすると、`batch_size` で試行数を、`max_batch_rows` で入力行数を制限できます。
 
 batch では一つの局面と履歴を葉ごとに undo / truncate して再利用します。未完了の葉を予約し、
 完了訪問数と別の整数 inflight を持ちます。PUCT の Q は完了分の平均だけを使い、探索項の

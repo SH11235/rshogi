@@ -500,6 +500,8 @@ pub(super) const OPTIONS: &[OptionSpec] = &[
     spin("NNCacheWays", 1, 1, rshogi_dl::cache::MAX_CACHE_WAYS as i64, |e, v| {
         e.cache_ways = v as usize
     }),
+    spin("MaxBatchRows", 0, 0, 256, |e, v| e.config.max_batch_rows = v as usize)
+        .with_spin_parser(parse_spin::<usize>),
 ];
 
 impl OptionSpec {
@@ -936,6 +938,7 @@ mod tests {
             ("Random_Ply", "2", |e| e.config.random_ply == 2),
             ("Random_Cutoff_Drop", "2", |e| e.config.random_cutoff_drop == 2),
             ("BatchTreePercent", "2", |e| e.config.batch_tree_percent == 2),
+            ("MaxBatchRows", "2", |e| e.config.max_batch_rows == 2),
             ("PrefetchRows", "2", |e| e.config.prefetch_rows == 2),
             ("ReuseSubtreeMaxNodes", "2", |e| e.config.reuse_subtree_max_nodes == 2),
             ("LeafDfpnNodesLimit", "2", |e| e.config.leaf_dfpn_nodes_limit == 2),
