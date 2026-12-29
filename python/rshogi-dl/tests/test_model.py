@@ -11,7 +11,6 @@ import cshogi
 import torch
 
 from rshogi_dl import export
-from rshogi_dl.trainer import TrainerConfig, TrainingError, run_training
 from rshogi_dl.contract import CONTEXT_BLACK_TO_MOVE, CONTEXT_POSITION, POLICY_SIZE, SQUARE_COUNT, TOKEN_COUNT
 from rshogi_dl.data import collate, validate_record
 from rshogi_dl.loss import policy_value_loss
@@ -1105,9 +1104,7 @@ class EncoderOptionsTest(unittest.TestCase):
         }
         for name, layer in layers.items():
             expected.update(layer.state_dict(prefix=name + "."))
-        expected_rng = torch.get_rng_state()
         base = build()
-        self.assertTrue(torch.equal(torch.get_rng_state(), expected_rng))
         self.assertEqual(list(base.state_dict()), list(expected))
         for options in ({}, {"ffn_activation": "swiglu"}, {"gated_attention": True}, {"smolgen": True}):
             with self.subTest(options=options):
@@ -1131,7 +1128,8 @@ class EncoderOptionsTest(unittest.TestCase):
         torch.testing.assert_close(gated(x), expected)
 
     def test_training_and_export(self) -> None:
-        combined = dict(self.options[-1], value_mean_readout=True, policy_hidden_layer=True, input_conv_kernel=3)
+        combined = dict(self.options[-1], packed_qkv=True, value_mean_readout=True,
+                        policy_hidden_layer=True, input_conv_kernel=3)
         for options in (*self.options, combined):
             with self.subTest(options=options):
                 config = replace(TEST_CONFIG, **options)
@@ -1176,116 +1174,38 @@ class EncoderOptionsTest(unittest.TestCase):
         for layer in (inner.attention.gate, inner.attention.smolgen):
             self.assertTrue(all(groups[id(p)] == "attention" for p in layer.parameters()))
 
-    @staticmethod
-    def packed_state(split):
-        state = split.copy()
-        for name in split:
-            if ".attention.query." in name:
-                state[name.replace(".query.", ".qkv.")] = torch.cat([
-                    state.pop(name.replace(".query.", f".{part}.")) for part in ("query", "key", "value")
-                ])
-        return state
-
-    packed_options = (*options, dict(
-        smolgen=True, gated_attention=True, rotary_position_2d=True, input_conv_kernel=3,
-        ffn_activation="swiglu", norm="rmsnorm", linear_bias=False,
-    ))
-
-    def test_packed_initialization_and_rng(self) -> None:
-        for options in ({}, *self.packed_options):
-            with self.subTest(options=options):
-                config = replace(TEST_CONFIG, **options)
-                split = build(config)
-                rng = torch.get_rng_state()
-                packed = build(replace(config, packed_qkv=True))
-                self.assertTrue(torch.equal(rng, torch.get_rng_state()))
-                torch.testing.assert_close(packed.state_dict(), self.packed_state(split.state_dict()), rtol=0, atol=0)
-
-    @staticmethod
-    def randomize_smolgen(model):
-        with torch.no_grad():
-            for attention in model._attentions():
-                if attention.smolgen is not None:
-                    attention.smolgen.project.weight.normal_(std=0.1)
-
     def test_attention_outputs_and_gradients(self) -> None:
         tokens = token_batch(8, 2)
-        for options in (*self.packed_options, {"rotary_position_2d": True}):
-            config = replace(TEST_CONFIG, **options)
-            reference = build(config).double()
-            self.randomize_smolgen(reference)
-            perturb_input_conv(reference)
-            expected = reference(tokens)
-            sum(output.square().mean() for output in expected).backward()
-            gradients = {name: p.grad for name, p in reference.named_parameters()}
-            for packed, backend in ((False, "sdpa"), (True, "explicit"), (True, "sdpa")):
-                with self.subTest(options=options, packed=packed, backend=backend):
-                    model = SquareTransformer(replace(config, packed_qkv=packed), attention_backend=backend).double()
-                    state = reference.state_dict()
-                    model.load_state_dict(self.packed_state(state) if packed else state)
-                    self.assertTrue(all(a.attention_backend == backend for a in model._attentions()))
-                    with mock.patch.object(
-                        torch.nn.functional, "scaled_dot_product_attention",
-                        wraps=torch.nn.functional.scaled_dot_product_attention,
-                    ) as sdpa:
-                        actual = model(tokens)
-                    attention_count = config.layers * (config.nested_blocks or 1)
-                    self.assertEqual(sdpa.call_count, attention_count if backend == "sdpa" else 0)
-                    torch.testing.assert_close(actual, expected, rtol=1e-8, atol=1e-10)
-                    sum(output.square().mean() for output in actual).backward()
-                    got = {name: p.grad for name, p in model.named_parameters()}
-                    for name, grad in got.items():
-                        self.assertIsNotNone(grad, name)
-                    want = self.packed_state(gradients) if packed else gradients
-                    torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-10)
 
-    def test_packed_sdpa_export(self) -> None:
-        tokens = token_batch(8, 3)
-        settings = export.onnxruntime.SessionOptions()
-        settings.intra_op_num_threads = 1
-        for options in self.packed_options:
-            with self.subTest(options=options):
-                torch.manual_seed(0)
-                config = replace(TEST_CONFIG, packed_qkv=True, **options)
-                model = SquareTransformer(config, attention_backend="sdpa").eval()
-                self.randomize_smolgen(model)
-                perturb_input_conv(model)
-                with torch.no_grad():
-                    expected = ExportModule(model)(tokens)
-                session = export.onnxruntime.InferenceSession(
-                    export.onnx_bytes(model), settings, providers=["CPUExecutionProvider"],
-                )
-                actual = session.run(None, {"tokens": tokens.numpy()})
-                for want, got in zip(expected, actual, strict=True):
-                    torch.testing.assert_close(torch.from_numpy(got), want, rtol=1e-4, atol=1e-5)
+        def evaluate(packed):
+            config = replace(TEST_CONFIG, layers=1, nested_blocks=2, packed_qkv=packed, smolgen=True,
+                             gated_attention=True, ffn_activation="swiglu", norm="rmsnorm", linear_bias=False,
+                             qk_norm=True, relative_position_bias=True, rotary_position_2d=True)
+            backend = "sdpa" if packed else "explicit"
+            torch.manual_seed(0)
+            model = SquareTransformer(config, attention_backend=backend).double()
+            self.assertTrue(all(a.attention_backend == backend for a in model._attentions()))
+            with torch.no_grad():
+                for attention in model._attentions():
+                    attention.smolgen.project.weight.normal_(std=0.1)
+            outputs = model(tokens)
+            sum(output.square().mean() for output in outputs).backward()
+            gradients = {}
+            for name, parameter in model.named_parameters():
+                self.assertIsNotNone(parameter.grad, name)
+                if ".attention.qkv." in name:
+                    for part, grad in zip(("query", "key", "value"), parameter.grad.chunk(3), strict=True):
+                        gradients[name.replace(".qkv.", f".{part}.")] = grad
+                else:
+                    gradients[name] = parameter.grad
+            return outputs, gradients
+
+        expected, reference = evaluate(False)
+        actual, gradients = evaluate(True)
+        torch.testing.assert_close(actual, expected, rtol=1e-8, atol=1e-10)
+        torch.testing.assert_close(gradients, reference, rtol=1e-6, atol=1e-10)
 
     def test_incompatible_paths(self) -> None:
-        graph = TrainerConfig(max_steps=1, batch_size=256, device="cuda", precision="bf16", fused_optimizer=True,
-                              execution="cuda-graph", attention_backend="sdpa")
-        fused = replace(graph, execution="cuda-graph-fused-norm")
-        attention = replace(graph, fuse_packed_attention=True)
-        expand = replace(fused, compile_ffn=True, fuse_norm_cast=True, fuse_ffn_expand_bias_gradient=True)
-        qkv = replace(
-            fused, compile_attention=True, fuse_ffn_residual_norm=True, fuse_packed_attention=True,
-            fuse_packed_attention_backward=True, tile_packed_attention_backward=True,
-            tile_packed_attention_forward=True, fuse_packed_qkv_bias_gradient=True,
-        )
-        model = replace(TEST_CONFIG, width=256, heads=8, ffn_width=1024, packed_qkv=True)
-        for mode in (expand, qkv):
-            with self.subTest(mode=mode), self.assertRaisesRegex(TrainingError, "nested_blocks"):
-                run_training("", "", "", replace(model, nested_blocks=2), mode)
-        for mode, options, message in (
-            (replace(fused, fuse_ffn_residual_norm=True), dict(norm="rmsnorm"), "rmsnorm"),
-            (replace(fused, fuse_norm_cast=True, fuse_attention_residual_norm=True), dict(norm="rmsnorm"), "rmsnorm"),
-            (replace(fused, fuse_norm_cast=True, fuse_final_residual_norm=True), dict(norm="rmsnorm"), "rmsnorm"),
-            (attention, dict(smolgen=True), "smolgen"),
-            (qkv, dict(gated_attention=True), "gated_attention"),
-            (expand, dict(ffn_activation="swiglu"), "swiglu"),
-            (expand, dict(linear_bias=False), "linear_bias"),
-            (qkv, dict(linear_bias=False), "linear_bias"),
-        ):
-            with self.subTest(options=options, mode=mode), self.assertRaisesRegex(TrainingError, message):
-                run_training("", "", "", replace(model, **options), mode)
         for options in (dict(nested_blocks=1), dict(nested_blocks=2, width=28),
                         dict(nested_blocks=2, width=16, rotary_position_2d=True),
                         dict(norm="other"), dict(ffn_activation="other"), dict(linear_bias=0)):

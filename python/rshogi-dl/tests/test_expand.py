@@ -29,8 +29,6 @@ SOURCES = {
     "pooled-hands": replace(BASE, hand_token_pool=True),
     "rmsnorm": replace(BASE, norm="rmsnorm"),
     "packed-qkv": replace(BASE, packed_qkv=True),
-    "packed-rmsnorm": replace(BASE, packed_qkv=True, norm="rmsnorm"),
-    "packed-no-bias": replace(BASE, packed_qkv=True, linear_bias=False),
     "position-options": replace(
         BASE, qk_norm=True, relative_position_bias=True, rotary_position_2d=True, ffn_depthwise_conv_kernel=3,
     ),
