@@ -50,7 +50,7 @@ use super::constants::{
     FV_SCALE_HALFKA, HALFKA_HM_SPLIT_DIMENSIONS, MAX_ARCH_LEN, NNUE_VERSION_HALFKA,
 };
 use super::features::{Feature, FeatureSet, HalfKaHmSplit, HalfKaHmSplitFeatureSet};
-use super::network::{get_fv_scale_override, parse_fv_scale_from_arch};
+use super::network::{effective_fv_scale, parse_fv_scale_from_arch};
 use crate::position::Position;
 use crate::types::{Color, Value};
 
@@ -1490,6 +1490,8 @@ pub struct NetworkHalfKaHmSplit<
     pub output: AffineTransformHalfKaHmSplit<L3, 1>,
     /// 評価値スケーリング係数
     pub fv_scale: i32,
+    /// 真なら `FV_SCALE` の上書きを受けず、`fv_scale` をそのまま使う
+    pub(crate) fv_scale_fixed: bool,
     /// QA値（クリッピング閾値）
     pub qa: i16,
     /// 活性化関数（型情報のみ）
@@ -1600,6 +1602,7 @@ impl<
             l2,
             output,
             fv_scale,
+            fv_scale_fixed: false,
             qa,
             _activation: PhantomData,
         })
@@ -1657,6 +1660,12 @@ impl<
         source_idx: usize,
     ) -> bool {
         self.feature_transformer.forward_update_incremental(pos, stack, source_idx)
+    }
+
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする。`None` なら net 自身の値で固定する。
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        self.fv_scale = scale.unwrap_or(self.fv_scale);
+        self.fv_scale_fixed = true;
     }
 
     /// 評価値を計算
@@ -1766,7 +1775,7 @@ impl<
         }
 
         // スケーリング
-        let fv_scale = get_fv_scale_override().unwrap_or(self.fv_scale);
+        let fv_scale = effective_fv_scale(self.fv_scale, self.fv_scale_fixed);
         let eval = output[0] / fv_scale;
 
         // デバッグ: 最終評価値の範囲チェック
@@ -1902,6 +1911,7 @@ pub type HalfKaHmSplit768Pairwise = NetworkHalfKaHmSplit<768, 1536, 768, 16, 64,
 mod tests {
     crate::nnue::layers::halfkx_affine_tests::halfkx_affine_tests!(AffineTransformHalfKaHmSplit);
     use super::*;
+    use crate::nnue::get_fv_scale_override;
     fn valid_init_forward<
         A: FtActivation,
         const L1: usize,
@@ -1922,6 +1932,7 @@ mod tests {
             l2: AffineTransformHalfKaHmSplit::read(&mut &dense_fixture(L2, L3)[..]).unwrap(),
             output: AffineTransformHalfKaHmSplit::read(&mut &dense_fixture(L3, 1)[..]).unwrap(),
             fv_scale: 16,
+            fv_scale_fixed: false,
             qa,
             _activation: PhantomData,
         };

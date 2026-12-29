@@ -1567,6 +1567,8 @@ pub struct NetworkHalfKP<
     pub output: AffineTransformHalfKP<L3, 1>,
     /// 評価値スケーリング係数
     pub fv_scale: i32,
+    /// 真なら `FV_SCALE` の上書きを受けず、`fv_scale` をそのまま使う
+    pub(crate) fv_scale_fixed: bool,
     /// QA値（クリッピング閾値）
     pub qa: i16,
     /// 活性化関数（型情報のみ）
@@ -1661,6 +1663,7 @@ impl<
             l2,
             output,
             fv_scale,
+            fv_scale_fixed: false,
             qa,
             _activation: PhantomData,
         })
@@ -1720,11 +1723,19 @@ impl<
         self.feature_transformer.forward_update_incremental(pos, stack, source_idx)
     }
 
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする。`None` なら net 自身の値で固定する。
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        self.fv_scale = scale.unwrap_or(self.fv_scale);
+        self.fv_scale_fixed = true;
+    }
+
     /// 評価値を計算
     ///
     /// 最適化: スタック配列 + 64バイトアラインメントで SIMD 効率を最大化
     pub fn evaluate(&self, pos: &Position, acc: &AccumulatorHalfKP<L1>) -> Value {
-        self.evaluate_with_scale(pos, acc, get_fv_scale_override)
+        self.evaluate_with_scale(pos, acc, || {
+            (!self.fv_scale_fixed).then(get_fv_scale_override).flatten()
+        })
     }
 
     fn evaluate_with_scale(
@@ -1975,6 +1986,7 @@ mod tests {
             l2: AffineTransformHalfKP::read(&mut &dense_fixture(L2, L3)[..]).unwrap(),
             output: AffineTransformHalfKP::read(&mut &dense_fixture(L3, 1)[..]).unwrap(),
             fv_scale: 16,
+            fv_scale_fixed: false,
             qa,
             _activation: PhantomData,
         };

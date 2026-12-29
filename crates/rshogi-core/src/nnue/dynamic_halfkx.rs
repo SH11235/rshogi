@@ -16,7 +16,7 @@ use super::features::{
     HalfKaHmSplitFeatureSet, HalfKaMergedFeatureSet, HalfKaSplitFeatureSet,
 };
 use super::layers::padded_input;
-use super::network::{get_fv_scale_override, parse_fv_scale_from_arch};
+use super::network::{effective_fv_scale, parse_fv_scale_from_arch};
 use super::spec::{
     Activation, ArchitectureSpec, FeatureSet, parse_arch_dimensions, parse_architecture,
     parse_feature_input_dimensions, parse_halfkp_l1,
@@ -530,10 +530,18 @@ pub struct DynamicHalfKxNetwork {
     l2: DynamicAffine,
     output: DynamicAffine,
     fv_scale: i32,
+    /// 真なら `FV_SCALE` の上書きを受けず、`fv_scale` をそのまま使う
+    fv_scale_fixed: bool,
     qa: i16,
 }
 
 impl DynamicHalfKxNetwork {
+    /// 評価値の除数を固定し、`FV_SCALE` の上書きを受けないようにする。`None` なら net 自身の値で固定する。
+    pub(crate) fn fix_fv_scale(&mut self, scale: Option<i32>) {
+        self.fv_scale = scale.unwrap_or(self.fv_scale);
+        self.fv_scale_fixed = true;
+    }
+
     pub(crate) fn read<R: Read + Seek>(
         reader: &mut R,
         feature_override: Option<FeatureSet>,
@@ -691,6 +699,7 @@ impl DynamicHalfKxNetwork {
             l2,
             output,
             fv_scale,
+            fv_scale_fixed: false,
             qa,
         })
     }
@@ -794,7 +803,7 @@ impl DynamicHalfKxNetwork {
         );
         let mut output = [0];
         self.output.propagate(&stack.layer2_u8, &mut output);
-        Value::new(output[0] / get_fv_scale_override().unwrap_or(self.fv_scale))
+        Value::new(output[0] / effective_fv_scale(self.fv_scale, self.fv_scale_fixed))
     }
 
     #[inline]
@@ -1131,6 +1140,7 @@ mod tests {
             l2: zero_affine(spec.l2, spec.l3),
             output: zero_affine(spec.l3, 1),
             fv_scale: FV_SCALE,
+            fv_scale_fixed: false,
             qa: 127,
         }
     }

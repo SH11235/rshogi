@@ -75,6 +75,12 @@
 會比只檢查能否將死花費更多時間。
 設定詳情請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md#將死搜尋-go-mate)。
 
+### 入玉宣言搜尋
+
+透過 `go declaration` 搜尋無論對手如何應對都能達成入玉宣言勝（或將死）的走法。在一般對局中，以 `GameDeclarationThreads` 分配執行緒後，
+也會在接近宣言的局面下並行搜尋，並下出已證明的棋步（預設不使用）。
+詳情請參閱 [rshogi-usi 的 README](crates/rshogi-usi/README.zh-TW.md)。
+
 ### 整合至網頁應用程式
 
 - 引擎核心以 `rshogi-core` 發布於 crates.io。也可針對 WebAssembly 建置，

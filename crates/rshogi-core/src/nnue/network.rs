@@ -326,6 +326,16 @@ pub fn get_fv_scale_override() -> Option<i32> {
     if value > 0 { Some(value) } else { None }
 }
 
+/// 評価値の除数。`fixed` でなければ `FV_SCALE` の上書きを優先する。
+#[inline(always)]
+pub(crate) fn effective_fv_scale(own: i32, fixed: bool) -> i32 {
+    if fixed {
+        own
+    } else {
+        get_fv_scale_override().unwrap_or(own)
+    }
+}
+
 /// FV_SCALE オーバーライドを設定
 ///
 /// 引数:
@@ -787,20 +797,58 @@ impl NNUENetwork {
 
     /// ファイルから読み込み（バージョン自動判別）
     pub fn load<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let file = File::open(path.as_ref())?;
+        Self::load_with_architecture_override(path.as_ref(), get_nnue_architecture_override())
+    }
+
+    /// 通常の探索とは別に使う評価関数を読む。
+    ///
+    /// 構造はファイルから判別し、`NNUE_ARCHITECTURE` と `FV_SCALE` の設定は使わない。
+    /// `fv_scale` が `None` なら、評価値の除数はファイルから決める。
+    pub fn load_independent<P: AsRef<Path>>(path: P, fv_scale: Option<i32>) -> io::Result<Self> {
+        if fv_scale.is_some_and(|scale| scale <= 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "FV scale must be positive"));
+        }
+        let mut network =
+            Self::load_with_architecture_override(path.as_ref(), NNUEArchitectureOverride::Auto)?;
+        network.fix_fv_scale(fv_scale)?;
+        Ok(network)
+    }
+
+    fn fix_fv_scale(&mut self, scale: Option<i32>) -> io::Result<()> {
+        fn exclusive<T>(net: &mut Arc<T>) -> io::Result<&mut T> {
+            Arc::get_mut(net).ok_or_else(|| io::Error::other("NNUE network is already shared"))
+        }
+        match self {
+            #[cfg(feature = "nnue-runtime-dimensions")]
+            Self::DynamicHalfKx(net) => exclusive(net)?.fix_fv_scale(scale),
+            #[cfg(feature = "nnue-runtime-dimensions")]
+            Self::DynamicLayerStacks(net) => exclusive(net)?.fix_fv_scale(scale),
+            Self::HalfKaSplit(net) => exclusive(net)?.fix_fv_scale(scale),
+            Self::HalfKaHmMerged(net) => exclusive(net)?.fix_fv_scale(scale),
+            Self::HalfKaMerged(net) => exclusive(net)?.fix_fv_scale(scale),
+            Self::HalfKaHmSplit(net) => exclusive(net)?.fix_fv_scale(scale),
+            Self::HalfKP(net) => exclusive(net)?.fix_fv_scale(scale),
+            #[cfg(feature = "layerstack-arch")]
+            Self::LayerStacks(net) => exclusive(net)?.fix_fv_scale(scale),
+        }
+        Ok(())
+    }
+
+    fn load_with_architecture_override(
+        path: &Path,
+        arch_override: NNUEArchitectureOverride,
+    ) -> io::Result<Self> {
+        let file = File::open(path)?;
         let mut reader = BufReader::new(file);
         #[cfg(feature = "prepacked-nnue")]
         if super::prepacked::PackedModel::is_packed(&mut reader)? {
-            let packed = super::prepacked::PackedModel::open(path.as_ref())?;
-            let net = Self::read_with_source(
-                &mut packed.metadata()?,
-                get_nnue_architecture_override(),
-                Some(&packed),
-            )?;
+            let packed = super::prepacked::PackedModel::open(path)?;
+            let net =
+                Self::read_with_source(&mut packed.metadata()?, arch_override, Some(&packed))?;
             packed.finish()?;
             return Ok(net);
         }
-        Self::read(&mut reader)
+        Self::read_with_architecture_override(&mut reader, arch_override)
     }
 
     /// 静的 (const-generic) LayerStacks network を直接読み込む。

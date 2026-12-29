@@ -2,7 +2,11 @@
 //!
 //! USIプロトコルから呼び出すためのハイレベルインターフェース。
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::declaration::{DeclarationOptions, DeclarationSearch};
 use crate::eval::EvalHash;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::mate::dfpn::DfpnSolver;
 use crate::time::Instant;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::game_proof::GameProofSearch;
 #[cfg(target_os = "linux")]
 use super::numa::{NumaPlan, NumaReplicas, NumaTopology};
 use super::time_manager::{
@@ -22,6 +28,7 @@ use super::{
     ThreadPool, TimeManagement, TimePoint,
 };
 use crate::movegen::{MoveList, generate_legal_all_with_pass};
+use crate::nnue::NNUENetwork;
 use crate::position::{EffectsPaused, Position};
 use crate::tt::TranspositionTable;
 use crate::types::{Bound, Color, Depth, EnteringKingRule, MAX_PLY, Move, Value};
@@ -295,9 +302,13 @@ pub struct Search {
     /// 探索スレッド数
     num_threads: usize,
     #[cfg(not(target_arch = "wasm32"))]
-    game_mate_config: Option<super::game_mate::Config>,
+    game_mate_config: Option<super::game_proof::MateConfig>,
     #[cfg(not(target_arch = "wasm32"))]
-    game_mate: super::game_mate::GameMateSearch,
+    game_mate: GameProofSearch<DfpnSolver>,
+    #[cfg(not(target_arch = "wasm32"))]
+    game_declaration_config: Option<GameDeclarationConfig>,
+    #[cfg(not(target_arch = "wasm32"))]
+    game_declaration: GameProofSearch<DeclarationSearch>,
     /// 探索スレッドプール（helper threads）
     thread_pool: ThreadPool,
     /// main と helper の全スレッドで共有する履歴
@@ -342,6 +353,8 @@ pub struct Search {
     search_tune_params: SearchTuneParams,
     /// 入玉宣言勝ちルール
     entering_king_rule: EnteringKingRule,
+    /// この `Search` だけが使う評価関数。`None` なら全体の評価関数を使う。
+    dedicated_network: Option<Arc<NNUENetwork>>,
     /// `NumaPolicy=auto` で有効なときだけ持つ状態。`none` や無効のときは `None` のまま。
     #[cfg(target_os = "linux")]
     numa: Option<NumaState>,
@@ -354,6 +367,14 @@ pub struct Search {
     /// 探索中の局面の書き出し。`go` の間だけ main worker に預ける。
     #[cfg(feature = "search-tree-sample")]
     tree_sampler: Option<Box<super::tree_sample::TreeSampler>>,
+}
+
+/// 通常対局の宣言探索の設定。
+#[cfg(not(target_arch = "wasm32"))]
+struct GameDeclarationConfig {
+    threads: usize,
+    hash_mb: usize,
+    network: Option<Arc<NNUENetwork>>,
 }
 
 /// `NumaPolicy=auto` で有効なときの topology・割り当て・写し。
@@ -837,7 +858,11 @@ impl Search {
             #[cfg(not(target_arch = "wasm32"))]
             game_mate_config: None,
             #[cfg(not(target_arch = "wasm32"))]
-            game_mate: super::game_mate::GameMateSearch::default(),
+            game_mate: GameProofSearch::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            game_declaration_config: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            game_declaration: GameProofSearch::default(),
             thread_pool,
             shared_histories,
             // workerは遅延初期化（最初のgoで作成）
@@ -859,6 +884,7 @@ impl Search {
             draw_value_white: DEFAULT_DRAW_VALUE_WHITE,
             search_tune_params,
             entering_king_rule: EnteringKingRule::default(),
+            dedicated_network: None,
             #[cfg(target_os = "linux")]
             numa: None,
             #[cfg(target_os = "linux")]
@@ -962,6 +988,8 @@ impl Search {
     /// 手番反転検出の状態を戻す。
     /// 置換表と EvalHash は `clear_tt` / `clear_eval_hash` で別に消す。
     pub fn clear_for_new_game(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.game_declaration.discard();
         // 各 worker の専用履歴は並行して消し、全員の完了後に共有履歴を消す。
         #[cfg(not(target_arch = "wasm32"))]
         self.thread_pool.start_clearing_histories();
@@ -1166,6 +1194,14 @@ impl Search {
         self.entering_king_rule
     }
 
+    /// この `Search` だけが使う評価関数を設定する。`None` なら全体の評価関数に戻す。
+    ///
+    /// 使うのは main スレッドだけなので、スレッド数 1 の `Search` に設定すること。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_dedicated_network(&mut self, network: Option<Arc<NNUENetwork>>) {
+        self.dedicated_network = network;
+    }
+
     /// 通常対局で詰み探索に割ける最大スレッド数。0 で無効になる。
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_game_mate_options(
@@ -1174,7 +1210,7 @@ impl Search {
         hash_mb: usize,
         mode: crate::mate::dfpn::MateMode,
     ) {
-        self.game_mate_config = (threads > 0).then_some(super::game_mate::Config {
+        self.game_mate_config = (threads > 0).then_some(super::game_proof::MateConfig {
             threads,
             hash_mb: hash_mb.clamp(1, 4096),
             mode,
@@ -1185,6 +1221,37 @@ impl Search {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_game_mate(&mut self) {
         self.game_mate.drain();
+    }
+
+    /// 通常対局で宣言探索に割ける最大スレッド数。0 で無効になる。
+    ///
+    /// `network` は候補の読みに使う評価関数で、`None` なら探索部と同じものを使う。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_game_declaration_options(
+        &mut self,
+        threads: usize,
+        hash_mb: usize,
+        network: Option<Arc<NNUENetwork>>,
+    ) {
+        self.game_declaration_config = (threads > 0).then_some(GameDeclarationConfig {
+            threads,
+            hash_mb: hash_mb.max(1),
+            network,
+        });
+    }
+
+    /// 通常対局の宣言探索を停止し、別の探索を起動する前に回収する。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_game_declaration(&mut self) {
+        self.game_declaration.drain();
+    }
+
+    /// 通常対局の宣言探索を停止し、前の手から持ち越した証明と置換表も捨てる。
+    ///
+    /// 全体の評価関数を入れ替える前に呼ぶ。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn discard_game_declaration(&mut self) {
+        self.game_declaration.discard();
     }
 
     /// 探索スレッド数を設定する。スレッド数が変わると、共有履歴と各 worker の履歴を初期化する。
@@ -1210,7 +1277,14 @@ impl Search {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.game_mate.ensure_thread_limit(num);
+        {
+            self.game_mate.reap();
+            self.game_declaration.reap();
+            if self.game_mate.busy_threads() + self.game_declaration.busy_threads() >= num {
+                self.game_mate.drain();
+                self.game_declaration.drain();
+            }
+        }
         self.num_threads = num;
         #[cfg(target_os = "linux")]
         self.update_numa_plan();
@@ -1684,6 +1758,7 @@ impl Search {
         worker.draw_value_black = self.draw_value_black;
         worker.draw_value_white = self.draw_value_white;
         worker.entering_king_rule = self.entering_king_rule;
+        worker.dedicated_network.clone_from(&self.dedicated_network);
 
         // 探索状態のリセット（履歴はクリアしない）
         worker.prepare_search(&limits);
@@ -1701,37 +1776,49 @@ impl Search {
         let skill_enabled = skill.enabled();
 
         #[cfg(not(target_arch = "wasm32"))]
-        let game_mate_started = {
+        let (game_mate_started, game_declaration_started) = {
             self.game_mate.reap();
+            self.game_declaration.reap();
             let side = pos.side_to_move();
-            self.game_mate_config.is_some_and(|mut config| {
-                config.threads = config.threads.min(self.num_threads.saturating_sub(1));
-                if !helper_search_enabled
-                    || self.game_mate.busy_threads() != 0
+            let deadline = if !helper_search_enabled
+                || skill_enabled
+                || limits.ponder
+                || limits.infinite
+                || limits.analysis.is_some()
+                || limits.nodes != 0
+                || limits.depth != 0
+                || limits.rtime != 0
+                || limits.perft != 0
+                || limits.multi_pv != 1
+                || !limits.search_moves.is_empty()
+                || (limits.movetime <= 0
+                    && limits.time_left(side) <= 0
+                    && limits.byoyomi_time(side) <= 0
+                    && limits.increment(side) <= 0)
+                || self.entering_king_rule == EnteringKingRule::TryRule
+                || pos.declaration_win(self.entering_king_rule) != Move::NONE
+            {
+                None
+            } else {
+                time_manager.maximum_deadline()
+            };
+            // 前の手の探索が止まり切っていない間は、そのスレッドも数える。
+            let free_threads = |search: &Self| {
+                search.num_threads.saturating_sub(
+                    1 + search.game_mate.busy_threads() + search.game_declaration.busy_threads(),
+                )
+            };
+            let mate_started = self.game_mate_config.is_some_and(|mut config| {
+                config.threads = config.threads.min(free_threads(self));
+                let Some(deadline) = deadline else {
+                    return false;
+                };
+                if self.game_mate.busy_threads() != 0
                     || config.threads == 0
-                    || skill_enabled
-                    || limits.ponder
-                    || limits.infinite
-                    || limits.analysis.is_some()
-                    || limits.nodes != 0
-                    || limits.depth != 0
-                    || limits.rtime != 0
-                    || limits.perft != 0
-                    || limits.multi_pv != 1
-                    || !limits.search_moves.is_empty()
-                    || (limits.movetime <= 0
-                        && limits.time_left(side) <= 0
-                        && limits.byoyomi_time(side) <= 0
-                        && limits.increment(side) <= 0)
-                    || self.entering_king_rule == EnteringKingRule::TryRule
-                    || pos.declaration_win(self.entering_king_rule) != Move::NONE
                     || !crate::mate::dfpn::game::has_checking_move(pos)
                 {
                     return false;
                 }
-                let Some(deadline) = time_manager.maximum_deadline() else {
-                    return false;
-                };
                 self.game_mate.start(
                     config,
                     pos,
@@ -1739,14 +1826,60 @@ impl Search {
                     deadline,
                     Arc::clone(&self.stop),
                 )
-            })
+            });
+            let declaration_started = deadline.is_some_and(|deadline| {
+                let threads = free_threads(self);
+                let Some(config) = &self.game_declaration_config else {
+                    return false;
+                };
+                let score = self
+                    .best_previous_score
+                    .filter(|&score| score != Value::INFINITE)
+                    .unwrap_or(Value::ZERO);
+                let proven = self
+                    .game_declaration
+                    .idle_solver()
+                    .is_some_and(|solver| solver.has_proof_for(pos));
+                // 履歴の無い局面では千日手を数えられず、証明した手順が千日手になり得る。
+                let has_history =
+                    usize::try_from(pos.game_ply()).is_ok_and(|ply| ply == pos.state_index() + 1);
+                if self.game_declaration.busy_threads() != 0
+                    || threads == 0
+                    || !has_history
+                    || !(proven
+                        || crate::declaration::worth_searching(
+                            pos,
+                            self.entering_king_rule,
+                            score.to_cp(),
+                        ))
+                {
+                    return false;
+                }
+                let options = DeclarationOptions {
+                    threads: config.threads.min(threads),
+                    hash_mb: config.hash_mb,
+                    rule: self.entering_king_rule,
+                    max_moves: self.max_moves_to_draw,
+                    tune_params: self.search_tune_params,
+                    network: config.network.clone(),
+                };
+                self.game_declaration.start(
+                    options,
+                    pos,
+                    self.max_moves_to_draw,
+                    deadline,
+                    Arc::clone(&self.stop),
+                )
+            });
+            (mate_started, declaration_started)
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            limits.reserved_game_mate_threads = self.game_mate.busy_threads();
+            limits.reserved_proof_threads =
+                self.game_mate.busy_threads() + self.game_declaration.busy_threads();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let active_helpers = self.num_threads.saturating_sub(1 + limits.reserved_game_mate_threads);
+        let active_helpers = self.num_threads.saturating_sub(1 + limits.reserved_proof_threads);
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(voters) = soft_stop_voters(
@@ -1833,7 +1966,12 @@ impl Search {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let game_mate = self.game_mate.finish().filter(|_| game_mate_started);
+        let game_win = {
+            // 停止フラグを立てた側だけが勝ちを公開するので、両方が勝ちを返すことはない。
+            let mate = self.game_mate.finish().filter(|_| game_mate_started);
+            let declaration = self.game_declaration.finish().filter(|_| game_declaration_started);
+            mate.map(|win| ("mate", win)).or(declaration.map(|win| ("declaration", win)))
+        };
 
         if helper_search_enabled {
             self.stop.store(true, Ordering::SeqCst);
@@ -1945,20 +2083,25 @@ impl Search {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let best_result = if let Some(mate) = game_mate {
+        let best_result = if let Some((kind, win)) = game_win {
             if best_result.best_move == Move::WIN {
                 best_result
             } else {
                 println!(
-                    "info string game mate verified: {} in {} plies",
-                    mate.first.to_usi(),
-                    mate.plies
+                    "info string game {kind} verified: {} in {} plies",
+                    win.first.to_usi(),
+                    win.plies
                 );
                 BestThreadResult {
-                    best_move: mate.first,
-                    score: Value::mate_in(i32::from(mate.plies)),
+                    best_move: win.first,
+                    // 値で表せないほど長い手数は、通常探索の値のままにする。
+                    score: if i32::from(win.plies) <= MAX_PLY {
+                        Value::mate_in(i32::from(win.plies))
+                    } else {
+                        best_result.score
+                    },
                     bound: Bound::Lower,
-                    pv: vec![mate.first],
+                    pv: vec![win.first],
                     ..best_result
                 }
             }
@@ -2781,7 +2924,7 @@ where
                 let (changes_sum, thread_count) = {
                     let helpers = ms.thread_pool.helper_threads();
                     let helper_threads =
-                        &helpers[..helpers.len().saturating_sub(limits.reserved_game_mate_threads)];
+                        &helpers[..helpers.len().saturating_sub(limits.reserved_proof_threads)];
                     let mut changes = Vec::with_capacity(helper_threads.len() + 1);
                     changes.push(best_move_changes);
                     for thread in helper_threads {

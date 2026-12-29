@@ -134,6 +134,11 @@ SFEN 的手数为正整数，省略时默认为 1。着法末尾包含多余字�
 | `MateShortest` | `go mate` 的走法求解方式。`Off`（常规：快速判断是否能够将死，走法序列不一定最短）、`Tsume`（最短将死路线（诘将棋规则）：不计入无用合驹，手数相同时避免剩余持驹）、`All`（最短将死路线（全部应手）：将所有合驹均视为守方应手计入）、`Estimate`（作意推定：不证明最短性，快速推定诘将棋规则下的解题走法）。详见下文的“将死搜索”。无论哪种方式，将死与无强制将死的判定结果完全相同，但求解最短将死路线会相应增加耗时 | Off |
 | `MateRecapturableFutile` | 当 `MateShortest` 为 `Tsume` 或 `Estimate` 时，即使守方能将吃掉合驹的棋子反吃，只要不延长将死手数，该合驹也视为无用合驹。详见下文的“最短将死路线” | false |
 | `MateMode` | `go mate` 的搜索策略。`Speed`（速度优先，适用于无强制将死居多的叫杀判定：置换表仅匹配完全一致的局面，也不估算子节点的初始值）、`Power`（解题能力优先：利用证明驹与反证驹将结果复用到持驹不同的局面，根据局面估算子节点的 pn/dn 初始值，并使用 WPNS 计算攻方局面的 dn。在能够将死的问题、长手数问题及难题中可减少节点数，并能在较小置换表下解出更多问题，但单节点开销更大，且在判定无强制将死时节点数会增加） | Power |
+| `DeclarationThreads` | `go declaration` 的线程数。仅限原生版（以下名称中含 `Declaration` 的选项相同） | 1 |
+| `GameDeclarationThreads` | 常规对局中用于入玉宣言搜索的最大线程数。0 表示禁用 | 0 |
+| `DeclarationHashMB` | 入玉宣言搜索的置换表与证明记录使用的内存大致用量（MB）。为全部线程的合计，与 `USI_Hash` 分开分配。不包含搜索历史表（每线程约 90 MB）。增加 `DeclarationThreads` 时请一并增大 | 256 |
+| `DeclarationEvalFile` | 仅供入玉宣言搜索使用的 NNUE 模型路径。为空时使用 `EvalFile` 的评估函数 | 空 |
+| `DeclarationFvScale` | `DeclarationEvalFile` 评估函数的 FV_SCALE。0 表示自动判定。不使用主搜索的 `FV_SCALE` | 0 |
 
 `PassRights` / `InitialPassCount` / `PassMoveBonus` / `PassRightValueEarly` / `PassRightValueLate`
 用于配置可选的有限停着权规则。在所有构建中，局面和着法生成均支持该规则，且 `PassMoveBonus` 始终生效。
@@ -171,7 +176,7 @@ LS_BUCKET_MODE progresskpabsq16
   在启用 `fixed-search-params` 的构建中，与嵌入值不同的 `SPSA_*` 不会生效，并会输出警告（`SPSA_NET_*` 仍可固定）。
 - 修改文件中的值后，会在下一次 `isready` 时生效。即使删除了某一行或整个文件，已固定的状态仍会一直保持，直到重启引擎。
 - 若同一名称出现在多行中，则以最后一行生效。对于值不符合 `usi` 所声明类型或范围的行，引擎会输出警告并跳过（也不会固定）。
-- `EvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` 的相对路径
+- `EvalFile` / `DeclarationEvalFile` / `LS_PROGRESS_COEFF` / `SPSAParamsFile` / `BookDir` / `BookExploreFile` 的相对路径
   会以 `engine_options.txt` 所在目录为基准解析（`BookFile` 仍沿用 `BookDir` 作为基准路径）。
 - 选项名称不区分大小写。遇到未知名称或无法解析的行时，同样会输出 `info string Warning` 并跳过。
   使用 `=` 时，可编写如 `Skill Level=10` 这样包含空格的名称。空行以及以 `#` 或 `//` 开头的行会被忽略。
@@ -237,6 +242,47 @@ go mate infinite      # 直到 stop（仅 go mate 或 0 毫秒效果相同）
 - 不报告余诘和变同（仅返回其中 1 条走法序列）。`Tsume` 走法序列的余诘、非限定和变同可用 `mate_bench` 的 `--check-work` 检查（[用法](../tools/docs/mate_bench.md)）。
 - 若在求出走法序列之前达到时间限制或收到 `stop`，则返回 `checkmate timeout`（`Tsume` 的无用合驹判定和剩余持驹比较也会一直执行到计算完毕）。
 - 在求解走法序列的各阶段中，证明最短性的搜索（例如 `Tsume` 中证明缩短 2 手无法将死）以及推定过程（`Estimate` 和 `Tsume` 中途的推定）中用于缩短将死手数的搜索，会使用 `MateThreads` 指定的线程数求解；选择走法序列的搜索则使用 1 个线程求解。
+
+## 入玉宣言搜索 (`go declaration`)
+
+证明走棋方无论对手如何应对都能达成入玉宣言胜（或将死）的搜索。
+与只检查连续将军的 `go mate` 不同，它也会搜索不将军的着法，寻找直到宣言为止的走法。仅限原生版。
+
+```text
+go declaration <毫秒>        # 带时间限制
+go declaration infinite      # 直到 stop（仅 go declaration 或 0 毫秒效果相同）
+```
+
+| 响应 | 含义 |
+|------|------|
+| `declaration <走法序列>` | 已证明。走法为 USI 格式，以空格分隔；以宣言结束时最后为 `win`，以将死结束时最后为将死的着法。不一定最短 |
+| `declaration notfound` | 查遍进攻候选仍未能证明。并不证明不存在宣言胜。因千日手或 `MaxMovesToDraw` 手数而已经终局的局面也会返回此结果 |
+| `declaration timeout` | 在时间限制或 `stop` 之前未能证明 |
+| `declaration notimplemented` | 不支持的规则或局面（`EnteringKingRule` 不是点数法、双方的玉不齐全、非走棋方正被将军、启用了 PASS 权） |
+
+- 进攻着法通过评估函数的搜索筛选候选，对手的着法则检查全部合法手。返回的走法已通过另行遍历所证明的胜法加以确认。
+  局面的同一性通过 64bit 哈希键判定。
+- 由于使用评估函数，请先完成 `isready` 再发送。
+- 宣言条件遵循 `EnteringKingRule`，手数上限遵循 `MaxMovesToDraw`。`position ... moves ...` 中的走法用于避免千日手。
+- 使用多个线程时，同一局面的结果和走法不一定每次相同。
+- 约每 1 秒输出一次 `info time <ms> nodes <n> nps <nps>`。
+
+### 普通对局中的宣言搜索
+
+将 `GameDeclarationThreads` 设为 1 以上时，在带计时的对局中，仅在接近宣言的局面下从 `Threads` 中最多分配该数量的线程用于宣言搜索。
+普通搜索至少保留 1 个线程，因此 `Threads=1` 时不会启动。可与 `GameMateThreads` 同时使用，线程不足时优先分配给将死搜索。
+
+启动条件为：走棋方的玉在敌阵内、敌阵内己方棋子达 8 枚以上、点数差距在 5 点以内，且上一手搜索的评估值显示优势在 1500 以上。
+若在时限内完成证明，则停止普通搜索并走出该着法，同时输出 `info string game declaration verified: ...`。未能证明时走普通搜索的着法。
+已证明的胜法在之后的着法中也会沿用。请以 `startpos` 或手数为 1 的 `sfen` 发送 `position`，并附上全部着法
+（若从中途局面开始，则无法统计千日手，因此不会启动）。在 `ponder`、固定深度、固定节点、`NodesTime` 以及 MultiPV 下不会启动。
+
+### 专用评估函数
+
+指定 `DeclarationEvalFile` 后，仅入玉宣言搜索使用另一个评估函数。普通搜索的评估值不变。
+
+- 仅限所用构建能够读取的结构。无法读取时 `isready` 会报错。
+- 对于 LayerStacks 评估函数，`LS_BUCKET_MODE` 等 bucket 设置与主搜索共用。设置不匹配时 `isready` 会报错。
 
 ## 内存分配诊断
 

@@ -11,8 +11,8 @@ use std::sync::Arc;
 #[cfg(feature = "search-pass-rules")]
 use crate::eval::evaluate_pass_rights;
 use crate::eval::{EvalHash, get_scaled_pass_move_bonus};
-use crate::nnue::get_network;
 use crate::nnue::search_evaluator::SearchEvaluator;
+use crate::nnue::{NNUENetwork, get_network};
 use crate::position::Position;
 use crate::search::PieceToHistory;
 use crate::tt::{TTWriter, TranspositionTable};
@@ -828,6 +828,8 @@ pub struct SearchWorker {
     /// `NumaPolicy=auto` のとき、このスレッドの node に置いた重みの写し。
     #[cfg(target_os = "linux")]
     pub(super) numa_network: Option<NumaNetwork>,
+    /// 探索部と共有せず、この worker だけが使う評価関数。
+    pub(super) dedicated_network: Option<Arc<NNUENetwork>>,
 
     // =========================================================================
     // 探索状態（SearchState）
@@ -921,6 +923,7 @@ impl SearchWorker {
             entering_king_rule: EnteringKingRule::default(),
             #[cfg(target_os = "linux")]
             numa_network: None,
+            dedicated_network: None,
             state: SearchState::new(),
         });
         worker.reset_cont_history_ptrs();
@@ -1159,7 +1162,11 @@ impl SearchWorker {
         let network = NumaNetwork::select(self.numa_network.as_ref(), get_network());
         #[cfg(not(target_os = "linux"))]
         let network = get_network();
-        self.state.evaluator.prepare(network);
+        if let Some(network) = &self.dedicated_network {
+            self.state.evaluator.prepare_network(network);
+        } else {
+            self.state.evaluator.prepare(network);
+        }
         // check_abort頻度制御カウンターをリセット
         // これにより新しい探索開始時に即座に停止チェックが行われる
         self.state.calls_cnt = 0;

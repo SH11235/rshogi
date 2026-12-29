@@ -75,6 +75,12 @@ The default `MateMode` value `Power` prioritizes solving long and difficult chec
 take longer than only checking whether checkmate exists.
 See the [rshogi-usi README](crates/rshogi-usi/README.en.md#mate-search-go-mate) for configuration details.
 
+### Entering-king declaration search
+
+`go declaration` looks for a line that reaches an entering-king declaration win (or checkmate) no matter how the opponent replies. In normal games, assigning threads with
+`GameDeclarationThreads` runs it in parallel in positions close to a declaration and plays the proven move (off by default).
+See the [rshogi-usi README](crates/rshogi-usi/README.en.md) for details.
+
 ### Embedding in Web Apps
 
 - The engine core is published on crates.io as `rshogi-core`. It can also be built for WebAssembly,

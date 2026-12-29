@@ -38,6 +38,8 @@ use serde_json::json;
 
 #[cfg(feature = "allocation-stats")]
 mod allocation_stats;
+#[cfg(not(target_arch = "wasm32"))]
+mod declaration;
 #[cfg(feature = "search-tree-sample")]
 mod tree_sample;
 
@@ -68,6 +70,7 @@ const ENGINE_OPTIONS_FILE: &str = "engine_options.txt";
 /// BookFile は BookDir からの相対なので含めない。
 const PATH_OPTIONS: &[&str] = &[
     "EvalFile",
+    "DeclarationEvalFile",
     "LS_PROGRESS_COEFF",
     "SPSAParamsFile",
     "BookDir",
@@ -244,6 +247,9 @@ struct UsiEngine {
     mate_thread: Option<thread::JoinHandle<Option<DfpnSolver>>>,
     /// go mate の停止フラグ
     mate_stop: Arc<AtomicBool>,
+    /// 入玉宣言探索の設定と `go declaration` のスレッド
+    #[cfg(not(target_arch = "wasm32"))]
+    declaration: declaration::DeclarationEngine,
 }
 
 const DEFAULT_USE_EVAL_HASH: bool = false;
@@ -330,6 +336,8 @@ impl UsiEngine {
             mate_solver: None,
             mate_thread: None,
             mate_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            declaration: declaration::DeclarationEngine::new(),
         };
         engine.apply_embedded_spsa_params(EMBEDDED_SPSA_PARAMS);
         engine
@@ -456,6 +464,8 @@ impl UsiEngine {
         lines.push("option name GameMateThreads type spin default 0 min 0 max 512".to_string());
         lines.push("option name MateShortest type combo default Off var Off var Tsume var All var Estimate".to_string());
         lines.push("option name MateRecapturableFutile type check default false".to_string());
+        #[cfg(not(target_arch = "wasm32"))]
+        lines.extend(declaration::DeclarationEngine::option_lines());
         lines.push(format!("option name UseEvalHash type check default {DEFAULT_USE_EVAL_HASH}"));
         lines.push("option name EvalHashLargePages type check default true".to_string());
         lines.push("option name Skill Level type spin default 20 min 0 max 20".to_string());
@@ -548,11 +558,17 @@ impl UsiEngine {
             println!("readyok");
             return Ok(());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.declaration.is_running() {
+            println!("readyok");
+            return Ok(());
+        }
         self.wait_for_search();
         if let Some(search) = self.search.as_mut() {
             search.clear_tt();
             search.clear_eval_hash();
         }
+        self.discard_declaration_state();
         self.apply_engine_options_file();
         self.maybe_load_spsa_params();
         // EvalFile の状態を確認し、必要なら NNUE をロード
@@ -642,6 +658,8 @@ impl UsiEngine {
                 routing_bucket_count
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.prepare_declaration_network()?;
         #[cfg(windows)]
         {
             // setoption が出そろった時点の割り当て結果を初回の報告に使う。
@@ -919,6 +937,7 @@ impl UsiEngine {
         }
         // 探索 worker は global Arc の生存を前提に raw pointer を持つため、差し替え前に join する。
         self.wait_for_search();
+        self.discard_declaration_state();
         let path = self
             .eval_file_path
             .as_ref()
@@ -1074,6 +1093,10 @@ impl UsiEngine {
 
     /// オプションを 1 つ適用する。setoption と engine_options.txt の両方から呼ぶ。
     fn set_option(&mut self, name: String, value: String) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.declaration.set_option(&name, &value) {
+            return;
+        }
         if name.starts_with(NET_DELTA_OPTION_PREFIX) {
             let parsed = match value.parse::<i32>() {
                 Ok(v) => v,
@@ -1758,6 +1781,48 @@ impl UsiEngine {
         // 未解決の go mate infinite は終わらないので、待つ前に止める (checkmate timeout を出す)
         self.mate_stop.store(true, Ordering::SeqCst);
         self.wait_for_mate();
+        // 対局中の宣言探索は bestmove の後も止まり切るまで評価関数を使う。
+        self.discard_declaration_state();
+    }
+
+    /// 宣言探索を止め、持ち越した証明と置換表を捨てる。
+    fn discard_declaration_state(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.declaration.discard_solver();
+            if let Some(search) = self.search.as_mut() {
+                search.discard_game_declaration();
+            }
+        }
+    }
+
+    /// 専用の評価関数を読み、LayerStacks なら探索部と同じ LS_* の設定で使えることを確かめる。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_declaration_network(&mut self) -> Result<()> {
+        let Some(network) = self.declaration.load_network()? else {
+            return Ok(());
+        };
+        if network.layer_stack_bucket_spec().is_some() {
+            return Ok(());
+        }
+        let Some(stored_buckets) = network.layer_stack_num_buckets() else {
+            return Ok(());
+        };
+        validate_layer_stack_routing(
+            stored_buckets,
+            self.ls_bucket_mode,
+            self.ls_progress_buckets,
+            self.ls_progress_coeff_loaded,
+        )
+        .and_then(|()| {
+            let mode = self.ls_bucket_mode.expect("validated above");
+            configure_layer_stack_routing(mode, stored_buckets, self.ls_progress_buckets)
+        })
+        .map_err(|message| {
+            anyhow::anyhow!(
+                "DeclarationEvalFile does not match the LayerStacks routing options: {message}"
+            )
+        })
     }
 
     /// 実行ファイルと同じフォルダの engine_options.txt を読み、書かれたオプションを適用して固定する。
@@ -1995,6 +2060,9 @@ impl UsiEngine {
             self.cmd_go_mate(tokens);
             return Ok(());
         }
+        if tokens.get(1) == Some(&"declaration") {
+            return self.cmd_go_declaration(tokens);
+        }
         self.reload_net_deltas_if_dirty()?;
 
         // 制限を解析
@@ -2028,7 +2096,19 @@ impl UsiEngine {
         self.prepare_eval_hash(&mut search);
         search.set_skill_options(self.skill_options);
         #[cfg(not(target_arch = "wasm32"))]
-        search.set_game_mate_options(self.game_mate_threads, self.mate_hash_mb, self.mate_mode);
+        {
+            search.set_game_mate_options(self.game_mate_threads, self.mate_hash_mb, self.mate_mode);
+            let network = if self.declaration.game_threads > 0 {
+                self.declaration.load_network()?
+            } else {
+                None
+            };
+            search.set_game_declaration_options(
+                self.declaration.game_threads,
+                self.declaration.hash_mb,
+                network,
+            );
+        }
         // stop/ponderhitフラグをリセット（スレッド生成前に行い、go()内での競合を防ぐ）
         search.reset_flags();
         let stop_flag = search.stop_flag();
@@ -2139,8 +2219,9 @@ impl UsiEngine {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(search) = self.search.as_mut() {
             search.wait_for_game_mate();
+            search.wait_for_game_declaration();
         }
-        let time_ms = parse_go_mate_time(tokens);
+        let time_ms = parse_go_time(tokens);
         let mut pos = self.position.clone();
         let mut solver = self
             .mate_solver
@@ -2186,6 +2267,34 @@ impl UsiEngine {
                 })
                 .expect("failed to spawn mate search thread"),
         );
+    }
+
+    /// go declaration コマンド: 入玉宣言探索を別スレッドで走らせ、`declaration` で応答する。
+    ///
+    /// `go declaration <ミリ秒>` / `go declaration infinite` / `go declaration`（infinite と同じ）。
+    /// 手番側がどの応手に対しても宣言勝ちか詰みにできると証明したら `declaration <手順>`、
+    /// 候補を調べ尽くしたら `declaration notfound`、時間切れ・stop なら `declaration timeout`、
+    /// 扱えない規則か局面なら `declaration notimplemented` を返す。
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cmd_go_declaration(&mut self, tokens: &[&str]) -> Result<()> {
+        self.reload_net_deltas_if_dirty()?;
+        if let Some(search) = self.search.as_mut() {
+            search.wait_for_game_mate();
+            search.wait_for_game_declaration();
+        }
+        self.declaration.start(
+            &self.position,
+            self.search.as_ref(),
+            parse_go_time(tokens),
+            Arc::clone(&self.suppress_bestmove),
+            SEARCH_STACK_SIZE,
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn cmd_go_declaration(&mut self, _tokens: &[&str]) -> Result<()> {
+        println!("declaration notimplemented");
+        Ok(())
     }
 
     /// 詰み探索スレッドの終了を待ち、ソルバーを取り戻す（panic していたら次の go mate で作り直す）
@@ -2373,6 +2482,8 @@ impl UsiEngine {
         // go mate 中なら打ち切り、探索スレッドが checkmate timeout（または直前に出た結論）を出力する
         self.mate_stop.store(true, Ordering::SeqCst);
         self.wait_for_mate();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.declaration.stop();
     }
 
     /// 探索を停止するがbestmoveを出力しない（cmd_go内部で使用）
@@ -2387,6 +2498,8 @@ impl UsiEngine {
         self.wait_for_search();
         self.mate_stop.store(true, Ordering::SeqCst);
         self.wait_for_mate();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.declaration.stop();
         self.suppress_bestmove.store(false, Ordering::SeqCst);
     }
 
@@ -2525,12 +2638,17 @@ fn print_search_update(update: &rshogi_core::search::SearchUpdate<'_>) {
     std::io::stdout().flush().ok();
 }
 
-/// `go mate` の制限時間（ミリ秒）。`infinite`・省略・0 は無制限（0 を返す）。
-fn parse_go_mate_time(tokens: &[&str]) -> u64 {
+#[cfg(not(target_arch = "wasm32"))]
+fn flush_stdout() {
+    std::io::stdout().flush().ok();
+}
+
+/// `go mate` と `go declaration` の制限時間（ミリ秒）。`infinite`・省略・0 は無制限（0 を返す）。
+fn parse_go_time(tokens: &[&str]) -> u64 {
     match tokens.get(2) {
         None | Some(&"infinite") => 0,
         Some(value) => value.parse().unwrap_or_else(|_| {
-            println!("info string Warning: invalid go mate time '{value}', treated as infinite");
+            println!("info string Warning: invalid time '{value}', treated as infinite");
             0
         }),
     }
