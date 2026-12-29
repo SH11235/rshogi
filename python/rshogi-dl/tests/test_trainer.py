@@ -2248,6 +2248,84 @@ class TrainerTest(unittest.TestCase):
         self.assertGreater(float(difference), 0.05)
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_compiled_encoder_attention_matches_explicit(self) -> None:
+        self.check_encoder_attention("cuda")
+
+    def check_encoder_attention(self, device) -> None:
+        from rshogi_dl.contract import TOKEN_COUNT
+
+        compiled_sdpa = []
+        operation = torch.nn.functional.scaled_dot_product_attention
+
+        def inspect_and_compile(graph_module, inputs, *, mode):
+            compiled_sdpa.append(any(
+                node.op == "call_function" and node.target is operation for node in graph_module.graph.nodes
+            ))
+            options = torch._inductor.list_mode_options(mode, dynamic=False)
+            return torch._inductor.compile(graph_module, inputs, options=options)
+
+        compiled = torch.compile(
+            SelfAttention.forward, backend=inspect_and_compile, fullgraph=True, dynamic=False,
+            mode="max-autotune-no-cudagraphs",
+        )
+
+        def relative_l2(want, got):
+            reference = want.detach().float()
+            return float((reference - got.detach().float()).norm() / reference.norm())
+
+        def check_eager(attention, tokens, *, expect_sdpa):
+            functional = torch.nn.functional
+            with mock.patch.object(functional, "scaled_dot_product_attention", wraps=operation) as call:
+                output = attention(tokens)
+            self.assertEqual(call.called, expect_sdpa, "eager SDPA")
+            return output
+
+        for options in (
+            dict(smolgen=True), dict(gated_attention=True), dict(rotary_position_2d=True),
+            dict(rotary_position_2d=True, gated_attention=True),
+            dict(smolgen=True, gated_attention=True, rotary_position_2d=True),
+        ):
+            with self.subTest(options=options):
+                torch.manual_seed(73)
+                rng = torch.Generator(device=device).manual_seed(73)
+                config = replace(TEST_CONFIG, layers=1, width=256, heads=8, packed_qkv=True, **options)
+                explicit = SquareTransformer(config, attention_backend="explicit").blocks[0].attention.to(device)
+                if explicit.smolgen is not None:
+                    with torch.no_grad():
+                        # 小さい初期出力では動的バイアスを外しても差が許容範囲に収まる。
+                        explicit.smolgen.generate.weight.mul_(8)
+                        explicit.smolgen.project.weight.normal_(std=0.1, generator=rng)
+                sdpa = deepcopy(explicit)
+                sdpa.attention_backend = "sdpa"
+                tokens = torch.randn((7, TOKEN_COUNT, 256), device=device, generator=rng).requires_grad_()
+                with torch.autocast(device, dtype=torch.bfloat16):
+                    expected = check_eager(explicit, tokens, expect_sdpa=False)
+                    compiled_sdpa.clear()
+                    outputs = {
+                        "sdpa": check_eager(sdpa, tokens, expect_sdpa=True),
+                        "compiled": compiled(sdpa, tokens),
+                    }
+                self.assertEqual(compiled_sdpa, [True], "compiled SDPA")
+                self.assertEqual(expected.dtype, torch.bfloat16)
+                upstream = torch.randn(expected.shape, device=device, dtype=expected.dtype, generator=rng)
+                # 回転なしでは key の bias 勾配が理論上 0 なので、qkv.bias は分割せずに比較する。
+                reference = torch.autograd.grad(expected, (tokens, *explicit.parameters()), upstream)
+                names = ("tokens", *dict(explicit.named_parameters()))
+                for path, output in outputs.items():
+                    with self.subTest(path=path):
+                        self.assertEqual(output.dtype, torch.bfloat16)
+                        self.assertLessEqual(relative_l2(expected, output), 0.01, "output")
+                        gradients = torch.autograd.grad(output, (tokens, *sdpa.parameters()), upstream)
+                        for name, want, got in zip(names, reference, gradients, strict=True):
+                            self.assertLessEqual(relative_l2(want, got), 0.01, name)
+                for field in ("smolgen", "gate", "rotary_frequencies"):
+                    if getattr(explicit, field) is not None:
+                        disabled = deepcopy(explicit)
+                        setattr(disabled, field, None)
+                        with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16):
+                            self.assertGreater(relative_l2(expected, disabled(tokens)), 0.05, field)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_graph_shared_attention_backward_resume_after_eager_fallback(self) -> None:
         self.check_cuda_graph_resume(
             "cuda-graph-fused-norm", fuse_norm_cast=True, fuse_packed_attention=True,
