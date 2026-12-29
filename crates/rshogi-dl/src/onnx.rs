@@ -63,7 +63,7 @@ macro_rules! inference_ensure {
 }
 
 mod fixed_batch;
-pub use fixed_batch::FixedBatchRunner;
+pub use fixed_batch::{FixedBatchRunner, FixedBatchSignature, FixedPlaneRunner};
 
 /// ONNX value evaluator の設定
 pub struct OnnxConfig {

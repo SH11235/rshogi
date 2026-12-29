@@ -53,6 +53,7 @@ cargo build --release -p tools --bin rescore_psv
 | `--onnx-gpu-id LIST` | `0` | GPU 番号（0 以上、カンマ区切り、重複可）。CPU で推論するときは `-1` だけを指定する |
 | `--onnx-sessions N` | `2` | GPU 1 つあたりのセッション数（1〜4）。CPU では常に 1 |
 | `--onnx-tensorrt` | off | TensorRT で FP16 推論する。GPU が必要 |
+| `--onnx-cuda-graph` | off | [CUDA Graph](#cuda-graph) で推論する。`--dlshogi-onnx-model`・`--onnx-tensorrt`・GPU が必要 |
 | `--onnx-tensorrt-cache DIR` | — | TensorRT のエンジンを保存するディレクトリ |
 | `--onnx-eval-scale X` | `600.0` | 期待スコアを cp に換算する係数（正の有限値）。bullet-shogi の `--scale` に合わせる |
 | `--onnx-draw-ply N` | `0` | 拡張 plane の手数特徴に使う引き分け手数。0 は調整なし |
@@ -199,12 +200,20 @@ HalfKX は rshogi-core の preset edition (`rshogi-core/edition-halfkp-crelu` �
 ## ONNX モデルを選ぶ
 
 `--dlshogi-onnx-model` は、基本 plane 形式の float32 特徴量モデルに加え、
-`rshogi.input_format=stm-tokens-v1` を宣言した ONNX モデルを受け付けます。
+stm-tokens-v1 / v2 の ONNX モデルを受け付けます。
 `--onnx-gpu-id 0` は CUDA EP、`--onnx-gpu-id -1` は CPU EP を使います。
 `--onnx-tensorrt` を付けると、基本 plane 形式とトークン形式を TensorRT EP (FP16) で推論します。
-TensorRT では端数のバッチも `--onnx-batch-size` 行で推論します。plane 形式では余った行をゼロで埋め、
+TensorRT では端数のバッチも `--onnx-batch-size` 行で推論します。既定では plane 形式の余った行をゼロで埋め、
 トークン形式ではバッチの先頭行をコピーします。どちらも埋めた行の推論結果は使いません。
 `--onnx-model` は拡張 plane 形式（AobaZero、`input2` が 86ch）を受け付けます。
+
+### CUDA Graph
+
+`--dlshogi-onnx-model` を使うコマンドに、例えば `--onnx-gpu-id 0 --onnx-tensorrt --onnx-cuda-graph --onnx-batch-size 128` を加えます。Linux または Windows で CUDA 12 が必要です。バッチサイズは 2 以上にします。`--onnx-model` と `--ort-profile` は併用できません。
+
+基本 plane は f32、u8、ビット詰めの u8 に対応します。トークンは stm-tokens-v1（i64）と stm-tokens-v2（u8）を使えます。どの形式でも、端数はバッチの先頭行を複製して埋め、実際の行だけを出力します。方策を CPU に転送するのは `--expand-output-dir` を指定したときだけです。展開しない場合はトークン形式でも `output_policy` と `rshogi.policy_format` を両方省いたモデルを使えます。
+
+`--onnx-tensorrt-cache DIR` を指定すると `DIR/fixed-rows<行数>/provider-level/` にエンジンを保存します。通常の TensorRT 推論とは別のエンジンを使うため、評価値に丸めの差が出ることがあります。完了マーカーと評価値ファイルの中断マーカーでは、CUDA Graph の有無と有効時の行数を照合します。途中の PSV に追記するときはこれらを照合できないため、設定を変える場合は出力先を分けてください。
 
 ### 評価値だけを出すモデル
 
@@ -246,7 +255,7 @@ uv run --with onnx python -c "import onnx.utils as u; u.extract_model('m.onnx', 
 
 - TensorRT FP16 は CUDA の FP32 より約 2.5〜2.8 倍速い一方、評価値に平均約 12 cp の差が出ました（FP16 がやや高め）。厳密に FP32 が要るときは `--onnx-tensorrt` を外します。計測では TensorRT の FP32 は初期化に時間がかかり、CUDA より遅くなりました。
 - 初回に作ったエンジンは次回から再利用します。端数を埋めるので入力件数だけでは作り直しません。`--onnx-batch-size` の変更で入力形の範囲を広げるときは、最初に 1 回作り直します。
-- キャッシュの照合にはモデルのファイル名やグラフの入出力・ノード名などを使います。重みだけを変更すると古いエンジンで推論してしまいます。差し替えるときはキャッシュを使う全実行を止め、該当する `*.engine` と `*.profile` を消してください。
+- キャッシュの照合にはモデルのファイル名やグラフの入出力・ノード名などを使います。重みだけを変更すると古いエンジンで推論してしまいます。差し替えるときはキャッシュを使う全実行を止め、CUDA Graph 用のサブディレクトリも含めて、該当する `*.engine` と `*.profile` を消してください。
 
 ### 多数のファイルをまとめて処理する
 

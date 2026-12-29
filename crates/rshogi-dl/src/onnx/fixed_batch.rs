@@ -462,6 +462,107 @@ fn receive_outputs<R>(
     Ok(consume(values, policy))
 }
 
+/// 固定幅のセッションを作る前に読み取ったモデルの入力形式。
+#[derive(Clone, Copy)]
+pub struct FixedBatchSignature(InputFormat, BasicInputType);
+
+impl FixedBatchSignature {
+    /// CPU セッションで入力形式を調べる。方策を使わない場合は値だけのモデルも許す。
+    pub fn probe(cfg: &OnnxConfig, policy: bool) -> Result<Self> {
+        Self::probe_with_output_check(cfg, policy, |_| Ok(()))
+    }
+
+    /// 入力形式の判定に使う CPU セッションで、呼び出し側の出力要件も検査する。
+    pub fn probe_with_output_check(
+        cfg: &OnnxConfig,
+        policy: bool,
+        check: impl FnOnce(&Session) -> Result<()>,
+    ) -> Result<Self> {
+        let session = input_probe_session(cfg)?.map_err(ort_err)?;
+        check(&session)?;
+        let (format, kind) = input_signature(&session, policy || has_policy_output(&session))?;
+        Ok(Self(format, kind))
+    }
+
+    /// トークンの行幅を含む入力形式。
+    pub fn format(self) -> InputFormat {
+        self.0
+    }
+
+    /// f32 の基本 plane を受け取り、モデルが要求する表現に変換する固定幅のランナーを作る。
+    pub fn plane_runner(
+        self,
+        cfg: &OnnxConfig,
+        options: &ModelOptions,
+        policy: bool,
+        level: Option<u8>,
+    ) -> Result<FixedPlaneRunner> {
+        anyhow::ensure!(self.0 == InputFormat::Basic, "expected basic planes");
+        let runner = match self.1 {
+            BasicInputType::Float => {
+                BasicGraph::Float(FixedBatchRunner::new(cfg, options, self.0, policy, level)?)
+            }
+            kind => BasicGraph::Byte(FixedBatchRunner::build(
+                cfg,
+                options,
+                (self.0, kind),
+                FixedModel::Explicit { policy },
+                TensorRtBuild {
+                    cuda_graph: true,
+                    level,
+                },
+            )?),
+        };
+        Ok(FixedPlaneRunner {
+            runner,
+            io: BasicIo::new(cfg.batch_size, self.1)?,
+        })
+    }
+}
+
+/// f32・u8・ビット詰めの基本 plane 用の固定幅ランナー。捕捉と実行は同じスレッドで行う。
+pub struct FixedPlaneRunner {
+    runner: BasicGraph,
+    io: BasicIo,
+}
+
+impl FixedPlaneRunner {
+    /// 固定幅まで埋めた基本 plane を渡し、先頭の実データ rows 行だけを受け取る。
+    pub fn run<R>(
+        &mut self,
+        [first, second]: [&[f32]; 2],
+        rows: usize,
+        consume: impl FnOnce(&[f32], Option<&[f32]>) -> R,
+    ) -> Result<R> {
+        let runner = match &mut self.runner {
+            BasicGraph::Float(runner) => return runner.run([first, second], rows, consume),
+            BasicGraph::Byte(runner) => runner,
+        };
+        anyhow::ensure!(
+            first.len() == runner.rows() * FEATURES1_SIZE
+                && second.len() == runner.rows() * FEATURES2_SIZE,
+            "incorrect fixed batch input length"
+        );
+        let planes = BasicPlanes {
+            first,
+            second,
+            keys: None,
+        };
+        let inputs = match &mut self.io {
+            BasicIo::LegacyByte([a, b]) => {
+                planes.write_bytes(a, b);
+                [a.as_slice(), b.as_slice()]
+            }
+            BasicIo::Packed([a, b]) => {
+                planes.write_packed(a, b);
+                [a.as_slice(), b.as_slice()]
+            }
+            BasicIo::LegacyFloat => unreachable!(),
+        };
+        runner.run(inputs, rows, consume)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

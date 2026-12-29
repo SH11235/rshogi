@@ -39,6 +39,8 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ### ツール
 
+- `rescore_psv` に `--onnx-cuda-graph` を追加した。基本 plane・トークン形式のモデルで、バッチの行数を固定して TensorRT の推論に CUDA Graph を使える。既定は無効。
+
 - `book_merge` で、元の定跡が反転した局面 (盤を 180 度回して先後を入れ替えた局面) を両方の向きで収録しているとき、両方に足した手を、それぞれの向きの局面に重ねるようにした。以前は先に足した向きにまとめ、もう片方の局面には手も値も入らなかった。crate `rshogi-book-file` では、`Layer::add` と `Layer::find_either` が元の定跡を受け取り、`Layer::read_db` に代わる `layer::read_db` が局面をファイルの順に返す。使われていない `Layer::remove` は削除した。
 - `book_merge` で、`.db` に評価値の書かれていない手 (列が無いか、`none` のように整数でない手) を 0 として計算したとき、その数を表示するようにした。計算は変わらない。書き出しでは、行き先が定跡にある手の評価値が 0 に決まったときも、その 0 を書くようにした (以前は評価値の無いまま残した)。crate `rshogi-book-file` では、値が書かれているかを `Row::scored` で、0 として計算した手の数を `Summary::unscored` と `Sample::unscored` で返す。`Preview::values` は、値と、値があるかの組を持つ。
 - `book_merge` と crate `rshogi-book-file` で、最後の行が評価値の符号で終わっている `.db` を、途中で切れたファイルとしてエラーにするようにした。以前は評価値 0 の手として読んでいた。

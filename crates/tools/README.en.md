@@ -1,4 +1,4 @@
-<!-- i18n-source: 73347d17f7523b3d75257f4b58e54f7c8e791336 -->
+<!-- i18n-source: a2a2e966dec9699aa82e60f002a2c78cb0c3d71e -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi tools
@@ -23,6 +23,7 @@ Command-line tools for shogi engine match evaluation, training data generation a
 | Measure tsumeshogi solving time and check compositions for cooks, non-unique moves, and equal-length alternative defenses | [mate_bench](docs/mate_bench.md) |
 | Measure DL policy/value agreement and training data overlap | [dl_accuracy](docs/dl_accuracy.md) |
 | Diagnose or convert NNUE networks | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
+| Edit opening books repeatedly while preserving original values | [book_merge](docs/book_merge.md) |
 | Search and register opening book trees | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
 | Reduce simultaneous searches of the same position across multiple machines | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
 | Output a snapshot of a tree still being searched and the positions to search next (`--memo-dir` reuses previous checks) | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
@@ -52,7 +53,7 @@ By default, `nnue-arch`, `dlshogi-onnx`, and `kifu-player` are enabled. `kifu-pl
 |---|---|
 | Build without TUI, ONNX, or CSA replay dependencies | `--no-default-features --features nnue-arch` (excludes `kifu_player`, `ek_testset`, `nyugyoku_metrics`, and ONNX tools) |
 | Build `prepack_nnue` | `--features prepacked-nnue` |
-| Sample positions from the search tree | `--features search-tree-sample`. See [gensfen](docs/gensfen.md) |
+| Sample search tree positions with static evaluations | `--features search-tree-sample`. See [gensfen](docs/gensfen.md) |
 | Build faster for a single NNUE architecture | [Single-architecture build](docs/rescore_psv.md#単一構成の-build) |
 | Inspect non-default LayerStacks dimensions in diagnostic tools | `--features layerstacks-<size>`. See [NNUE Supported Architectures](../../docs/nnue-supported-architectures.en.md#layerstacks) |
 | Configure LayerStacks routing and progress coefficients | [LayerStacks routing table](docs/nnue-routing.md) |
@@ -122,7 +123,7 @@ For related training-data workflows, see the documents below:
 | Purpose | Reference |
 |---|---|
 | Generate HCPE3 training data from MCTS self-play | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| Rescore PSV positions | [rescore_psv](docs/rescore_psv.md) |
+| Rescore PSV positions (including TensorRT with CUDA Graph) | [rescore_psv](docs/rescore_psv.md) |
 | Extract entered-king positions and replace scores | [psv_entered](docs/psv_entered.md) |
 | Convert PSV or HCPE3 to DL training rows | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | Blend ONNX predictions into HCPE3 policy and evaluation labels. Mate scores (absolute value of 30,000 or more) are preserved | [relabel_hcpe3](docs/relabel_hcpe3.md) |
