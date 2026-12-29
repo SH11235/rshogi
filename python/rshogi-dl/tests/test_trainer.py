@@ -2765,11 +2765,12 @@ class TrainerTest(unittest.TestCase):
         torch.compiler.reset()
         model = replace(TEST_CONFIG, width=128, heads=2 if options.get("nested_blocks") else 4,
                         ffn_width=256, packed_qkv=True, **options)
-        packed = not model.smolgen
+        cast = model.norm_placement == "pre"
+        packed = cast and not model.smolgen
         graph = replace(
             self.config, max_steps=8, batch_size=2, log_every=1, device="cuda", precision="bf16",
             fused_optimizer=True, execution="cuda-graph-fused-norm", attention_backend="sdpa",
-            compile_attention=True, compile_ffn=True, fuse_norm_cast=True, fuse_packed_attention=packed,
+            compile_attention=True, compile_ffn=True, fuse_norm_cast=cast, fuse_packed_attention=packed,
         )
         records = synthetic_records(seed=11, count=16)
         for record in records:
@@ -2808,12 +2809,17 @@ class TrainerTest(unittest.TestCase):
                                        rtol=5e-3, atol=5e-5)
             self.check_cuda_graph_resume(
                 graph.execution, model_config=model, compile_attention=True, compile_ffn=True,
-                fuse_norm_cast=True, fuse_packed_attention=packed,
+                fuse_norm_cast=cast, fuse_packed_attention=packed,
             )
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_compiled_nested_graph(self):
         self.check_compiled_encoder(nested_blocks=2, rotary_position_2d=True, gated_attention=True)
+
+    @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
+    def test_cuda_compiled_post_norm_shared_projection_graph(self):
+        self.check_compiled_encoder(norm_placement="post", residual_depth_scaling=True, weight_init="fan_avg",
+                                    smolgen=True, smolgen_shared_projection=True)
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_compiled_smolgen_graph(self):

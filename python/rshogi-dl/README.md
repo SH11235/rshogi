@@ -573,7 +573,8 @@ python -m rshogi_dl.trainer \
 Q・K・V の連結の有無で重みのキーが変わるため、再開時には同じ設定を使ってください。
 RMSNorm と入れ子でも `cuda-graph-fused-norm`、`--compile-ffn`、`--compile-attention` が使えます。
 `--fuse-attention-residual-norm`、`--fuse-ffn-residual-norm`、`--fuse-final-residual-norm` は pre-norm の LayerNorm 専用です。
-入れ子では外側の幅で対応を判定し、ブロック間と最後の残差加算にカーネルを使います。
+入れ子では attention が内側にしかなく、残差が BF16 のため、FP32 の残差を必要とする `--fuse-attention-residual-norm` は使えません。
+ブロック間と最後の残差加算は外側の幅で対応を判定します。入れ子で `--fuse-ffn-residual-norm` とその逆伝播の融合を使うには外側が 2 層以上必要です。
 内側は BF16 の残差を保ち、attention 直後の加算と正規化は `cuda-graph-fused-norm` でコンパイルします。
 
 | 項目 | 既定値 | 効果 |

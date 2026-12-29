@@ -1081,6 +1081,11 @@ def run_training(
     if config.fuse_packed_attention and model_config.smolgen:
         raise TrainingError("fuse_packed_attention cannot be used with smolgen")
     if model_config.nested_blocks:
+        if config.fuse_attention_residual_norm:
+            raise TrainingError("fuse_attention_residual_norm requires FP32 residuals, but nested_blocks "
+                                "runs attention only inside blocks with BF16 residuals")
+        if config.fuse_ffn_residual_norm and model_config.layers == 1:
+            raise TrainingError("fuse_ffn_residual_norm requires at least two outer layers with nested_blocks")
         for option in ("fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient"):
             if getattr(config, option):
                 raise TrainingError(f"{option} cannot be used with nested_blocks")

@@ -118,6 +118,89 @@ class BlockExecutionTest(unittest.TestCase):
             self.assertEqual(kernels, [torch.float32] * (2 if depth else 4))
             self.assertEqual(compiled, [torch.bfloat16] * (4 if depth else 0))
 
+    def test_swiglu_residual_gradients(self):
+        torch.manual_seed(46)
+        tokens = test_model.token_batch(11, 2)
+
+        def kernel(x, update, weight, bias, eps, *, fuse_backward, fp32_output):
+            x = x + update
+            y = torch.nn.functional.layer_norm(x, weight.shape, weight, bias, eps)
+            return x, y if fp32_output else y.bfloat16()
+
+        def evaluate(forward):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                outputs = forward(tokens)
+            return outputs, torch.autograd.grad(sum(x.sum() for x in outputs), tuple(model.parameters()))
+
+        for indices in ((), (0,), (1,)):
+            with self.subTest(ffn_only_layers=indices):
+                model = SquareTransformer(replace(TEST_CONFIG, ffn_activation="swiglu", ffn_only_layers=indices))
+                module = mock.Mock(ffn_residual_norm=kernel)
+                with mock.patch.dict("sys.modules", {"rshogi_dl._ffn_residual_norm": module}):
+                    forward = compiled_residual_forward(
+                        model, cast_output=True, fuse_attention_residual_norm=True,
+                        fuse_ffn_residual_norm=indices == (1,),
+                    )
+                torch.testing.assert_close(evaluate(forward), evaluate(model), rtol=0, atol=0)
+
+    def test_nested_residual_kernel_validation(self):
+        model = replace(TEST_CONFIG, width=128, packed_qkv=True, nested_blocks=2)
+        with self.assertRaisesRegex(TrainingError, "fuse_attention_residual_norm.*nested_blocks.*BF16"):
+            run_training("", "", "", model, graph_config(fuse_norm_cast=True, fuse_attention_residual_norm=True))
+        for backward in (False, True):
+            config = graph_config(fuse_ffn_residual_norm=True, fuse_ffn_residual_norm_backward=backward)
+            with self.assertRaisesRegex(TrainingError, "fuse_ffn_residual_norm.*two outer layers"):
+                run_training("", "", "", replace(model, layers=1), config)
+
+    def test_post_norm_bf16_inductor(self):
+        torch.manual_seed(19)
+        config = replace(TEST_CONFIG, layers=4, norm_placement="post", weight_init="fan_avg",
+                         residual_depth_scaling=True, packed_qkv=True)
+        model = SquareTransformer(config, attention_backend="sdpa")
+        # LayerNorm のリダクション順の差を除き、直前の残差和までを厳密に比較する。
+        for block in model.blocks:
+            block.attention_norm = block.ffn_norm = torch.nn.Identity()
+        tokens = test_model.token_batch(31, 2)
+        compile_fn = torch.compile
+        graphs = []
+        counts = []
+
+        def backend(graph, inputs):
+            graphs.append(graph)
+            return torch._inductor.compile(graph, inputs)
+
+        def compile_norm(fn, **kwargs):
+            compiled = compile_fn(fn, backend=backend, **kwargs)
+
+            def normalize(norm, residual, update):
+                result = compiled(norm, residual, update)
+                counts.append(len(graphs))
+                torch.testing.assert_close(result, norm(residual + update))
+                return result
+
+            return normalize
+
+        with mock.patch("torch.compile", side_effect=compile_norm):
+            forward = compiled_residual_forward(model)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            expected = model(tokens)
+            actual = forward(tokens)
+        self.assertEqual(len(graphs), 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        parameters = tuple(model.parameters())
+        grads = torch.autograd.grad(sum(x.sum() for x in actual), parameters)
+        reference = torch.autograd.grad(sum(x.sum() for x in expected), parameters)
+        torch.testing.assert_close(grads, reference, rtol=0, atol=0)
+
+        counts.clear()
+        model = SquareTransformer(config, attention_backend="sdpa")
+        with mock.patch("torch.compile", side_effect=compile_norm):
+            forward = compiled_residual_forward(model)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            forward(tokens)
+        self.assertEqual(len(counts), 2 * config.layers)
+        self.assertEqual(counts[1:], [counts[1]] * (len(counts) - 1))
+
     def test_rotate_packed(self):
         for qk_norm in (False, True):
             attention = SelfAttention(128, 4, qk_norm=qk_norm, rotary_position_2d=True).double()
@@ -245,7 +328,9 @@ class CudaBlockExecutionTest(unittest.TestCase):
                 loss = policy_value_loss(*forward(batch.tokens), batch).total
             return loss.detach(), torch.autograd.grad(loss, tuple(model.parameters()))
 
-        for options in SHAPES:
+        post = dict(norm_placement="post", residual_depth_scaling=True, weight_init="fan_avg")
+        for options in (*SHAPES, post, dict(post, smolgen=True, smolgen_shared_projection=True),
+                        dict(ffn_activation="swiglu", ffn_only_layers=(0,))):
             with self.subTest(options=options):
                 torch.compiler.reset()
                 config = replace(TEST_CONFIG, width=128, heads=2 if options.get("nested_blocks") else 4,
@@ -256,10 +341,10 @@ class CudaBlockExecutionTest(unittest.TestCase):
                 sdpa.load_state_dict(explicit.state_dict())
                 _, reference = evaluate(explicit, explicit, False)
                 expected, eager = evaluate(sdpa, sdpa, True)
-                kernel = config.norm == "layernorm"
-                packed = not (config.smolgen or config.relative_position_bias)
+                kernel = config.norm == "layernorm" and config.norm_placement == "pre"
+                packed = config.norm_placement == "pre" and not (config.smolgen or config.relative_position_bias)
                 tuned = tuned_training_forward(
-                    sdpa, 3, fused_norm=True, cast_norm=True, compile_attention=True, compile_ffn=True,
+                    sdpa, 3, fused_norm=True, cast_norm=config.norm_placement == "pre", compile_attention=True, compile_ffn=True,
                     fuse_attention_residual_norm=kernel, fuse_ffn_residual_norm=kernel,
                     fuse_ffn_residual_norm_backward=kernel, fuse_final_residual_norm=kernel,
                     fuse_packed_attention=packed, fuse_packed_attention_backward=packed,

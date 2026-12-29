@@ -48,21 +48,25 @@ def _attention(model, operation, layer, inputs):
     return operation(layer, inputs, projection)
 
 
-def _post_norm(norm, residual, update, residual_scale, update_scale):
-    return norm(_scaled(residual, residual_scale) + _scaled(update, update_scale))
+def _post_norm(norm, residual, update):
+    return norm(residual + update)
 
 
 def run_post_norm_blocks(model, run_attention, run_ffn, *, compile_norm, residual_scale, update_scale):
-    normalize = torch.compile(_post_norm, fullgraph=True, dynamic=True) if compile_norm else _post_norm
+    add_norm = torch.compile(_post_norm, fullgraph=True, dynamic=True) if compile_norm else _post_norm
+
+    def normalize(norm, residual, update):
+        # BF16 の積を残差加算の前に丸める。
+        return add_norm(norm, _scaled(residual, residual_scale), _scaled(update, update_scale))
 
     def forward(tokens):
         x = model._embed(tokens)
         for block in model.blocks:
             if block.attention is not None:
                 attention = _attention(model, run_attention, block.attention, x)
-                x = normalize(block.attention_norm, x, attention, residual_scale, update_scale)
+                x = normalize(block.attention_norm, x, attention)
             update = block.ffn(x) if run_ffn is None else run_ffn(block.ffn, x)
-            x = normalize(block.ffn_norm, x, update, residual_scale, update_scale)
+            x = normalize(block.ffn_norm, x, update)
         return model._readout(x, tokens)
 
     return forward
@@ -174,6 +178,7 @@ def compiled_residual_forward(
                 ("fuse_ffn_residual_norm", fuse_ffn_residual_norm),
             ) if enabled)
             raise ValueError(f"{option} requires CUDA Triton") from error
+    gated = model.config.ffn_activation == "swiglu"
     cast = cast_output or fuse_attention_residual_norm
     compiled = None
     if not fuse_attention_residual_norm or model.config.nested_blocks:
@@ -182,15 +187,18 @@ def compiled_residual_forward(
     after_attention = compiled
     if fuse_attention_residual_norm:
         def after_attention(x, update, norm):
-            x, normalized = ffn_residual_norm(x, update, norm.weight, norm.bias, norm.eps, fuse_backward=True)
-            return x, normalized.to(torch.bfloat16)
+            x, normalized = ffn_residual_norm(x, update, norm.weight, norm.bias, norm.eps,
+                                              fuse_backward=True, fp32_output=gated)
+            return x, _ffn_input(normalized, True) if gated else normalized.to(torch.bfloat16)
 
     after_update = _after_update
     if fuse_ffn_residual_norm:
         def after_update(x, update, following):
             norm = _leading_norm(following)
             return ffn_residual_norm(x, update, norm.weight, norm.bias, norm.eps,
-                                     fuse_backward=fuse_ffn_residual_norm_backward)
+                                     fuse_backward=fuse_ffn_residual_norm_backward,
+                                     fp32_output=gated and not isinstance(following, _NestedBlock)
+                                     and following.attention is None)
 
     finish = _finish
     if fuse_final_residual_norm:

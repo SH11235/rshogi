@@ -175,9 +175,9 @@ def _input_and_affine_grad(
 
 class _ResidualNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, residual, update, weight, bias, eps, fuse_backward, return_residual):
+    def forward(ctx, residual, update, weight, bias, eps, fuse_backward, return_residual, fp32_output):
         added = torch.empty_like(residual)
-        normalized = torch.empty_like(update)
+        normalized = torch.empty_like(residual if fp32_output else update)
         means = torch.empty(residual.shape[:-1], device=residual.device, dtype=torch.float32)
         inverse = torch.empty_like(means)
         width = weight.numel()
@@ -222,10 +222,11 @@ class _ResidualNorm(torch.autograd.Function):
         else:
             _affine_partial[(tiles, width // 32)](data, means, inverse, norm_upstream, partial, rows, width, num_warps=4)
         scale, shift = partial.sum(0).chunk(2)
-        return residual_grad, update_grad, scale, shift, None, None, None
+        return residual_grad, update_grad, scale, shift, None, None, None, None
 
 
-def ffn_residual_norm(residual, update, weight, bias, eps, *, fuse_backward=False, return_residual=True):
+def ffn_residual_norm(residual, update, weight, bias, eps, *, fuse_backward=False, return_residual=True,
+                      fp32_output=False):
     width = residual.shape[-1] if residual.ndim else 0
     if (
         not residual.is_cuda
@@ -243,4 +244,4 @@ def ffn_residual_norm(residual, update, weight, bias, eps, *, fuse_backward=Fals
     ):
         added, normalized = _add_normalize(residual, update, weight, bias, eps)
         return (added, normalized) if return_residual else normalized
-    return _ResidualNorm.apply(residual, update, weight, bias, eps, fuse_backward, return_residual)
+    return _ResidualNorm.apply(residual, update, weight, bias, eps, fuse_backward, return_residual, fp32_output)
