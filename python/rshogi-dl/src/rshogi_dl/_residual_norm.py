@@ -160,6 +160,15 @@ def _compiled_add_norm(config, cast):
     return lambda x, update, norm: normalize(x, update, norm.weight, norm.bias, norm.eps, *args)
 
 
+def _has_shared_readout(config) -> bool:
+    """最終の正規化出力を平均するか、同じ token を複数のヘッドが読むか。BF16 で受けると平均と勾配の和が丸められる。"""
+    return bool(
+        config.value_mean_readout or config.value_square_channels or config.from_to_policy
+        or config.soft_policy_head or config.opponent_policy_head
+        or config.moves_left_head or config.game_end_head
+    )
+
+
 def compiled_residual_forward(
     model: SquareTransformer,
     *,
@@ -214,7 +223,8 @@ def compiled_residual_forward(
     if fuse_final_residual_norm:
         def finish(x, update, norm):
             return ffn_residual_norm(x, update, norm.weight, norm.bias, norm.eps,
-                                     fuse_backward=True, return_residual=False)
+                                     fuse_backward=True, return_residual=False,
+                                     fp32_output=_has_shared_readout(model.config))
 
     # down の出力を残差にする内側では FP32 残差専用のカーネルを使えない。
     return pre_norm_forward(

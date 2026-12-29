@@ -46,28 +46,37 @@ class BlockExecutionTest(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 torch.testing.assert_close(grads, gradients)
 
-    def test_swiglu_residual_gradients(self):
-        torch.manual_seed(46)
-        tokens = test_model.token_batch(11, 2)
+    def test_kernel_output_precision(self):
+        tokens = test_model.token_batch(11, 8)
 
-        def kernel(x, update, weight, bias, eps, *, fuse_backward, fp32_output):
+        def kernel(x, update, weight, bias, eps, *, fuse_backward, fp32_output=False, return_residual=True):
             x = x + update
             y = torch.nn.functional.layer_norm(x, weight.shape, weight, bias, eps)
-            return x, y if fp32_output else y.bfloat16()
+            y = y if fp32_output else y.bfloat16()
+            return (x, y) if return_residual else y
 
-        def evaluate(forward):
+        def evaluate(model, forward):
             with torch.autocast("cpu", dtype=torch.bfloat16):
-                outputs = forward(tokens)
-            return outputs, torch.autograd.grad(sum(x.sum() for x in outputs), tuple(model.parameters()))
+                value = forward(tokens)[1]
+            # 方策は CPU の行列積が入力の並びで変わるので、価値だけを比べる。
+            return value, torch.autograd.grad(value.sum(), tuple(model.parameters()), allow_unused=True)
 
-        model = SquareTransformer(replace(TEST_CONFIG, ffn_activation="swiglu", ffn_only_layers=(1,)))
         module = mock.Mock(ffn_residual_norm=kernel)
-        with mock.patch.dict("sys.modules", {"rshogi_dl._ffn_residual_norm": module}):
-            forward = compiled_residual_forward(
-                model, cast_output=True, fuse_attention_residual_norm=True,
-                fuse_ffn_residual_norm=True,
-            )
-        torch.testing.assert_close(evaluate(forward), evaluate(model), rtol=0, atol=0)
+        for options, final in ((dict(ffn_activation="swiglu", ffn_only_layers=(1,)), False),
+                               (dict(value_mean_readout=True), True), (dict(value_square_channels=4), True)):
+            with self.subTest(options=options):
+                torch.manual_seed(46)
+                model = SquareTransformer(replace(TEST_CONFIG, **options))
+                with mock.patch.dict("sys.modules", {"rshogi_dl._ffn_residual_norm": module}):
+                    forward = compiled_residual_forward(
+                        model, cast_output=True, fuse_attention_residual_norm=True,
+                        fuse_ffn_residual_norm=True, fuse_final_residual_norm=final,
+                    )
+                actual, gradients = evaluate(model, forward)
+                expected, reference = evaluate(model, model)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                for grad, target in zip(gradients, reference, strict=True):
+                    torch.testing.assert_close(grad, target, rtol=0, atol=0)
 
     def test_post_norm_bf16_inductor(self):
         torch.manual_seed(19)
