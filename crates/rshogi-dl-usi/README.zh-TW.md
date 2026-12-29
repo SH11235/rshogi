@@ -221,6 +221,8 @@ go nodes 128
 
 `TensorRTCachePerConfiguration=true` 的子目錄名稱由以下資訊組成：`.onnx` 檔案內容的雜湊值、CUDA Runtime 回報的 GPU 產品名稱、`DNN_Batch_Size`、輸入格式、精度設定，以及 ONNX Runtime build 資訊的雜湊值。即使更換模型、GPU、`DNN_Batch_Size` 或 ONNX Runtime，也不會誤載入舊引擎。不過 TensorRT、CUDA、驅動程式版本，以及放在 `.onnx` 外部的權重檔案並未包含在名稱中，更換這些項目時請變更 `TensorRTCacheDir`。
 
+啟用 `TensorRTGraph=true` 後，CUDA Graph 工作階段會使用列數固定為 `DNN_Batch_Size` 的專用引擎。專用引擎與可變批次引擎的快取分別存放在不同目錄，因此首次使用時會重新建置專用引擎，無法沿用先前的快取。
+
 指定 `TensorRTBatchProfiles` 時，會選擇可容納輸入列數的最小上限，並以針對該上限最佳化的工作階段推論實際列數。由於系統會針對每個區間（包含末尾到最大批次的區間）在每個推論槽建立獨立的 TensorRT 工作階段，模型載入時間與 GPU 記憶體使用量會隨「區間數 × `InferenceSlots`」增加。無論 `TensorRTCachePerConfiguration` 設定為何，快取都會依全部上限的組合與各個區間分開存放。
 
 若要在 TensorRT 中使用以 `compact_basic_onnx.py` 轉換的 u8 模型，設計前提為整個計算圖都由 TensorRT EP 執行。TensorRT 已支援開頭的 Cast/Expand。若計算圖遭到分割，導致動態形狀的中間張量成為 TensorRT EP 的輸入，工作階段的建構可能會失敗。

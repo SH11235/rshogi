@@ -33,6 +33,39 @@ fn validate_settings(cfg: &OnnxConfig, options: &ModelOptions, level: Option<u8>
     Ok(())
 }
 
+fn has_policy_output(session: &Session) -> bool {
+    session.outputs().iter().any(|o| o.name() == "output_policy")
+}
+
+fn needs_policy(requested: bool, present: bool) -> bool {
+    requested || present
+}
+
+fn check_runner_input(
+    expected: (InputFormat, BasicInputType),
+    actual: (InputFormat, BasicInputType),
+) -> Result<()> {
+    anyhow::ensure!(
+        expected.0 == actual.0,
+        "FixedBatchRunner input format {:?} does not match model {:?}",
+        expected.0,
+        actual.0
+    );
+    anyhow::ensure!(
+        expected.1 == actual.1,
+        "FixedBatchRunner type argument {} does not match model input {}",
+        expected.1.label(),
+        actual.1.label()
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum FixedModel<'a> {
+    Explicit { policy: bool },
+    Probed { cache_dir: Option<&'a Path> },
+}
+
 struct GraphInput<T: PrimitiveTensorElementType + std::fmt::Debug> {
     device: Tensor<T>,
     staged: Tensor<T>,
@@ -141,6 +174,18 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
     /// basic の f32 または u8 の 2 入力、あるいは i64 または u8 の token 1 入力を受け付ける。
     /// policy が false なら値だけのモデルも受理し、方策をホストへ転送しない。
     /// level は 0〜5。None なら TensorRT に任せる。
+    ///
+    /// 各ワーカーで次の初期化を一つずつ行い、全員の捕捉が終わってから並列実行する。
+    /// ```no_run
+    /// use rshogi_dl::{InputFormat, onnx::{FixedBatchRunner, ModelOptions, OnnxConfig}};
+    /// fn prepare(cfg: &OnnxConfig, planes: [&[f32]; 2]) -> anyhow::Result<FixedBatchRunner<f32, 2>> {
+    ///     let mut runner = FixedBatchRunner::new(cfg, &ModelOptions::default(), InputFormat::Basic, true, None)?;
+    ///     for _ in 0..4 {
+    ///         runner.run(planes, cfg.batch_size, |_, _| ())?;
+    ///     }
+    ///     Ok(runner)
+    /// }
+    /// ```
     pub fn new(
         cfg: &OnnxConfig,
         options: &ModelOptions,
@@ -159,12 +204,11 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
             cfg,
             options,
             (format, kind),
-            policy,
+            FixedModel::Explicit { policy },
             TensorRtBuild {
                 cuda_graph: true,
                 level,
             },
-            |cfg, format| tensorrt_engine_cache_dir(cfg, format, options.tensorrt_workspace_bytes),
         )
     }
 
@@ -178,7 +222,7 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
             cuda_graph: true,
             ..TensorRtBuild::for_format(signature.0)
         };
-        Self::build(cfg, options, signature, true, build, |_, _| Ok(cache_dir.map(Path::to_owned)))
+        Self::build(cfg, options, signature, FixedModel::Probed { cache_dir }, build)
     }
 
     fn layout(
@@ -192,12 +236,15 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
             } else {
                 TensorElementType::Uint8
             };
-            anyhow::ensure!(N == 1 && ty == expected, "incorrect fixed token input type or count");
+            anyhow::ensure!(
+                N == 1 && ty == expected,
+                "fixed token input requires <{expected}, 1>, got <{ty}, {N}>"
+            );
             (["tokens"; N], std::array::from_fn(|_| Shape::from([rows, width])))
         } else {
             anyhow::ensure!(
                 N == 2 && ty == kind.element_type(),
-                "incorrect fixed plane input type or count"
+                "fixed plane input requires <f32, 2> or <u8, 2>, got <{ty}, {N}>"
             );
             let names = kind.names();
             let shapes = kind.shapes(rows);
@@ -210,9 +257,8 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
         cfg: &OnnxConfig,
         options: &ModelOptions,
         signature: (InputFormat, BasicInputType),
-        policy: bool,
+        model: FixedModel<'_>,
         build: TensorRtBuild,
-        cache: impl FnOnce(&OnnxConfig, InputFormat) -> Result<Option<PathBuf>>,
     ) -> Result<Self> {
         validate_settings(cfg, options, build.level)?;
         let rows = cfg.batch_size;
@@ -220,13 +266,36 @@ impl<T: PrimitiveTensorElementType + std::fmt::Debug + Copy + 'static, const N: 
         let copies = CudaCopies::new()?;
         copies.activate(cfg.gpu_id)?;
         let signature = (with_position_rules(signature.0, Default::default()), signature.1);
-        let session =
-            create_session(cfg, options, signature, rows..=rows, build, |cfg, format| {
-                Ok(cache(cfg, format)?.map(|root| fixed_cache(&root, rows, build.level)))
-            })?
-            .inner;
-        let has_policy = session.outputs().iter().any(|o| o.name() == "output_policy");
-        validate_model_outputs(&session, rows, signature.0, policy || has_policy)?;
+        let load = build_session(cfg, options, signature, rows..=rows, build, |cfg, format| {
+            let root = match model {
+                FixedModel::Explicit { .. } => {
+                    tensorrt_engine_cache_dir(cfg, format, options.tensorrt_workspace_bytes)?
+                }
+                FixedModel::Probed { cache_dir } => cache_dir.map(Path::to_owned),
+            };
+            Ok(root.map(|root| fixed_cache(&root, rows, build.level)))
+        });
+        let policy = match model {
+            FixedModel::Explicit { policy } => policy,
+            FixedModel::Probed { .. } => true,
+        };
+        // 入力名が違うと TensorRT のプロファイル作成で失敗し、実際の型を取得できない。
+        if load.is_err()
+            && matches!(model, FixedModel::Explicit { .. })
+            && let Ok(Ok(probe)) = input_probe_session(cfg)
+        {
+            let actual = input_signature(&probe, needs_policy(policy, has_policy_output(&probe)))?;
+            check_runner_input(signature, actual)?;
+        }
+        let session = load?.inner;
+        let has_policy = has_policy_output(&session);
+        let require_policy = needs_policy(policy, has_policy);
+        let actual = input_signature(&session, require_policy)?;
+        match model {
+            FixedModel::Explicit { .. } => check_runner_input(signature, actual)?,
+            FixedModel::Probed { .. } => check_session_input(cfg, signature, actual)?,
+        }
+        validate_model_outputs(&session, rows, signature.0, require_policy)?;
         let memory = MemoryInfo::new(
             AllocationDevice::CUDA,
             cfg.gpu_id,
@@ -453,6 +522,49 @@ mod tests {
     }
 
     #[test]
+    fn value_only_tokens_allow_missing_policy_metadata_only_without_policy_output() {
+        let parse = |requested, present, policy: Option<&str>, value: Option<&str>| {
+            parse_model_format(
+                |key| {
+                    Ok(match key {
+                        INPUT_FORMAT_KEY => Some("stm-tokens-v1"),
+                        "rshogi.policy_format" => policy,
+                        "rshogi.value_format" => value,
+                        _ => None,
+                    }
+                    .map(str::to_owned))
+                },
+                needs_policy(requested, present),
+            )
+        };
+        assert_eq!(
+            parse(false, false, None, Some(VALUE_FORMAT)).unwrap(),
+            InputFormat::StmTokensV1
+        );
+        for (requested, present) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                parse(requested, present, None, Some(VALUE_FORMAT)).unwrap_err().to_string(),
+                "missing or conflicting metadata rshogi.policy_format"
+            );
+        }
+        assert!(parse(false, false, Some(""), Some(VALUE_FORMAT)).is_err());
+        assert!(parse(false, false, None, None).is_err());
+    }
+
+    #[test]
+    fn mismatched_plane_types_identify_runner_and_model() {
+        let error = check_runner_input(
+            (InputFormat::Basic, BasicInputType::Byte),
+            (InputFormat::Basic, BasicInputType::Float),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "FixedBatchRunner type argument u8 does not match model input f32"
+        );
+    }
+
+    #[test]
     fn value_only_download_ignores_padding_and_omits_policy() -> Result<()> {
         assert_eq!(output_shapes(false), [("output_value", vec![1])]);
         assert_eq!(output_shapes(true), [("output_policy", vec![2187]), ("output_value", vec![1])]);
@@ -510,11 +622,43 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires CUDA 12, TensorRT, ORT_DYLIB_PATH and RSHOGI_DL_BASIC_ONNX (f32 planes)"]
-    fn graph_replays_match_the_same_cached_engine_without_capture() -> Result<()> {
+    type OutputBits = (u32, Vec<u32>);
+
+    fn output_bits(values: &[f32], policy: Option<&[f32]>) -> Vec<OutputBits> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let logits = policy
+                    .map_or(&[][..], |p| &p[i * MAX_MOVE_LABEL_NUM..(i + 1) * MAX_MOVE_LABEL_NUM]);
+                (v.to_bits(), logits.iter().map(|x| x.to_bits()).collect())
+            })
+            .collect()
+    }
+
+    fn engine_files(dir: &Path) -> Result<std::collections::BTreeMap<PathBuf, u64>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "engine") {
+                files.insert(path.clone(), file_hash(&path)?);
+            }
+        }
+        anyhow::ensure!(!files.is_empty(), "no cached TensorRT engine");
+        Ok(files)
+    }
+
+    fn compare_replays<
+        T: PrimitiveTensorElementType + std::fmt::Debug + Copy + PartialEq + 'static,
+        const N: usize,
+    >(
+        model: &str,
+        format: InputFormat,
+        policy: bool,
+        mut inputs: impl FnMut(usize) -> [Vec<T>; N],
+    ) -> Result<()> {
         let mut cfg = config();
-        cfg.model_path = std::env::var("RSHOGI_DL_BASIC_ONNX")?.into();
+        cfg.model_path = std::env::var(model)?.into();
         let root = std::env::temp_dir().join(format!(
             "rshogi-fixed-{}-{}",
             std::process::id(),
@@ -523,51 +667,147 @@ mod tests {
         std::fs::create_dir(&root)?;
         cfg.tensorrt_cache = Some(root.clone());
         let options = ModelOptions::default();
-        let signature = (InputFormat::Basic, BasicInputType::Float);
-        let engine_files = || -> Result<std::collections::BTreeMap<PathBuf, u64>> {
-            let mut files = std::collections::BTreeMap::new();
-            for entry in std::fs::read_dir(fixed_cache(&root, cfg.batch_size, None))? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "engine") {
-                    files.insert(path.clone(), file_hash(&path)?);
+        let build = TensorRtBuild::for_format(format);
+        let mut runners = Vec::new();
+        let mut seen_inputs = Vec::new();
+        let mut scores = std::collections::HashSet::new();
+        let mut policies = std::collections::HashSet::new();
+        for width in [4, 2] {
+            cfg.batch_size = width;
+            let mut plain = FixedBatchRunner::build(
+                &cfg,
+                &options,
+                (format, BasicInputType::Float),
+                FixedModel::Explicit { policy },
+                build,
+            )?;
+            let mut cases = Vec::new();
+            for rows in [width, width, width, width, 1, width - 1, width / 2, width] {
+                let mut distinct = None;
+                for _ in 0..64 {
+                    let data = inputs(width);
+                    let expected =
+                        plain.run(data.each_ref().map(Vec::as_slice), width, output_bits)?;
+                    assert_eq!(expected.len(), width);
+                    assert!(
+                        expected
+                            .iter()
+                            .all(|(_, p)| p.len() == if policy { MAX_MOVE_LABEL_NUM } else { 0 })
+                    );
+                    if expected
+                        .iter()
+                        .all(|(v, p)| scores.insert(*v) && (!policy || policies.insert(p.clone())))
+                    {
+                        for row in 0..width {
+                            let input = data
+                                .iter()
+                                .flat_map(|tensor| {
+                                    let stride = tensor.len() / width;
+                                    &tensor[row * stride..(row + 1) * stride]
+                                })
+                                .copied()
+                                .collect::<Vec<_>>();
+                            assert!(!seen_inputs.contains(&input));
+                            seen_inputs.push(input);
+                        }
+                        distinct = Some((data, rows, expected));
+                        break;
+                    }
                 }
+                cases.push(
+                    distinct
+                        .expect("model must distinguish every row and replay, including padding"),
+                );
             }
-            anyhow::ensure!(!files.is_empty(), "no cached TensorRT engine");
-            Ok(files)
-        };
-        let mut first = vec![0.; cfg.batch_size * FEATURES1_SIZE];
-        let mut second = vec![0.; cfg.batch_size * FEATURES2_SIZE];
-        let mut plain = FixedBatchRunner::<f32, 2>::build(
-            &cfg,
-            &options,
-            signature,
-            true,
-            TensorRtBuild::for_format(signature.0),
-            |_, _| Ok(cfg.tensorrt_cache.clone()),
-        )?;
-        let copy = |v: &[f32], p: Option<&[f32]>| {
-            v.iter().chain(p.unwrap()).map(|x| x.to_bits()).collect::<Vec<_>>()
-        };
-        let mut expected = Vec::new();
-        let counts = [4, 4, 4, 4, 1, 3, 2, 4];
-        for (i, rows) in counts.into_iter().enumerate() {
-            first[i * 83] = 1.;
-            second[i * 81] = 1.;
-            expected.push(plain.run([&first, &second], rows, copy)?);
+            drop(plain);
+            let dir = fixed_cache(&root, width, build.level);
+            let engines = engine_files(&dir)?;
+            let graph = FixedBatchRunner::new(&cfg, &options, format, policy, build.level)?;
+            runners.push((graph, cases, dir, engines));
         }
-        drop(plain);
-        let engines = engine_files()?;
-        let mut graph = FixedBatchRunner::<f32, 2>::new(&cfg, &options, signature.0, true, None)?;
-        first.fill(0.);
-        second.fill(0.);
-        for (i, rows) in counts.into_iter().enumerate() {
-            first[i * 83] = 1.;
-            second[i * 81] = 1.;
-            assert_eq!(graph.run([&first, &second], rows, copy)?, expected[i]);
+        let compare = |graph: &mut FixedBatchRunner<T, N>,
+                       (data, rows, expected): &([Vec<T>; N], usize, Vec<OutputBits>)|
+         -> Result<()> {
+            let actual = graph.run(data.each_ref().map(Vec::as_slice), *rows, output_bits)?;
+            assert_eq!(actual, expected[..*rows]);
+            Ok(())
+        };
+        for (graph, cases, ..) in &mut runners {
+            for case in &cases[..4] {
+                compare(graph, case)?;
+            }
         }
-        drop(graph);
-        assert_eq!(engines, engine_files()?);
+        for i in 4..runners[0].1.len() {
+            for (graph, cases, ..) in &mut runners {
+                compare(graph, &cases[i])?;
+            }
+        }
+        for (graph, _, dir, engines) in runners {
+            drop(graph);
+            assert_eq!(engines, engine_files(&dir)?);
+        }
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    fn next_word(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    #[ignore = "requires CUDA 12, TensorRT, ORT_DYLIB_PATH and RSHOGI_DL_BASIC_ONNX (f32 planes)"]
+    fn graph_replays_match_the_same_cached_engine_without_capture() -> Result<()> {
+        let _guard = CAPTURE.lock().unwrap();
+        let mut state = 42;
+        for policy in [true, false] {
+            compare_replays("RSHOGI_DL_BASIC_ONNX", InputFormat::Basic, policy, |width| {
+                let mut first = vec![0f32; width * FEATURES1_SIZE];
+                let mut second = vec![0f32; width * FEATURES2_SIZE];
+                for x in &mut first {
+                    *x = f32::from(next_word(&mut state) % 16 == 0);
+                }
+                for plane in second.as_chunks_mut::<81>().0 {
+                    plane.fill(f32::from(next_word(&mut state) % 8 == 0));
+                }
+                [first, second]
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 12, TensorRT, ORT_DYLIB_PATH and RSHOGI_DL_VALUE_TOKENS_ONNX (i64, value only, no policy metadata)"]
+    fn value_only_token_graph_replays_match_without_capture() -> Result<()> {
+        let _guard = CAPTURE.lock().unwrap();
+        let mut cfg = config();
+        cfg.model_path = std::env::var("RSHOGI_DL_VALUE_TOKENS_ONNX")?.into();
+        let error = FixedBatchRunner::<i64, 1>::new(
+            &cfg,
+            &ModelOptions::default(),
+            InputFormat::StmTokensV1,
+            true,
+            None,
+        )
+        .err()
+        .expect("missing policy metadata");
+        assert_eq!(error.to_string(), "missing or conflicting metadata rshogi.policy_format");
+        let mut state = 123;
+        let mut pos = Position::new();
+        pos.set_hirate();
+        let start = crate::tokens::encode(&pos)?.map(i64::from);
+        compare_replays("RSHOGI_DL_VALUE_TOKENS_ONNX", InputFormat::StmTokensV1, false, |width| {
+            let mut tokens = start.repeat(width);
+            for row in tokens.chunks_exact_mut(start.len()) {
+                for i in (1..81).rev() {
+                    row.swap(i, next_word(&mut state) as usize % (i + 1));
+                }
+            }
+            [tokens]
+        })
     }
 }

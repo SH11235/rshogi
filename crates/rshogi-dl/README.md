@@ -153,6 +153,8 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 `TensorRTLayerNormFP32=true` に対応します。エンジンは条件が違うと作り直しになるので、対局で使う設定と
 揃えてください。GPU が複数あるときは `DEVICE` ごとに 1 回ずつ実行します。
 
+`--cuda-graph` を付けると、通常のエンジンに加えて、行数を `MAX_BATCH` に固定した CUDA Graph 専用エンジンも事前作成します。専用エンジンは別のサブディレクトリに保存するため、以前に作ったエンジンは CUDA Graph 用には使われず、初回に作り直します。
+
 `ModelEvaluator::with_tensorrt_graph` は、基本形式（float / u8）と token 形式で、
 最大 batch 専用の CUDA Graph セッションを使います。TensorRT、CUDA 12 runtime、2 以上の batch 上限が必要です。
 埋めた後の実行幅が最大 batch に満たないときは通常の TensorRT セッションで実行します。`ModelOptions::pad_to_graph` を有効にすると、

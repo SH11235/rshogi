@@ -387,6 +387,39 @@ mod tests {
         Ok((search, position, history))
     }
 
+    #[test]
+    fn finish_uses_the_validation_flag_of_the_submitted_slot() -> Result<()> {
+        use crate::parallel::tests::Dummy;
+        let index = AtomicUsize::new(0);
+        let mut slots = InferenceSlots::new(2, move || {
+            let mut dummy = Dummy::default();
+            dummy.validated = index.fetch_add(1, Ordering::Relaxed) == 1;
+            dummy.invalid_after_root = true;
+            Ok(dummy)
+        })?;
+        assert_eq!(
+            slots.borrow_slots().map(|s| s.validates_batch_outputs()).collect::<Vec<_>>(),
+            [false, true]
+        );
+        let (_, pos, _) = search()?;
+        for slot in [0, 1] {
+            assert_eq!(slots.validates_batch_outputs(slot), slot == 1);
+            let mut batch = Batch::new(InputFormat::StmTokensV1, 2, 1)?;
+            batch.inference.as_mut().unwrap().inputs.push(&pos)?;
+            slots.submit(slot, batch.inference.take().unwrap())?;
+            finish::<false>(&mut batch, &mut slots, slot, None)?;
+            slots.submit(slot, batch.inference.take().unwrap())?;
+            let result = finish::<false>(&mut batch, &mut slots, slot, None);
+            assert_eq!(batch.inference.as_ref().unwrap().values[0], 1.25);
+            if slot == 0 {
+                assert_eq!(result.unwrap_err().to_string(), "invalid batch value probability");
+            } else {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
     fn fixed_visits(
         n: usize,
         visits: u64,

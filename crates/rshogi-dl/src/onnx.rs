@@ -1210,11 +1210,7 @@ enum InputProbe {
     Failed(anyhow::Error),
 }
 
-/// 実行プロバイダを付けない CPU のセッションでメタデータだけを読み、入力形式を判定する。
-fn probe_model(cfg: &OnnxConfig, default_format: InputFormat) -> Result<InputProbe> {
-    if !cfg.use_tensorrt {
-        return Ok(InputProbe::Known(default_format, BasicInputType::Float));
-    }
+fn input_probe_session(cfg: &OnnxConfig) -> Result<ort::Result<Session>> {
     // ORT を初期化する前に、create_session と同じ設定とライブラリの検査を通す。
     validate_session_settings(cfg)?;
     ensure_ort_dylib(
@@ -1222,10 +1218,18 @@ fn probe_model(cfg: &OnnxConfig, default_format: InputFormat) -> Result<InputPro
         cfg.gpu_provider,
         std::env::var("ORT_DYLIB_PATH").ok().as_deref(),
     )?;
-    let session = crate::environment::session_builder()?
+    Ok(crate::environment::session_builder()?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Disable)
         .map_err(|e| anyhow::anyhow!("ORT builder error: {e}"))?
-        .commit_from_file(&cfg.model_path);
+        .commit_from_file(&cfg.model_path))
+}
+
+/// 実行プロバイダを付けない CPU のセッションでメタデータだけを読み、入力形式を判定する。
+fn probe_model(cfg: &OnnxConfig, default_format: InputFormat) -> Result<InputProbe> {
+    if !cfg.use_tensorrt {
+        return Ok(InputProbe::Known(default_format, BasicInputType::Float));
+    }
+    let session = input_probe_session(cfg)?;
     match session {
         Ok(session) => {
             let (format, kind) = model_input_signature(&session)?;
@@ -1314,7 +1318,14 @@ fn zeroed_rows<T: Default + Clone>(rows: usize, width: usize) -> Result<Vec<T>> 
 }
 
 fn model_input_signature(session: &Session) -> Result<(InputFormat, BasicInputType)> {
-    let format = model_format(session)?;
+    input_signature(session, true)
+}
+
+fn input_signature(
+    session: &Session,
+    require_policy: bool,
+) -> Result<(InputFormat, BasicInputType)> {
+    let format = read_model_format(session, require_policy)?;
     let kind = if format == InputFormat::Basic {
         basic_input_type(session)?
     } else {
@@ -1386,6 +1397,10 @@ fn check_basic_input_type(expected: BasicInputType, actual: BasicInputType) -> R
 }
 
 fn model_format(session: &Session) -> Result<crate::InputFormat> {
+    read_model_format(session, true)
+}
+
+fn read_model_format(session: &Session, require_policy: bool) -> Result<InputFormat> {
     let metadata = session.metadata().map_err(ort_err)?;
     // missing key が空文字として返る runtime でも、空文字の宣言と未宣言を区別する。
     let keys = metadata.custom_keys().map_err(ort_err)?;
@@ -1399,6 +1414,13 @@ fn model_format(session: &Session) -> Result<crate::InputFormat> {
             Ok(None)
         }
     };
+    parse_model_format(custom, require_policy)
+}
+
+fn parse_model_format(
+    custom: impl Fn(&str) -> Result<Option<String>>,
+    require_policy: bool,
+) -> Result<InputFormat> {
     let format = match custom(INPUT_FORMAT_KEY)?.as_deref() {
         None => crate::InputFormat::Basic,
         Some("stm-tokens-v1") => crate::InputFormat::StmTokensV1,
@@ -1406,14 +1428,14 @@ fn model_format(session: &Session) -> Result<crate::InputFormat> {
             .map(crate::InputFormat::StmTokensV2)
             .ok_or_else(|| anyhow::anyhow!("unsupported input format: {other}"))?,
     };
-    for (key, expected) in [
-        ("rshogi.policy_format", POLICY_FORMAT),
-        ("rshogi.value_format", VALUE_FORMAT),
+    for (key, expected, required) in [
+        ("rshogi.policy_format", POLICY_FORMAT, require_policy),
+        ("rshogi.value_format", VALUE_FORMAT, true),
     ] {
         let value = custom(key)?;
         anyhow::ensure!(
             value.as_deref() == Some(expected)
-                || (value.is_none() && format == crate::InputFormat::Basic),
+                || (value.is_none() && (!required || format == crate::InputFormat::Basic)),
             "missing or conflicting metadata {key}"
         );
     }

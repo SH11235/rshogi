@@ -818,11 +818,18 @@ pub(super) mod tests {
         ponder_deadline: Option<Arc<OnceLock<Option<Instant>>>>,
         disconnect: bool,
         fail: bool,
+        pub(crate) invalid_after_root: bool,
+        invalid_logit_after_root: bool,
+        pub(crate) validated: bool,
         first_call: Option<Arc<Barrier>>,
         pub(crate) delay: Duration,
     }
 
     impl Evaluator for Dummy {
+        fn validates_batch_outputs(&self) -> bool {
+            self.validated
+        }
+
         fn input_format(&self) -> Option<InputFormat> {
             Some(InputFormat::StmTokensV1)
         }
@@ -863,7 +870,11 @@ pub(super) mod tests {
             {
                 stop.store(true, Relaxed);
             }
-            values.fill(0.625);
+            values.fill(if self.invalid_after_root && call > 0 {
+                1.25
+            } else {
+                0.625
+            });
             if self.distinct_logits {
                 for row in logits.as_chunks_mut::<MAX_MOVE_LABEL_NUM>().0 {
                     for (label, logit) in row.iter_mut().enumerate() {
@@ -872,6 +883,10 @@ pub(super) mod tests {
                 }
             } else {
                 logits.fill(0.0);
+            }
+            if self.invalid_logit_after_root && call > 0 {
+                // 九段目への前進は合法手にならないので、全出力の検査だけがこの異常を検出する。
+                logits[8] = f32::INFINITY;
             }
             if let Some(label) = self.preferred {
                 for row in logits.as_chunks_mut::<MAX_MOVE_LABEL_NUM>().0 {
@@ -919,21 +934,64 @@ pub(super) mod tests {
         let validated = slots.validates_batch_outputs(0);
         assert!(!validated);
         assert!(slots.borrow_slots().all(|slot| !slot.validates_batch_outputs()));
-        let inference = slots.parallel_inference().unwrap();
+        let mut cached = CachedEvaluator::new(slots, 1)?;
+        let inference = cached.parallel_inference().unwrap();
+        assert!(inference.cache.is_enabled());
         let mut packet = Packet::new(InputFormat::StmTokensV1, 2)?;
+        let pos = startpos()?.0;
+        packet.batch_mut().inputs.push(&pos)?;
         for (value, logit, message) in [
             (1.1, 0., "invalid batch value probability"),
             (f32::NAN, 0., "invalid batch value probability"),
             (0.5, f32::INFINITY, "non-finite batch policy logit"),
         ] {
             let mut batch = InferenceBatch::new(InputFormat::StmTokensV1, 2)?;
-            batch.inputs.push(&startpos()?.0)?;
+            batch.inputs.push(&pos)?;
             batch.values[0] = value;
             batch.logits[MAX_MOVE_LABEL_NUM - 1] = logit;
             assert_eq!(
                 packet.complete(&inference.cache, batch, validated).unwrap_err().to_string(),
                 message
             );
+            let input = packet.batch().inputs.view().row(0).unwrap();
+            assert_eq!(inference.cache.lookup(input, &[], &mut [0.; MAX_MOVE_LABEL_NUM])?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_and_queued_workers_follow_slot_validation() -> Result<()> {
+        for worker_batches in [1, 2] {
+            for validated in [false, true] {
+                let (mut pos, mut history) = startpos()?;
+                let mut search = Search::new(Config {
+                    worker_batches,
+                    ..config()
+                })?;
+                let dummy = Dummy {
+                    invalid_logit_after_root: true,
+                    validated,
+                    ..Dummy::default()
+                };
+                let mut evaluator = slots(dummy.clone())?;
+                let result = search.run(
+                    &mut pos,
+                    &mut history,
+                    &mut evaluator,
+                    fixed(32),
+                    &AtomicBool::new(false),
+                );
+                assert!(dummy.calls.load(Relaxed) > 1);
+                if validated {
+                    assert_eq!(result?.visits, 32);
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("non-finite batch policy logit"),
+                        "{error:#}"
+                    );
+                }
+            }
         }
         Ok(())
     }

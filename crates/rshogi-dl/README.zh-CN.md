@@ -138,6 +138,8 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 
 参数顺序为 `MODEL DEVICE MAX_BATCH CACHE_DIR`。前 3 个参数分别传入与 USI 的 `DNN_Model`、`Device`、`DNN_Batch_Size` 相同的值。预先构建时始终启用按配置划分的缓存（`--per-configuration` 可省略）。对局时请在 `TensorRTCacheDir` 中指定相同的 `CACHE_DIR`，并设置 `TensorRTCachePerConfiguration=true`。如果仅替换了外部权重文件，请改用另一个 `CACHE_DIR`。`--cuda-graph` 对应 `TensorRTGraph=true`，`--timing-cache` 对应 `TensorRTTimingCache=true`，`--context-memory-sharing` 对应 `TensorRTContextMemorySharing=true`，`--layer-norm-fp32` 对应 `TensorRTLayerNormFP32=true`。由于配置不同会导致引擎重新构建，请确保参数与对局设置保持一致。如有多块 GPU，请针对每个 `DEVICE` 各执行一次。
 
+加上`--cuda-graph` 即可同时预先构建常规引擎和行数固定为 `MAX_BATCH` 的 CUDA Graph 专用引擎。专用引擎保存在单独的缓存子目录中，因此首次使用时会重新构建，无法复用此前构建的引擎。
+
 `ModelEvaluator::with_tensorrt_graph` 在基本格式（float / u8）和 token 格式下，会使用专用于最大 batch 的 CUDA Graph 会话。该功能需要 TensorRT、CUDA 12 runtime，以及不小于 2 的 batch 上限。填充后的执行批量小于最大 batch 时，会使用常规的 TensorRT 会话执行。启用 `ModelOptions::pad_to_graph` 后，会复制首个局面以填充至最大 batch，并仅返回实际局面的 policy 和 value。也可以通过 `ModelOptions::min_batch` 指定最小执行批量。同时使用额外的 TensorRT batch profile 与 CUDA Graph 会报错。
 
 ## policy 输出的校验方式
