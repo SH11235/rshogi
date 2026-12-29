@@ -1,4 +1,4 @@
-<!-- i18n-source: 3d4c4146ccfea02deec5ac32afe6cb5801b9a0d6 -->
+<!-- i18n-source: c6c4c09e5a5fd5ae65e719b6898c186faa1ddf71 -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi-dl
@@ -147,9 +147,17 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 若僅替換外部權重檔案，請使用不同的 `CACHE_DIR`。
 `--cuda-graph` 對應 `TensorRTGraph=true`，`--timing-cache` 對應 `TensorRTTimingCache=true`，`--context-memory-sharing` 對應 `TensorRTContextMemorySharing=true`，`--layer-norm-fp32` 對應 `TensorRTLayerNormFP32=true`。只要條件不同，引擎就會重新建立，因此請與對局時的設定保持一致。若有多張 GPU，請針對每個 `DEVICE` 各執行 1 次。
 
+加上 `--cuda-graph` 即可同時預先建置一般引擎和列數固定為 `MAX_BATCH` 的 CUDA Graph 專用引擎。專用引擎存放在獨立的快取子目錄，因此首次使用時會重新建置，無法沿用先前建置的引擎。
+
 `ModelEvaluator::with_tensorrt_graph` 在基本格式（float / u8）與 token 格式下，會使用最大 batch 專用的 CUDA Graph 工作階段。此功能需要 TensorRT、CUDA 12 runtime，以及 2 以上的 batch 上限。
 補齊後的執行寬度若未達最大 batch，會改以一般的 TensorRT 工作階段執行。啟用 `ModelOptions::pad_to_graph` 時，會複製第一個局面以補齊至最大 batch，並僅回傳實際局面的 policy 與 value。
 亦可透過 `ModelOptions::min_batch` 指定最小執行寬度。同時使用額外的 TensorRT batch profile 與 CUDA Graph 會發生錯誤。
+
+若自行將輸入補齊至固定批次大小，請將設定、模型選項、輸入格式、是否接收 policy 輸出，以及建置器最佳化層級（`None` 或 `Some(0)` 至 `Some(5)`）傳給 `onnx::FixedBatchRunner<T, N>::new`。
+基本格式使用 `<f32, 2>` 或未封裝的 `<u8, 2>`，token 格式使用 `<i64, 1>` 或 `<u8, 1>`。不接收 policy 輸出時，也可以使用僅輸出 value 的模型。
+`run` 接收補齊至固定批次大小的輸入切片陣列與實際列數，只傳輸並檢查實際列的輸出，再將這些輸出傳給回呼函式。
+請為每種批次大小建立一個工作階段，在 CUDA Graph 擷取完成前逐一執行各工作階段。建議在負責執行推論的執行緒上完成擷取，之後不要將 runner 移至其他執行緒。
+固定批次引擎與可變批次引擎分開快取，依列數與最佳化層級分別儲存。
 
 ## policy 輸出的檢查方式
 

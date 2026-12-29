@@ -61,7 +61,7 @@ fn parse(args: &[String]) -> Result<Arguments> {
 
 type EngineFiles = BTreeMap<PathBuf, (u64, SystemTime)>;
 
-fn engine_files(directory: &Path) -> Result<EngineFiles> {
+fn engine_files(directory: &Path, cuda_graph: bool) -> Result<EngineFiles> {
     let mut files = EngineFiles::new();
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -71,7 +71,9 @@ fn engine_files(directory: &Path) -> Result<EngineFiles> {
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "engine") {
+        if cuda_graph && entry.file_type()?.is_dir() {
+            files.extend(engine_files(&path, true)?);
+        } else if path.extension().is_some_and(|ext| ext == "engine") {
             let metadata = entry.metadata()?;
             if metadata.is_file() {
                 files.insert(path, (metadata.len(), metadata.modified()?));
@@ -81,8 +83,13 @@ fn engine_files(directory: &Path) -> Result<EngineFiles> {
     Ok(files)
 }
 
-fn report_engines(directory: &Path, before: &EngineFiles, mut out: impl Write) -> Result<()> {
-    let mut after = engine_files(directory)?;
+fn report_engines(
+    directory: &Path,
+    cuda_graph: bool,
+    before: &EngineFiles,
+    mut out: impl Write,
+) -> Result<()> {
+    let mut after = engine_files(directory, cuda_graph)?;
     after.retain(|_, (size, _)| *size > 0);
     ensure!(!after.is_empty(), "no engine file exists in {}", directory.display());
     let mut changed = false;
@@ -112,7 +119,7 @@ fn run_command() -> Result<()> {
     let mut snapshot = None;
     let mut evaluator =
         ModelEvaluator::with_cache_observer(&config, &options, cuda_graph, |path| {
-            snapshot = Some((path.to_owned(), engine_files(path)?));
+            snapshot = Some((path.to_owned(), engine_files(path, cuda_graph)?));
             Ok(())
         })?;
     let (directory, before) =
@@ -132,5 +139,5 @@ fn run_command() -> Result<()> {
         evaluator.evaluate_encoded_batch(inputs.view(), &mut values, &mut policies)?;
     }
     drop(evaluator);
-    report_engines(&directory, &before, std::io::stdout().lock())
+    report_engines(&directory, cuda_graph, &before, std::io::stdout().lock())
 }

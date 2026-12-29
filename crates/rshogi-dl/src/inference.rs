@@ -115,6 +115,7 @@ impl Drop for Notify {
 }
 
 struct Worker {
+    validates_outputs: bool,
     jobs: Option<SyncSender<Job>>,
     completed: Receiver<TimedCompletion>,
     thread: Option<JoinHandle<()>>,
@@ -172,8 +173,13 @@ impl InferenceSlots {
                         Ok((evaluator, layout))
                     });
                     let mut evaluator = match prepared {
-                        Ok((evaluator, layout)) if ready.send(Ok(layout)).is_ok() => evaluator,
-                        Ok(_) => return,
+                        Ok((evaluator, layout)) => {
+                            let settings = (layout, evaluator.validates_batch_outputs());
+                            if ready.send(Ok(settings)).is_err() {
+                                return;
+                            }
+                            evaluator
+                        }
                         Err(error) => {
                             let _ = ready.send(Err(error));
                             return;
@@ -208,13 +214,17 @@ impl InferenceSlots {
                         drop(Notify(notify.0.take()));
                     }
                 })?;
-            workers.push(Worker {
+            let mut worker = Worker {
+                validates_outputs: false,
                 jobs: Some(submit),
                 completed,
                 thread: Some(thread),
                 busy: false,
-            });
-            let current = initialized.recv().context("inference worker failed to initialize")??;
+            };
+            let (current, validates_outputs) =
+                initialized.recv().context("inference worker failed to initialize")??;
+            worker.validates_outputs = validates_outputs;
+            workers.push(worker);
             ensure!(
                 layout.is_none_or(|layout| layout == current),
                 "inference slot layout mismatch"
@@ -228,6 +238,11 @@ impl InferenceSlots {
             capacity,
             scalar: Some(InferenceBatch::new(format, 1)?),
         })
+    }
+
+    /// 指定スロットが batch の全出力を検証するか。
+    pub fn validates_batch_outputs(&self, slot: usize) -> bool {
+        self.workers.get(slot).is_some_and(|worker| worker.validates_outputs)
     }
 
     /// スロット数、入力形式、各セッションの最大行数。
@@ -345,6 +360,11 @@ pub struct InferenceSlot<'a> {
 }
 
 impl InferenceSlot<'_> {
+    /// 借用したスロットが batch の全出力を検証するか。
+    pub fn validates_batch_outputs(&self) -> bool {
+        self.worker.validates_outputs
+    }
+
     /// 推論担当に batch を渡し、結果を受信するまで待つ。
     pub fn evaluate(&mut self, batch: InferenceBatch) -> Result<TimedCompletion> {
         validate_batch(&batch, self.format, self.capacity)?;
