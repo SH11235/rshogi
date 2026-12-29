@@ -244,6 +244,8 @@ build feature は効きません。DirectML が対応しない演算は ONNX Run
 モデル・GPU・`DNN_Batch_Size`・ONNX Runtime を替えても、古いエンジンを読み込みません。TensorRT・CUDA・ドライバーの版と、
 `.onnx` の外に置いた重みファイルは名前に入らないので、それらを替えたときは `TensorRTCacheDir` を変えてください。
 
+`TensorRTGraph=true` では、CUDA Graph セッションが行数を `DNN_Batch_Size` に固定した専用エンジンを使います。可変幅のエンジンとは保存先が異なるため、以前のキャッシュはこのセッションで再利用されず、初回に専用エンジンを作り直します。
+
 `TensorRTBatchProfiles` を指定すると、入力行数を収める最小の上限を選び、その上限に最適化したセッションで
 実際の行数を推論します。各範囲（末尾の最大バッチまでの範囲を含む）について推論スロットごとに
 個別の TensorRT セッションを作るため、モデルの読み込み時間と GPU メモリ使用量は範囲数 × `InferenceSlots` に応じて増えます。

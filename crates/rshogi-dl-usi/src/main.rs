@@ -41,6 +41,10 @@ enum EngineEvaluator {
 }
 
 impl Evaluator for EngineEvaluator {
+    fn validates_batch_outputs(&self) -> bool {
+        matches!(self, Self::Sync(evaluator) if evaluator.validates_batch_outputs())
+    }
+
     fn input_format(&self) -> Option<InputFormat> {
         match self {
             Self::Sync(evaluator) => evaluator.input_format(),

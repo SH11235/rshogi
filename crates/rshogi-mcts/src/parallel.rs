@@ -179,11 +179,18 @@ impl Packet {
         self.batch.as_mut().expect("worker inference buffer")
     }
 
-    fn complete(&mut self, cache: &ParallelCache<'_>, batch: InferenceBatch) -> Result<()> {
+    fn complete(
+        &mut self,
+        cache: &ParallelCache<'_>,
+        batch: InferenceBatch,
+        validated: bool,
+    ) -> Result<()> {
         let count = batch.inputs.len();
         let values = &batch.values[..count];
         let logits = &batch.logits[..count * MAX_MOVE_LABEL_NUM];
-        batch::validate_outputs(values, logits)?;
+        if !validated {
+            batch::validate_outputs(values, logits)?;
+        }
         let labels = LegalLabels::new(&self.labels[..count * MAX_MOVES], MAX_MOVES)?;
         cache.store(batch.inputs.view(), labels, values, logits)?;
         self.batch = Some(batch);
@@ -332,7 +339,7 @@ impl Coordinator<'_, '_> {
             };
             let Request { id, mut packet, .. } = entry.take().expect("pending inference");
             let result = reply.and_then(|batch| {
-                packet.complete(self.cache, batch)?;
+                packet.complete(self.cache, batch, self.slots.validates_batch_outputs(slot))?;
                 Ok((packet, true))
             });
             let _ = self.responses[id].send(result);

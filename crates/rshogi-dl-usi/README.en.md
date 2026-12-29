@@ -1,4 +1,4 @@
-<!-- i18n-source: 428255ddd5befd00ad57c63c085a7840f6261acd -->
+<!-- i18n-source: e2b02b73c932c22b1900dfbda75346db1e659338 -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi-dl-usi
@@ -242,6 +242,8 @@ The subdirectory name for `TensorRTCachePerConfiguration=true` is generated from
 `DNN_Batch_Size`, input format, precision settings, and a hash of ONNX Runtime build information.
 Changing the model, GPU, `DNN_Batch_Size`, or ONNX Runtime will not load a stale engine. TensorRT, CUDA, and driver versions, as well as external weight files stored outside `.onnx`,
 are not included in the name, so change `TensorRTCacheDir` when those change.
+
+With `TensorRTGraph=true`, the CUDA Graph session uses a dedicated engine with exactly `DNN_Batch_Size` rows. It uses a separate cache directory from the variable-batch engine, so the session rebuilds its engine on first use even if you have a previous cache.
 
 When `TensorRTBatchProfiles` is specified, the smallest upper bound that fits the input row count is selected, and inference runs for the actual row count using a session optimized for that bound.
 Because a separate TensorRT session is created per inference slot for each range (including the final range up to the maximum batch size),

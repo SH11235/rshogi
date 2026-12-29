@@ -1,4 +1,4 @@
-<!-- i18n-source: 3d4c4146ccfea02deec5ac32afe6cb5801b9a0d6 -->
+<!-- i18n-source: c6c4c09e5a5fd5ae65e719b6898c186faa1ddf71 -->
 [日本語](README.md) | **English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 # rshogi-dl
@@ -141,7 +141,15 @@ target/release/examples/tensorrt_engine /path/to/model.onnx 0 16 /path/to/engine
 
 The arguments are in the order `MODEL DEVICE MAX_BATCH CACHE_DIR`. Pass the same values as the USI options `DNN_Model`, `Device`, and `DNN_Batch_Size` for the first three arguments. Pre-building always uses the per-configuration cache (`--per-configuration` is optional). During games, set `TensorRTCacheDir` to the same `CACHE_DIR` and set `TensorRTCachePerConfiguration=true`. Use a different `CACHE_DIR` if you replace only external weight files. `--cuda-graph` corresponds to `TensorRTGraph=true`, `--timing-cache` to `TensorRTTimingCache=true`, `--context-memory-sharing` to `TensorRTContextMemorySharing=true`, and `--layer-norm-fp32` to `TensorRTLayerNormFP32=true`. Because engines are rebuilt whenever settings differ, match the configuration used during games. If you have multiple GPUs, run this once for each `DEVICE`.
 
+Pass `--cuda-graph` to prebuild both the regular engine and a dedicated CUDA Graph engine with exactly `MAX_BATCH` rows. The dedicated engine uses a separate cache subdirectory, so it is rebuilt on first use even if you previously cached an engine.
+
 `ModelEvaluator::with_tensorrt_graph` uses a CUDA Graph session dedicated to the maximum batch size for both basic format (float / u8) and token format. It requires TensorRT, the CUDA 12 runtime, and a maximum batch size of 2 or greater. When the effective batch width after padding is smaller than the maximum batch size, execution falls back to a regular TensorRT session. Enabling `ModelOptions::pad_to_graph` duplicates the first position to pad up to the maximum batch size and returns only the policy and value for the actual positions. `ModelOptions::min_batch` can also be used to specify the minimum execution width. Combining additional TensorRT batch profiles with CUDA Graph results in an error.
+
+If you pad inputs to a fixed batch size yourself, pass the configuration, model options, input format, whether to return policy outputs, and the builder optimization level (`None` or `Some(0)` through `Some(5)`) to `onnx::FixedBatchRunner<T, N>::new`.
+Use `<f32, 2>` or unpacked `<u8, 2>` for the basic format and `<i64, 1>` or `<u8, 1>` for the token format. If you do not request policy outputs, you can also use a value-only model.
+`run` takes an array of input slices padded to the fixed batch size and the actual row count. It transfers, validates, and passes only the outputs for real rows to the callback.
+Create a session for each batch size and run the sessions one at a time until CUDA Graph capture is complete. We recommend completing capture on the thread that will run inference and keeping the runner on that thread afterward.
+The cache stores fixed-batch engines separately from variable-batch engines, grouped by row count and optimization level.
 
 ## Policy Output Validation Mode
 

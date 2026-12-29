@@ -171,7 +171,7 @@ impl OverlapWorkspace {
             let slot = (head + offset) % slots;
             let batch = &mut self.batches[slot];
             if batch.inference.is_none()
-                && let Ok((buffer, _)) = receive::<TRACE>(
+                && let Ok((buffer, _, _)) = receive::<TRACE>(
                     evaluator,
                     slot,
                     submitted.as_mut().and_then(|times| times[slot].take()).zip(control.turn_start),
@@ -265,15 +265,16 @@ fn receive<const TRACE: bool>(
     evaluator: &mut impl Evaluator,
     slot: usize,
     trace: Option<(Instant, &crate::TurnStart)>,
-) -> Result<(InferenceBatch, Result<()>)> {
+) -> Result<(InferenceBatch, Result<()>, bool)> {
     let slots = evaluator.inference_slots().expect("inference slots available");
-    if TRACE && let Some((submitted, trace)) = trace {
+    let (buffer, result) = if TRACE && let Some((submitted, trace)) = trace {
         let result = slots.receive_with_timing(slot);
         trace.inference().record_slot(submitted, result.as_ref().ok());
         result.map(|(completion, _)| completion)
     } else {
         slots.receive(slot)
-    }
+    }?;
+    Ok((buffer, result, slots.validates_batch_outputs(slot)))
 }
 
 fn finish<const TRACE: bool>(
@@ -285,7 +286,7 @@ fn finish<const TRACE: bool>(
     if batch.inference.is_some() {
         return Ok(());
     }
-    let (buffer, result) = receive::<TRACE>(evaluator, slot, trace)
+    let (buffer, result, validated) = receive::<TRACE>(evaluator, slot, trace)
         .with_context(|| format!("inference slot {slot}"))?;
     batch.inference = Some(buffer);
     result.map_err(|error| anyhow::anyhow!("inference slot {slot}: {error}"))?;
@@ -293,7 +294,9 @@ fn finish<const TRACE: bool>(
     let count = buffer.inputs.len();
     let values = &buffer.values[..count];
     let logits = &buffer.logits[..count * MAX_MOVE_LABEL_NUM];
-    validate_outputs(values, logits)?;
+    if !validated {
+        validate_outputs(values, logits)?;
+    }
     let labels = LegalLabels::new(&batch.labels[..count * MAX_MOVES], MAX_MOVES)?;
     evaluator.store_inferred_batch(buffer.inputs.view(), labels, values, logits)
 }

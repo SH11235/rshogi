@@ -1,4 +1,4 @@
-<!-- i18n-source: 428255ddd5befd00ad57c63c085a7840f6261acd -->
+<!-- i18n-source: e2b02b73c932c22b1900dfbda75346db1e659338 -->
 [日本語](README.md) | [English](README.en.md) | [简体中文](README.zh-CN.md) | **繁體中文**
 
 # rshogi-dl-usi
@@ -223,6 +223,8 @@ go nodes 128
 `GpuProvider=DirectML` 需將包含 DirectML 的 Windows 版 ONNX Runtime（`onnxruntime.dll` 與 `DirectML.dll`）指定給 `ORT_DYLIB_PATH` 使用，也可在非 NVIDIA GPU 上運作。TensorRT、`CudaTF32` 與 面向 CUDA 的 build feature 不會生效。DirectML 不支援的運算會由 ONNX Runtime 在 CPU 上執行。
 
 `TensorRTCachePerConfiguration=true` 的子目錄名稱由以下資訊組成：`.onnx` 檔案內容的雜湊值、CUDA Runtime 回報的 GPU 產品名稱、`DNN_Batch_Size`、輸入格式、精度設定，以及 ONNX Runtime build 資訊的雜湊值。即使更換模型、GPU、`DNN_Batch_Size` 或 ONNX Runtime，也不會誤載入舊引擎。不過 TensorRT、CUDA、驅動程式版本，以及放在 `.onnx` 外部的權重檔案並未包含在名稱中，更換這些項目時請變更 `TensorRTCacheDir`。
+
+啟用 `TensorRTGraph=true` 後，CUDA Graph 工作階段會使用列數固定為 `DNN_Batch_Size` 的專用引擎。專用引擎與可變批次引擎的快取分別存放在不同目錄，因此首次使用時會重新建置專用引擎，無法沿用先前的快取。
 
 指定 `TensorRTBatchProfiles` 時，會選擇可容納輸入列數的最小上限，並以針對該上限最佳化的工作階段推論實際列數。由於系統會針對每個區間（包含末尾到最大批次的區間）在每個推論槽建立獨立的 TensorRT 工作階段，模型載入時間與 GPU 記憶體使用量會隨「區間數 × `InferenceSlots`」增加。無論 `TensorRTCachePerConfiguration` 設定為何，快取都會依全部上限的組合與各個區間分開存放。
 
