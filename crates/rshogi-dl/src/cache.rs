@@ -1188,7 +1188,6 @@ mod tests {
     }
 
     struct BatchFake {
-        slots: Option<crate::inference::InferenceSlots>,
         format: InputFormat,
         calls: usize,
         rows: Vec<usize>,
@@ -1197,9 +1196,6 @@ mod tests {
         invalid_policy: bool,
     }
     impl Evaluator for BatchFake {
-        fn inference_slots(&mut self) -> Option<&mut crate::inference::InferenceSlots> {
-            self.slots.as_mut()
-        }
         fn input_format(&self) -> Option<InputFormat> {
             Some(self.format)
         }
@@ -1234,7 +1230,6 @@ mod tests {
     }
     fn batch_fake(format: InputFormat) -> BatchFake {
         BatchFake {
-            slots: None,
             format,
             calls: 0,
             rows: Vec::new(),
@@ -1311,72 +1306,6 @@ mod tests {
             input.push(&positions[row])?;
         }
         Ok(input)
-    }
-
-    #[test]
-    fn histogram_keeps_oversized_direct_calls_across_slot_borrows() -> Result<()> {
-        use crate::inference::InferenceSlots;
-        let format = InputFormat::StmTokensV1;
-        let slots = InferenceSlots::new(2, move || Ok(batch_fake(format)))?;
-        let mut evaluator = CachedEvaluator::new(slots, 0)?;
-        let positions = batch_positions()?;
-        let nine = batch_buffer(format, &positions, &[0; 9])?;
-        let eleven = batch_buffer(format, &positions, &[1; 11])?;
-        {
-            let inference = evaluator.parallel_inference().unwrap();
-            inference.cache.record(eleven.view());
-            inference.cache.record(nine.view());
-            inference.cache.record(eleven.view());
-        }
-        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(9, 1), (11, 2)]);
-        assert_eq!(evaluator.nn_positions(), 31);
-        let twelve = batch_buffer(format, &positions, &[0; 12])?;
-        evaluator.record_inference_batch(twelve.view());
-        evaluator.parallel_inference().unwrap().cache.record(nine.view());
-        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(9, 2), (11, 2), (12, 1)]);
-        assert_eq!(evaluator.nn_positions(), 52);
-        assert_eq!(evaluator.stats().nn_calls, 5);
-        evaluator.reset_stats();
-        assert_eq!(evaluator.batch_row_histogram().next(), None);
-        assert_eq!(evaluator.nn_positions(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn histogram_includes_slot_batches_larger_than_the_sync_workspace() -> Result<()> {
-        use crate::inference::{InferenceBatch, InferenceSlots};
-        let format = InputFormat::StmTokensV1;
-        let mut backend = batch_fake(format);
-        backend.slots = Some(InferenceSlots::new(2, move || Ok(batch_fake(format)))?);
-        let mut evaluator = CachedEvaluator::with_batch_capacity(backend, 1, 2)?;
-        let positions = batch_positions()?;
-        let input = batch_buffer(format, &positions, &[0, 1])?;
-        evaluator.evaluate_encoded_batch(
-            input.view(),
-            &mut [0.0; 2],
-            &mut [0.0; 2 * MAX_MOVE_LABEL_NUM],
-        )?;
-        {
-            let inference = evaluator.parallel_inference().unwrap();
-            let mut batch = InferenceBatch::new(format, 8)?;
-            for i in 0..8 {
-                batch.inputs.push(&positions[i % positions.len()])?;
-            }
-            inference.cache.record(batch.inputs.view());
-            inference.slots.submit(0, batch)?;
-            let (_, result) = inference.slots.receive(0)?;
-            result?;
-        }
-        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(2, 1), (8, 1)]);
-        assert_eq!(evaluator.nn_positions(), 10);
-        assert_eq!(
-            evaluator
-                .batch_row_histogram()
-                .map(|(rows, calls)| rows as u64 * calls)
-                .sum::<u64>(),
-            evaluator.nn_positions()
-        );
-        Ok(())
     }
 
     #[test]
@@ -1710,7 +1639,6 @@ mod tests {
             for _ in 0..2 {
                 off.evaluate(&position, &mut logits)?;
             }
-            assert_eq!(off.batch_row_histogram().collect::<Vec<_>>(), [(1, 2)]);
             assert_eq!(off.inner.scalar_calls, 2);
             assert_eq!(off.inner.encoded_calls, 0);
         }

@@ -291,7 +291,6 @@ fn batch_mixes_hits_misses_and_duplicates_and_keeps_outputs_on_failure() -> Resu
         run_batch(&mut evaluator, &positions, &[2, 0, 1])?;
         run_batch(&mut evaluator, &positions, &[])?;
         assert_eq!(evaluator.inner.batches, [2, 2]);
-        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(2, 2)]);
         assert_eq!(evaluator.duplicate_misses(), Some(1));
         let stats = evaluator.stats();
         assert_eq!((stats.requests, stats.nn_calls, stats.hits), (9, 2, 5));

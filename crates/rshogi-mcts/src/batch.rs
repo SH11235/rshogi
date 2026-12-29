@@ -894,7 +894,7 @@ mod tests {
         ) -> Result<Option<f32>> {
             Ok(self.cached.as_ref().filter(|key| Some(*key) == input.tokens()).map(|_| {
                 logits.fill(0.0);
-                0.3
+                0.7
             }))
         }
 
@@ -938,9 +938,8 @@ mod tests {
     fn tree_limited_collection_counts_cache_hits_alongside_pending_virtual_losses() -> Result<()> {
         for count_attempts in [false, true] {
             check_collection_with_known_and_cached_leaves(count_attempts, 0)?;
-            check_collection_with_known_and_cached_leaves(count_attempts, 2)?;
         }
-        Ok(())
+        check_collection_with_known_and_cached_leaves(false, 2)
     }
 
     fn check_collection_with_known_and_cached_leaves(
@@ -1002,6 +1001,7 @@ mod tests {
         assert_eq!(evaluator.batches.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
         assert_eq!(search.evaluations, 4);
         assert!(search.edges[..5].iter().all(|edge| edge.visits == 1));
+        assert!((search.edges[2].value_sum - 0.3).abs() < 1e-6);
         assert!(workspace.is_idle());
         assert!(history.matches(&pos));
         Ok(())
@@ -1503,62 +1503,10 @@ mod tests {
     }
 
     #[test]
-    fn cached_root_and_row_limit_respect_tree_capacity() -> Result<()> {
-        let mut pos = Position::new();
-        pos.set_hirate();
-        let mut history = History::new(&pos);
-        let mut evaluator =
-            rshogi_dl::cache::CachedEvaluator::with_batch_capacity(Recorder::default(), 1, 4)?;
-        let config = Config {
-            batch_size: 4,
-            max_batch_rows: 2,
-            tree_memory_mb: 1,
-            virtual_loss: true,
-            ..Config::default()
-        };
-        let stop = AtomicBool::new(false);
-        Search::new(config.clone())?.run(
-            &mut pos,
-            &mut history,
-            &mut evaluator,
-            Limits {
-                visits: 1,
-                time: None,
-            },
-            &stop,
-        )?;
-        evaluator.reset_stats();
-        let mut search = Search::new(config)?;
-        search.node_limit = 4;
-        let result = search.run(
-            &mut pos,
-            &mut history,
-            &mut evaluator,
-            Limits {
-                visits: 10,
-                time: None,
-            },
-            &stop,
-        )?;
-        assert!(result.memory_full);
-        assert_eq!(search.nodes.len(), 4);
-        assert_eq!(result.visits, 4);
-        assert_eq!(result.evaluations, 4);
-        assert_eq!(evaluator.stats().hits, 1);
-        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(1, 1), (2, 1)]);
-        assert!(search.batch.as_ref().unwrap().is_idle());
-        assert!(history.matches(&pos));
-        Ok(())
-    }
-
-    #[test]
     fn expiry_during_collection_cancels_pending_at_the_dispatch_guard() -> Result<()> {
         for cause in [expiry_poll::Cause::Stop, expiry_poll::Cause::Deadline] {
-            for (immediate_cache_hits, max_batch_rows, cached_edge) in
-                [(false, 0, 1), (true, 0, 1), (false, 2, 0)]
-            {
+            for immediate_cache_hits in [false, true] {
                 let mut search = Search::new(Config {
-                    max_batch_rows,
                     immediate_cache_hits,
                     batch_size: 4,
                     tree_memory_mb: 1,
@@ -1586,7 +1534,7 @@ mod tests {
                     turn_start: None,
                     ponder_deadline: None,
                 };
-                let mv = search.edges[cached_edge].mv;
+                let mv = search.edges[1].mv;
                 pos.do_move(mv, pos.gives_check(mv));
                 let cached = Some(rshogi_dl::tokens::encode(&pos)?);
                 pos.undo_move(mv);

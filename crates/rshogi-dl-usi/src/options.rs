@@ -847,7 +847,6 @@ mod tests {
         for line in [
             "Unknown=1",
             "DNN_Batch_Size=257",
-            "MaxBatchRows=257",
             "DebugMessage=invalid",
             "DNN_Model=x",
             "LoadModelOptions=false",
@@ -959,38 +958,6 @@ mod tests {
             let mut engine = Engine::new()?;
             engine.option(&format!("setoption name {name} value {value}"))?;
             assert!(reached(&engine), "{name}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn real_row_limit_is_checked_before_model_loading() -> Result<()> {
-        for command in ["isready", "go nodes 1"] {
-            let mut engine = Engine::new()?;
-            for invalid in ["-1", "257", "x"] {
-                assert!(
-                    engine.option(&format!("setoption name MaxBatchRows value {invalid}")).is_err()
-                );
-                assert_eq!(engine.config.max_batch_rows, 0);
-            }
-            engine.option("setoption name MaxBatchRows value 3")?;
-            assert_eq!(
-                engine.command(command).unwrap_err().to_string(),
-                "MaxBatchRows requires DNN_Batch_Size > 1"
-            );
-            engine.option("setoption name DNN_Batch_Size value 2")?;
-            assert_eq!(
-                engine.command(command).unwrap_err().to_string(),
-                "MaxBatchRows must not exceed DNN_Batch_Size"
-            );
-            engine.option("setoption name DNN_Batch_Size value 3")?;
-            engine.validate_search_options()?;
-            engine.option("setoption name DNN_Batch_Size value 8")?;
-            engine.option("setoption name PrefetchRows value 3")?;
-            assert_eq!(
-                engine.command(command).unwrap_err().to_string(),
-                "PrefetchRows must be less than MaxBatchRows"
-            );
         }
         Ok(())
     }

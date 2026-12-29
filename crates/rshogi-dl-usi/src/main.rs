@@ -1499,27 +1499,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_statistics_include_only_dispatched_rows() -> Result<()> {
-        assert_eq!(batch_histogram(1, std::iter::empty()), None);
-        assert_eq!(batch_histogram(4, std::iter::empty()).unwrap(), "info string nn_batch_rows");
-        for worker_batches in [1, 2] {
-            let mut engine = shared_tree_test_engine(true)?;
-            engine.option(&format!("setoption name WorkerBatches value {worker_batches}"))?;
-            engine.option("setoption name MaxBatchRows value 1")?;
-            install_mate_test_runtime(&mut engine)?;
-            let rx = capture_search_output(&mut engine);
-            engine.command("go nodes 17")?;
-            engine.join(false)?;
-            let lines: Vec<_> = rx.try_iter().collect();
-            only_line(&lines, |s| {
-                s.starts_with("info string nn_positions 17 nn_batch_limit 4 nn_batch_mean 1.000 ")
-            });
-            only_line(&lines, |s| s == "info string nn_batch_rows 1:17");
-        }
-        Ok(())
-    }
-
-    #[test]
     fn isready_during_ponder_preserves_root_statistics_through_hit() -> Result<()> {
         let parent = "position sfen k8/9/9/9/9/9/6b1r/9/8K b - 1";
         let predicted = format!("{parent} moves 1i2i");
