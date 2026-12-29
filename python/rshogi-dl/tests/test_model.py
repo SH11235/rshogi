@@ -1105,7 +1105,9 @@ class EncoderOptionsTest(unittest.TestCase):
         }
         for name, layer in layers.items():
             expected.update(layer.state_dict(prefix=name + "."))
+        expected_rng = torch.get_rng_state()
         base = build()
+        self.assertTrue(torch.equal(torch.get_rng_state(), expected_rng))
         self.assertEqual(list(base.state_dict()), list(expected))
         for options in ({}, {"ffn_activation": "swiglu"}, {"gated_attention": True}, {"smolgen": True}):
             with self.subTest(options=options):
@@ -1189,19 +1191,6 @@ class EncoderOptionsTest(unittest.TestCase):
         ffn_activation="swiglu", norm="rmsnorm", linear_bias=False,
     ))
 
-    def test_omitted_encoder_options_keep_initialization(self) -> None:
-        config = replace(
-            TEST_CONFIG, smolgen=False, gated_attention=False, nested_blocks=0, ffn_activation="gelu",
-            norm="layernorm", linear_bias=True, packed_qkv=False,
-        )
-        self.assertEqual(config.to_dict(), dict(layers=2, width=32, heads=4, ffn_width=128))
-        expected = build().state_dict()
-        rng = torch.get_rng_state()
-        actual = build(config).state_dict()
-        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
-        self.assertEqual(list(actual), list(expected))
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
     def test_packed_initialization_and_rng(self) -> None:
         for options in ({}, *self.packed_options):
             with self.subTest(options=options):
@@ -1221,7 +1210,7 @@ class EncoderOptionsTest(unittest.TestCase):
 
     def test_attention_outputs_and_gradients(self) -> None:
         tokens = token_batch(8, 2)
-        for options in self.packed_options:
+        for options in (*self.packed_options, {"rotary_position_2d": True}):
             config = replace(TEST_CONFIG, **options)
             reference = build(config).double()
             self.randomize_smolgen(reference)
@@ -1235,7 +1224,13 @@ class EncoderOptionsTest(unittest.TestCase):
                     state = reference.state_dict()
                     model.load_state_dict(self.packed_state(state) if packed else state)
                     self.assertTrue(all(a.attention_backend == backend for a in model._attentions()))
-                    actual = model(tokens)
+                    with mock.patch.object(
+                        torch.nn.functional, "scaled_dot_product_attention",
+                        wraps=torch.nn.functional.scaled_dot_product_attention,
+                    ) as sdpa:
+                        actual = model(tokens)
+                    attention_count = config.layers * (config.nested_blocks or 1)
+                    self.assertEqual(sdpa.call_count, attention_count if backend == "sdpa" else 0)
                     torch.testing.assert_close(actual, expected, rtol=1e-8, atol=1e-10)
                     sum(output.square().mean() for output in actual).backward()
                     got = {name: p.grad for name, p in model.named_parameters()}
