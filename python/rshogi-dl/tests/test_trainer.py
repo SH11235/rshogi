@@ -2252,25 +2252,35 @@ class TrainerTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
     def test_cuda_compiled_encoder_attention_matches_explicit(self) -> None:
-        compiled = torch.compile(SelfAttention.forward, fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
-        self.check_encoder_attention("cuda", compiled)
+        self.check_encoder_attention("cuda")
 
-    def check_encoder_attention(self, device, compiled) -> None:
+    def check_encoder_attention(self, device) -> None:
         from rshogi_dl.contract import TOKEN_COUNT
+
+        compiled_sdpa = []
+        operation = torch.nn.functional.scaled_dot_product_attention
+
+        def inspect_and_compile(graph_module, inputs, *, mode):
+            compiled_sdpa.append(any(
+                node.op == "call_function" and node.target is operation for node in graph_module.graph.nodes
+            ))
+            options = torch._inductor.list_mode_options(mode, dynamic=False)
+            return torch._inductor.compile(graph_module, inputs, options=options)
+
+        compiled = torch.compile(
+            SelfAttention.forward, backend=inspect_and_compile, fullgraph=True, dynamic=False,
+            mode="max-autotune-no-cudagraphs",
+        )
 
         def relative_l2(want, got):
             reference = want.detach().float()
             return float((reference - got.detach().float()).norm() / reference.norm())
 
-        def check_backend(attention, tokens, *, expect_sdpa):
+        def check_eager(attention, tokens, *, expect_sdpa):
             functional = torch.nn.functional
-            operation = functional.scaled_dot_product_attention
             with mock.patch.object(functional, "scaled_dot_product_attention", wraps=operation) as call:
                 output = attention(tokens)
             self.assertEqual(call.called, expect_sdpa, "eager SDPA")
-            graph = torch._dynamo.export(attention, assume_static_by_default=True)(tokens).graph_module.graph
-            uses_sdpa = any(node.op == "call_function" and node.target is operation for node in graph.nodes)
-            self.assertEqual(uses_sdpa, expect_sdpa, "Dynamo SDPA")
             return output
 
         for options in (
@@ -2292,11 +2302,13 @@ class TrainerTest(unittest.TestCase):
                 sdpa.attention_backend = "sdpa"
                 tokens = torch.randn((7, TOKEN_COUNT, 256), device=device, generator=rng).requires_grad_()
                 with torch.autocast(device, dtype=torch.bfloat16):
-                    expected = check_backend(explicit, tokens, expect_sdpa=False)
+                    expected = check_eager(explicit, tokens, expect_sdpa=False)
+                    compiled_sdpa.clear()
                     outputs = {
-                        "sdpa": check_backend(sdpa, tokens, expect_sdpa=True),
+                        "sdpa": check_eager(sdpa, tokens, expect_sdpa=True),
                         "compiled": compiled(sdpa, tokens),
                     }
+                self.assertEqual(compiled_sdpa, [True], "compiled SDPA")
                 self.assertEqual(expected.dtype, torch.bfloat16)
                 upstream = torch.randn(expected.shape, device=device, dtype=expected.dtype, generator=rng)
                 # 回転なしでは key の bias 勾配が理論上 0 なので、qkv.bias は分割せずに比較する。
