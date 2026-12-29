@@ -665,7 +665,6 @@ pub enum PolicyStorage {
     LegalMoves,
 }
 
-#[derive(Default)]
 struct BatchRows {
     positions: u64,
     histogram: Vec<AtomicU64>,
@@ -685,9 +684,7 @@ impl BatchRows {
 
     fn record(&mut self, rows: usize) {
         self.positions += rows as u64;
-        if let Some(count) = self.histogram.get_mut(rows) {
-            *count.get_mut() += 1;
-        }
+        *self.histogram[rows].get_mut() += 1;
     }
 }
 
@@ -774,10 +771,20 @@ impl<E: Evaluator> CachedEvaluator<E> {
     /// `with_storage` に加え、1 つの局面を置ける枠の数 (1〜[`MAX_CACHE_WAYS`]) を選ぶ。
     /// 1 は 1 か所に決まる直接写像。
     pub fn with_storage_and_ways(
+        inner: E,
+        mib: usize,
+        storage: PolicyStorage,
+        ways: usize,
+    ) -> Result<Self> {
+        Self::build(inner, mib, storage, ways, 1)
+    }
+
+    fn build(
         mut inner: E,
         mib: usize,
         storage: PolicyStorage,
         ways: usize,
+        sync_capacity: usize,
     ) -> Result<Self> {
         ensure!(mib <= 1024, "NN cache must be 0..=1024 MiB");
         ensure!((1..=MAX_CACHE_WAYS).contains(&ways), "invalid NN cache ways");
@@ -796,10 +803,8 @@ impl<E: Evaluator> CachedEvaluator<E> {
                 }
             }
         }
-        let rows = match inner.inference_slots() {
-            Some(slots) => BatchRows::new(slots.layout().2)?,
-            None => BatchRows::default(),
-        };
+        let slot_capacity = inner.inference_slots().map_or(0, |slots| slots.layout().2);
+        let rows = BatchRows::new(sync_capacity.max(slot_capacity))?;
         Ok(Self {
             inner,
             cache,
@@ -842,9 +847,8 @@ impl<E: Evaluator> CachedEvaluator<E> {
         let format = inner
             .input_format()
             .ok_or_else(|| anyhow::anyhow!("batch requires an input format"))?;
-        let mut evaluator = Self::with_storage_and_ways(inner, mib, storage, ways)?;
+        let mut evaluator = Self::build(inner, mib, storage, ways, capacity)?;
         let batch = BatchWorkspace::new(format, capacity, mib != 0)?;
-        evaluator.rows = BatchRows::new(capacity)?;
         evaluator.batch = Some(Box::new(batch));
         Ok(evaluator)
     }
@@ -854,7 +858,7 @@ impl<E: Evaluator> CachedEvaluator<E> {
         self.rows.positions
     }
 
-    /// バッチ用領域または推論スロットを持つ評価器で、穴埋め前の行数と呼び出し回数を行数順に返す。
+    /// 単独の評価を 1 行として、穴埋め前の行数と呼び出し回数を行数順に返す。
     pub fn batch_row_histogram(&self) -> impl Iterator<Item = (usize, u64)> {
         self.rows.histogram.iter().enumerate().filter_map(|(rows, count)| {
             let count = count.load(Relaxed);
@@ -1168,6 +1172,7 @@ mod tests {
     }
 
     struct BatchFake {
+        slots: Option<crate::inference::InferenceSlots>,
         format: InputFormat,
         calls: usize,
         rows: Vec<usize>,
@@ -1176,6 +1181,9 @@ mod tests {
         invalid_policy: bool,
     }
     impl Evaluator for BatchFake {
+        fn inference_slots(&mut self) -> Option<&mut crate::inference::InferenceSlots> {
+            self.slots.as_mut()
+        }
         fn input_format(&self) -> Option<InputFormat> {
             Some(self.format)
         }
@@ -1210,6 +1218,7 @@ mod tests {
     }
     fn batch_fake(format: InputFormat) -> BatchFake {
         BatchFake {
+            slots: None,
             format,
             calls: 0,
             rows: Vec::new(),
@@ -1286,6 +1295,43 @@ mod tests {
             input.push(&positions[row])?;
         }
         Ok(input)
+    }
+
+    #[test]
+    fn histogram_includes_slot_batches_larger_than_the_sync_workspace() -> Result<()> {
+        use crate::inference::{InferenceBatch, InferenceSlots};
+        let format = InputFormat::StmTokensV1;
+        let mut backend = batch_fake(format);
+        backend.slots = Some(InferenceSlots::new(2, move || Ok(batch_fake(format)))?);
+        let mut evaluator = CachedEvaluator::with_batch_capacity(backend, 1, 2)?;
+        let positions = batch_positions()?;
+        let input = batch_buffer(format, &positions, &[0, 1])?;
+        evaluator.evaluate_encoded_batch(
+            input.view(),
+            &mut [0.0; 2],
+            &mut [0.0; 2 * MAX_MOVE_LABEL_NUM],
+        )?;
+        {
+            let inference = evaluator.parallel_inference().unwrap();
+            let mut batch = InferenceBatch::new(format, 8)?;
+            for i in 0..8 {
+                batch.inputs.push(&positions[i % positions.len()])?;
+            }
+            inference.cache.record(batch.inputs.view());
+            inference.slots.submit(0, batch)?;
+            let (_, result) = inference.slots.receive(0)?;
+            result?;
+        }
+        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(2, 1), (8, 1)]);
+        assert_eq!(evaluator.nn_positions(), 10);
+        assert_eq!(
+            evaluator
+                .batch_row_histogram()
+                .map(|(rows, calls)| rows as u64 * calls)
+                .sum::<u64>(),
+            evaluator.nn_positions()
+        );
+        Ok(())
     }
 
     #[test]
@@ -1619,6 +1665,7 @@ mod tests {
             for _ in 0..2 {
                 off.evaluate(&position, &mut logits)?;
             }
+            assert_eq!(off.batch_row_histogram().collect::<Vec<_>>(), [(1, 2)]);
             assert_eq!(off.inner.scalar_calls, 2);
             assert_eq!(off.inner.encoded_calls, 0);
         }

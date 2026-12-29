@@ -227,7 +227,7 @@ batch 有効時だけ、別の `info string` 行に `nn_positions`（backend へ
 （cache wrapper の batch 用 buffer）を出力します。cache hit 数は局面数です。
 既存の `info string nn_calls ... cache_hits ... cache_bytes ...` 行の形式は変わりません。
 
-`DNN_Batch_Size > 1` では、全スロットの推論回数を入力行数ごとに集計します。たとえば `info string nn_batch_rows 1:2 3:5` は、1 行の推論が 2 回、3 行の推論が 5 回です。キャッシュ命中・終局・衝突は行数に含めません。推論がなければ項目名だけを表示します。
+`DNN_Batch_Size > 1` では、全スロットの推論回数を入力行数ごとに集計し、行数の昇順で表示します。たとえば `info string nn_batch_rows 1:2 3:5` は、1 行の推論が 2 回、3 行の推論が 5 回です。キャッシュ命中・終局・衝突は行数に含めません。推論がなければ項目名だけを表示します。
 
 `DiscardPendingLeafCollisions=true`、`DNN_Batch_Size=48`、`MaxBatchRows=32` なら、48 試行または入力 32 行のどちらかに達した時点で収集を終えます。先読み用の行はこの 32 行の中に確保します。モデルの実行幅や穴埋めの設定は変わりません。
 

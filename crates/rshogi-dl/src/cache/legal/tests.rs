@@ -343,7 +343,7 @@ fn batch_reads_hits_before_misses_overwrite_their_entries() -> Result<()> {
     let mut state = BatchState::<TokenKey>::new(format, 5)?;
     let mut inner = marked(format);
     let mut stats = CacheStats::default();
-    let mut nn_positions = BatchRows::default();
+    let mut nn_positions = BatchRows::new(5)?;
     for (rows, hits) in [(&[0][..], 0), (&[0, 1, 1, 1, 1][..], 1)] {
         let (input, labels) = batch(format, &positions, rows)?;
         let mut values = vec![f32::NAN; rows.len()];

@@ -216,7 +216,7 @@ go nodes 128
 
 僅在啟用批次時，會另起一行 `info string` 輸出 `nn_positions`（傳遞給 backend 的局面數）、`nn_batch_limit`（設定上限）、`nn_batch_mean`（nn_positions / nn_calls；若呼叫 0 次則為 0）、`mcts_batch_workspace_bytes`（預約與輸入輸出 buffer）、`cache_batch_workspace_bytes`（快取包裝層的批次用 buffer）。快取命中次數以局面數計算。現有的 `info string nn_calls ... cache_hits ... cache_bytes ...` 行格式維持不變。
 
-`DNN_Batch_Size > 1` 時， `info string nn_batch_rows 1:2 3:5` 依列數遞增列出所有插槽合計的「列數:推論次數」。快取命中、終局和碰撞不佔列。沒有推論時僅顯示欄位名稱。設定`DiscardPendingLeafCollisions=true`, `DNN_Batch_Size=48`, `MaxBatchRows=32`後，嘗試 48 次或收集到 32 列就結束收集，預讀列從這 32 列中預留。執行寬度和填補設定不變。
+`DNN_Batch_Size > 1` 時，`info string nn_batch_rows 1:2 3:5` 依列數遞增列出所有插槽合計的「列數:推論次數」。快取命中、終局和碰撞不佔列。沒有推論時僅顯示欄位名稱。設定 `DiscardPendingLeafCollisions=true`、`DNN_Batch_Size=48`、`MaxBatchRows=32` 後，嘗試 48 次或收集到 32 列就結束收集，預讀列從這 32 列中預留。執行寬度和填補設定不變。
 
 `NNCacheStorage=LegalMoves` 在維持完整輸入比對的前提下，將單筆資料精簡為合法棋步的 label、乘上溫度前的 logit 與 value，使相同的 `NNCacheMiB` 能保存更多筆數。搜尋讀取到的數值與 FullPolicy 相同，但因替換方式（依寫入順序的環形緩衝區）不同，hit 數不會與 FullPolicy 一致。
 

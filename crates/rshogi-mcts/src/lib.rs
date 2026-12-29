@@ -1994,6 +1994,7 @@ impl Search {
             start,
             history_len: initial_history_len,
             turn_start: turn_start.as_deref(),
+            // 行数制限で細分化した束の再収集前に ponderhit の期限を確認し、無効時の停止位置は保つ。
             ponder_deadline: ponder_deadline.as_deref().filter(|_| self.config.max_batch_rows != 0),
         };
         if can_batch && self.shared_tree.is_some() {

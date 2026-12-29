@@ -209,9 +209,8 @@ impl<'a> ParallelCache<'a> {
 
     /// 推論スロットへ送る batch の要求を計数する。
     pub fn record(&self, input: EncodedBatch<'_>) {
-        if let Some(count) = self.counters.as_ref().and_then(|c| c.rows.histogram.get(input.len()))
-        {
-            count.fetch_add(1, Relaxed);
+        if let Some(counters) = &self.counters {
+            counters.rows.histogram[input.len()].fetch_add(1, Relaxed);
         }
         self.nn_calls.fetch_add(1, Relaxed);
         self.nn_positions.fetch_add(input.len() as u64, Relaxed);
