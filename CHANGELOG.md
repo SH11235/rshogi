@@ -30,6 +30,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ### USI エンジン
 
+- `rshogi-dl-usi` に、推論 1 回の入力行数を制限する `MaxBatchRows` を追加した。先読みを含み、穴埋めは除く。既定の 0 では制限しない。`DNN_Batch_Size > 1` のときは、入力行数ごとの推論回数を `info string nn_batch_rows` で表示する。
 - 探索木の局面の書き出し (`search-tree-sample` feature) で、1 回の `go` で保持できる標本の上限を 65,536 から 524,288 局面に上げた。書き出すファイルは 256 MiB に達するたびに閉じ、新しいファイルに移る。長く動くプロセスでも、閉じたファイルから順に転送して消せる。
 - 探索木の局面の書き出しと `gensfen --tree-sample-out` で、PSV の評価値の欄に採取時の静的評価値 (手番側から見た内部の値) を書くようにした。これまでは 0 だった。0 は値なしを表すので、ちょうど 0 の局面は 1 と書く。
 - 入玉宣言探索を追加した。`go declaration` で、手番側が相手のどの応手に対しても宣言勝ちか詰みにできるかを調べ、証明できた手順を返す。`GameDeclarationThreads` でスレッドを割り当てると、通常対局の宣言が近い局面でも並行して探し、証明できた手を指す。既定は 0 (使わない)。`DeclarationEvalFile` で宣言探索だけが使う評価関数を指定できる。crate `rshogi-core` では `declaration::DeclarationSearch` から使える。

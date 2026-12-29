@@ -803,6 +803,7 @@ pub(super) mod tests {
 
     #[derive(Clone, Default)]
     pub(crate) struct Dummy {
+        capacity: Option<usize>,
         pub preferred: Option<usize>,
         distinct_logits: bool,
         calls: Arc<AtomicUsize>,
@@ -821,7 +822,7 @@ pub(super) mod tests {
         }
 
         fn encoded_batch_capacity(&self) -> Option<usize> {
-            Some(8)
+            Some(self.capacity.unwrap_or(8))
         }
 
         fn evaluate(&mut self, _: &Position, _: &mut [f32]) -> Result<f32> {
@@ -904,6 +905,42 @@ pub(super) mod tests {
 
     fn fixed(visits: u64) -> Limits {
         Limits { visits, time: None }
+    }
+
+    #[test]
+    fn larger_replacement_slots_count_rows_in_overlap_and_shared_tree() -> Result<()> {
+        for threads in [1, 2] {
+            let small = slots(Dummy {
+                capacity: Some(2),
+                ..Dummy::default()
+            })?;
+            let mut evaluator = CachedEvaluator::new(small, 0)?;
+            *evaluator.inference_slots().unwrap() = slots(Dummy::default())?;
+            let mut search = Search::new(Config {
+                threads,
+                worker_batches: 2,
+                ..config()
+            })?;
+            let (mut pos, mut history) = startpos()?;
+            let result = search.run(
+                &mut pos,
+                &mut history,
+                &mut evaluator,
+                fixed(65),
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(result.visits, 65);
+            assert!(evaluator.batch_row_histogram().any(|(rows, _)| rows > 2));
+            assert_eq!(
+                evaluator.batch_row_histogram().map(|(_, n)| n).sum::<u64>(),
+                evaluator.stats().nn_calls
+            );
+            assert_eq!(
+                evaluator.batch_row_histogram().map(|(rows, n)| rows as u64 * n).sum::<u64>(),
+                evaluator.nn_positions()
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -109,6 +110,7 @@ enum Entries<'a> {
 struct Counters<'a> {
     stats: &'a mut CacheStats,
     rows: &'a mut super::BatchRows,
+    overflow: Mutex<BTreeMap<usize, u64>>,
     duplicate_misses: &'a mut Option<u64>,
 }
 
@@ -140,6 +142,7 @@ impl<'a> ParallelCache<'a> {
         cached: &'a mut CachedEvaluator<E>,
     ) -> Option<crate::inference::ParallelInference<'a>> {
         let slots = cached.inner.inference_slots()?;
+        cached.rows.ensure_capacity(slots.layout().2).ok()?;
         let entries = match (cached.cache.as_deref_mut(), cached.legal.as_deref_mut()) {
             (Some(Cache::Basic(table)), _) => Entries::Basic(Shards::new(table)),
             (Some(Cache::Tokens(table)), _) => Entries::Tokens(Shards::new(table)),
@@ -152,6 +155,7 @@ impl<'a> ParallelCache<'a> {
         cache.counters = Some(Counters {
             stats: &mut cached.stats,
             rows: &mut cached.rows,
+            overflow: Mutex::default(),
             duplicate_misses: &mut cached.duplicate_misses,
         });
         Some(crate::inference::ParallelInference { slots, cache })
@@ -210,7 +214,12 @@ impl<'a> ParallelCache<'a> {
     /// 推論スロットへ送る batch の要求を計数する。
     pub fn record(&self, input: EncodedBatch<'_>) {
         if let Some(counters) = &self.counters {
-            counters.rows.histogram[input.len()].fetch_add(1, Relaxed);
+            if let Some(count) = counters.rows.histogram.get(input.len()) {
+                count.fetch_add(1, Relaxed);
+            } else {
+                let mut overflow = counters.overflow.lock().expect("batch histogram");
+                *overflow.entry(input.len()).or_default() += 1;
+            }
         }
         self.nn_calls.fetch_add(1, Relaxed);
         self.nn_positions.fetch_add(input.len() as u64, Relaxed);
@@ -260,6 +269,9 @@ impl Drop for ParallelCache<'_> {
             counters.stats.hits += hits;
             counters.stats.nn_calls += *self.nn_calls.get_mut();
             counters.rows.positions += positions;
+            for (&rows, &calls) in counters.overflow.get_mut().expect("batch histogram").iter() {
+                counters.rows.add_calls(rows, calls);
+            }
             if let Some(duplicates) = counters.duplicate_misses.as_mut() {
                 *duplicates += *self.duplicate_misses.get_mut();
             }

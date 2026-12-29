@@ -672,19 +672,35 @@ struct BatchRows {
 
 impl BatchRows {
     fn new(capacity: usize) -> Result<Self> {
-        let mut histogram = Vec::new();
-        let bins = capacity.checked_add(1).context("batch histogram size overflow")?;
-        histogram.try_reserve_exact(bins)?;
-        histogram.resize_with(bins, AtomicU64::default);
-        Ok(Self {
+        let mut rows = Self {
             positions: 0,
-            histogram,
-        })
+            histogram: Vec::new(),
+        };
+        rows.ensure_capacity(capacity)?;
+        Ok(rows)
+    }
+
+    fn ensure_capacity(&mut self, rows: usize) -> Result<()> {
+        if rows >= self.histogram.len() {
+            let bins = rows.checked_add(1).context("batch histogram size overflow")?;
+            self.histogram.try_reserve_exact(bins - self.histogram.len())?;
+            self.histogram.resize_with(bins, AtomicU64::default);
+        }
+        Ok(())
+    }
+
+    fn add_calls(&mut self, rows: usize, calls: u64) {
+        if let Some(count) = self.histogram.get_mut(rows) {
+            *count.get_mut() += calls;
+        } else {
+            self.ensure_capacity(rows).expect("batch histogram allocation");
+            *self.histogram[rows].get_mut() = calls;
+        }
     }
 
     fn record(&mut self, rows: usize) {
+        self.add_calls(rows, 1);
         self.positions += rows as u64;
-        *self.histogram[rows].get_mut() += 1;
     }
 }
 
@@ -1295,6 +1311,35 @@ mod tests {
             input.push(&positions[row])?;
         }
         Ok(input)
+    }
+
+    #[test]
+    fn histogram_keeps_oversized_direct_calls_across_slot_borrows() -> Result<()> {
+        use crate::inference::InferenceSlots;
+        let format = InputFormat::StmTokensV1;
+        let slots = InferenceSlots::new(2, move || Ok(batch_fake(format)))?;
+        let mut evaluator = CachedEvaluator::new(slots, 0)?;
+        let positions = batch_positions()?;
+        let nine = batch_buffer(format, &positions, &[0; 9])?;
+        let eleven = batch_buffer(format, &positions, &[1; 11])?;
+        {
+            let inference = evaluator.parallel_inference().unwrap();
+            inference.cache.record(eleven.view());
+            inference.cache.record(nine.view());
+            inference.cache.record(eleven.view());
+        }
+        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(9, 1), (11, 2)]);
+        assert_eq!(evaluator.nn_positions(), 31);
+        let twelve = batch_buffer(format, &positions, &[0; 12])?;
+        evaluator.record_inference_batch(twelve.view());
+        evaluator.parallel_inference().unwrap().cache.record(nine.view());
+        assert_eq!(evaluator.batch_row_histogram().collect::<Vec<_>>(), [(9, 2), (11, 2), (12, 1)]);
+        assert_eq!(evaluator.nn_positions(), 52);
+        assert_eq!(evaluator.stats().nn_calls, 5);
+        evaluator.reset_stats();
+        assert_eq!(evaluator.batch_row_histogram().next(), None);
+        assert_eq!(evaluator.nn_positions(), 0);
+        Ok(())
     }
 
     #[test]
