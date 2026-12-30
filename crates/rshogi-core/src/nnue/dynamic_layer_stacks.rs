@@ -20,7 +20,10 @@ use super::features::{
 };
 use super::layer_stacks::FtQuantization;
 use super::layers::padded_input;
+#[cfg(not(target_arch = "wasm32"))]
 use super::leb128::read_layer_stacks_ft_i16;
+#[cfg(target_arch = "wasm32")]
+use super::leb128::read_seekable_ft as read_layer_stacks_ft_i16;
 use super::ls_feature_spec::{
     HalfKaHmMergedSpec, HalfKaHmSplitSpec, HalfKaMergedSpec, HalfKaSplitSpec, HalfKpSpec,
     LsFeatureSpec,

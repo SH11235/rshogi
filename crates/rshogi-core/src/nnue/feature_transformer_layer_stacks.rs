@@ -452,16 +452,40 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
     /// - 要素数 == biases のみ → YO形式（2ブロック）: 続けて weights ブロックを読む
     /// - 要素数 == biases + weights → 旧bullet-shogi形式（1ブロック）
     pub fn read_leb128<R: Read>(reader: &mut R) -> io::Result<Self> {
-        Self::read_with_source(
+        Self::read_ft(
             reader,
+            read_layer_stacks_ft_i16,
             None,
             #[cfg(feature = "prepacked-nnue")]
             None,
         )
     }
 
-    pub(super) fn read_with_source<R: Read>(
+    pub(super) fn read_with_source<R: Read + std::io::Seek>(
         reader: &mut R,
+        share_label: Option<&str>,
+        #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
+    ) -> io::Result<Self> {
+        Self::read_ft(
+            reader,
+            #[cfg(target_arch = "wasm32")]
+            super::leb128::read_seekable_ft,
+            #[cfg(not(target_arch = "wasm32"))]
+            read_layer_stacks_ft_i16,
+            share_label,
+            #[cfg(feature = "prepacked-nnue")]
+            packed,
+        )
+    }
+
+    fn read_ft<R: Read>(
+        reader: &mut R,
+        load: impl FnOnce(
+            &mut R,
+            &mut [i16],
+            usize,
+            fn(usize) -> io::Result<AlignedBox<i16>>,
+        ) -> io::Result<AlignedBox<i16>>,
         share_label: Option<&str>,
         #[cfg(feature = "prepacked-nnue")] packed: Option<&super::prepacked::PackedModel>,
     ) -> io::Result<Self> {
@@ -477,13 +501,11 @@ impl<const L1: usize, FT: LsFeatureSpec> FeatureTransformerLayerStacks<L1, FT> {
             }
             packed.ft(weight_size)?
         } else {
-            read_layer_stacks_ft_i16(reader, &mut biases, weight_size, AlignedBox::try_new_zeroed)?
-                .into()
+            load(reader, &mut biases, weight_size, AlignedBox::try_new_zeroed)?.into()
         };
         #[cfg(not(feature = "prepacked-nnue"))]
         let weights: WeightBox<i16> =
-            read_layer_stacks_ft_i16(reader, &mut biases, weight_size, AlignedBox::try_new_zeroed)?
-                .into();
+            load(reader, &mut biases, weight_size, AlignedBox::try_new_zeroed)?.into();
         Ok(Self {
             biases: Aligned(biases),
             weights: piece_weights::select(weights, share_label),
