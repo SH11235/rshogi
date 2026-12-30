@@ -52,6 +52,35 @@ def _regular_file(path):
     return resolved
 
 
+@dataclass(frozen=True)
+class _Archive:
+    path: Path
+    key: str
+    signature: tuple[int, ...]
+    weight: float
+    scale: float
+
+
+def _archive_key(entry):
+    digest = entry.get("sha256")
+    return digest if digest is not None else sha256(os.fsencode(entry["path"])).hexdigest()
+
+
+def _value_settings(config, weight=0.0, scale=0.0013226):
+    weight = config.get("value_eval_weight", weight)
+    scale = config.get("value_eval_scale", scale)
+    if type(weight) not in (int, float) or not 0 <= weight <= 1:
+        raise DatasetError("value_eval_weight must be in 0..1")
+    if type(scale) not in (int, float) or not 0 < scale <= float_info.max:
+        raise DatasetError("value_eval_scale must be positive and finite")
+    return weight, scale
+
+
+def _mixed_values(archives):
+    # 置き場は原本を区別しない。勝敗の 0, 0.5, 1 も float32 で正確に保存できる。
+    return any(archive.weight for archive in archives)
+
+
 def _manifest(path):
     path = _regular_file(path)
     if not path.is_relative_to(shogi_data_root()):
@@ -75,13 +104,8 @@ def _manifest(path):
         or config["heldout_modulus"] < 0 or config["heldout_modulus"] == 1
     ):
         raise DatasetError("invalid HCPE3 input manifest")
-    weight = config.get("value_eval_weight", 0.0)
-    scale = config.get("value_eval_scale", 0.0013226)
+    defaults = _value_settings(config)
     temperature = config.get("policy_temperature", 1.0)
-    if type(weight) not in (int, float) or not 0 <= weight <= 1:
-        raise DatasetError("value_eval_weight must be in 0..1")
-    if type(scale) not in (int, float) or not 0 < scale <= float_info.max:
-        raise DatasetError("value_eval_scale must be positive and finite")
     if type(temperature) not in (int, float) or not 0 <= temperature <= float_info.max:
         raise DatasetError("policy_temperature must be finite and nonnegative")
     if type(config.get("auxiliary_targets", False)) is not bool:
@@ -109,27 +133,35 @@ def _manifest(path):
         if type(size) is not int or not 1 <= size <= _MAX_SHUFFLE_BUFFER_ROWS:
             raise DatasetError(f"shuffle_buffer_rows must be in 1..{_MAX_SHUFFLE_BUFFER_ROWS}")
     archives = []
+    required = {"path", "size"}
+    allowed = required | {"sha256", "value_eval_weight", "value_eval_scale"}
     for entry in config["archives"]:
-        if type(entry) is not dict or set(entry) != {"path", "sha256", "size"}:
+        if type(entry) is not dict or not required <= entry.keys() <= allowed:
             raise DatasetError("invalid HCPE3 archive entry")
         source = _regular_file(entry["path"])
         source_signature = _signature(source)
+        digest = entry.get("sha256")
         if (
             not source.is_relative_to(shogi_data_root())
             or type(entry["size"]) is not int or entry["size"] != source_signature[2]
-            or type(entry["sha256"]) is not str or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+            or ("sha256" in entry and (type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest)))
             or not source.name.endswith((".hcpe3", ".hcpe3.xz"))
         ):
             raise DatasetError(f"invalid HCPE3 archive identity: {source}")
-        archives.append((source, entry["sha256"], source_signature))
-    if len({entry[1] for entry in archives}) != len(archives):
+        try:
+            settings = _value_settings(entry, *defaults)
+        except DatasetError as error:
+            raise DatasetError(f"{error}: {source}") from error
+        archives.append(_Archive(source, _archive_key(entry), source_signature, *settings))
+    if (len({entry.key for entry in archives}) != len(archives)
+            or len({entry.signature[:2] for entry in archives}) != len(archives)):
         raise DatasetError("duplicate HCPE3 archives")
     protected = _protection(config["protected_tokens"], TOKEN_COUNT, "protected-token")
     protected_games = _protection(config.get("protected_games"), _GAME_KEY_BYTES, "protected-game")
     if _signature(path) != signature:
         raise DatasetError("HCPE3 input manifest changed while reading")
     content = sha256(raw).hexdigest()
-    fingerprint = sha256(json.dumps([content, [list(entry[2]) for entry in archives]]).encode()).hexdigest()
+    fingerprint = sha256(json.dumps([content, [list(entry.signature) for entry in archives]]).encode()).hexdigest()
     return path, encoder, config, archives, protected, protected_games, content, fingerprint
 
 
@@ -214,12 +246,13 @@ def _archive_rows(
 
     ``cursor`` を渡すと、最後に返した行の同じ形の位置をそこに書く。
     """
-    source, digest, signature = archive
-    if _signature(source) != signature or _hash(source) != digest or _signature(source) != signature:
+    source, signature = archive.path, archive.signature
+    if _signature(source) != signature:
         raise DatasetError(f"HCPE3 archive contents changed: {source}")
     modulus = config["heldout_modulus"]
-    weight = config.get("value_eval_weight", 0.0)
-    arguments = ["--value-eval-weight", str(weight), "--value-eval-scale", str(config.get("value_eval_scale", 0.0013226))] if weight else []
+    arguments = []
+    if archive.weight:
+        arguments = ["--value-eval-weight", str(archive.weight), "--value-eval-scale", str(archive.scale)]
     auxiliary = config.get("auxiliary_targets", False)
     if auxiliary:
         arguments.append("--auxiliary-targets")
@@ -231,7 +264,8 @@ def _archive_rows(
             retained = True
             game, row = skip_games - 1, 0
             frames = iter_packed_frames(
-                stream, mixed_values=bool(weight), auxiliary=auxiliary, skip_games=0 if native_skip else skip_games,
+                stream, mixed_values=bool(archive.weight), auxiliary=auxiliary,
+                skip_games=0 if native_skip else skip_games,
             )
             for frame in frames:
                 if isinstance(frame, GameFrame):
@@ -272,8 +306,8 @@ def _remember_count(path, count):
 
 
 def _cached_count(index, archive):
-    source, digest, signature = archive
-    count_path = index / digest
+    source, signature = archive.path, archive.signature
+    count_path = index / archive.key
     if not count_path.is_file():
         return None
     record = count_path.read_text()
@@ -286,9 +320,9 @@ def _cached_count(index, archive):
 def _mixed_blocks(encoder, group, config, protected, protected_games, index):
     seed = config["seed"]
     if len(group) == 1:
-        seed ^= int(group[0][1], 16)
+        seed ^= int(group[0].key, 16)
     else:
-        identity = b"".join(bytes.fromhex(archive[1]) for archive in group)
+        identity = b"".join(bytes.fromhex(archive.key) for archive in group)
         seed ^= int.from_bytes(sha256(identity).digest(), "big")
     rng = random.Random(seed)
     with ExitStack() as stack:
@@ -297,19 +331,19 @@ def _mixed_blocks(encoder, group, config, protected, protected_games, index):
         for archive in group:
             rows = _archive_rows(encoder, archive, config, protected, protected_games)
             stack.callback(rows.close)
-            active[archive[1]] = rows
-            counts[archive[1]] = 0
+            active[archive.key] = rows
+            counts[archive.key] = 0
         while active:
             block = []
             share = _SHUFFLE_ROWS // len(active)
-            for digest, rows in list(active.items()):
+            for key, rows in list(active.items()):
                 start = len(block)
                 block.extend(islice(rows, share))
                 added = len(block) - start
-                counts[digest] += added
+                counts[key] += added
                 if added < share:
-                    _remember_count(index / digest, counts[digest])
-                    del active[digest]
+                    _remember_count(index / key, counts[key])
+                    del active[key]
             if block:
                 rng.shuffle(block)
                 yield block
@@ -486,7 +520,7 @@ def _supports_native_skip(encoder):
     return result.returncode == 0 and b"--skip-games" in result.stdout
 
 
-def _check_state(state, config, fingerprint, start_row):
+def _check_state(state, config, archives, fingerprint, start_row):
     counts = config["archive_rows"]
     if state.fingerprint != fingerprint:
         return "it belongs to another input manifest"
@@ -499,7 +533,7 @@ def _check_state(state, config, fingerprint, start_row):
         or state.position + len(state.buffer) + sum(state.remaining) != sum(counts)
         or not state.draining and len(state.buffer) != config["shuffle_buffer_rows"]
         or state.draining and sum(state.remaining)
-        or state.mixed_values != bool(config.get("value_eval_weight", 0.0))
+        or state.mixed_values != _mixed_values(archives)
         or state.auxiliary != config.get("auxiliary_targets", False)
     ):
         return "it does not match the manifest"
@@ -520,7 +554,7 @@ def _open_heads(encoder, config, archives, protected, protected_games, starts, s
             sources[index] = rows
             heads[index] = next(rows, None)
             if (heads[index] is None) != (config["archive_rows"][index] == 0):
-                raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archive[0]}")
+                raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archive.path}")
         return sources, heads, cursors
     native = _supports_native_skip(encoder)
     opened = [index for index, head in enumerate(starts) if head is not None]
@@ -538,7 +572,7 @@ def _open_heads(encoder, config, archives, protected, protected_games, starts, s
             for index, future in zip(opened, futures):
                 heads[index] = future.result()
                 if heads[index] is None:
-                    raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index][0]}")
+                    raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index].path}")
     return sources, heads, cursors
 
 
@@ -546,7 +580,7 @@ def _mixed_rows(encoder, config, archives, protected, protected_games, fingerpri
     """各原本の残り行数に比例して混ぜ、置き場で混ぜ直した行を返す。``state`` があればその位置から続ける。"""
     size = config["shuffle_buffer_rows"]
     rng = random.Random(config["seed"])
-    mixed_values = bool(config.get("value_eval_weight", 0.0))
+    mixed_values = _mixed_values(archives)
     auxiliary = config.get("auxiliary_targets", False)
     if state is None:
         remaining, buffer, draining, position = config["archive_rows"].copy(), None, False, 0
@@ -585,7 +619,7 @@ def _mixed_rows(encoder, config, archives, protected, protected_games, fingerpri
                 row = heads[index]
                 head = next(sources[index], None)
                 if (head is None) != (remaining[index] == 0):
-                    raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index][0]}")
+                    raise DatasetError(f"HCPE3 archive row count does not match archive_rows: {archives[index].path}")
                 heads[index] = head
                 heads_at[index] = tuple(cursors[index]) if head is not None else None
                 return row
@@ -625,7 +659,7 @@ def _ordered_rows(
             raise DatasetError("HCPE3 resume cursor exceeds the dataset")
         if start_row and start_row == total:
             return
-        if state is not None and (reason := _check_state(state, config, fingerprint, start_row)):
+        if state is not None and (reason := _check_state(state, config, archives, fingerprint, start_row)):
             print(f"warning: ignoring the saved HCPE3 input state because {reason}", file=sys.stderr)
             state = None
         if state is not None:

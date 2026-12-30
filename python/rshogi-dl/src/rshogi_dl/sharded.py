@@ -553,8 +553,8 @@ def _read_array(path: Path, dtype: np.dtype, shape: tuple[int, ...]) -> np.ndarr
         raise DatasetError(f"invalid array {path.name}: {error}") from error
 
 
-class _Shard:
-    def __init__(self, root: Path, index: int, manifest: dict, *, verify_hashes: bool,
+class _ShardMetadata:
+    def __init__(self, root: Path, index: int, manifest: dict, *,
                  manifest_name: str = "manifest.json") -> None:
         directory = _shard_dir(root, index)
         if directory.is_symlink() or not directory.is_dir():
@@ -611,6 +611,9 @@ class _Shard:
             ):
                 raise DatasetError("unexpected array metadata")
         self.files = files
+        self.rows = rows
+        self.layouts = layouts
+        self.entries = entries
         if manifest["format"] == ZSTD_FORMAT:
             payload = directory / "arrays.zst"
             try:
@@ -619,26 +622,9 @@ class _Shard:
                 raise DatasetError("missing compressed shard") from error
             if not stat.S_ISREG(signature[-1]):
                 raise DatasetError("missing or symlinked compressed shard")
+            if not 0 < signature[2] <= 2 * sum(file["size"] for file in files.values()):
+                raise DatasetError("unexpected compressed shard length")
             self.signatures[payload] = signature
-            self.arrays = _read_compressed_arrays(payload, signature[2], layouts, files, verify_hashes)
-        else:
-            self.arrays = {}
-            for name, (dtype, shape) in layouts.items():
-                path = directory / f"{name}.npy"
-                info = files[name]
-                if path.is_symlink() or not path.is_file() or path.stat().st_size != info["size"]:
-                    raise DatasetError(f"missing or resized array: {name}")
-                self.signatures[path] = _signature(path)
-                self.arrays[name] = _read_array(path, dtype, shape)
-                if verify_hashes and _hash(path) != info["sha256"]:
-                    raise DatasetError(f"array checksum mismatch: {name}")
-        for values in self.arrays.values():
-            values.flags.writeable = False
-        offsets = self.arrays["legal_offsets"]
-        if offsets[0] != 0 or offsets[-1] != entries:
-            raise DatasetError("invalid legal offset endpoints")
-        self.rows = rows
-        self.check_unchanged()
 
     def check_unchanged(self) -> None:
         for path, signature in self.signatures.items():
@@ -648,6 +634,34 @@ class _Shard:
                 raise DatasetError("dataset changed while reading") from error
             if not unchanged:
                 raise DatasetError("dataset changed while reading")
+
+
+class _Shard(_ShardMetadata):
+    def __init__(self, root: Path, index: int, manifest: dict, *, verify_hashes: bool) -> None:
+        super().__init__(root, index, manifest)
+        directory = _shard_dir(root, index)
+        if manifest["format"] == ZSTD_FORMAT:
+            payload = directory / "arrays.zst"
+            self.arrays = _read_compressed_arrays(
+                payload, self.signatures[payload][2], self.layouts, self.files, verify_hashes,
+            )
+        else:
+            self.arrays = {}
+            for name, (dtype, shape) in self.layouts.items():
+                path = directory / f"{name}.npy"
+                info = self.files[name]
+                if path.is_symlink() or not path.is_file() or path.stat().st_size != info["size"]:
+                    raise DatasetError(f"missing or resized array: {name}")
+                self.signatures[path] = _signature(path)
+                self.arrays[name] = _read_array(path, dtype, shape)
+                if verify_hashes and _hash(path) != info["sha256"]:
+                    raise DatasetError(f"array checksum mismatch: {name}")
+        for values in self.arrays.values():
+            values.flags.writeable = False
+        offsets = self.arrays["legal_offsets"]
+        if offsets[0] != 0 or offsets[-1] != self.entries:
+            raise DatasetError("invalid legal offset endpoints")
+        self.check_unchanged()
 
 
 def _zstandard():
@@ -677,8 +691,6 @@ def _write_compressed_arrays(path: Path, compressor, raw_size: int, blocks: Iter
 def _read_compressed_arrays(path: Path, size: int, layouts: dict, files: dict, verify_hashes: bool) -> dict:
     zstandard = _zstandard()
     raw_size = sum(file["size"] for file in files.values())
-    if not 0 < size <= raw_size * 2:
-        raise DatasetError("unexpected compressed shard length")
     try:
         with path.open("rb") as stream:
             encoded = stream.read(size + 1)

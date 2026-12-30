@@ -16,7 +16,9 @@ from rshogi_dl.hcpe3_stream import FORMAT, iter_hcpe3_batches
 from rshogi_dl.shuffle_dataset import _create_output, _same_receipt, _save_receipt, _write_shard, shuffle_dataset
 
 from .support import artifact_tempdir, synthetic_records
-from .test_hcpe3_stream import _archive, _identity
+from .test_hcpe3_stream import (
+    _archive, _archive_value_manifest, _encoder, _expected_archive_values, _identity,
+)
 from .test_sharded import special_records
 
 
@@ -109,7 +111,10 @@ class ShuffleDatasetTest(unittest.TestCase):
         self.assertEqual(writes, 2)
         self.assertFalse((output / "manifest.json").exists())
 
-        with mock.patch("rshogi_dl.shuffle_dataset._write_shard", wraps=_write_shard) as writer:
+        with (
+            mock.patch("rshogi_dl.shuffle_dataset._write_shard", wraps=_write_shard) as writer,
+            mock.patch.object(sharded, "_read_compressed_arrays", side_effect=AssertionError),
+        ):
             resumed = shuffle_dataset([source], output, **options)
         self.assertEqual(writer.call_count, resumed["shard_count"] - 1)
         self.assertEqual(sharded.verify_dataset(output), resumed)
@@ -198,6 +203,31 @@ class ShuffleDatasetTest(unittest.TestCase):
         self.assertEqual(list(iter_shuffled_rows(store, start_row=committed)), expected[committed:])
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("xz"), "requires an executable fixture and xz")
+    def test_completed_raw_shuffle_recovers_digest_without_work_directory(self):
+        raw = self.root / "direct.hcpe3"
+        raw.write_bytes(_archive(13, (1, 2, 3)))
+        output = self.root / "shuffled"
+        work = self.root / "work"
+        options = dict(work=work, encoder=_encoder(self.root), seed=42, partition_bits=2)
+        result = shuffle_dataset([raw], output, **options)
+        receipt = output / "shuffle.json"
+        identity = json.loads(receipt.read_text())
+        identity["sources"][0]["sha256"] = _identity(raw)["sha256"]
+        receipt.write_text(json.dumps(identity))
+        shutil.rmtree(work)
+        with mock.patch("rshogi_dl.shuffle_dataset.partition_rows", side_effect=AssertionError):
+            self.assertEqual(shuffle_dataset([raw], output, **options), result)
+        _same_receipt(work / "input.json", identity)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("xz"), "requires an executable fixture and xz")
+    def test_shuffled_hcpe3_archive_values(self):
+        manifest = self.root / "input.json"
+        _archive_value_manifest(manifest)
+        output = self.root / "shuffled"
+        shuffle_dataset([manifest], output, seed=42, partition_bits=2, shard_records=3)
+        rows = [(row[1][0], row[4]) for row in _dataset_rows(output)]
+        self.assertCountEqual(rows, _expected_archive_values())
+
     def test_cli_raw_xz_and_training_manifest_preserve_filtering(self):
         encoder = self.root / "encoder"
         encoder.write_text(
@@ -245,6 +275,9 @@ class ShuffleDatasetTest(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        receipt = json.loads((output / "shuffle.json").read_text())
+        for source in receipt["sources"][:2]:
+            self.assertIsNone(source["sha256"])
         result = sharded.verify_dataset(output)
         self.assertEqual(result["source_records"], 8)
         rows = _dataset_rows(output)

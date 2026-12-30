@@ -129,7 +129,7 @@ encoder は `cargo build -p tools --no-default-features --release --bin hcpe3_to
   "encoder": "/path/to/hcpe3_to_dl_rows",
   "encoder_sha256": "<encoder の SHA-256>",
   "archives": [
-    {"path": "/path/to/games.hcpe3.xz", "sha256": "<ファイルの SHA-256>", "size": 123456}
+    {"path": "/path/to/games.hcpe3.xz", "size": 123456}
   ],
   "protected_tokens": null,
   "heldout_modulus": 0,
@@ -137,7 +137,16 @@ encoder は `cargo build -p tools --no-default-features --release --bin hcpe3_to
 }
 ```
 
-manifest と教師ファイルは `SHOGI_DATA` 配下に置きます。アーカイブは配列の順に読み、
+manifest と教師ファイルは `SHOGI_DATA` 配下に置きます。`size` は原本のバイト数です（`.xz` は圧縮後）。
+原本の内容は用意する側で確認してください。読み込み時にはサイズを照合し、読み込み前後にファイルの
+識別情報や更新時刻の変化を検査します。原本の SHA-256 は計算しません。
+
+各原本の `sha256` は省略できます。指定する場合は小文字の16進数64桁で記載します。
+ブロック内の並べ替えと行数の記録には、指定した `sha256`、省略時には manifest に書かれた `path` の文字列から作った鍵を使います。
+既存の manifest から `sha256` を削ると指紋が変わり、ブロック内の行順も変わり得るため、
+再開時は manifest をそのまま使ってください。
+
+アーカイブは配列の順に読み、
 各ファイル内では固定サイズのブロックごとに seed を使って行を並べ替えます。
 `heldout_modulus` に 2 以上を指定すると、対局キーの先頭 8 バイトを整数として読み、
 指定値で割り切れる対局を学習から除外します。0 はこのフィルターを無効にします。
@@ -170,7 +179,7 @@ manifest に隣接する `.counts` ディレクトリに保存し、再開時の
 全アーカイブを同時に開くため、各アーカイブにつき encoder が 1 プロセス、
 `.xz` では加えて xz が 1 プロセス動きます。バッファは 1 行あたり約 500 バイト
 （合法手と方策候補の数で増えます）で、400 万行なら約 2 GB です。
-最初の行は、全原本の SHA-256 の照合とバッファを埋め終えてから出ます。
+最初の行はバッファを埋め終えてから出ます。
 再開時は先頭から同じ順序を再現し、再開位置までの行を読み捨てます。読み捨ては Python の 1 プロセスで
 行うため、98 原本・バッファ 400 万行の例では毎秒約 14 万行でした（4 億行目からの再開なら約 50 分）。
 
@@ -186,6 +195,9 @@ trainer に `--save-input-state` を指定すると、checkpoint ごとに乱数
 任意の `value_eval_weight`（0〜1、既定0）を設定すると、手番側の対局結果と
 局面評価から換算した勝率を混合します。重み0.333では対局結果の係数が0.667です。
 `value_eval_scale`（既定0.0013226）は評価値に掛ける sigmoid の係数です。
+`archives` の各要素でも `value_eval_weight` と `value_eval_scale` を個別に指定でき、
+省略したキーは manifest 全体の設定を引き継ぎます。対局結果のない原本は `"value_eval_weight": 1` で評価値だけを使えます。
+この場合も結果欄には引き分け（0）などの有効な値を入れてください。範囲外の値だと変換が止まります。
 `policy_temperature`（既定1）は訪問数の `1 / temperature` 乗を正規化します。
 0を指定すると訪問数が最大の候補を1手選び、同数の場合は記録順の先頭を選びます。
 `auxiliary_targets`（既定 false）を true にすると、変換ツールに `--auxiliary-targets` を渡し、
@@ -359,6 +371,8 @@ python -m rshogi_dl.shuffle_dataset \
 
 変換中は圧縮した一時区画を出力と同じ階層に置きます。`--work` で作業ディレクトリを指定できます。
 中断した場合は同じコマンドを再実行すると、読み込み済みの入力と書き込み済みの shard を再利用します。
+入力 shard の配列の checksum は照合せず、再開時に書き込み済みの shard を再展開することもありません。
+内容を検査するには `python -m rshogi_dl.sharded verify --data <dataset>` を使ってください。
 POSIX 環境では出力先へ保存済みの区画を一時領域から順次解放します。Windows では完了まで一時区画を保持します。
 中断後に再開する場合は作業ディレクトリと出力先を両方保持してください。
 ファイル記述子の上限が小さい環境では `--partition-bits 7` などで同時書き込み数を減らせます。

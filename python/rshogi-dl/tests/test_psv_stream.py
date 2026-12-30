@@ -27,7 +27,9 @@ from rshogi_dl.trainer import TrainerConfig, _datasets, _micro_batches, _read_ah
 from rshogi_dl.trainer_checkpoint import ResumeError, load_resume
 
 from .support import artifact_tempdir, empty_board_tokens, env_binary, label_from_usi, synthetic_records, write_jsonl
-from .test_hcpe3_stream import _encoder, _identity, _multi_row_archive, _record_children
+from .test_hcpe3_stream import (
+    _archive_value_manifest, _encoder, _expected_archive_values, _identity, _multi_row_archive, _record_children,
+)
 
 
 _MODEL = Path(__file__).resolve().parents[3] / "crates/rshogi-dl/tests/fixtures/token-column.onnx"
@@ -103,6 +105,20 @@ class PsvStreamTest(unittest.TestCase):
             (Path(child.args[-1]).name, int(child.args[child.args.index("--start-record") + 1]))
             for child in children if child.args[0] == self.encoder
         ]
+
+    def test_mixed_hcpe3_archive_values(self):
+        _archive_value_manifest(Path(self.config["hcpe3_manifest"]))
+        self.write_manifest(psv_fraction=0.2)
+        batches = list(iter_psv_batches(self.manifest, 4))
+        rows = [
+            (label, value) for batch in batches
+            for label, value in zip(
+                batch.legal_index[batch.policy_present, 0].tolist(), batch.value[batch.policy_present].tolist(),
+            )
+        ]
+        self.assertCountEqual(rows, _expected_archive_values())
+        psv = [value for batch in batches for value in batch.value[~batch.policy_present].tolist()]
+        self.assertEqual(sorted(psv), torch.tensor([0.01, 0.02, 0.03, 0.04, 0.05]).tolist())
 
     def test_manifest_checks_and_fingerprint(self):
         valid = psv_dataset_info(self.manifest)

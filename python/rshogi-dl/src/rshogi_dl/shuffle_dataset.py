@@ -114,7 +114,7 @@ def _shard_source(path: Path) -> _Source:
         for index in range(manifest["shard_count"]):
             if sharded._signature(manifest_path) != signature:
                 raise sharded.DatasetError(f"shard manifest changed: {path}")
-            shard = sharded._Shard(path, index, manifest, verify_hashes=True)
+            shard = sharded._Shard(path, index, manifest, verify_hashes=False)
             metadata = sharded._shard_dir(path, index) / "metadata.json"
             digest.update(bytes.fromhex(sharded._hash(metadata)))
             yield from _encode_rows(shard.arrays, shard.rows)
@@ -137,13 +137,13 @@ def _archive_source(encoder, archive, config, protected, protected_games, identi
         finally:
             frames.close()
 
-    return _Source(identity, records, archive[2][2], "train-visits", "train", "unknown")
+    return _Source(identity, records, archive.signature[2], "train-visits", "train", "unknown")
 
 
 def _manifest_sources(path: Path):
     _, encoder, config, archives, tokens, games, _, fingerprint = hcpe3_stream._manifest(path)
     for archive in archives:
-        identity = {"type": "hcpe3-manifest", "manifest": fingerprint, "path": str(archive[0])}
+        identity = {"type": "hcpe3-manifest", "manifest": fingerprint, "path": str(archive.path)}
         yield _archive_source(encoder, archive, config, tokens, games, identity)
 
 
@@ -169,10 +169,13 @@ def _sources(paths, encoder, value_eval_weight, value_eval_scale, policy_tempera
             saved = prior_archives.get(str(path))
             if saved is not None and saved["signature"] != list(signature):
                 raise sharded.DatasetError(f"HCPE3 input changed: {path}")
-            digest = saved["sha256"] if saved is not None else sharded._hash(path)
+            digest = saved["sha256"] if saved is not None else None
             identity = {"type": "hcpe3", "path": str(path), "sha256": digest,
                         "signature": list(signature), "encoder": list(encoder_identity), "settings": raw_config}
-            sources = (_archive_source(encoder, (path, digest, signature), raw_config, set(), set(), identity),)
+            archive = hcpe3_stream._Archive(
+                path, hcpe3_stream._archive_key(identity), signature, value_eval_weight, value_eval_scale,
+            )
+            sources = (_archive_source(encoder, archive, raw_config, set(), set(), identity),)
         elif path.suffix == ".json":
             sources = _manifest_sources(path)
         else:
@@ -237,9 +240,9 @@ def _resume_output(output, manifest):
         directory = sharded._shard_dir(output, index)
         if not directory.exists():
             break
-        shard = sharded._Shard(output, index, manifest, verify_hashes=True,
-                                manifest_name="shuffle.json")
+        shard = sharded._ShardMetadata(output, index, manifest, manifest_name="shuffle.json")
         content.update(bytes.fromhex(sharded._hash(directory / "metadata.json")))
+        shard.check_unchanged()
         rows += shard.rows
         start += 1
     if any(p.name.startswith("shard-") and p.name >= f"shard-{start:08d}"
@@ -335,8 +338,11 @@ def shuffle_dataset(sources, output, *, seed: int, work=None, encoder=None, part
             for path in work.iterdir()
         ):
             raise sharded.DatasetError("shuffle work directory is not empty and has no input receipt")
+        output_receipt = output / "shuffle.json"
+        output_exists = output.exists()
+        prior = previous or (_read_receipt(output_receipt) if output_exists else {})
         inputs = list(_sources(sources, encoder, value_eval_weight, value_eval_scale, policy_temperature,
-                               previous.get("sources", ())))
+                               prior.get("sources", ())))
         if not inputs:
             raise sharded.DatasetError("shuffle requires at least one input")
         if len({entry.split for entry in inputs}) != 1:
@@ -348,13 +354,11 @@ def shuffle_dataset(sources, output, *, seed: int, work=None, encoder=None, part
         }
         if previous:
             _same_receipt(receipt, identity)
-        else:
-            _save_receipt(receipt, identity)
-
-        output_receipt = output / "shuffle.json"
-        if output.exists():
+        if output_exists:
             _same_receipt(output_receipt, identity)
-        else:
+        if not previous:
+            _save_receipt(receipt, identity)
+        if not output_exists:
             _create_output(output, identity)
         store = work / "store"
         if store.is_symlink():
