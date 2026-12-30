@@ -114,7 +114,7 @@ def _shard_source(path: Path) -> _Source:
         for index in range(manifest["shard_count"]):
             if sharded._signature(manifest_path) != signature:
                 raise sharded.DatasetError(f"shard manifest changed: {path}")
-            shard = sharded._Shard(path, index, manifest, verify_hashes=True)
+            shard = sharded._Shard(path, index, manifest, verify_hashes=False)
             metadata = sharded._shard_dir(path, index) / "metadata.json"
             digest.update(bytes.fromhex(sharded._hash(metadata)))
             yield from _encode_rows(shard.arrays, shard.rows)
@@ -169,10 +169,12 @@ def _sources(paths, encoder, value_eval_weight, value_eval_scale, policy_tempera
             saved = prior_archives.get(str(path))
             if saved is not None and saved["signature"] != list(signature):
                 raise sharded.DatasetError(f"HCPE3 input changed: {path}")
-            digest = saved["sha256"] if saved is not None else sharded._hash(path)
+            digest = saved["sha256"] if saved is not None else None
             identity = {"type": "hcpe3", "path": str(path), "sha256": digest,
                         "signature": list(signature), "encoder": list(encoder_identity), "settings": raw_config}
-            archive = hcpe3_stream._Archive(path, digest, signature, value_eval_weight, value_eval_scale)
+            archive = hcpe3_stream._Archive(
+                path, hcpe3_stream._archive_key(path, digest), signature, value_eval_weight, value_eval_scale,
+            )
             sources = (_archive_source(encoder, archive, raw_config, set(), set(), identity),)
         elif path.suffix == ".json":
             sources = _manifest_sources(path)
@@ -238,9 +240,9 @@ def _resume_output(output, manifest):
         directory = sharded._shard_dir(output, index)
         if not directory.exists():
             break
-        shard = sharded._Shard(output, index, manifest, verify_hashes=True,
-                                manifest_name="shuffle.json")
+        shard = sharded._ShardMetadata(output, index, manifest, manifest_name="shuffle.json")
         content.update(bytes.fromhex(sharded._hash(directory / "metadata.json")))
+        shard.check_unchanged()
         rows += shard.rows
         start += 1
     if any(p.name.startswith("shard-") and p.name >= f"shard-{start:08d}"

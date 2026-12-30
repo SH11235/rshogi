@@ -55,10 +55,14 @@ def _regular_file(path):
 @dataclass(frozen=True)
 class _Archive:
     path: Path
-    digest: str
+    key: str
     signature: tuple[int, ...]
     weight: float
     scale: float
+
+
+def _archive_key(path, digest):
+    return digest if digest is not None else sha256(os.fsencode(path)).hexdigest()
 
 
 def _value_settings(config, weight=0.0, scale=0.0013226):
@@ -128,17 +132,18 @@ def _manifest(path):
         if type(size) is not int or not 1 <= size <= _MAX_SHUFFLE_BUFFER_ROWS:
             raise DatasetError(f"shuffle_buffer_rows must be in 1..{_MAX_SHUFFLE_BUFFER_ROWS}")
     archives = []
-    required = {"path", "sha256", "size"}
-    allowed = required | {"value_eval_weight", "value_eval_scale"}
+    required = {"path", "size"}
+    allowed = required | {"sha256", "value_eval_weight", "value_eval_scale"}
     for entry in config["archives"]:
         if type(entry) is not dict or not required <= entry.keys() <= allowed:
             raise DatasetError("invalid HCPE3 archive entry")
         source = _regular_file(entry["path"])
         source_signature = _signature(source)
+        digest = entry.get("sha256")
         if (
             not source.is_relative_to(shogi_data_root())
             or type(entry["size"]) is not int or entry["size"] != source_signature[2]
-            or type(entry["sha256"]) is not str or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+            or ("sha256" in entry and (type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest)))
             or not source.name.endswith((".hcpe3", ".hcpe3.xz"))
         ):
             raise DatasetError(f"invalid HCPE3 archive identity: {source}")
@@ -146,8 +151,9 @@ def _manifest(path):
             settings = _value_settings(entry, *defaults)
         except DatasetError as error:
             raise DatasetError(f"{error}: {source}") from error
-        archives.append(_Archive(source, entry["sha256"], source_signature, *settings))
-    if len({entry.digest for entry in archives}) != len(archives):
+        archives.append(_Archive(source, _archive_key(source, digest), source_signature, *settings))
+    if (len({entry.key for entry in archives}) != len(archives)
+            or len({entry.signature[:2] for entry in archives}) != len(archives)):
         raise DatasetError("duplicate HCPE3 archives")
     protected = _protection(config["protected_tokens"], TOKEN_COUNT, "protected-token")
     protected_games = _protection(config.get("protected_games"), _GAME_KEY_BYTES, "protected-game")
@@ -239,8 +245,8 @@ def _archive_rows(
 
     ``cursor`` を渡すと、最後に返した行の同じ形の位置をそこに書く。
     """
-    source, digest, signature = archive.path, archive.digest, archive.signature
-    if _signature(source) != signature or _hash(source) != digest or _signature(source) != signature:
+    source, signature = archive.path, archive.signature
+    if _signature(source) != signature:
         raise DatasetError(f"HCPE3 archive contents changed: {source}")
     modulus = config["heldout_modulus"]
     arguments = []
@@ -299,8 +305,8 @@ def _remember_count(path, count):
 
 
 def _cached_count(index, archive):
-    source, digest, signature = archive.path, archive.digest, archive.signature
-    count_path = index / digest
+    source, signature = archive.path, archive.signature
+    count_path = index / archive.key
     if not count_path.is_file():
         return None
     record = count_path.read_text()
@@ -313,9 +319,9 @@ def _cached_count(index, archive):
 def _mixed_blocks(encoder, group, config, protected, protected_games, index):
     seed = config["seed"]
     if len(group) == 1:
-        seed ^= int(group[0].digest, 16)
+        seed ^= int(group[0].key, 16)
     else:
-        identity = b"".join(bytes.fromhex(archive.digest) for archive in group)
+        identity = b"".join(bytes.fromhex(archive.key) for archive in group)
         seed ^= int.from_bytes(sha256(identity).digest(), "big")
     rng = random.Random(seed)
     with ExitStack() as stack:
@@ -324,19 +330,19 @@ def _mixed_blocks(encoder, group, config, protected, protected_games, index):
         for archive in group:
             rows = _archive_rows(encoder, archive, config, protected, protected_games)
             stack.callback(rows.close)
-            active[archive.digest] = rows
-            counts[archive.digest] = 0
+            active[archive.key] = rows
+            counts[archive.key] = 0
         while active:
             block = []
             share = _SHUFFLE_ROWS // len(active)
-            for digest, rows in list(active.items()):
+            for key, rows in list(active.items()):
                 start = len(block)
                 block.extend(islice(rows, share))
                 added = len(block) - start
-                counts[digest] += added
+                counts[key] += added
                 if added < share:
-                    _remember_count(index / digest, counts[digest])
-                    del active[digest]
+                    _remember_count(index / key, counts[key])
+                    del active[key]
             if block:
                 rng.shuffle(block)
                 yield block

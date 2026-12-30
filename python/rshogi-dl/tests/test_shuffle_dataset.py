@@ -111,7 +111,10 @@ class ShuffleDatasetTest(unittest.TestCase):
         self.assertEqual(writes, 2)
         self.assertFalse((output / "manifest.json").exists())
 
-        with mock.patch("rshogi_dl.shuffle_dataset._write_shard", wraps=_write_shard) as writer:
+        with (
+            mock.patch("rshogi_dl.shuffle_dataset._write_shard", wraps=_write_shard) as writer,
+            mock.patch.object(sharded, "_read_compressed_arrays", side_effect=AssertionError),
+        ):
             resumed = shuffle_dataset([source], output, **options)
         self.assertEqual(writer.call_count, resumed["shard_count"] - 1)
         self.assertEqual(sharded.verify_dataset(output), resumed)
@@ -255,6 +258,9 @@ class ShuffleDatasetTest(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        receipt = json.loads((output / "shuffle.json").read_text())
+        for source in receipt["sources"][:2]:
+            self.assertIsNone(source["sha256"])
         result = sharded.verify_dataset(output)
         self.assertEqual(result["source_records"], 8)
         rows = _dataset_rows(output)

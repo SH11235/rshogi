@@ -331,6 +331,49 @@ class Hcpe3StreamTest(unittest.TestCase):
                 manifest.write_text(json.dumps(config))
                 hcpe3_dataset_info(manifest)
 
+    def test_optional_archive_hash_preserves_proportional_rows_without_hashing_sources(self):
+        manifest, config = self._mix()
+        with mock.patch.object(hcpe3_stream, "_hash", wraps=hcpe3_stream._hash) as hashed:
+            manifest.write_text(json.dumps(config))
+            expected, = iter_hcpe3_batches(manifest, 8)
+            for entry in config["archives"]:
+                del entry["sha256"]
+            manifest.write_text(json.dumps(config))
+            actual, = iter_hcpe3_batches(manifest, 8)
+            resumed, = iter_hcpe3_batches(manifest, 8, start_row=2)
+        self.assertEqual(hashed.call_args_list, [mock.call(Path(config["encoder"]))] * 3)
+        for name in ("tokens", "legal_index", "legal_mask", "policy_target", "policy_present", "value"):
+            self.assertTrue(torch.equal(getattr(expected, name), getattr(actual, name)), name)
+            self.assertTrue(torch.equal(getattr(expected, name)[2:], getattr(resumed, name)), name)
+
+    def test_archive_size_and_optional_hash_format(self):
+        manifest, config = self._mix()
+        entry = config["archives"][0]
+        for invalid in (None, "invalid", 0):
+            entry["sha256"] = invalid
+            manifest.write_text(json.dumps(config))
+            with self.assertRaisesRegex(DatasetError, "archive identity"):
+                hcpe3_dataset_info(manifest)
+        del entry["sha256"]
+        manifest.write_text(json.dumps(config))
+        Path(entry["path"]).write_bytes(b"short")
+        with self.assertRaisesRegex(DatasetError, "archive identity"):
+            next(iter_hcpe3_batches(manifest, 8))
+
+    def test_block_counts_without_archive_hashes(self):
+        manifest, config = self._mix()
+        del config["archive_rows"], config["shuffle_buffer_rows"]
+        config["interleave_archives"] = 3
+        for entry in config["archives"]:
+            del entry["sha256"]
+        manifest.write_text(json.dumps(config))
+        full, = iter_hcpe3_batches(manifest, 8)
+        self.assertCountEqual(full.legal_index[:, 0].tolist(), [17, 47, 48, 49, 51, 50])
+        resumed, = iter_hcpe3_batches(manifest, 8, start_row=2)
+        self.assertTrue(torch.equal(full.legal_index[2:], resumed.legal_index))
+        index = manifest.with_suffix(".json.counts") / hcpe3_dataset_info(manifest)["fingerprint"]
+        self.assertCountEqual([int(path.read_text().split()[0]) for path in index.iterdir()], [1, 5, 0])
+
     def test_manifest_without_archive_value_settings(self):
         manifest, config = self._mix()
         manifest.write_text(json.dumps(config))
