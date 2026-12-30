@@ -18,6 +18,7 @@ import onnxruntime
 import torch
 
 from ._residual_conv import fold_batch_norm
+from ._value_export import ValueExport
 from .checkpoint import CheckpointError, load_checkpoint
 from .contract import (
     ARCHITECTURE,
@@ -28,6 +29,7 @@ from .contract import (
     METADATA_POLICY_FORMAT,
     METADATA_TRAINING_STATUS,
     METADATA_VALUE_FORMAT,
+    METADATA_VALUE_ONLY,
     ONNX_INPUT_NAME,
     ONNX_OPSET,
     ONNX_POLICY_NAME,
@@ -48,7 +50,7 @@ class ExportError(RuntimeError):
     """書き出した ONNX が契約を満たさない。"""
 
 
-def expected_metadata(config: ModelConfig) -> dict[str, str]:
+def expected_metadata(config: ModelConfig, *, value_only: bool = False) -> dict[str, str]:
     """ONNX に記録する metadata。"""
     inference_config = config.to_dict()
     for name in ("soft_policy_head", *AUXILIARY_HEADS):
@@ -57,7 +59,7 @@ def expected_metadata(config: ModelConfig) -> dict[str, str]:
         inference_config.pop("dense_activation", None)
     return {
         METADATA_INPUT_FORMAT: config.input_format,
-        METADATA_POLICY_FORMAT: POLICY_FORMAT,
+        **({METADATA_VALUE_ONLY: "true"} if value_only else {METADATA_POLICY_FORMAT: POLICY_FORMAT}),
         METADATA_VALUE_FORMAT: VALUE_FORMAT,
         METADATA_ARCHITECTURE: ARCHITECTURE,
         METADATA_MODEL_CONFIG: json.dumps(inference_config, sort_keys=True),
@@ -106,7 +108,9 @@ def _check_tensor(
         raise ExportError(f"{name}: expected shape [dynamic batch, {trailing}], got {shape}")
 
 
-def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = False) -> None:
+def verify_onnx_bytes(
+    data: bytes, config: ModelConfig, *, ort_fusion: bool = False, value_only: bool = False
+) -> None:
     """ONNX の graph・metadata・動的 batch を検査する。合わなければ :class:`ExportError`。"""
     model = onnx.load_from_string(data)
     onnx.checker.check_model(model)
@@ -118,14 +122,32 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     graph = model.graph
     initializers = {initializer.name for initializer in graph.initializer}
     inputs = [value for value in graph.input if value.name not in initializers]
-    if len(inputs) != 1 or len(graph.output) != 2:
+    if value_only:
+        if len(inputs) != 1 or len(graph.output) != 1:
+            raise ExportError("expected exactly one input and one value output")
+    elif len(inputs) != 1 or len(graph.output) != 2:
         raise ExportError("expected exactly one input and two outputs")
     if config.attack_features or config.position_features:
         _check_tensor(inputs[0], ONNX_INPUT_NAME, onnx.TensorProto.UINT8, config.row_width)
     else:
         _check_tensor(inputs[0], ONNX_INPUT_NAME, onnx.TensorProto.INT64, TOKEN_COUNT)
-    _check_tensor(graph.output[0], ONNX_POLICY_NAME, onnx.TensorProto.FLOAT, POLICY_SIZE)
-    _check_tensor(graph.output[1], ONNX_VALUE_NAME, onnx.TensorProto.FLOAT, 1)
+    if not value_only:
+        _check_tensor(graph.output[0], ONNX_POLICY_NAME, onnx.TensorProto.FLOAT, POLICY_SIZE)
+    _check_tensor(graph.output[-1], ONNX_VALUE_NAME, onnx.TensorProto.FLOAT, 1)
+
+    if value_only:
+        needed = {ONNX_VALUE_NAME}
+        for node in reversed(graph.node):
+            if needed.isdisjoint(node.output):
+                raise ExportError(f"operator outside the value graph: {node.name}")
+            needed.update(node.input)
+        output_node = next((node for node in reversed(graph.node) if ONNX_VALUE_NAME in node.output), None)
+        if output_node is None or output_node.op_type != "Sigmoid":
+            raise ExportError(f"{ONNX_VALUE_NAME} must be produced by Sigmoid")
+        initializers.update(tensor.values.name for tensor in graph.sparse_initializer)
+        unused = initializers - needed
+        if unused:
+            raise ExportError(f"unused initializer: {min(unused)}")
 
     if model.functions:
         raise ExportError("model-local functions are not expected")
@@ -162,7 +184,7 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
         raise ExportError("attention MatMul nodes are missing")
 
     metadata = {entry.key: entry.value for entry in model.metadata_props}
-    if metadata != expected_metadata(config):
+    if metadata != expected_metadata(config, value_only=value_only):
         raise ExportError(f"unexpected metadata: {metadata}")
 
     options = onnxruntime.SessionOptions()
@@ -171,22 +193,33 @@ def verify_onnx_bytes(data: bytes, config: ModelConfig, *, ort_fusion: bool = Fa
     # export 時の例は batch 2。別の batch で実行して batch 軸が固定されていないことを確かめる。
     for batch_size in (1, 3):
         tokens = example_inputs(config, batch_size).numpy()
-        policy, value = session.run([ONNX_POLICY_NAME, ONNX_VALUE_NAME], {ONNX_INPUT_NAME: tokens})
-        if policy.shape != (batch_size, POLICY_SIZE) or policy.dtype != np.float32:
-            raise ExportError(f"unexpected policy output: {policy.shape} {policy.dtype}")
+        outputs = session.run(None, {ONNX_INPUT_NAME: tokens})
+        value = outputs[-1]
+        if not value_only:
+            policy = outputs[0]
+            if policy.shape != (batch_size, POLICY_SIZE) or policy.dtype != np.float32:
+                raise ExportError(f"unexpected policy output: {policy.shape} {policy.dtype}")
         if value.shape != (batch_size, 1) or value.dtype != np.float32:
             raise ExportError(f"unexpected value output: {value.shape} {value.dtype}")
-        if not np.isfinite(policy).all() or not np.isfinite(value).all():
+        if not all(np.isfinite(output).all() for output in outputs):
             raise ExportError("non-finite output")
         if (value < 0.0).any() or (value > 1.0).any():
             raise ExportError("value output is outside [0, 1]")
 
 
-def _fuse_for_ort(model: onnx.ModelProto, config: ModelConfig) -> onnx.ModelProto:
+def _fuse_for_ort(model: onnx.ModelProto, config: ModelConfig, *, value_only: bool) -> onnx.ModelProto:
     from onnxruntime.transformers.optimizer import optimize_model
 
+    options = None
+    if value_only and config.qk_norm:
+        from onnxruntime.transformers.fusion_options import FusionOptions
+
+        # Q・K の二乗を Mul で表した graph は簡易 LayerNorm の融合で誤認される。
+        options = FusionOptions("vit")
+        options.enable_layer_norm = False
     fused = optimize_model(
-        model, model_type="vit", num_heads=config.heads, hidden_size=config.width, opt_level=0
+        model, model_type="vit", num_heads=config.heads, hidden_size=config.width, opt_level=0,
+        optimization_options=options,
     ).model
     if any(node.domain == "com.microsoft" for node in fused.graph.node) and not any(
         entry.domain == "com.microsoft" for entry in fused.opset_import
@@ -195,13 +228,14 @@ def _fuse_for_ort(model: onnx.ModelProto, config: ModelConfig) -> onnx.ModelProt
     return fused
 
 
-def onnx_bytes(model: SquareTransformer, *, ort_fusion: bool = False) -> bytes:
+def onnx_bytes(model: SquareTransformer, *, ort_fusion: bool = False, value_only: bool = False) -> bytes:
     """model を metadata 付きの ONNX に変換し、検査済みの bytes を返す。"""
     if ort_fusion and model.config.norm == "rmsnorm":
         raise ExportError("--ort-fusion does not support rmsnorm")
     if model.config.residual_conv_blocks:
         model = fold_batch_norm(model)
-    wrapper = ExportModule(model).eval()
+    wrapper = (ValueExport(model) if value_only else ExportModule(model)).eval()
+    outputs = [ONNX_VALUE_NAME] if value_only else [ONNX_POLICY_NAME, ONNX_VALUE_NAME]
     buffer = io.BytesIO()
     with torch.no_grad():
         torch.onnx.export(
@@ -211,30 +245,26 @@ def onnx_bytes(model: SquareTransformer, *, ort_fusion: bool = False) -> bytes:
             dynamo=False,
             opset_version=ONNX_OPSET,
             input_names=[ONNX_INPUT_NAME],
-            output_names=[ONNX_POLICY_NAME, ONNX_VALUE_NAME],
-            dynamic_axes={
-                ONNX_INPUT_NAME: {0: "batch"},
-                ONNX_POLICY_NAME: {0: "batch"},
-                ONNX_VALUE_NAME: {0: "batch"},
-            },
+            output_names=outputs,
+            dynamic_axes={name: {0: "batch"} for name in (ONNX_INPUT_NAME, *outputs)},
         )
     exported = onnx.shape_inference.infer_shapes(onnx.load_from_string(buffer.getvalue()))
-    onnx.helper.set_model_props(exported, expected_metadata(model.config))
+    onnx.helper.set_model_props(exported, expected_metadata(model.config, value_only=value_only))
     if ort_fusion:
-        exported = _fuse_for_ort(exported, model.config)
+        exported = _fuse_for_ort(exported, model.config, value_only=value_only)
     data = exported.SerializeToString()
-    verify_onnx_bytes(data, model.config, ort_fusion=ort_fusion)
+    verify_onnx_bytes(data, model.config, ort_fusion=ort_fusion, value_only=value_only)
     return data
 
 
 def export_onnx(
-    model: SquareTransformer, output_path: str | Path, *, ort_fusion: bool = False
+    model: SquareTransformer, output_path: str | Path, *, ort_fusion: bool = False, value_only: bool = False
 ) -> Path:
     """検査を通った ONNX だけを新規 file に書く。既存 file は上書きしない。"""
     resolved = resolve_new_artifact(output_path)
     if resolved.suffix != ".onnx":
         raise ArtifactPathError("output file name must end with .onnx")
-    data = onnx_bytes(model, ort_fusion=ort_fusion)
+    data = onnx_bytes(model, ort_fusion=ort_fusion, value_only=value_only)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     with open(resolved, "xb") as stream:
         stream.write(data)
@@ -246,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m rshogi_dl.export",
         description="checkpoint を ONNX (opset 18, 動的 batch) に書き出す。",
     )
+    parser.add_argument("--value-only", action="store_true", help="リスコア用に output_value だけを書き出す")
     parser.add_argument("--loop-steps", type=int, help="学習した反復回数以下で出口を選ぶ")
     parser.add_argument("--checkpoint", required=True, help="smoke が保存した checkpoint")
     parser.add_argument(
@@ -267,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
             if not 1 <= args.loop_steps <= config.loop_steps:
                 raise ExportError("loop steps must be between 1 and the trained step count")
             checkpoint.model.config = replace(config, loop_steps=args.loop_steps)
-        output = export_onnx(checkpoint.model, args.output, ort_fusion=args.ort_fusion)
+        output = export_onnx(checkpoint.model, args.output, ort_fusion=args.ort_fusion, value_only=args.value_only)
     except (ArtifactPathError, CheckpointError, ExportError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

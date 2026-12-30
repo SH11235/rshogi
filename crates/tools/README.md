@@ -122,7 +122,7 @@ cargo run --release -p tools --bin shuffle_psv -- \
 | 目的 | 参照先 |
 |---|---|
 | MCTS 自己対局から HCPE3 教師を作る | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| PSV の評価値を付け直す | [rescore_psv](docs/rescore_psv.md) |
+| PSV の評価値を付け直す（値だけの ONNX にも対応） | [rescore_psv](docs/rescore_psv.md) |
 | 入玉局面を抽出し、評価値を差し替える | [psv_entered](docs/psv_entered.md) |
 | PSV や HCPE3 を DL 学習用の行に変換する | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | HCPE3 の方策と評価値に ONNX モデルの予測を混ぜる。詰み評価（絶対値が 30,000 以上）は保持する | [relabel_hcpe3](docs/relabel_hcpe3.md) |

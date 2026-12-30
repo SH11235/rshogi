@@ -878,9 +878,6 @@ python -m rshogi_dl.export \
 
 opset 18、batch 軸だけが動的な ONNX を書きます。書く前に次を検査し、合わなければ file を作りません。
 
-ONNX Runtime で使う場合は `--ort-fusion` で残差加算・正規化や BiasGELU の融合を適用できます。
-この出力は ONNX Runtime の拡張演算を使います。推論速度はモデル、batch 幅、実行環境に応じて確認してください。
-
 | 名前 | 型 | shape |
 | --- | --- | --- |
 | 入力 `tokens` | int64 (u8) | `[B, 96]` (`[B, W]`) |
@@ -904,6 +901,24 @@ ONNX Runtime で使う場合は `--ort-fusion` で残差加算・正規化や Bi
 | `rshogi.architecture` | `square-transformer-v1` (参考情報) |
 | `rshogi.model_config` | モデル構成の JSON (参考情報) |
 | `rshogi.training_status` | `validation-only` |
+
+`rescore_psv` で評価値を付け直すときは、上のコマンドに `--value-only` を追加できます。
+方策の計算を省き、出力は `output_value` だけになります。metadata には
+`rshogi.value_only=true` を記録し、`rshogi.policy_format` は付けません。
+DL USI エンジンや `--expand-output-dir` には両方の出力が必要です。
+
+- 最後の token から値を読むときは、最終層の Q、attention の出力、FFN、残差とその後の正規化を
+  その 1 行に絞ります。K・V とその入力の正規化、smolgen の符号生成までは全 token を使います。
+  smolgen の最終射影は共有の有無にかかわらず、最後の query に対応する重みだけを使います。
+- 連結 QKV、RoPE、`qk_norm`、相対位置・移動方向の bias、gate、post-norm、SwiGLU、
+  RMSNorm、`hl_gauss`、持駒の集約、入力畳み込みにも対応します。最終層が FFN だけなら FFN を 1 行に絞ります。
+- `value_mean_readout`、`value_square_channels`、`residual_conv_blocks`、
+  `ffn_depthwise_conv_kernel`、`loop_steps`、`nested_blocks` のいずれかが有効なら
+  encoder の全行を計算し、方策だけを省きます。
+
+ONNX Runtime で使う場合は `--ort-fusion` で残差加算・正規化や BiasGELU の融合を適用できます。
+`--value-only` と `qk_norm` を併用するときは、Q・K の正規化を誤って融合しないよう、LayerNorm を検出する処理を無効にします。
+この出力は ONNX Runtime の拡張演算を使います。推論速度はモデル、batch 幅、実行環境に応じて確認してください。
 
 ## 出力の照合
 
@@ -936,6 +951,7 @@ python -m unittest discover -s tests -t . -v
 | --- | --- |
 | `RSHOGI_ENCODE_BIN` | 標準入力の SFEN を token と合法手 label に変換する binary (`crates/rshogi-dl` の example `encode`) |
 | `RSHOGI_MODEL_PROBE_BIN` | ONNX を engine の推論経路で実行する binary (同 example `model_probe`)。ONNX Runtime の動的 library の指定は engine 側の設定に従う |
+| `RSHOGI_RESCORE_BIN` | `dlshogi-onnx` を有効にした `rescore_psv`。指定時に token 形式の両出力・値だけのモデルを CPU で比較 |
 | `RSHOGI_LEGACY_PROBE_BIN` | basic 専用の推論 example `evaluate`。旧 API の受理・拒否も検証する |
 | `RSHOGI_PSV_ENCODER_BIN` | `psv_to_dl_rows` の CPU 方策出力を Python で読み、HCPE3 の公開まで検証する |
 | `RSHOGI_DL_REQUIRE_INTEGRATION` | `1` にすると、必要な binary や cshogi が無いときに skip せず失敗させる (CI 用) |

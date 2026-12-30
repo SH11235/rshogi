@@ -42,6 +42,14 @@ class EngineContractTest(unittest.TestCase):
         result = self.run_model(model, **kwargs)
         self.assertNotEqual(result.returncode, 0, result.stdout)
 
+    def test_value_only_model_is_rejected_by_policy_consumers(self):
+        model = onnx.load_from_string(onnx_bytes(SquareTransformer(TEST_CONFIG), value_only=True))
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                result = self.run_model(model, legacy=legacy)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("output_policy", result.stderr)
+
     def test_missing_unknown_or_conflicting_token_metadata_is_rejected(self):
         for key, value in [('rshogi.input_format', None), ('rshogi.input_format', 'unknown'), ('rshogi.input_format', ''),
                            ('rshogi.policy_format', None), ('rshogi.value_format', 'black-score')]:

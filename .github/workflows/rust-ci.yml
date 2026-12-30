@@ -114,8 +114,8 @@ jobs:
             dl:
               - *workspace
               - *tools_lib
-              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}.rs'
-              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}/**'
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows,rescore_psv}.rs'
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows,rescore_psv}/**'
               - 'crates/rshogi-dl-usi/**'
               - 'python/rshogi-dl/**'
               - *docs
@@ -561,6 +561,7 @@ jobs:
       RSHOGI_MODEL_PROBE_BIN: ${{ github.workspace }}/target/debug/examples/model_probe
       RSHOGI_PSV_ENCODER_BIN: ${{ github.workspace }}/target/debug/psv_to_dl_rows
       RSHOGI_HCPE3_ENCODER_BIN: ${{ github.workspace }}/target/debug/hcpe3_to_dl_rows
+      RSHOGI_RESCORE_BIN: ${{ github.workspace }}/target/debug/rescore_psv
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -583,7 +584,7 @@ jobs:
         run: |
           cargo build -p rshogi-dl --features onnx --examples
           cargo test -p rshogi-dl --features onnx
-          cargo --config 'profile.dev.package.tools.opt-level=0' build -p tools --bin psv_to_hcpe3 --bin psv_to_hcpe3_policy --bin psv_to_dl_rows --bin hcpe3_to_dl_rows
+          cargo --config 'profile.dev.package.tools.opt-level=0' build -p tools --bin psv_to_hcpe3 --bin psv_to_hcpe3_policy --bin psv_to_dl_rows --bin hcpe3_to_dl_rows --bin rescore_psv
       - name: Check Python model, Rust ONNX connection and PSV policy streams
         env:
           SHOGI_DATA: ${{ runner.temp }}/shogi-data

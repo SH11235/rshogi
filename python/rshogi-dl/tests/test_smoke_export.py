@@ -264,6 +264,15 @@ class SmokeAndExportTest(unittest.TestCase):
         self.assertGreaterEqual(op_types.count("MatMul"), 2 * TEST_CONFIG.layers)
         self.assertEqual(op_types.count("Sigmoid"), 1)
 
+    def test_value_only_cli(self) -> None:
+        path = self.models / "value.onnx"
+        code, _, stderr = run_cli(
+            export.main,
+            ["--checkpoint", str(self.checkpoint_path), "--output", str(path), "--value-only"],
+        )
+        self.assertEqual(code, 0, stderr)
+        export.verify_onnx_bytes(path.read_bytes(), TEST_CONFIG, value_only=True)
+
     def test_verification_rejects_other_contracts(self) -> None:
         data = self.onnx_path.read_bytes()
         export.verify_onnx_bytes(data, TEST_CONFIG)

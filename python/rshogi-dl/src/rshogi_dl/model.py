@@ -421,6 +421,11 @@ class _Smolgen(nn.Module):
             nn.init.zeros_(self.project.weight)
 
     def forward(self, x: torch.Tensor, projection: nn.Linear | None = None) -> torch.Tensor:
+        codes = self._codes(x)
+        project = self.project if projection is None else projection
+        return project(codes).reshape(-1, self.heads, self.token_count, self.token_count)
+
+    def _codes(self, x: torch.Tensor) -> torch.Tensor:
         flat = self.compress(x).reshape(-1, self.hidden.in_features)
         hidden = functional.silu(self.hidden(flat))
         if self.hidden_norm is not None:
@@ -428,10 +433,7 @@ class _Smolgen(nn.Module):
         codes = functional.silu(self.generate(hidden))
         if self.generate_norm is not None:
             codes = self.generate_norm(codes)
-        project = self.project if projection is None else projection
-        return project(codes.reshape(-1, self.heads, self.codes)).reshape(
-            -1, self.heads, self.token_count, self.token_count,
-        )
+        return codes.reshape(-1, self.heads, self.codes)
 
 
 class SelfAttention(nn.Module):
@@ -1018,6 +1020,9 @@ class SquareTransformer(nn.Module):
         tokens = rows[:, :TOKEN_COUNT].long()
         if self.whole_board_embedding is not None:
             return self(tokens)
+        return self._readout(self._run_blocks(self._embed_rows(rows, tokens)), tokens)
+
+    def _embed_rows(self, rows: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:
         offset = TOKEN_COUNT
         position = squares = None
         if self.config.position_features:
@@ -1025,8 +1030,7 @@ class SquareTransformer(nn.Module):
             offset += token_features.POSITION_FEATURES
         if self.config.attack_features:
             squares = rows[:, offset:].reshape(-1, SQUARE_COUNT, token_features.SQUARE_FEATURES)
-        x = self._finish_embedding(self._embed_features(tokens, position, squares), tokens)
-        return self._readout(self._run_blocks(x), tokens)
+        return self._finish_embedding(self._embed_features(tokens, position, squares), tokens)
 
     def policy_progress_parameter(self) -> nn.Parameter:
         """方策の更新回数を読む重み。"""
@@ -1052,12 +1056,14 @@ class SquareTransformer(nn.Module):
 
     def _readout(self, x: torch.Tensor, tokens: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         policy = self._policy_logits(x, tokens)
-        value = self._value_logits(x)
+        return policy, self._decode_value(self._value_logits(x))
+
+    def _decode_value(self, value: torch.Tensor) -> torch.Tensor:
         if self.config.hl_gauss:
             centers = (torch.arange(81, device=value.device, dtype=torch.float32) + 0.5) / 81
             probability = (value.float().softmax(dim=-1) * centers).sum(dim=-1, keepdim=True)
             value = probability.log() - (1 - probability).log()
-        return policy, value
+        return value
 
     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``tokens`` は int64 の ``[B, 96]``。``([B, 2187] policy logit, [B, 1] value logit)`` を返す。"""
