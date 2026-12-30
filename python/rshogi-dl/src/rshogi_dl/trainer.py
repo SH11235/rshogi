@@ -51,6 +51,8 @@ from .trainer_checkpoint import (
     validate_scaler_state,
 )
 
+# AdamW の状態は更新回数を FP32 で数えるので、整数を正確に表せる範囲に限る。
+_MAX_STEPS = 1 << 24
 _OPTIONAL_SETTINGS = {
     "gradient_accumulation_steps": 1,
     "policy_loss_weight": 1.0,
@@ -167,13 +169,13 @@ class TrainerConfig:
 
     def __post_init__(self) -> None:
         limits = {
-            "max_steps": (1, 10_000_000), "batch_size": (1, 4096), "seed": (0, 2**63 - 1),
+            "max_steps": (1, _MAX_STEPS), "batch_size": (1, 4096), "seed": (0, 2**63 - 1),
             "gradient_accumulation_steps": (1, 64),
             "threads": (1, 256), "validation_batches": (0, 1_000_000),
-            "warmup_steps": (0, 9_999_999), "cosine_end_step": (0, 10_000_000),
-            "linear_decay_start_step": (0, 9_999_999), "linear_decay_end_step": (0, 10_000_000),
-            "checkpoint_every": (0, 10_000_000), "log_every": (1, 1_000_000),
-            "weight_average_start_step": (1, 10_000_000), "weight_average_every": (1, 10_000_000),
+            "warmup_steps": (0, _MAX_STEPS - 1), "cosine_end_step": (0, _MAX_STEPS),
+            "linear_decay_start_step": (0, _MAX_STEPS - 1), "linear_decay_end_step": (0, _MAX_STEPS),
+            "checkpoint_every": (0, _MAX_STEPS), "log_every": (1, 1_000_000),
+            "weight_average_start_step": (1, _MAX_STEPS), "weight_average_every": (1, _MAX_STEPS),
             "max_game_ply": (1, 100_000),
         }
         for name, (low, high) in limits.items():
@@ -251,8 +253,8 @@ class TrainerConfig:
             if type(entry) not in (tuple, list) or len(entry) != 2:
                 raise ValueError("learning rate steps require STEP:RATE")
             step, rate = entry
-            if type(step) is not int or not previous_step < step < 10_000_000:
-                raise ValueError("learning rate steps must be strictly increasing in 1..9999999")
+            if type(step) is not int or not previous_step < step < _MAX_STEPS:
+                raise ValueError(f"learning rate steps must be strictly increasing in 1..{_MAX_STEPS - 1}")
             if type(rate) not in (int, float) or not 0 < rate < previous_rate:
                 raise ValueError("scheduled learning rates must be positive and strictly decreasing")
             steps.append((step, float(rate)))

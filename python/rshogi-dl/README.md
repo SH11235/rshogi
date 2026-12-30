@@ -504,7 +504,7 @@ python -m rshogi_dl.trainer \
 
 | option | 内容・既定値 |
 | --- | --- |
-| `--max-steps` | 必須。有限のbatch更新試行数。AMPでskipした試行も数える |
+| `--max-steps` | 必須。batch の更新試行数。1..16,777,216。AMPでskipした試行も数える |
 | `--batch-size` | 1更新試行あたりの行数。1..4096、既定128。epoch末尾の小さいbatchも使用 |
 | `--gradient-accumulation-steps` | 1更新試行あたりのmicro-batch数。1..64、既定1。`--batch-size` を割り切る値。例えば4096行を16分割すると256行ずつ順逆伝播する |
 | `--config` | モデルのプリセット。`initial` または `test` |
