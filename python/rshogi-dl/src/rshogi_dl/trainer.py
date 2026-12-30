@@ -167,18 +167,21 @@ class TrainerConfig:
 
     def __post_init__(self) -> None:
         limits = {
-            "max_steps": (1, 10_000_000), "batch_size": (1, 4096), "seed": (0, 2**63 - 1),
+            "max_steps": (1, None), "batch_size": (1, 4096), "seed": (0, 2**63 - 1),
             "gradient_accumulation_steps": (1, 64),
             "threads": (1, 256), "validation_batches": (0, 1_000_000),
-            "warmup_steps": (0, 9_999_999), "cosine_end_step": (0, 10_000_000),
-            "linear_decay_start_step": (0, 9_999_999), "linear_decay_end_step": (0, 10_000_000),
-            "checkpoint_every": (0, 10_000_000), "log_every": (1, 1_000_000),
-            "weight_average_start_step": (1, 10_000_000), "weight_average_every": (1, 10_000_000),
+            "warmup_steps": (0, None), "cosine_end_step": (0, None),
+            "linear_decay_start_step": (0, None), "linear_decay_end_step": (0, None),
+            "checkpoint_every": (0, None), "log_every": (1, 1_000_000),
+            "weight_average_start_step": (1, None), "weight_average_every": (1, None),
             "max_game_ply": (1, 100_000),
         }
         for name, (low, high) in limits.items():
             value = getattr(self, name)
-            if type(value) is not int or not low <= value <= high:
+            if high is None:
+                if type(value) is not int or value < low:
+                    raise ValueError(f"{name} must be an integer greater than or equal to {low}")
+            elif type(value) is not int or not low <= value <= high:
                 raise ValueError(f"{name} must be an integer in {low}..{high}")
         if self.entering_king_rule not in token_features.ENTERING_KING_RULES:
             raise ValueError(f"entering_king_rule must be one of {sorted(token_features.ENTERING_KING_RULES)}")
@@ -251,8 +254,8 @@ class TrainerConfig:
             if type(entry) not in (tuple, list) or len(entry) != 2:
                 raise ValueError("learning rate steps require STEP:RATE")
             step, rate = entry
-            if type(step) is not int or not previous_step < step < 10_000_000:
-                raise ValueError("learning rate steps must be strictly increasing in 1..9999999")
+            if type(step) is not int or step <= previous_step:
+                raise ValueError("learning rate steps must be strictly increasing positive integers")
             if type(rate) not in (int, float) or not 0 < rate < previous_rate:
                 raise ValueError("scheduled learning rates must be positive and strictly decreasing")
             steps.append((step, float(rate)))
@@ -1714,7 +1717,9 @@ def run_training(
             optimizer.zero_grad(set_to_none=True)
             del graph
         _update_progress(optimizer, model, progress)
-        if progress["step"] > initial_step and progress["optimizer_updates"] == initial_updates:
+        # AdamW と NAdam の step は FP32 なので、1 << 24 から先は更新しても増えない。
+        counter_can_advance = isinstance(optimizer, TrainerSGD) or initial_updates < (1 << 24)
+        if counter_can_advance and progress["step"] > initial_step and progress["optimizer_updates"] == initial_updates:
             raise TrainingError("no optimizer update completed in this segment")
         if not bool(finite.item()) or not _model_is_finite(model):
             raise TrainingError("final loss or model parameters are non-finite")

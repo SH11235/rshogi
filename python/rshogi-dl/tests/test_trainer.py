@@ -44,6 +44,24 @@ from .test_psv_stream import psv_fixture
 
 
 class TrainerConfigTest(unittest.TestCase):
+    def test_large_update_counts_and_minimums(self) -> None:
+        limit = 100_000_000
+        config = TrainerConfig(
+            max_steps=limit, warmup_steps=limit - 1, cosine_end_step=limit, checkpoint_every=limit,
+            weight_average="swa", weight_average_start_step=limit, weight_average_every=limit,
+        )
+        replace(config, cosine_end_step=0, linear_decay_start_step=limit - 1, linear_decay_end_step=limit)
+        replace(config, cosine_end_step=0, learning_rate_steps=((limit - 1, 1e-4),))
+        for name in ("max_steps", "warmup_steps", "cosine_end_step", "linear_decay_start_step",
+                     "linear_decay_end_step", "checkpoint_every", "weight_average_start_step", "weight_average_every"):
+            minimum = int(name in ("max_steps", "weight_average_start_step", "weight_average_every"))
+            for value in (minimum - 1, True, 1.0):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, f"{name} must be an integer"):
+                    replace(config, **{name: value})
+        for step in (0, True, 1.0):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "strictly increasing positive integers"):
+                TrainerConfig(max_steps=limit, learning_rate_steps=((step, 1e-4),))
+
     def test_default_config_dict_keys(self) -> None:
         self.assertEqual(set(_config_dict(TrainerConfig(max_steps=1))), {
             "attention_backend", "batch_size", "checkpoint_every", "compile_mode", "deterministic",
@@ -1426,6 +1444,51 @@ class TrainerTest(unittest.TestCase):
         for field, value in (("max_steps", 0), ("max_steps", True), ("batch_size", 0), ("learning_rate", float("nan")), ("device", "other"), ("precision", "fp16")):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 replace(self.config, **{field: value})
+
+    def long_checkpoint(self, name, config, step):
+        self.run_training(name, replace(
+            config, max_steps=1, checkpoint_every=0, checkpoint_keep_latest=None, checkpoint_pin_steps=(),
+        ))
+        saved = load_resume(self.root / name / "resume-final.pt")
+        saved["trainer_config"]["max_steps"] = step
+        saved["progress"].update(
+            step=step, optimizer_updates=step, policy_optimizer_updates=step, epoch=step, samples_seen=5 * step,
+        )
+        optimizer = saved["optimizer_state"]
+        for state in optimizer.get("adamw", optimizer)["state"].values():
+            state["step"].fill_(step)
+        path = self.root / f"{name}.pt"
+        torch.save(saved, path)
+        return path
+
+    def test_resume_twice_with_saturated_adamw_step(self) -> None:
+        step = 1 << 24
+        config = replace(self.config, batch_size=5, max_steps=step + 3)
+        checkpoint = self.long_checkpoint("start", config, step)
+        for name, end in (("first", step + 3), ("second", step + 5)):
+            before = load_resume(checkpoint)["model_state"]
+            self.run_training(name, replace(config, max_steps=end), resume=checkpoint)
+            checkpoint = self.root / name / "resume-final.pt"
+            saved = load_resume(checkpoint)
+            self.assertEqual(saved["progress"]["step"], end)
+            self.assertTrue(any(not torch.equal(value, saved["model_state"][key]) for key, value in before.items()))
+            self.assertEqual({state["step"].item() for state in saved["optimizer_state"]["state"].values()}, {step})
+
+    def test_linear_decay_and_retention_across_ten_million(self) -> None:
+        config = replace(
+            self.config, batch_size=5, max_steps=10_000_003, log_every=1, checkpoint_every=1,
+            checkpoint_keep_latest=1, checkpoint_pin_steps=(9_999_999, 10_000_001),
+            linear_decay_start_step=9_999_999, linear_decay_end_step=10_000_003,
+        )
+        checkpoint = self.long_checkpoint("start", config, 9_999_998)
+        self.run_training("long", config, resume=checkpoint)
+        run = self.root / "long"
+        events = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([e["step"] for e in events], list(range(9_999_999, 10_000_004)))
+        self.assertEqual([e["learning_rate"] / config.learning_rate for e in events], [1, 1, .75, .5, .25])
+        self.assertEqual(sorted(path.name for path in run.glob("resume*.pt")), [
+            "resume-0009999999.pt", "resume-0010000001.pt", "resume-0010000002.pt", "resume-final.pt",
+        ])
 
     def test_checkpoint_retention_preserves_latest_and_pinned_steps_across_resume(self) -> None:
         config = replace(

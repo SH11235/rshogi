@@ -504,7 +504,7 @@ python -m rshogi_dl.trainer \
 
 | option | 内容・既定値 |
 | --- | --- |
-| `--max-steps` | 必須。有限のbatch更新試行数。AMPでskipした試行も数える |
+| `--max-steps` | 必須。batch の更新試行数。1 以上の整数。AMPでskipした試行も数える |
 | `--batch-size` | 1更新試行あたりの行数。1..4096、既定128。epoch末尾の小さいbatchも使用 |
 | `--gradient-accumulation-steps` | 1更新試行あたりのmicro-batch数。1..64、既定1。`--batch-size` を割り切る値。例えば4096行を16分割すると256行ずつ順逆伝播する |
 | `--config` | モデルのプリセット。`initial` または `test` |
@@ -628,7 +628,7 @@ packed attention や norm の融合、およびそれらに依存するオプシ
 
 warmup・cosine・線形減衰の回数は、再開前のバッチも含めて数える。warmup なしの場合、cosine 減衰は最初のバッチから適用する。CUDA Graph で学習率を連続変更する場合は AdamW か `batched-muon` を使う。このとき `batched-muon` は学習率を device 上の値として掛けるため、warmup・cosine・線形減衰を指定しない実行とは Muon の更新の丸めがわずかに異なる。
 
-順序は dataset の行順で、暗黙の shuffle はしません。epoch 末尾から先頭に戻り、設定した optimizer と一定の learning rate で更新します。`metrics.jsonl` には loss、実 optimizer 更新数、policy head の更新数、AMP skip 数、epoch と sample cursor を記録します。policy のない batch では policy head の更新数は増えません。毎 step の全 parameter コピーや CPU への loss 同期は行いません。出力先は最初から `$SHOGI_DATA/runs/rshogi-dl/` 配下の新規 directory で、既存 run や checkpoint を上書き・削除しません。
+順序は dataset の行順で、暗黙の shuffle はしません。epoch 末尾から先頭に戻り、設定した optimizer と一定の learning rate で更新します。`metrics.jsonl` には loss、実 optimizer 更新数、policy head の更新数、AMP skip 数、epoch と sample cursor を記録します。policy のない batch では policy head の更新数は増えません。SGD 以外の optimizer では、2 つの更新数は 16,777,216 で頭打ちになり、超えた分は AMP skip 数に加わります。学習と `step` には影響しません。毎 step の全 parameter コピーや CPU への loss 同期は行いません。出力先は最初から `$SHOGI_DATA/runs/rshogi-dl/` 配下の新規 directory で、既存 run や checkpoint を上書き・削除しません。
 
 残差畳み込みだけを使う場合は、たとえば `{"layers":0,"width":32,"heads":1,"ffn_width":1,"residual_conv_blocks":4}` と指定します。
 `layers=0` では `heads` と `ffn_width` を 1 に固定し、`norm`、`norm_placement`、`norm_epsilon`、`residual_depth_scaling`、`ffn_activation` は既定値を使います。モデルの attention 用の設定や `--compile-ffn`、`--compile-attention` は使えません。
