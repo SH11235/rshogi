@@ -523,8 +523,9 @@ mod tests {
                 Ok(!std::mem::take(&mut skip))
             })
             .unwrap();
+            let hits = cache.hits;
             cache.save(dir.path()).unwrap();
-            (cache.hits, journal)
+            (hits, journal)
         };
         assert_eq!(read(false).0, 0);
         std::fs::write(&path, [first.clone(), second.clone()].concat()).unwrap();
