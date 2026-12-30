@@ -124,7 +124,7 @@ cargo run --release -p tools --bin shuffle_psv -- \
 | 通过 MCTS 自对弈生成 HCPE3 训练数据 | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
 | 重新评估 PSV 中的局面（支持仅输出价值的 ONNX 模型） | [rescore_psv](docs/rescore_psv.md) |
 | 提取入玉局面并替换评估值 | [psv_entered](docs/psv_entered.md) |
-| 将 PSV 或 HCPE3 转换为 DL 训练样本 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
+| 将 PSV 或 HCPE3 转换为 DL 训练样本 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md)<br>使用 `--phase-timing` 查看 PSV 策略标注各阶段的耗时 |
 | 将 ONNX 模型的预测融入 HCPE3 的策略和评估值，保留将死评分（绝对值大于或等于 30,000） | [relabel_hcpe3](docs/relabel_hcpe3.md) |
 | 查看训练数据追加流程 | [训练数据追加流水线](docs/training_data_pipeline.md) |
 

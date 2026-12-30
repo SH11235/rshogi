@@ -45,6 +45,16 @@ target/release/psv_to_dl_rows --score-label single \
 | `--tensorrt-workspace-mib N` | — | ビルダーのワークスペース上限（1 MiB 以上、バイト数が `usize` に収まる範囲）。`--tensorrt` が必要 |
 | `--dump-hcpe3 PATH` | — | 方策付きの `.hcpe3` を保存する。`--model` と入力ファイル 1 個が必要。標準入力は不可 |
 | `--confirm-dump` | off | 保存前に標準入力からの確認を待つ。`--dump-hcpe3` が必要 |
+| `--phase-timing` | off | 入力ごとに処理時間と待ち時間を標準エラーに出す。`--model` が必要 |
+
+ファイル入力では `--read-rows` 行分の領域を最大 3 組使い、読み取りと前処理、推論、出力を並行して行います。
+標準入力は 1 組を使い、出力を次の読み取りで待たせません。行の並列処理には Rayon の設定が適用されます。
+
+`--phase-timing` の `[phase timing]` には、復号・合法手生成・モデル入力作成を含む `read`、
+推論の `run`、上位手選択・行の組み立て・書き込みの `write` が表示されます。
+割合の分母は 3 段の処理時間の合計です。各段は時間が重なるため、合計は経過時間と異なります。
+`read_wait`、`run_wait`、`write_wait` はそれぞれの段でバッファの受け渡しなどにかかった時間です。
+入力待ちは `read`、出力先への書き込み待ちは `write` に含みます。最後の flush と HCPE3 の公開は計測外です。
 
 ## ラベルと勝率
 

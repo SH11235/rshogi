@@ -18,7 +18,7 @@ use {
         psv_policy::{
             PolicyGame,
             conversion::{Archive, ArchiveSource, Labeling, ModelArgs, open_psv},
-            decode_row,
+            pipeline,
         },
     },
 };
@@ -64,6 +64,10 @@ struct Args {
     #[cfg(feature = "dlshogi-onnx")]
     #[arg(long, requires = "dump_hcpe3")]
     confirm_dump: bool,
+    /// 方策付けの各段の処理時間と待ち時間を標準エラーへ出す。
+    #[cfg(feature = "dlshogi-onnx")]
+    #[arg(long, requires = "model")]
+    phase_timing: bool,
     /// 指定順に読む PSV。- は標準入力を表す。
     #[arg(required = true, value_name = "PSV")]
     inputs: Vec<PathBuf>,
@@ -116,7 +120,7 @@ fn stream(
     Ok(())
 }
 
-fn run(args: &Args, mut stdin: impl BufRead, mut output: impl Write) -> Result<()> {
+fn run(args: &Args, mut stdin: impl BufRead + Send, mut output: impl Write) -> Result<()> {
     ensure!((0.0..=1.0).contains(&args.value_eval_weight), "局面評価の重みは 0.0〜1.0");
     ensure!(
         args.value_eval_scale.is_finite() && args.value_eval_scale > 0.0,
@@ -198,7 +202,7 @@ fn write_policy(
 
 #[cfg(feature = "dlshogi-onnx")]
 fn stream_policy(
-    input: &mut impl BufRead,
+    input: &mut (impl BufRead + Send),
     output: &mut impl Write,
     args: &Args,
     source: &ArchiveSource<'_>,
@@ -206,51 +210,19 @@ fn stream_policy(
     labeling: &mut Labeling,
     mut archive: Option<&mut Archive>,
 ) -> Result<u64> {
-    let width =
-        count.map_or(labeling.read_rows, |count| count.min(labeling.read_rows as u64) as usize);
-    let mut positions = Vec::new();
-    let mut targets = Vec::new();
-    let mut values = Vec::new();
-    let mut plies = Vec::new();
-    let mut processed = 0;
-    while count.is_none_or(|count| processed < count) {
-        targets.clear();
-        values.clear();
-        plies.clear();
-        let limit = count.map_or(width, |count| (count - processed).min(width as u64) as usize);
-        for offset in 0..limit {
-            if count.is_none() && input.fill_buf()?.is_empty() {
-                break;
-            }
-            if offset >= positions.len() {
-                positions.push(Position::new());
-            }
-            let row_number = source.start_row + processed + offset as u64;
-            let row = tools::psv_policy::conversion::read_row(input, row_number, source.path)?;
-            let target =
-                decode_row(&mut positions[offset], row_number, row, args.score_label, None)?;
-            let value = value_target(
-                row.game_result,
-                target.score(),
-                args.value_eval_weight,
-                args.value_eval_scale,
-            );
-            targets.push(target);
-            values.push(value);
-            plies.push(row.game_ply);
-        }
-        if targets.is_empty() {
-            break;
-        }
-        let positions = &positions[..targets.len()];
-        let policies = labeling.labeler.label_batch(positions, &targets)?;
-        for (((position, value), ply), policy) in
-            positions.iter().zip(&values).zip(&plies).zip(policies)
-        {
+    pipeline::stream(
+        input,
+        source,
+        count,
+        labeling,
+        args.phase_timing,
+        |position, row, score, policy| {
+            let value =
+                value_target(row.game_result, score, args.value_eval_weight, args.value_eval_scale);
             output.write_all(&encode(position)?)?;
             output.write_all(&value.to_le_bytes())?;
             if args.with_ply {
-                output.write_all(&ply.to_le_bytes())?;
+                output.write_all(&row.game_ply.to_le_bytes())?;
             }
             write_policy(output, position, policy)?;
             if let Some((game, _)) = policy
@@ -258,16 +230,15 @@ fn stream_policy(
             {
                 archive.write(game)?;
             }
-        }
-        processed += targets.len() as u64;
-    }
-    Ok(processed)
+            Ok(())
+        },
+    )
 }
 
 #[cfg(feature = "dlshogi-onnx")]
 fn run_policy<L: std::borrow::BorrowMut<Labeling>>(
     args: &Args,
-    mut stdin: impl BufRead,
+    mut stdin: impl BufRead + Send,
     mut output: impl Write,
     load: impl FnOnce(bool) -> Result<L>,
 ) -> Result<()> {
@@ -348,7 +319,7 @@ fn run_policy<L: std::borrow::BorrowMut<Labeling>>(
 fn main() -> Result<()> {
     run(
         &Args::parse(),
-        io::stdin().lock(),
+        BufReader::new(io::stdin()),
         BufWriter::with_capacity(BUFFER_SIZE, io::stdout().lock()),
     )
 }
@@ -710,3 +681,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "dlshogi-onnx"))]
+#[path = "psv_to_dl_rows/policy_tests.rs"]
+mod policy_tests;

@@ -81,7 +81,7 @@
 
 | ツール | 用途 |
 |---|---|
-| [`psv_to_dl_rows`](psv_to_dl_rows.md) | PSV から価値の学習行を作り、必要に応じて ONNX モデルの方策を加える |
+| [`psv_to_dl_rows`](psv_to_dl_rows.md) | PSV から価値の学習行を作り、ONNX モデルの方策を加えられる。`--phase-timing` で各段の時間を表示 |
 | [`hcpe3_to_dl_rows`](hcpe3_to_dl_rows.md) | HCPE3 を再生し、候補手ごとの訪問数を含む方策・価値の学習行を作る |
 | [`relabel_hcpe3`](relabel_hcpe3.md) | HCPE3 の方策と評価値に ONNX モデルの予測を混ぜる。詰み評価（絶対値が 30,000 以上）は保持する |
 | [`hcpe3_fit_eval_scale`](hcpe3_fit_eval_scale.md) | HCPE3 の原本ごとに評価値を期待得点（引き分けは 0.5）に換算する尺度を推定する |
