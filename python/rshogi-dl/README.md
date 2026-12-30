@@ -186,6 +186,8 @@ trainer に `--save-input-state` を指定すると、checkpoint ごとに乱数
 任意の `value_eval_weight`（0〜1、既定0）を設定すると、手番側の対局結果と
 局面評価から換算した勝率を混合します。重み0.333では対局結果の係数が0.667です。
 `value_eval_scale`（既定0.0013226）は評価値に掛ける sigmoid の係数です。
+`archives` の各要素でも `value_eval_weight` と `value_eval_scale` を個別に指定でき、
+省略したキーは manifest 全体の設定を引き継ぎます。対局結果のない原本は `"value_eval_weight": 1` で評価値だけを使えます。
 `policy_temperature`（既定1）は訪問数の `1 / temperature` 乗を正規化します。
 0を指定すると訪問数が最大の候補を1手選び、同数の場合は記録順の先頭を選びます。
 `auxiliary_targets`（既定 false）を true にすると、変換ツールに `--auxiliary-targets` を渡し、

@@ -6,6 +6,7 @@ import io
 from itertools import islice
 import json
 import lzma
+import math
 import os
 from pathlib import Path
 import random
@@ -222,6 +223,100 @@ class Hcpe3StreamTest(unittest.TestCase):
             manifest.write_text(json.dumps(dict(config, auxiliary_targets=1)))
             with self.assertRaisesRegex(DatasetError, "auxiliary_targets must be a boolean"):
                 hcpe3_dataset_info(manifest)
+
+    def test_archive_value_settings_and_resume(self):
+        with artifact_tempdir() as temporary:
+            root = Path(temporary)
+            encoder = _encoder(root, (
+                "import math, struct\n"
+                "if '--help' in sys.argv:\n"
+                "    print('--skip-games N')\n"
+                "    sys.exit(0)\n"
+                "def option(key, default):\n"
+                "    return sys.argv[sys.argv.index(key) + 1] if key in sys.argv else default\n"
+                "weight = float(option('--value-eval-weight', 0))\n"
+                "scale = float(option('--value-eval-scale', 0))\n"
+                "start = int(option('--skip-games', 0))\n"
+                "out = sys.stdout.buffer\n"
+                "out.write(b'RSDLHC02' if weight else b'RSDLHC01')\n"
+                "for label in Path(sys.argv[-1]).read_bytes()[start:]:\n"
+                "    value = 1 - weight + weight / (1 + math.exp(-scale * label))\n"
+                f"    out.write(struct.pack('<32sHHH{TOKEN_COUNT}sHHH', bytes([label])*32, 1, 1, 0, "
+                f"{bytes(empty_board_tokens())!r}, label, 1, 1))\n"
+                "    out.write(struct.pack('<f', value) if weight else bytes([2]))\n"
+                "    out.write(struct.pack('<HHH', label, label, 5))\n"
+            ))
+            manifest = root / "input.json"
+            archives = []
+            for first in (10, 20):
+                path = root / f"{first}.hcpe3"
+                path.write_bytes(bytes(range(first, first + 10)))
+                archives.append(dict(_identity(path), size=10))
+            config = {
+                "format": FORMAT, "encoder": str(encoder), "encoder_sha256": _identity(encoder)["sha256"],
+                "archives": archives, "protected_tokens": None, "heldout_modulus": 0, "seed": 42,
+                "value_eval_weight": 0, "value_eval_scale": 0.02,
+            }
+
+            def rows(**kwargs):
+                return [(label, value) for batch in iter_hcpe3_batches(manifest, 4, **kwargs)
+                        for label, value in zip(batch.legal_index[:, 0].tolist(), batch.value.tolist())]
+
+            archives[1]["value_eval_weight"] = 1
+            for interleave in (1, 2):
+                manifest.write_text(json.dumps(dict(config, interleave_archives=interleave)))
+                self.assertCountEqual(rows(), [
+                    (i, 1.0 if i < 20 else torch.tensor(1 / (1 + math.exp(-0.02 * i)), dtype=torch.float32).item())
+                    for i in range(10, 30)
+                ])
+            manifest.write_text(json.dumps(dict(config, archive_rows=[10, 10], shuffle_buffer_rows=5)))
+            marks = hcpe3_stream.InputStateMarks([6])
+            full = rows(marks=marks)
+            state = marks.capture(6)
+            self.assertTrue(state.mixed_values)
+            self.assertTrue(any(0 < row.value < 1 for row in state.buffer))
+            saved = hcpe3_stream.save_input_state(root / "state", state)
+            with _record_children() as children:
+                self.assertEqual(rows(start_row=6, state=hcpe3_stream.load_input_state(saved)), full[6:])
+            self.assertTrue(any("--skip-games" in child.args for child in children))
+
+            archives[0]["value_eval_weight"] = 0
+            del archives[1]["value_eval_weight"]
+            archives[1]["value_eval_scale"] = 0.04
+            manifest.write_text(json.dumps(dict(config, value_eval_weight=0.5)))
+            for label, value in rows():
+                expected = 1 if label < 20 else 0.5 + 0.5 / (1 + math.exp(-0.04 * label))
+                self.assertAlmostEqual(value, expected)
+
+    def test_archive_value_validation(self):
+        manifest, config = self._mix()
+        entry = config["archives"][0]
+        for key, value in (
+            ("value_eval_weight", -0.1), ("value_eval_weight", 1.1), ("value_eval_weight", True),
+            ("value_eval_scale", 0), ("value_eval_scale", math.inf), ("unknown", 1),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(DatasetError):
+                config["archives"][0] = dict(entry, **{key: value})
+                manifest.write_text(json.dumps(config))
+                hcpe3_dataset_info(manifest)
+
+    def test_manifest_without_archive_value_settings(self):
+        manifest, config = self._mix()
+        manifest.write_text(json.dumps(config))
+        signatures = [list(hcpe3_stream._signature(Path(entry["path"]))) for entry in config["archives"]]
+        content = sha256(manifest.read_bytes()).hexdigest()
+        fingerprint = sha256(json.dumps([content, signatures]).encode()).hexdigest()
+        marks = hcpe3_stream.InputStateMarks([2])
+        batch, = iter_hcpe3_batches(manifest, 8, expected_fingerprint=fingerprint, marks=marks)
+        self.assertEqual(batch.legal_index[:, 0].tolist(), [17, 47, 48, 49, 51, 50])
+        self.assertEqual(batch.value.tolist(), [1.0] * 6)
+        state = marks.capture(2)
+        self.assertEqual(state.fingerprint, fingerprint)
+        # 一時ファイルのパスと stat に依存する部分だけを固定する。
+        state = dataclasses.replace(state, fingerprint="0" * 64)
+        saved = hcpe3_stream.save_input_state(manifest.parent / "state", state)
+        self.assertEqual(sha256(saved.read_bytes()).hexdigest(),
+                         "893f2b0869c0a01b524b7fbcbf1b2db405b6cd0fa38733e91374e15989fc7b4c")
 
     def test_proportional_mix_validation(self):
         manifest, config = self._mix()

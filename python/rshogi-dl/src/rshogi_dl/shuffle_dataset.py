@@ -137,13 +137,13 @@ def _archive_source(encoder, archive, config, protected, protected_games, identi
         finally:
             frames.close()
 
-    return _Source(identity, records, archive[2][2], "train-visits", "train", "unknown")
+    return _Source(identity, records, archive.signature[2], "train-visits", "train", "unknown")
 
 
 def _manifest_sources(path: Path):
     _, encoder, config, archives, tokens, games, _, fingerprint = hcpe3_stream._manifest(path)
     for archive in archives:
-        identity = {"type": "hcpe3-manifest", "manifest": fingerprint, "path": str(archive[0])}
+        identity = {"type": "hcpe3-manifest", "manifest": fingerprint, "path": str(archive.path)}
         yield _archive_source(encoder, archive, config, tokens, games, identity)
 
 
@@ -172,7 +172,8 @@ def _sources(paths, encoder, value_eval_weight, value_eval_scale, policy_tempera
             digest = saved["sha256"] if saved is not None else sharded._hash(path)
             identity = {"type": "hcpe3", "path": str(path), "sha256": digest,
                         "signature": list(signature), "encoder": list(encoder_identity), "settings": raw_config}
-            sources = (_archive_source(encoder, (path, digest, signature), raw_config, set(), set(), identity),)
+            archive = hcpe3_stream._Archive(path, digest, signature, value_eval_weight, value_eval_scale)
+            sources = (_archive_source(encoder, archive, raw_config, set(), set(), identity),)
         elif path.suffix == ".json":
             sources = _manifest_sources(path)
         else:
