@@ -130,6 +130,7 @@ class TrainerConfig:
     tile_packed_attention_forward: bool = False
     fuse_attention_residual_norm: bool = False
     fuse_final_residual_norm: bool = False
+    fuse_smolgen_projection: bool = False
     fuse_packed_qkv_bias_gradient: bool = False
     fuse_ffn_expand_bias_gradient: bool = False
     tile_packed_attention_short_key_first: bool = False
@@ -192,7 +193,7 @@ class TrainerConfig:
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
             "fuse_muon_symmetric_polynomial",
             "tile_packed_attention_forward", "fuse_attention_residual_norm", "fuse_final_residual_norm",
-            "fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient",
+            "fuse_smolgen_projection", "fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient",
             "tile_packed_attention_short_key_first", "lookup_ffn_gelu_derivative",
         ):
             if type(getattr(self, name)) is not bool:
@@ -335,6 +336,8 @@ class TrainerConfig:
             raise ValueError("tile_packed_attention_short_key_first requires tile_packed_attention_backward")
         if self.tile_packed_attention_forward and not self.fuse_packed_attention:
             raise ValueError("tile_packed_attention_forward requires fuse_packed_attention")
+        if self.fuse_smolgen_projection and (not self.compile_attention or self.fuse_packed_qkv_bias_gradient):
+            raise ValueError("fuse_smolgen_projection requires compile_attention without fuse_packed_qkv_bias_gradient")
         if self.fuse_packed_qkv_bias_gradient and not (
             self.tile_packed_attention_forward and self.tile_packed_attention_backward
             and self.fuse_ffn_residual_norm and self.compile_attention
@@ -407,7 +410,8 @@ def _config_dict(config: TrainerConfig) -> dict:
                  "fuse_packed_attention", "fuse_packed_attention_backward",
                  "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
                  "fuse_muon_symmetric_polynomial", "tile_packed_attention_forward", "fuse_attention_residual_norm",
-                 "fuse_final_residual_norm", "fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient",
+                 "fuse_final_residual_norm", "fuse_smolgen_projection",
+                 "fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient",
                  "tile_packed_attention_short_key_first", "lookup_ffn_gelu_derivative"):
         if not payload[name]:
             del payload[name]
@@ -665,7 +669,7 @@ def _validate_resume(payload, config, model_config, datasets, *, branch=False) -
             "fuse_ffn_residual_norm_backward", "tile_packed_attention_backward",
             "fuse_muon_symmetric_polynomial",
             "tile_packed_attention_forward", "fuse_attention_residual_norm", "fuse_final_residual_norm",
-            "fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient",
+            "fuse_smolgen_projection", "fuse_packed_qkv_bias_gradient", "fuse_ffn_expand_bias_gradient",
             "tile_packed_attention_short_key_first", "lookup_ffn_gelu_derivative",
         }
         saved_config = payload["trainer_config"]
@@ -1028,6 +1032,8 @@ def _resolved_execution(model: ModelConfig, config: TrainerConfig, optimizer) ->
     } if model.layers else {}
     if model.residual_conv_blocks:
         result["residual_conv_compiled"] = config.compile_residual_conv
+    if config.fuse_smolgen_projection:
+        result["smolgen_projection"] = "joint-qkv"
     if model.norm_placement == "post":
         result["ffn_residual_norm"] = norm
     if model.nested_blocks:
@@ -1099,6 +1105,8 @@ def run_training(
         for option in ("fuse_ffn_residual_norm", "fuse_attention_residual_norm", "fuse_final_residual_norm"):
             if getattr(config, option):
                 raise TrainingError(f"{option} cannot be used with rmsnorm")
+    if config.fuse_smolgen_projection and not (model_config.smolgen and model_config.packed_qkv):
+        raise TrainingError("fuse_smolgen_projection requires smolgen and packed_qkv")
     if config.fuse_packed_attention and model_config.smolgen and not (
         config.tile_packed_attention_forward and config.tile_packed_attention_backward
     ):
@@ -1339,6 +1347,7 @@ def run_training(
                 tile_packed_attention_forward=config.tile_packed_attention_forward,
                 fuse_attention_residual_norm=config.fuse_attention_residual_norm,
                 fuse_final_residual_norm=config.fuse_final_residual_norm,
+                fuse_smolgen_projection=config.fuse_smolgen_projection,
                 fuse_packed_qkv_bias_gradient=config.fuse_packed_qkv_bias_gradient,
                 fuse_ffn_expand_bias_gradient=config.fuse_ffn_expand_bias_gradient,
                 tile_packed_attention_short_key_first=config.tile_packed_attention_short_key_first,
@@ -1850,6 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tile-packed-attention-backward", action="store_true")
     parser.add_argument("--tile-packed-attention-short-key-first", action="store_true")
     parser.add_argument("--tile-packed-attention-forward", action="store_true")
+    parser.add_argument("--fuse-smolgen-projection", action="store_true")
     parser.add_argument("--fuse-packed-qkv-bias-gradient", action="store_true")
     parser.add_argument("--prefetch-input", action="store_true")
     parser.add_argument(

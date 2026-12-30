@@ -22,6 +22,7 @@ def tuned_training_forward(
     tile_packed_attention_forward: bool = False,
     fuse_attention_residual_norm: bool = False,
     fuse_final_residual_norm: bool = False,
+    fuse_smolgen_projection: bool = False,
     fuse_packed_qkv_bias_gradient: bool = False,
     fuse_ffn_expand_bias_gradient: bool = False,
     tile_packed_attention_short_key_first: bool = False,
@@ -85,6 +86,11 @@ def tuned_training_forward(
                                           tiled_forward=tile_packed_attention_forward,
                                           fuse_qkv_bias_gradient=fuse_packed_qkv_bias_gradient,
                                           short_key_first=tile_packed_attention_short_key_first)
+    if fuse_smolgen_projection:
+        if not (model.config.smolgen and model.config.packed_qkv and compile_attention) or fuse_packed_qkv_bias_gradient:
+            raise ValueError("fuse_smolgen_projection requires smolgen, packed_qkv and compile_attention "
+                             "without fuse_packed_qkv_bias_gradient")
+        attention_operation = partial(attention_operation, fuse_smolgen_projection=True)
     run_attention = select_forward(
         attention_operation, compile_attention, full_batch_only=fuse_packed_attention and model.config.smolgen,
     )

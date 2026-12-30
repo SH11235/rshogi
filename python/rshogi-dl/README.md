@@ -528,6 +528,7 @@ python -m rshogi_dl.trainer \
 | `--tile-packed-attention-backward` | 逆伝播で96トークンを64行と32行に分けてパディングを省きます。`--fuse-packed-attention-backward` が必要。丸め順が変わる場合があります。既定は無効 |
 | `--tile-packed-attention-short-key-first` | Attentionの逆伝播で32行側のK・V勾配を先に確定する。`--tile-packed-attention-backward` が必要。丸め順が変わる。既定は無効 |
 | `--tile-packed-attention-forward` | 順伝播で96トークンを64行と32行に分けてパディングを省きます。`--fuse-packed-attention` が必要。丸め順が変わる場合があります。既定は無効 |
+| `--fuse-smolgen-projection` | 学習時に QKV 射影と smolgen の圧縮を一度の行列積で計算する実験用設定。`packed_qkv=true`、`smolgen=true`、`--compile-attention` が必要。`--fuse-packed-qkv-bias-gradient` とは併用不可。既定は無効 |
 | `--fuse-packed-qkv-bias-gradient` | Attention逆伝播に連結QKV射影のbias勾配の部分和を融合する。幅256・micro-batch256・2層以上で、Attention順逆のタイル化、`--fuse-ffn-residual-norm`、`--compile-attention` が必要。`linear_bias=true` が必要で、入れ子・2 次元回転・`gated_attention` には使えない。端数 micro-batch と `smolgen` を使わない先頭層は通常経路を使う。丸め順が変わる場合がある。既定は無効 |
 | `--prefetch-input` | CUDA Graph学習で次のbatchをCPUで先読みし、固定バッファ経由でGPUへ非同期転送する。既定は無効 |
 | `--save-input-state` | 比例混合の HCPE3 入力（PSV に混ぜる場合を含む）で、checkpoint の横に読み出しの状態を書く。再開時の読み捨てを省く。既定は無効。再開時にも切り替えられ、状態の file がある checkpoint からの再開では指定が無くても使う |
@@ -664,6 +665,20 @@ Muon では対象行列数（`muon_matrices`）と対称行列カーネルを使
 `--compile-ffn` は上記2つのCUDA Graph実行方式で併用できます。設定micro-batchサイズを満たす学習入力に対してFFNをコンパイルし、カーネル候補を計測します。端数micro-batchのFFN、評価およびONNX出力は通常の演算を使います。短い学習では初回の探索費用が大きくなるため、実データの全体時間で選んでください。途中再開では同じ `--compile-ffn` 設定を指定します。
 
 `--compile-attention` は両方のCUDA Graph実行方式で使えます。満杯の学習micro-batchでQKV射影から出力射影までをコンパイルします。端数micro-batch、評価、ONNX出力には通常の演算を使います。初回の追加入力処理に時間がかかるため、長い学習で全体時間を比較してください。`--compile-ffn` と併用でき、途中再開では同じ `--compile-attention` 設定を指定します。
+
+`--fuse-smolgen-projection` は満杯の学習 micro-batch でだけ射影をまとめます。重みは別々に保存・更新し、Muon の行列の単位も維持します。
+BF16 の入力勾配の丸め順が変わるため、途中再開では同じ設定を指定してください。端数の処理、評価と ONNX 出力には通常の演算を使います。
+
+速度を比較するときは、同じ初期重み・教師順・batch 256・4,096 更新で、別々の出力先に次の 3 通りを実行します。
+共通の設定は `--compile-attention` と、smolgen 用の `--fuse-packed-attention --fuse-packed-attention-backward --tile-packed-attention-forward --tile-packed-attention-backward` です。
+幅 256、8 head、2 層以上、線形層の bias ありで、下記の bias 勾配融合の前提も揃えてください。
+
+1. 射影の追加オプションなし
+2. `--fuse-packed-qkv-bias-gradient` のみ追加
+3. `--fuse-smolgen-projection` のみ追加
+
+3 では `report.json` の `resolved_execution.smolgen_projection` が `joint-qkv` になります。
+`cuda_graph_replayed_steps` が同程度か確認し、`samples_per_second` と検証損失を比較してください。
 
 `--fuse-norm-cast` は `--execution cuda-graph-fused-norm` で、FFNへの入力を正規化の融合処理内でBF16にします。残差の型は変えません。`--compile-ffn` と併用でき、途中再開では同じ設定を指定します。
 

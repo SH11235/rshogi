@@ -15,8 +15,9 @@ _SCALE = tl.constexpr(32 ** -0.5)
 
 
 @triton.jit
-def _vectors(packed, base, rows, features, heads: tl.constexpr, projection: tl.constexpr):
-    address = base + projection * heads * 32 + rows[:, None] * heads * _PACKED_HEAD_WIDTH + features[None, :]
+def _vectors(packed, base, rows, features, heads: tl.constexpr, projection: tl.constexpr,
+             extra: tl.constexpr = 0):
+    address = base + projection * heads * 32 + rows[:, None] * (heads * _PACKED_HEAD_WIDTH + extra) + features[None, :]
     return tl.load(packed + address, rows[:, None] < _TOKENS, 0)
 
 
@@ -79,23 +80,24 @@ def _tile_normalize(q, k0, k1, v0, v1, bias, rows, r0, r1, has_bias: tl.constexp
 
 
 @triton.jit
-def _tiled_forward(packed, output, normalizer, heads: tl.constexpr, bias, has_bias: tl.constexpr):
+def _tiled_forward(packed, output, normalizer, heads: tl.constexpr, bias, has_bias: tl.constexpr, extra: tl.constexpr = 0):
     group = tl.program_id(0)
     batch, head = group // heads, group % heads
     base = batch * _TOKENS * heads * _PACKED_HEAD_WIDTH + head * 32
+    source = base + batch * _TOKENS * extra
     r0 = tl.arange(0, 64)
     r1 = 64 + tl.arange(0, 32)
     col = tl.arange(0, 32)
-    k0 = _vectors(packed, base, r0, col, heads, 1)
-    v0 = _vectors(packed, base, r0, col, heads, 2)
-    k1 = _vectors(packed, base, r1, col, heads, 1)
-    v1 = _vectors(packed, base, r1, col, heads, 2)
-    q0 = _vectors(packed, base, r0, col, heads, 0)
+    k0 = _vectors(packed, source, r0, col, heads, 1, extra)
+    v0 = _vectors(packed, source, r0, col, heads, 2, extra)
+    k1 = _vectors(packed, source, r1, col, heads, 1, extra)
+    v1 = _vectors(packed, source, r1, col, heads, 2, extra)
+    q0 = _vectors(packed, source, r0, col, heads, 0, extra)
     y0, lse0 = _tile_normalize(q0, k0, k1, v0, v1, bias, r0, r0, r1, has_bias)
     a0 = (batch * _TOKENS + r0[:, None]) * heads * 32 + head * 32 + col[None, :]
     tl.store(output + a0, y0)
     tl.store(normalizer + group * _TOKENS + r0, lse0)
-    q1 = _vectors(packed, base, r1, col, heads, 0)
+    q1 = _vectors(packed, source, r1, col, heads, 0, extra)
     y1, lse1 = _tile_normalize(q1, k0, k1, v0, v1, bias, r1, r0, r1, has_bias)
     a1 = (batch * _TOKENS + r1[:, None]) * heads * 32 + head * 32 + col[None, :]
     tl.store(output + a1, y1)
@@ -212,19 +214,20 @@ def _store_tiled_gradient(result, address, gradient, partial_bias, partial_addre
 def _tiled_backward(packed, output, grad, normalizer, result, heads: tl.constexpr,
              batch_stride: tl.constexpr, head_stride: tl.constexpr, row_stride: tl.constexpr,
              feature_stride: tl.constexpr, partial_bias, collect_bias: tl.constexpr,
-             short_key_first: tl.constexpr, bias, dbias, has_bias: tl.constexpr):
+             short_key_first: tl.constexpr, bias, dbias, has_bias: tl.constexpr, extra: tl.constexpr = 0):
     group = tl.program_id(0)
     batch, head = group // heads, group % heads
     base = batch * _TOKENS * heads * _PACKED_HEAD_WIDTH + head * 32
+    source = base + batch * _TOKENS * extra
     r0 = tl.arange(0, 64)
     r1 = 64 + tl.arange(0, 32)
     col = tl.arange(0, 32)
-    q0 = _vectors(packed, base, r0, col, heads, 0)
-    k0 = _vectors(packed, base, r0, col, heads, 1)
-    v0 = _vectors(packed, base, r0, col, heads, 2)
-    q1 = _vectors(packed, base, r1, col, heads, 0)
-    k1 = _vectors(packed, base, r1, col, heads, 1)
-    v1 = _vectors(packed, base, r1, col, heads, 2)
+    q0 = _vectors(packed, source, r0, col, heads, 0, extra)
+    k0 = _vectors(packed, source, r0, col, heads, 1, extra)
+    v0 = _vectors(packed, source, r0, col, heads, 2, extra)
+    q1 = _vectors(packed, source, r1, col, heads, 0, extra)
+    k1 = _vectors(packed, source, r1, col, heads, 1, extra)
+    v1 = _vectors(packed, source, r1, col, heads, 2, extra)
     y0 = _output_vectors(output, batch, head, r0, col, _TOKENS * heads * 32, 32, heads * 32, 1)
     y1 = _output_vectors(output, batch, head, r1, col, _TOKENS * heads * 32, 32, heads * 32, 1)
     dy0 = _output_vectors(grad, batch, head, r0, col, batch_stride, head_stride, row_stride, feature_stride)
@@ -299,7 +302,8 @@ class _PackedAttention(torch.autograd.Function):
         output = torch.empty((batch, TOKEN_COUNT, heads, 32), device=packed.device, dtype=packed.dtype)
         normalizer = torch.empty((groups, TOKEN_COUNT), device=packed.device, dtype=torch.float32)
         if tiled_forward:
-            _tiled_forward[(groups,)](packed, output, normalizer, heads, bias, bias is not None, num_warps=4)
+            _tiled_forward[(groups,)](packed, output, normalizer, heads, bias, bias is not None,
+                                      packed.stride(1) - packed.shape[2], num_warps=4)
         else:
             _forward[(groups, triton.cdiv(TOKEN_COUNT, tile))](packed, output, normalizer, heads, tile, num_warps=4)
         ctx.save_for_backward(packed, output, normalizer, bias)
@@ -314,12 +318,13 @@ class _PackedAttention(torch.autograd.Function):
         packed, output, normalizer, bias = ctx.saved_tensors
         heads, tile = ctx.heads, 64
         groups = packed.shape[0] * heads
-        gradient = torch.empty_like(packed)
+        gradient = torch.empty_like(packed, memory_format=torch.contiguous_format)
         strides = grad.stride()
         if ctx.shared_backward and ctx.tiled_backward:
             dbias = torch.empty_like(bias) if bias is not None else None
             _tiled_backward[(groups,)](packed, output, grad, normalizer, gradient, heads, *strides,
-                                      gradient, False, ctx.short_key_first, bias, dbias, bias is not None, num_warps=4)
+                                      gradient, False, ctx.short_key_first, bias, dbias, bias is not None,
+                                      packed.stride(1) - packed.shape[2], num_warps=4)
             return gradient, None, None, None, None, None, dbias
         if ctx.shared_backward:
             _shared_backward[(groups,)](packed, output, grad, normalizer, gradient, heads, *strides, num_warps=8)
@@ -334,14 +339,18 @@ class _PackedAttention(torch.autograd.Function):
 
 
 def packed_attention_forward(layer, inputs, projection=None, *, shared_backward=False, tiled_backward=False, tiled_forward=False,
-                             fuse_qkv_bias_gradient=False, short_key_first=False):
+                             fuse_qkv_bias_gradient=False, short_key_first=False, fuse_smolgen_projection=False):
     if layer.relative_position_bias_table is not None:
         raise ValueError("packed attention cannot apply a positional bias")
     bias = None
     if layer.smolgen is not None:
         if not (shared_backward and tiled_backward and tiled_forward):
             raise ValueError("smolgen requires tiled attention forward and backward")
-        bias = layer.smolgen(inputs, projection).contiguous()
+        if fuse_smolgen_projection:
+            packed, compressed = layer.joint_projection(inputs)
+            bias = layer.smolgen.from_compressed(compressed, projection).contiguous()
+        else:
+            bias = layer.smolgen(inputs, projection).contiguous()
     if (fuse_qkv_bias_gradient and layer.qkv.bias is not None
             and layer.rotary_frequencies is None and layer.gate is None
             and shared_backward and tiled_backward and tiled_forward
@@ -350,10 +359,17 @@ def packed_attention_forward(layer, inputs, projection=None, *, shared_backward=
             and (bias is None or bias.dtype == torch.bfloat16)
             and inputs.shape == (256, TOKEN_COUNT, 256) and layer.heads == 8):
         return _packed_attention_with_bias_gradient(layer, inputs, short_key_first, bias)
-    packed = layer.rotate_packed(layer.normalize_packed(layer.qkv(inputs)))
+    if not fuse_smolgen_projection:
+        packed = layer.qkv(inputs)
+    packed = layer.rotate_packed(layer.normalize_packed(packed))
     if bias is not None:
         bias = bias.to(packed.dtype)
-    if not packed.is_cuda or packed.dtype != torch.bfloat16 or not packed.is_contiguous() or packed.numel() >= 2**31:
+    # 連結射影の QKV は行末に圧縮分を含む。逆伝播の書き込み先は連続。
+    valid_layout = packed.is_contiguous() or (
+        fuse_smolgen_projection and packed.stride(2) == 1 and packed.stride(0) == TOKEN_COUNT * packed.stride(1)
+    )
+    if (not packed.is_cuda or packed.dtype != torch.bfloat16 or not valid_layout
+            or packed.shape[0] * TOKEN_COUNT * packed.stride(1) >= 2**31):
         query, key, value = (layer._split_heads(part) for part in packed.chunk(3, dim=-1))
         attended = functional.scaled_dot_product_attention(
             query, key, value, attn_mask=bias, dropout_p=0.0, is_causal=False, scale=layer.scale,

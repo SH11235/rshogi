@@ -421,7 +421,10 @@ class _Smolgen(nn.Module):
             nn.init.zeros_(self.project.weight)
 
     def forward(self, x: torch.Tensor, projection: nn.Linear | None = None) -> torch.Tensor:
-        flat = self.compress(x).reshape(-1, self.hidden.in_features)
+        return self.from_compressed(self.compress(x), projection)
+
+    def from_compressed(self, compressed: torch.Tensor, projection: nn.Linear | None) -> torch.Tensor:
+        flat = compressed.reshape(-1, self.hidden.in_features)
         hidden = functional.silu(self.hidden(flat))
         if self.hidden_norm is not None:
             hidden = self.hidden_norm(hidden)
@@ -538,8 +541,26 @@ class SelfAttention(nn.Module):
         # batch 軸だけを -1 にすると、export した graph に動的な shape 計算が入らない。
         return x.view(-1, self.token_count, self.heads, self.head_width).transpose(1, 2)
 
-    def forward(self, x: torch.Tensor, projection: nn.Linear | None = None) -> torch.Tensor:
-        if self.qkv is None:
+    def joint_projection(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """学習時だけ QKV と smolgen の圧縮をまとめ、更新する重みは分けたままにする。"""
+        qkv = self.qkv
+        compress = self.smolgen.compress
+        # BF16 の行列積と次のタイル読み出しのために行の長さを 16 要素に揃える。
+        padding = -(qkv.out_features + compress.out_features) % 16
+        weight = functional.pad(torch.cat((qkv.weight, compress.weight)), (0, 0, 0, padding))
+        bias = qkv.bias
+        if bias is not None:
+            bias = functional.pad(bias, (0, compress.out_features + padding))
+        result = functional.linear(x, weight, bias)
+        packed, compressed, _ = result.split((qkv.out_features, compress.out_features, padding), dim=-1)
+        return packed, compressed.contiguous()
+
+    def forward(self, x: torch.Tensor, projection: nn.Linear | None = None, *,
+                fuse_smolgen_projection: bool = False) -> torch.Tensor:
+        if fuse_smolgen_projection:
+            packed, compressed = self.joint_projection(x)
+            projections = self.normalize_packed(packed).chunk(3, dim=-1)
+        elif self.qkv is None:
             projections = self.query(x), self.key(x), self.value(x)
         else:
             projections = self.normalize_packed(self.qkv(x)).chunk(3, dim=-1)
@@ -555,7 +576,8 @@ class SelfAttention(nn.Module):
         if self.relative_position_bias_table is not None:
             bias = self.relative_position_bias().to(query.dtype)
         if self.smolgen is not None:
-            dynamic = self.smolgen(x, projection).to(query.dtype)
+            dynamic = (self.smolgen.from_compressed(compressed, projection) if fuse_smolgen_projection
+                       else self.smolgen(x, projection)).to(query.dtype)
             bias = dynamic if bias is None else bias + dynamic
         # 配備 graph は実行方式に依存させず、標準 MatMul / Softmax の ONNX 契約を保つ。
         if self.attention_backend == "sdpa" and not torch.jit.is_tracing():

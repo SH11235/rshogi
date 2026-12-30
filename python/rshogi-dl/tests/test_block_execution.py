@@ -97,6 +97,66 @@ class BlockExecutionTest(unittest.TestCase):
         reference = torch.autograd.grad(sum(x.sum() for x in expected), parameters)
         torch.testing.assert_close(grads, reference, rtol=0, atol=0)
 
+    @mock.patch("torch.compile", lambda fn, **_: fn)
+    def test_joint_smolgen_projection(self):
+        from copy import deepcopy
+        from rshogi_dl.trainer import MuonAdamW
+
+        torch.manual_seed(103)
+        for shared, channels in ((False, 4), (True, 16)):
+            config = replace(TEST_CONFIG, packed_qkv=True, smolgen=True, smolgen_channels=channels,
+                             linear_bias=not shared, smolgen_shared_projection=shared, smolgen_norm=shared)
+            reference = SquareTransformer(config, attention_backend="sdpa")
+            if shared:
+                with torch.no_grad():
+                    reference.smolgen_projection.weight.normal_(std=0.1)
+            else:
+                randomize_projections(reference)
+            initial = {name: p.detach().clone() for name, p in reference.named_parameters()}
+            model = deepcopy(reference)
+            forward = tuned_training_forward(model, 2, fused_norm=False, compile_attention=True,
+                                             fuse_smolgen_projection=True)
+            for size in (2, 1):
+                tokens = test_model.token_batch(13, size)
+                with mock.patch.object(SelfAttention, "joint_projection", autospec=True,
+                                       side_effect=SelfAttention.joint_projection) as joint:
+                    actual = forward(tokens)
+                    self.assertEqual(joint.call_count, config.layers if size == 2 else 0)
+                expected = reference(tokens)
+                torch.testing.assert_close(actual, expected)
+                for outputs in (actual, expected):
+                    sum(x.square().mean() for x in outputs).backward()
+            for param, target in zip(model.parameters(), reference.parameters(), strict=True):
+                torch.testing.assert_close(param.grad, target.grad, atol=1e-6, rtol=1e-4)
+            for network in (reference, model):
+                MuonAdamW(network, lr=0.00025, muon_lr=0.001, weight_decay=0.01,
+                          capturable=False, batched=True).step()
+            # Muon は反復の前に勾配を BF16 に丸めるため、更新量の相対誤差を比較する。
+            expected_params = dict(reference.named_parameters())
+            for name, param in model.named_parameters():
+                actual_step = param.detach() - initial[name]
+                expected_step = expected_params[name].detach() - initial[name]
+                torch.testing.assert_close(actual_step.norm(), expected_step.norm(), rtol=0.05, atol=1e-6)
+                self.assertLessEqual((actual_step - expected_step).norm(), 0.05 * expected_step.norm() + 1e-6, name)
+
+    def test_joint_smolgen_configuration(self):
+        from rshogi_dl.trainer import TrainerConfig, TrainingError, _config_dict, _resolved_execution, run_training
+
+        base = TrainerConfig(max_steps=1, device="cuda", precision="bf16", fused_optimizer=True,
+                             execution="cuda-graph", attention_backend="sdpa")
+        self.assertNotIn("fuse_smolgen_projection", _config_dict(base))
+        with self.assertRaisesRegex(ValueError, "requires compile_attention"):
+            replace(base, fuse_smolgen_projection=True)
+        options = replace(base, compile_attention=True, fuse_smolgen_projection=True)
+        self.assertTrue(_config_dict(options)["fuse_smolgen_projection"])
+        with self.assertRaisesRegex(ValueError, "without fuse_packed_qkv_bias_gradient"):
+            replace(options, fuse_packed_qkv_bias_gradient=True)
+        for model in (replace(TEST_CONFIG, smolgen=True), replace(TEST_CONFIG, packed_qkv=True)):
+            with self.assertRaisesRegex(TrainingError, "requires smolgen and packed_qkv"):
+                run_training("train", "validation", "run", model, options)
+        model = replace(TEST_CONFIG, smolgen=True, packed_qkv=True)
+        self.assertEqual(_resolved_execution(model, options, None)["smolgen_projection"], "joint-qkv")
+
     def test_smolgen_requires_both_attention_tiles(self):
         from rshogi_dl.trainer import TrainerConfig, TrainingError, run_training
 
@@ -167,6 +227,8 @@ class CudaBlockExecutionTest(unittest.TestCase):
         native = evaluate(packed, bias)
         for short in (False, True):
             fused = evaluate(packed, bias, short)
+            padded = torch.nn.functional.pad(packed, (0, 16))[..., :packed.shape[-1]]
+            torch.testing.assert_close(evaluate(padded, bias, short), fused, rtol=0, atol=0)
             for name, got, base, target in zip(("output", "packed", "bias"), fused, native, reference, strict=True):
                 with self.subTest(short=short, tensor=name):
                     self.assertLessEqual(relative_error(got, target), 1.5 * relative_error(base, target))
@@ -204,6 +266,12 @@ class CudaBlockExecutionTest(unittest.TestCase):
                 eager(batch.tokens)
             self.assertEqual(apply.call_count, config.layers)
 
+        loss, gradients = evaluate(tuned_training_forward(model, 256, **options))
+        torch.testing.assert_close(loss, expected, rtol=1e-3, atol=1e-4)
+        for (name, _), actual, target in zip(model.named_parameters(), gradients, reference, strict=True):
+            self.assertLessEqual(relative_error(actual, target), 0.05, name)
+
+        options.update(fuse_packed_qkv_bias_gradient=False, fuse_smolgen_projection=True)
         loss, gradients = evaluate(tuned_training_forward(model, 256, **options))
         torch.testing.assert_close(loss, expected, rtol=1e-3, atol=1e-4)
         for (name, _), actual, target in zip(model.named_parameters(), gradients, reference, strict=True):
