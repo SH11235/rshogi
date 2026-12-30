@@ -1186,10 +1186,16 @@ fn rank_moves(
 
 pub(super) struct Propagation<'a> {
     readings: &'a BTreeMap<String, Reading>,
-    children: BTreeMap<String, Vec<(String, String)>>,
-    cyclic: BTreeSet<String>,
-    reverse: BTreeMap<String, Vec<String>>,
-    draw: [i32; 2],
+    ids: BTreeMap<String, usize>,
+    nodes: Vec<PropagationNode>,
+}
+
+struct PropagationNode {
+    children: Vec<(String, usize)>,
+    parents: Vec<usize>,
+    cyclic: bool,
+    draw: i32,
+    outside: Option<i32>,
 }
 
 pub(super) struct PropagatedPosition {
@@ -1221,29 +1227,57 @@ impl<'a> Propagation<'a> {
                 }
             }
         }
-        let mut reverse: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (key, list) in &children {
-            for (_, child) in list {
-                reverse.entry(child.clone()).or_default().push(key.clone());
+        let ids: BTreeMap<_, _> = nodes.iter().cloned().enumerate().map(|(i, k)| (k, i)).collect();
+        let cyclic = cyclic_nodes(&children);
+        let mut indexed = Vec::with_capacity(nodes.len());
+        for key in nodes {
+            let reading = &readings[key];
+            let mut rows = raw_rows(reading);
+            let links: Vec<_> = children
+                .remove(key)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(mv, k)| {
+                    rows.remove(&mv);
+                    (mv, ids[&k])
+                })
+                .collect();
+            // 木の外に出る手は、祖先や循環の打ち切りによらず同じ値を返す。
+            let mut outside = rows.values().copied().max();
+            if outside.is_none() && links.is_empty() && reading.bestmove == "win" {
+                outside = reading.multipv.first().map(|p| p.cp);
+            }
+            indexed.push(PropagationNode {
+                children: links,
+                parents: Vec::new(),
+                cyclic: cyclic.contains(key),
+                draw: draw[usize::from(side(key) == "w")],
+                outside,
+            });
+        }
+        for parent in 0..indexed.len() {
+            for edge in 0..indexed[parent].children.len() {
+                let child = indexed[parent].children[edge].1;
+                indexed[child].parents.push(parent);
             }
         }
-        let cyclic = cyclic_nodes(&children);
         Ok(Self {
             readings,
-            children,
-            cyclic,
-            reverse,
-            draw,
+            ids,
+            nodes: indexed,
         })
     }
 
     pub(super) fn evaluator(&self, exact_calls: usize) -> Evaluator<'_> {
+        let n = self.nodes.len();
         Evaluator {
             propagation: self,
-            memo: BTreeMap::new(),
-            call_memo: BTreeMap::new(),
+            memo: vec![None; n],
+            call_memo: vec![None; n],
+            local_entries: Vec::new(),
+            path: vec![false; n],
+            dependent: vec![false; n],
             ancestors: BTreeSet::new(),
-            ancestor_dependent: BTreeSet::new(),
             calls: 0,
             exact_calls,
         }
@@ -1252,14 +1286,15 @@ impl<'a> Propagation<'a> {
 
 pub(super) struct Evaluator<'a> {
     propagation: &'a Propagation<'a>,
-    memo: BTreeMap<String, i32>,
-    call_memo: BTreeMap<String, i32>,
+    memo: Vec<Option<i32>>,
+    call_memo: Vec<Option<i32>>,
+    local_entries: Vec<usize>,
+    path: Vec<bool>,
+    dependent: Vec<bool>,
     ancestors: BTreeSet<String>,
-    ancestor_dependent: BTreeSet<String>,
     calls: usize,
     exact_calls: usize,
 }
-
 impl Evaluator<'_> {
     #[cfg(test)]
     pub(super) fn calls(&self) -> usize {
@@ -1272,17 +1307,21 @@ impl Evaluator<'_> {
         key: &str,
         ancestors: &mut BTreeSet<String>,
     ) -> Option<PropagatedPosition> {
-        self.call_memo.clear();
+        for i in self.local_entries.drain(..) {
+            self.call_memo[i] = None;
+        }
         let reading = self.propagation.readings.get(key)?;
         // 祖先が増える間は逆到達集合も増えるだけなので、既知の辺を辿り直さない。
         if !self.ancestors.is_subset(ancestors) {
-            self.ancestor_dependent.clear();
+            self.dependent.fill(false);
         }
         self.ancestors.clone_from(ancestors);
-        let mut pending: Vec<_> = ancestors.iter().collect();
-        while let Some(ancestor) = pending.pop() {
-            if self.ancestor_dependent.insert(ancestor.clone()) {
-                pending.extend(self.propagation.reverse.get(ancestor).into_iter().flatten());
+        let mut pending: Vec<_> =
+            ancestors.iter().filter_map(|k| self.propagation.ids.get(k).copied()).collect();
+        while let Some(i) = pending.pop() {
+            if !self.dependent[i] {
+                self.dependent[i] = true;
+                pending.extend_from_slice(&self.propagation.nodes[i].parents);
             }
         }
         let (value, rows) = self.evaluate(key, ancestors);
@@ -1291,40 +1330,73 @@ impl Evaluator<'_> {
     }
 
     fn evaluate(&mut self, key: &str, path: &mut BTreeSet<String>) -> (i32, BTreeMap<String, i32>) {
-        self.calls += 1;
-        let reading = &self.propagation.readings[key];
+        let graph = self.propagation;
+        let reading = &graph.readings[key];
         let mut rows = raw_rows(reading);
-        path.insert(key.to_owned());
-        for (mv, child) in self.propagation.children.get(key).into_iter().flatten() {
-            let value = if path.contains(child) {
-                self.propagation.draw[usize::from(side(key) == "w")]
-            } else if let Some(&value) = if self.ancestor_dependent.contains(child) {
-                self.call_memo.get(child)
-            } else {
-                self.memo.get(child)
-            } {
-                -value
-            } else {
-                -self.evaluate(child, path).0
-            };
-            rows.insert(mv.clone(), value);
+        let Some(&root) = graph.ids.get(key) else {
+            self.calls += 1;
+            path.remove(key);
+            let value = rows
+                .values()
+                .copied()
+                .max()
+                .or_else(|| {
+                    reading.multipv.first().filter(|_| reading.bestmove == "win").map(|p| p.cp)
+                })
+                .unwrap_or(0);
+            return (value, rows);
+        };
+        for k in path.iter() {
+            if let Some(&i) = graph.ids.get(k) {
+                self.path[i] = true;
+            }
         }
+        let value = self.visit(root, Some(&mut rows));
         path.remove(key);
-        let declaration = (rows.is_empty() && reading.bestmove == "win")
-            .then(|| reading.multipv.first().map(|p| p.cp))
-            .flatten();
-        let value = rows.values().copied().max().or(declaration).unwrap_or(0);
-        // 開始時の祖先へ戻る値は呼び出し間で共有できないが、非循環なら呼び出し内では一定。
-        // 循環内では上限後に近似へ切り替え、手順ごとの再評価を抑える。
-        if !self.propagation.cyclic.contains(key) || self.calls > self.exact_calls {
-            let memo = if self.ancestor_dependent.contains(key) {
-                &mut self.call_memo
-            } else {
-                &mut self.memo
-            };
-            memo.insert(key.to_owned(), value);
+        for k in path.iter() {
+            if let Some(&i) = graph.ids.get(k) {
+                self.path[i] = false;
+            }
         }
         (value, rows)
+    }
+
+    fn visit(&mut self, i: usize, mut rows: Option<&mut BTreeMap<String, i32>>) -> i32 {
+        self.calls += 1;
+        self.path[i] = true;
+        let node = &self.propagation.nodes[i];
+        let mut best = node.outside;
+        for (mv, child) in &node.children {
+            let child = *child;
+            let value = if self.path[child] {
+                node.draw
+            } else if let Some(v) = if self.dependent[child] {
+                self.call_memo[child]
+            } else {
+                self.memo[child]
+            } {
+                -v
+            } else {
+                -self.visit(child, None)
+            };
+            best = Some(best.map_or(value, |v| v.max(value)));
+            if let Some(out) = rows.as_deref_mut() {
+                out.insert(mv.clone(), value);
+            }
+        }
+        self.path[i] = false;
+        let value = best.unwrap_or(0);
+        // 循環内は子を辿り終えた時点の呼び出し数で近似への切り替えを決める。
+        if !node.cyclic || self.calls > self.exact_calls {
+            if self.dependent[i] {
+                if self.call_memo[i].replace(value).is_none() {
+                    self.local_entries.push(i);
+                }
+            } else {
+                self.memo[i] = Some(value);
+            }
+        }
+        value
     }
 }
 
@@ -2399,12 +2471,33 @@ pub(super) mod prefetch_tests {
     }
 
     #[test]
+    fn propagation_overwrites_internal_moves_and_keeps_negative_exits() {
+        let next = child(ROOT, "5i4i").unwrap();
+        let last = child(&next, "5a4a").unwrap();
+        let readings = BTreeMap::from([
+            (ROOT.into(), reading(ROOT, &[("5i4i", 900), ("5i6i", -40)])),
+            (next.clone(), reading(&next, &[("5a4a", 800), ("5a6a", 30)])),
+            (last.clone(), reading(&last, &[("4i3i", 20)])),
+        ]);
+        let nodes = readings.keys().cloned().collect();
+        let graph = Propagation::new(&readings, &Edges::new(), &nodes, [-25, 65]).unwrap();
+        let mut evaluator = graph.evaluator(0);
+        let root = evaluator.position(ROOT, &mut BTreeSet::new()).unwrap();
+        assert_eq!(root.value, -30);
+        assert_eq!(root.best.as_deref(), Some("5i4i"));
+        let repeated = evaluator.position(ROOT, &mut BTreeSet::from([last])).unwrap();
+        assert_eq!(repeated.rows["5i4i"], -65);
+        assert_eq!(repeated.value, -40);
+        assert_eq!(evaluator.position(ROOT, &mut BTreeSet::new()).unwrap().rows, root.rows);
+    }
+
+    #[test]
     fn shared_memo_respects_ancestors_outside_evaluation_edges() {
         let (readings, keys) = external_ancestor_fixture();
         let graph =
             Propagation::new(&readings, &Edges::new(), &keys.iter().cloned().collect(), [-30, 70])
                 .unwrap();
-        assert!(graph.cyclic.is_empty());
+        assert!(graph.nodes.iter().all(|node| !node.cyclic));
         for limit in [0, usize::MAX] {
             let mut shared = graph.evaluator(limit);
             for key in [&keys[0], &keys[2]] {
