@@ -44,8 +44,8 @@ from .test_psv_stream import psv_fixture
 
 
 class TrainerConfigTest(unittest.TestCase):
-    def test_update_limits(self) -> None:
-        limit = 1 << 24
+    def test_large_update_counts_and_minimums(self) -> None:
+        limit = 100_000_000
         config = TrainerConfig(
             max_steps=limit, warmup_steps=limit - 1, cosine_end_step=limit, checkpoint_every=limit,
             weight_average="swa", weight_average_start_step=limit, weight_average_every=limit,
@@ -54,11 +54,13 @@ class TrainerConfigTest(unittest.TestCase):
         replace(config, cosine_end_step=0, learning_rate_steps=((limit - 1, 1e-4),))
         for name in ("max_steps", "warmup_steps", "cosine_end_step", "linear_decay_start_step",
                      "linear_decay_end_step", "checkpoint_every", "weight_average_start_step", "weight_average_every"):
-            high = limit - int(name in ("warmup_steps", "linear_decay_start_step"))
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{name} .*{high}"):
-                replace(config, **{name: high + 1})
-        with self.assertRaisesRegex(ValueError, "strictly increasing in 1..16777215"):
-            replace(config, cosine_end_step=0, learning_rate_steps=((limit, 1e-4),))
+            minimum = int(name in ("max_steps", "weight_average_start_step", "weight_average_every"))
+            for value in (minimum - 1, True, 1.0):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, f"{name} must be an integer"):
+                    replace(config, **{name: value})
+        for step in (0, True, 1.0):
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "strictly increasing positive integers"):
+                TrainerConfig(max_steps=limit, learning_rate_steps=((step, 1e-4),))
 
     def test_default_config_dict_keys(self) -> None:
         self.assertEqual(set(_config_dict(TrainerConfig(max_steps=1))), {
@@ -1458,6 +1460,19 @@ class TrainerTest(unittest.TestCase):
         path = self.root / f"{name}.pt"
         torch.save(saved, path)
         return path
+
+    def test_resume_twice_with_saturated_adamw_step(self) -> None:
+        step = 1 << 24
+        config = replace(self.config, batch_size=5, max_steps=step + 3)
+        checkpoint = self.long_checkpoint("start", config, step)
+        for name, end in (("first", step + 3), ("second", step + 5)):
+            before = load_resume(checkpoint)["model_state"]
+            self.run_training(name, replace(config, max_steps=end), resume=checkpoint)
+            checkpoint = self.root / name / "resume-final.pt"
+            saved = load_resume(checkpoint)
+            self.assertEqual(saved["progress"]["step"], end)
+            self.assertTrue(any(not torch.equal(value, saved["model_state"][key]) for key, value in before.items()))
+            self.assertEqual({state["step"].item() for state in saved["optimizer_state"]["state"].values()}, {step})
 
     def test_linear_decay_and_retention_across_ten_million(self) -> None:
         config = replace(
