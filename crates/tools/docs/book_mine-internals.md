@@ -919,6 +919,7 @@ replay は engine を起動せず、serve と同じ木の処理を台帳の読�
 | `--settle-rounds N` | `0` | キューの行で opts.settle_rounds を省いたときの既定（0〜499） |
 | `--draw CP` | `0` | キューの行で opts.draw を省いたときの既定（−30000〜30000） |
 | `--json` | off | 1 木 1 行の JSON で出す |
+| `--fingerprints-by-tree FILE` | — | `{"tree_a":"指紋A","tree_b":"指紋B"}` のように入力の各 id に本読みの指紋を指定する。両手番の木は両方に同じ条件を使う。台帳にない指紋、入力の id に対応する指紋の欠落、`--fingerprint` との併用はエラー |
 | `--memo-dir DIR` | — | 木ごとに判定結果を保存し、次の実行で再利用する。写しの外の専用ディレクトリを指定する |
 | `--snapshot-root DIR` | — | 組めた所までの木を `<DIR>/<id>/<own>/<指紋 (省いたときは any)>/` に、読み終わった木と同じ形(`d*.jsonl`・`node_moves.tsv`) で書き、根ごとの main を `snapshot.json` に書く。DIR はこの実行で作るので、無い dir を渡す |
 | `--partial-registration` | off | 写しに途中の登録可否と、読み込んだ台帳の範囲・SHA-256 を添える（--snapshot-root が必要） |

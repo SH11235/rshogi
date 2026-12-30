@@ -146,7 +146,7 @@
 | [`book_mine master game-exits`](book_mine.md#master-game-exits-他者の対局を-main-の線に当てた出口) | 他者の対局を main の線に当て、出口ごとに局数・勝ち・引き分け・負け・定跡の値と評価値、勝敗を誤った局、出口の後に相手が定跡で指し続けた局 (合流を含む)、出口の局面の評価値が良い局 (局ごとの出口の手数付き) を並べる |
 | [`book_mine master slice`](book_mine.md#master-slice-で注目の線を-json-に書き出す) | 定跡の木の一部を研究ノート用の JSON に書き出す |
 | [`book_mine tree lines`](book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) | 最善手順と停止理由を TSV に書き出す |
-| [`book_mine tree estimate`](book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) | 読み中の木を保存し、`--memo-dir` で判定を再利用 |
+| [`book_mine tree estimate`](book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) | 木ごとの条件を指定して読み中の木を保存し、`--memo-dir` で判定を再利用 |
 | [`book_mine tree serve`](book_mine.md#複数台での局面予約) | 台帳を交換する複数台で、探索する局面を予約する |
 | [`book_mine tree status`](book_mine.md#tree-status-複数の台の進みと-idle-までの時間) | 複数台の進捗と処理が終わるまでの見込み時間を確認する |
 | [`book_extend`](book_extend.md) | 定跡の各局面で USI エンジンの最善手が候補にないときだけ追加する |
