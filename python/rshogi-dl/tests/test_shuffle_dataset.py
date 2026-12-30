@@ -219,6 +219,7 @@ class ShuffleDatasetTest(unittest.TestCase):
             self.assertEqual(shuffle_dataset([raw], output, **options), result)
         _same_receipt(work / "input.json", identity)
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("xz"), "requires an executable fixture and xz")
     def test_shuffled_hcpe3_archive_values(self):
         manifest = self.root / "input.json"
         _archive_value_manifest(manifest)
