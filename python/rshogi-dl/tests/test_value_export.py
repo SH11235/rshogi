@@ -112,6 +112,15 @@ class ValueExportTest(unittest.TestCase):
         with self.assertRaisesRegex(export.ExportError, "unused initializer"):
             export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True)
 
+    def test_value_only_rejects_sparse_initializer(self):
+        proto = onnx.load_from_string(export.onnx_bytes(SquareTransformer(TEST_CONFIG), value_only=True))
+        values = onnx.helper.make_tensor("sparse", onnx.TensorProto.FLOAT, [1], [1.0])
+        indices = onnx.helper.make_tensor("indices", onnx.TensorProto.INT64, [1], [0])
+        proto.graph.sparse_initializer.append(onnx.helper.make_sparse_tensor(values, indices, [2]))
+        onnx.checker.check_model(proto)
+        with self.assertRaisesRegex(export.ExportError, "sparse initializer"):
+            export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True)
+
     def test_contract(self):
         model = SquareTransformer(TEST_CONFIG)
         data = export.onnx_bytes(model, value_only=True, ort_fusion=True)

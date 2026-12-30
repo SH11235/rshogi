@@ -114,8 +114,8 @@ jobs:
             dl:
               - *workspace
               - *tools_lib
-              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}.rs'
-              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows}/**'
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows,rescore_psv}.rs'
+              - 'crates/tools/src/bin/{psv_to_hcpe3,psv_to_hcpe3_policy,psv_to_dl_rows,hcpe3_to_dl_rows,rescore_psv}/**'
               - 'crates/rshogi-dl-usi/**'
               - 'python/rshogi-dl/**'
               - *docs
