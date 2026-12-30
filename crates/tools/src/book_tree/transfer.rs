@@ -670,7 +670,7 @@ mod tests {
             sec: 0.1,
             threads: 1,
             hash: settings.hash,
-            draw: settings.draw(),
+            draw: settings.draw().into(),
             multipv: Vec::new(),
             bestmove: bestmove.into(),
         }

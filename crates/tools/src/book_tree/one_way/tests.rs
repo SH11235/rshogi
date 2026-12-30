@@ -38,7 +38,7 @@ fn reading(key: &str, mv: &str, cp: i32, second: Option<i32>) -> Reading {
         sec: 1.0,
         threads: 1,
         hash: 16,
-        draw: BTreeMap::new(),
+        draw: BTreeMap::new().into(),
         multipv,
         bestmove: mv.into(),
     }

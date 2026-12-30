@@ -14,7 +14,7 @@ pub(super) const NODE_MOVES_HEADER: &str =
     "key\tply\tlevel\tremaining\tnodes\tmove\tvalue\texpanded\trank";
 
 /// 根から両方の手番で伝播後の 1 位の手を辿った線。値はすべてプラスが先手良しの向き。
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct MainLine {
     pub root: String,
     /// 根の手数
@@ -27,7 +27,7 @@ pub(super) struct MainLine {
     pub end: MainEnd,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct MainMove {
     /// 指す前の局面の、根から辿った手数
     pub ply: u32,
@@ -40,7 +40,7 @@ pub(super) struct MainMove {
 }
 
 /// main が止まった理由。
-#[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Serialize, serde::Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum MainEnd {
     /// 最後の手の先の局面は、組み立てが止まった所で読みを待っている

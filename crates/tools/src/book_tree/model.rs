@@ -149,7 +149,7 @@ impl Definition {
 }
 
 /// 木の伸ばし方と出力先。定義の入力 (TOML と paths.tsv、キューの行) によらない。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(super) struct TreeParams {
     pub skip: Option<Skip>,
     pub multipv: Option<usize>,
@@ -750,7 +750,7 @@ impl Tree {
                                 sec: 0.0,
                                 threads: 0,
                                 hash: 0,
-                                draw: BTreeMap::new(),
+                                draw: BTreeMap::new().into(),
                                 multipv: Vec::new(),
                                 bestmove: mv,
                             },
@@ -1854,7 +1854,7 @@ pub(super) mod prefetch_tests {
             sec: 1.0,
             threads: 1,
             hash: 1,
-            draw: BTreeMap::new(),
+            draw: BTreeMap::new().into(),
             bestmove: rows.first().map_or("resign", |r| r.0).into(),
             multipv: rows
                 .iter()

@@ -6,6 +6,8 @@
 //! 同じ選び方で組み、繰り返すと条件ごとに数える。省くと条件を問わずノード数の大きい読みを使う。
 //! 読みの無い局面の先は読むまで形が決まらないので、次に読む局面は全体の量ではなく下限になる。
 
+#[path = "estimate_reuse.rs"]
+mod reuse;
 use super::journal::{Journal, Reading, Readings};
 use super::memo::Memo;
 use super::model::{Skip, Tree};
@@ -87,7 +89,7 @@ pub(super) struct EstimateArgs {
 }
 
 /// 木 1 本 (`bw` の行は手番ごとに 1 本) の見積もり。
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(super) struct Estimate {
     pub id: String,
     pub own: String,
@@ -172,6 +174,11 @@ pub(super) fn run(args: EstimateArgs) -> Result<()> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut bytes = 0u64;
+    let mut cache = args
+        .memo_dir
+        .as_deref()
+        .filter(|_| args.partial_registration)
+        .map(super::journal::Validation::load);
     let journal = if args.partial_registration {
         use std::io::BufRead;
         let mut offsets = args
@@ -183,17 +190,18 @@ pub(super) fn run(args: EstimateArgs) -> Result<()> {
             .flat_map(|f| std::io::BufReader::new(f).lines())
             .map(|line| -> Result<u64> { Ok(line?.parse()?) });
         let mut next = offsets.next().transpose()?;
-        let journal = Journal::snapshot_with(&args.journal, args.journal_bytes, |line| {
-            let start = bytes;
-            hash.update(line);
-            bytes += line.len() as u64;
-            if next == Some(start) {
-                next = offsets.next().transpose()?;
-                return Ok(false);
-            }
-            ensure!(next.is_none_or(|n| n >= bytes), "除外位置が行頭ではないか順序が不正です");
-            Ok(true)
-        })?;
+        let journal =
+            Journal::snapshot_with(&args.journal, args.journal_bytes, cache.as_mut(), |line| {
+                let start = bytes;
+                hash.update(line);
+                bytes += line.len() as u64;
+                if next == Some(start) {
+                    next = offsets.next().transpose()?;
+                    return Ok(false);
+                }
+                ensure!(next.is_none_or(|n| n >= bytes), "除外位置が行頭ではないか順序が不正です");
+                Ok(true)
+            })?;
         ensure!(next.is_none(), "除外位置が台帳の範囲外です");
         journal
     } else {
@@ -208,6 +216,11 @@ pub(super) fn run(args: EstimateArgs) -> Result<()> {
         }
         Ok(())
     })?;
+    if let (Some(cache), Some(dir)) = (cache, args.memo_dir.as_deref())
+        && let Err(err) = cache.save(dir)
+    {
+        eprintln!("台帳の検査結果を保存できません: {err:#}");
+    }
     if args.partial_registration
         && let Some(root) = args.snapshot_root
     {
@@ -281,6 +294,13 @@ fn estimate(
     if preferred.is_empty() {
         preferred.push(None);
     }
+    // 写しの再利用は出力規則を含めて同じ実行ファイルのときに限る。
+    let program =
+        if args.partial_registration && args.snapshot_root.is_some() && args.memo_dir.is_some() {
+            super::journal::program()
+        } else {
+            None
+        };
     read_checked_lines(&args.from, |line, root, n| {
         let resolved = line.resolve(&root, &defaults)?;
         let selected;
@@ -300,6 +320,30 @@ fn estimate(
         {
             // 出力先には書かないので、行の id を置くだけでよい。
             let mut tree = resolved.build(&own, &PathBuf::from(&line.id))?;
+            let mut reuse = None;
+            let tracked = reuse::Tracked::new(journal);
+            let settings = preferred.and_then(|fp| journal.condition_settings(fp));
+            if let Some(settings) = settings {
+                configure_tree(&mut tree, settings)?;
+                if let (Some(root), Some(dir), Some(program), Some(fp)) =
+                    (&args.snapshot_root, &args.memo_dir, program, preferred)
+                {
+                    let cache = reuse::Reuse::new(
+                        dir.join(&line.id).join(&own).join(format!("{fp}.snapshot")),
+                        &tree,
+                        fp,
+                        n,
+                        program,
+                    )?;
+                    if let Some(found) =
+                        cache.restore(&root.join(&line.id).join(&own).join(fp), journal)?
+                    {
+                        emit(found)?;
+                        continue;
+                    }
+                    reuse = Some(cache);
+                }
+            }
             let mut memo = args.memo_dir.as_ref().map(|dir| {
                 Memo::load(
                     dir.join(&line.id)
@@ -307,12 +351,11 @@ fn estimate(
                         .join(format!("{}.memo", preferred.unwrap_or("any"))),
                 )
             });
-            let missing = match preferred.and_then(|fp| journal.condition_settings(fp)) {
-                // serve と同じく、台の条件に行の MultiPV・ノード数を重ねた条件を木の条件にする。
-                Some(settings) => {
-                    configure_tree(&mut tree, settings)?;
-                    advance_until_missing(&mut tree, journal, memo.as_mut())?
+            let missing = match settings {
+                Some(_) if reuse.is_some() => {
+                    advance_until_missing(&mut tree, &tracked, memo.as_mut())?
                 }
+                Some(_) => advance_until_missing(&mut tree, journal, memo.as_mut())?,
                 None => {
                     // 短い読みは条件を問わず引くので、条件はどれでもよい。台帳が空なら省略を判定する
                     // 局面が無い。
@@ -356,6 +399,11 @@ fn estimate(
                         mains,
                     })?,
                 )?;
+                if let Some(cache) = reuse
+                    && let Err(err) = cache.save(&dir, tracked)
+                {
+                    eprintln!("写しを再利用するための保存に失敗しました: {err:#}");
+                }
             }
             if let Some(memo) = memo {
                 memo.save()?;
@@ -458,6 +506,46 @@ mod tests {
     }
 
     #[test]
+    fn validation_reuses_only_matching_rows_and_checks_conflicts_across_appends() {
+        use super::super::journal::Validation;
+        let s = settings();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        write_journal(&path, &[(reading(ROOT, &[("5i4h", 10)], &s), &s)]);
+        let first = std::fs::read(&path).unwrap();
+        let other = dir.path().join("other");
+        write_journal(&other, &[(reading(ROOT, &[("5i4h", 20)], &s), &s)]);
+        let second = std::fs::read(other).unwrap();
+        let read = |skip_first: bool| {
+            let mut cache = Validation::load(dir.path());
+            let mut skip = skip_first;
+            let journal = Journal::snapshot_with(&path, None, Some(&mut cache), |_| {
+                Ok(!std::mem::take(&mut skip))
+            })
+            .unwrap();
+            cache.save(dir.path()).unwrap();
+            (cache.hits, journal)
+        };
+        assert_eq!(read(false).0, 0);
+        std::fs::write(&path, [first.clone(), second.clone()].concat()).unwrap();
+        let (hits, journal) = read(false);
+        assert_eq!(hits, 1);
+        assert_eq!(journal.get_exact(ROOT, &s.fingerprint).unwrap().multipv[0].cp, 10);
+        assert_eq!(read(false).0, 2);
+        let (hits, journal) = read(true);
+        assert_eq!(hits, 0);
+        assert_eq!(journal.get_exact(ROOT, &s.fingerprint).unwrap().multipv[0].cp, 20);
+        assert_eq!(read(true).0, 1);
+        assert_eq!(read(false).0, 0);
+        std::fs::write(&path, first).unwrap();
+        assert_eq!(read(false).0, 0);
+        std::fs::write(&path, second).unwrap();
+        assert_eq!(read(false).0, 0);
+        std::fs::write(dir.path().join(".journal-validation"), "broken").unwrap();
+        assert_eq!(read(false).0, 0);
+    }
+
+    #[test]
     fn counts_reused_and_missing_and_leaves_an_unfinished_tail_untouched() {
         let s = settings();
         let dir = tempfile::tempdir().unwrap();
@@ -496,6 +584,54 @@ mod tests {
             &collect(&Journal::snapshot(&full).unwrap(), &args(full.clone(), rows_path, vec![]))[0];
         assert_eq!((e.reused, e.next, e.finished), (1 + picked.len(), 0, true));
         assert_eq!(std::fs::read(&full).unwrap(), before);
+    }
+
+    #[test]
+    fn snapshot_reuse_tracks_roots_and_missing_readings() {
+        let s = settings();
+        let dir = tempfile::tempdir().unwrap();
+        let rows = dir.path().join("rows");
+        let journal = dir.path().join("ledger");
+        let memo = dir.path().join("memo");
+        let cached = memo.join("t/b").join(format!("{}.snapshot", s.fingerprint));
+        let inner = memo.join("t/b").join(format!("{}.memo", s.fingerprint));
+        let snapshot = |name: &str, root: &str, use_cache: bool| {
+            let prefix = if name.starts_with("shifted") {
+                "\n"
+            } else {
+                ""
+            };
+            std::fs::write(
+                &rows,
+                format!(r#"{prefix}{{"id":"t","root":"sfen {root} 1","own":"b","depth":2}}"#),
+            )
+            .unwrap();
+            let mut a = args(journal.clone(), rows.clone(), vec![s.fingerprint.clone()]);
+            a.partial_registration = true;
+            a.memo_dir = use_cache.then(|| memo.clone());
+            let out = dir.path().join(name);
+            a.snapshot_root = Some(out.clone());
+            let result = collect(&Journal::snapshot(&journal).unwrap(), &a);
+            (result, super::super::journal::digest(&out).unwrap())
+        };
+        let next = child(ROOT, "5i4h").unwrap();
+        write_journal(&journal, &[(reading(ROOT, &[("5i4h", 10)], &s), &s)]);
+        let initial = snapshot("initial", ROOT, true);
+        assert!(cached.is_file());
+        std::fs::remove_file(&inner).unwrap();
+        assert_eq!(snapshot("repeat", ROOT, true), initial);
+        assert_eq!(snapshot("shifted", ROOT, true), snapshot("shifted-clean", ROOT, false));
+        assert!(!inner.exists());
+        let changed = snapshot("changed", &next, true);
+        assert_ne!(changed, initial);
+        assert_eq!(changed, snapshot("clean", &next, false));
+        assert_eq!(snapshot("back", ROOT, true), initial);
+        write_journal(&journal, &[(reading(&next, &[], &s), &s)]);
+        let appended = snapshot("appended", ROOT, true);
+        assert_ne!(appended, initial);
+        assert_eq!(appended, snapshot("rebuilt", ROOT, false));
+        std::fs::write(cached, "broken").unwrap();
+        assert_eq!(snapshot("repaired", ROOT, true), appended);
     }
 
     #[test]

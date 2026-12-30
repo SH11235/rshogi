@@ -25,7 +25,7 @@
 | 定跡の元値を保存して繰り返し編集する | [book_merge](docs/book_merge.md) |
 | 定跡の木を探索して登録する | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
 | 複数台で同じ局面の同時探索を減らす | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
-| 台帳の局面索引を複数の木で共有し、読み中の木のスナップショットと次に読む局面を出力する（`--fingerprints-by-tree` で木ごとに条件を指定し、`--memo-dir` で判定を再利用。追加読みの回数のうち合流だけで終わった回数も出す） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
+| 台帳の局面索引を複数の木で共有し、読み中の木のスナップショットと次に読む局面を出力する（`--fingerprints-by-tree` で木ごとに条件を指定し、`--memo-dir` で判定を再利用。部分登録では台帳の検査結果と条件指定時の写しも再利用。追加読みの回数のうち合流だけで終わった回数も出す） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
 | 定跡の元データの点検・書き出しを行う (登録と追加では手数と手番の偶奇を検査) | [book_mine](docs/book_mine.md#元データの管理) |
 | 他者の対局を定跡の main の線に当てはめ、出口ごとの勝ち・引き分け・負けをもとに、勝敗と定跡の値が食い違う出口と対局、相手の定跡が先まで続く浅い出口、出口の局面の評価値が良い対局を探す | [book_mine master game-exits](docs/book_mine.md#master-game-exits-他者の対局を-main-の線に当てた出口) |
 | 定跡の本線を辿り、循環の打開手を探す | [book_mine master main-line](docs/book_mine.md#master-main-line-main-対-main-で定跡が切れる所) |
