@@ -360,6 +360,28 @@ class Hcpe3StreamTest(unittest.TestCase):
         with self.assertRaisesRegex(DatasetError, "archive identity"):
             next(iter_hcpe3_batches(manifest, 8))
 
+    def test_block_resume_after_retargeting_symlink_without_archive_hash(self):
+        manifest, config = self._mix()
+        del config["archive_rows"], config["shuffle_buffer_rows"]
+        entry = config["archives"][1]
+        config["archives"] = [entry]
+        del entry["sha256"]
+        original = Path(entry["path"])
+        alias = original.with_name("alias.hcpe3.xz")
+        alias.hardlink_to(original)
+        link = original.with_name("current.hcpe3.xz")
+        link.symlink_to(original)
+        entry["path"] = str(link)
+        manifest.write_text(json.dumps(config))
+        fingerprint = hcpe3_dataset_info(manifest)["fingerprint"]
+        full = self._labels(manifest)
+        self.assertEqual(len(full), 5)
+        link.unlink()
+        link.symlink_to(alias)
+        self.assertEqual(self._labels(manifest, 2, expected_fingerprint=fingerprint), full[2:])
+        index = manifest.with_suffix(".json.counts") / fingerprint
+        self.assertEqual([p.name for p in index.iterdir()], [sha256(os.fsencode(entry["path"])).hexdigest()])
+
     def test_block_counts_without_archive_hashes(self):
         manifest, config = self._mix()
         del config["archive_rows"], config["shuffle_buffer_rows"]

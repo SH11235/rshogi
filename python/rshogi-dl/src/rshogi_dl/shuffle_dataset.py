@@ -173,7 +173,7 @@ def _sources(paths, encoder, value_eval_weight, value_eval_scale, policy_tempera
             identity = {"type": "hcpe3", "path": str(path), "sha256": digest,
                         "signature": list(signature), "encoder": list(encoder_identity), "settings": raw_config}
             archive = hcpe3_stream._Archive(
-                path, hcpe3_stream._archive_key(path, digest), signature, value_eval_weight, value_eval_scale,
+                path, hcpe3_stream._archive_key(identity), signature, value_eval_weight, value_eval_scale,
             )
             sources = (_archive_source(encoder, archive, raw_config, set(), set(), identity),)
         elif path.suffix == ".json":
@@ -338,8 +338,11 @@ def shuffle_dataset(sources, output, *, seed: int, work=None, encoder=None, part
             for path in work.iterdir()
         ):
             raise sharded.DatasetError("shuffle work directory is not empty and has no input receipt")
+        output_receipt = output / "shuffle.json"
+        output_exists = output.exists()
+        prior = previous or (_read_receipt(output_receipt) if output_exists else {})
         inputs = list(_sources(sources, encoder, value_eval_weight, value_eval_scale, policy_temperature,
-                               previous.get("sources", ())))
+                               prior.get("sources", ())))
         if not inputs:
             raise sharded.DatasetError("shuffle requires at least one input")
         if len({entry.split for entry in inputs}) != 1:
@@ -351,13 +354,11 @@ def shuffle_dataset(sources, output, *, seed: int, work=None, encoder=None, part
         }
         if previous:
             _same_receipt(receipt, identity)
-        else:
-            _save_receipt(receipt, identity)
-
-        output_receipt = output / "shuffle.json"
-        if output.exists():
+        if output_exists:
             _same_receipt(output_receipt, identity)
-        else:
+        if not previous:
+            _save_receipt(receipt, identity)
+        if not output_exists:
             _create_output(output, identity)
         store = work / "store"
         if store.is_symlink():

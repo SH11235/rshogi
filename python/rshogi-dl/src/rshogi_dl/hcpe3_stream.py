@@ -61,8 +61,9 @@ class _Archive:
     scale: float
 
 
-def _archive_key(path, digest):
-    return digest if digest is not None else sha256(os.fsencode(path)).hexdigest()
+def _archive_key(entry):
+    digest = entry.get("sha256")
+    return digest if digest is not None else sha256(os.fsencode(entry["path"])).hexdigest()
 
 
 def _value_settings(config, weight=0.0, scale=0.0013226):
@@ -151,7 +152,7 @@ def _manifest(path):
             settings = _value_settings(entry, *defaults)
         except DatasetError as error:
             raise DatasetError(f"{error}: {source}") from error
-        archives.append(_Archive(source, _archive_key(source, digest), source_signature, *settings))
+        archives.append(_Archive(source, _archive_key(entry), source_signature, *settings))
     if (len({entry.key for entry in archives}) != len(archives)
             or len({entry.signature[:2] for entry in archives}) != len(archives)):
         raise DatasetError("duplicate HCPE3 archives")
