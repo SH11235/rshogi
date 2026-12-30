@@ -141,6 +141,12 @@ def verify_onnx_bytes(
             if needed.isdisjoint(node.output):
                 raise ExportError(f"operator outside the value graph: {node.name}")
             needed.update(node.input)
+        output_node = next((node for node in reversed(graph.node) if ONNX_VALUE_NAME in node.output), None)
+        if output_node is None or output_node.op_type != "Sigmoid":
+            raise ExportError(f"{ONNX_VALUE_NAME} must be produced by Sigmoid")
+        unused = initializers - needed
+        if unused:
+            raise ExportError(f"unused initializer: {min(unused)}")
 
     if model.functions:
         raise ExportError("model-local functions are not expected")

@@ -1,7 +1,6 @@
 """値だけの ONNX と通常の ONNX の比較。"""
 
 from dataclasses import replace
-import os
 from pathlib import Path
 import subprocess
 import unittest
@@ -15,7 +14,7 @@ from rshogi_dl import export
 from rshogi_dl.contract import CPU_PARITY_ATOL, TOKEN_COUNT
 from rshogi_dl.model import TEST_CONFIG, SquareTransformer
 
-from .support import artifact_tempdir
+from .support import artifact_tempdir, env_binary
 from .test_token_feature_model import _fixture_tokens, _perturb_features, _rows
 
 
@@ -91,6 +90,28 @@ class ValueExportTest(unittest.TestCase):
         with self.assertRaisesRegex(export.ExportError, "outside the value graph"):
             export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True)
 
+    def test_value_output_requires_sigmoid(self):
+        model = SquareTransformer(replace(TEST_CONFIG, gated_attention=True))
+        torch.nn.init.zeros_(model.value_head[-1].weight)
+        torch.nn.init.constant_(model.value_head[-1].bias, 0.5)
+        proto = onnx.load_from_string(export.onnx_bytes(model, value_only=True))
+        output = next(node for node in proto.graph.node if "output_value" in node.output)
+        self.assertEqual(output.op_type, "Sigmoid")
+        output.op_type = "Identity"
+        with self.assertRaisesRegex(export.ExportError, "Sigmoid"):
+            export.verify_onnx_bytes(proto.SerializeToString(), model.config, value_only=True)
+
+    def test_fused_hl_gauss_value(self):
+        model = SquareTransformer(replace(TEST_CONFIG, hl_gauss=True))
+        export.onnx_bytes(model, value_only=True, ort_fusion=True)
+
+    def test_unused_initializer(self):
+        model = SquareTransformer(TEST_CONFIG)
+        proto = onnx.load_from_string(export.onnx_bytes(model, value_only=True))
+        proto.graph.initializer.append(onnx.helper.make_tensor("unused", onnx.TensorProto.FLOAT, [1], [0.0]))
+        with self.assertRaisesRegex(export.ExportError, "unused initializer"):
+            export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True)
+
     def test_contract(self):
         model = SquareTransformer(TEST_CONFIG)
         data = export.onnx_bytes(model, value_only=True, ort_fusion=True)
@@ -106,8 +127,8 @@ class ValueExportTest(unittest.TestCase):
         with self.assertRaisesRegex(export.ExportError, "metadata"):
             export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True, ort_fusion=True)
 
-    @unittest.skipUnless(os.environ.get("RSHOGI_RESCORE_BIN"), "requires rescore_psv with dlshogi-onnx")
     def test_rescore_psv(self):
+        binary = env_binary(self, "RSHOGI_RESCORE_BIN")
         fixture = Path(__file__).resolve().parents[3] / "crates/tools/tests/fixtures/psv_to_hcpe3_sample.psv"
         for features in (False, True):
             with self.subTest(features=features), artifact_tempdir() as directory:
@@ -121,7 +142,7 @@ class ValueExportTest(unittest.TestCase):
 
                 def run(path, output, *extra):
                     return subprocess.run([
-                        os.environ["RSHOGI_RESCORE_BIN"], "--dlshogi-onnx-model", path,
+                        binary, "--dlshogi-onnx-model", path,
                         "--input", source, "--output-dir", root / output,
                         "--onnx-gpu-id=-1", "--onnx-batch-size", "2", *extra,
                     ], capture_output=True, text=True, timeout=30)
