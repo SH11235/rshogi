@@ -23,7 +23,7 @@
 | DL の方策・価値の一致率や学習データとの重複を調べる | [dl_accuracy](docs/dl_accuracy.md) |
 | NNUE を診断・変換する | [eval_sfens](docs/eval_sfens.md) / [resize_nnue_threat](docs/resize_nnue_threat.md) / [permute_nnue_ft](docs/permute_nnue_ft.md) |
 | 定跡の元値を保存して繰り返し編集する | [book_merge](docs/book_merge.md) |
-| 定跡の木を探索して登録する | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
+| 定跡の木を探索し、循環を考慮して評価値を伝播し登録する | [book_mine tree](docs/book_mine.md#tree-台帳を共有する独立した木) |
 | 複数台で同じ局面の同時探索を減らす | [book_mine tree serve](docs/book_mine.md#複数台での局面予約) |
 | 台帳の局面索引を複数の木で共有し、読み中の木のスナップショットと次に読む局面を出力する（`--fingerprints-by-tree` で木ごとに条件を指定し、`--memo-dir` で判定を再利用。部分登録では台帳の検査結果と条件指定時の写しも再利用。追加読みの回数のうち合流だけで終わった回数も出す） | [book_mine tree estimate --snapshot-root](docs/book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) |
 | 定跡の元データの点検・書き出しを行う (登録と追加では手数と手番の偶奇を検査) | [book_mine](docs/book_mine.md#元データの管理) |
