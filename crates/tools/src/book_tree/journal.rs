@@ -577,7 +577,7 @@ pub(super) struct Journal {
     unsynced_imported: bool,
     staged_append: Option<File>,
     fingerprint: String,
-    records: BTreeMap<String, Rows>,
+    records: HashMap<String, Box<Rows>>,
     conditions: Vec<Arc<Settings>>,
     condition_ids: BTreeMap<String, CondId>,
     prefetch_conditions: BTreeSet<(CondId, String)>,
@@ -882,7 +882,7 @@ impl Journal {
             unsynced_imported: false,
             staged_append: None,
             fingerprint: fingerprint.into(),
-            records: BTreeMap::new(),
+            records: HashMap::new(),
             conditions: Vec::new(),
             condition_ids: BTreeMap::new(),
             prefetch_conditions: BTreeSet::new(),
@@ -943,10 +943,10 @@ impl Journal {
             }
         }
         match self.records.entry(key) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(Rows::One((id, rec.reading)));
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Box::new(Rows::One((id, rec.reading))));
             }
-            std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().insert(
+            std::collections::hash_map::Entry::Occupied(mut entry) => entry.get_mut().insert(
                 id,
                 rec.reading,
                 !self.app
@@ -2563,7 +2563,7 @@ mod tests {
             b.settings.fingerprint = b.settings.computed_fingerprint().unwrap();
             let mut journal = Journal::open(&path, &a.settings.fingerprint).unwrap();
             journal.append(a.reading.clone(), &a.settings, "fixture".into()).unwrap();
-            assert!(matches!(journal.records[&a.reading.key], Rows::One(_)));
+            assert!(matches!(*journal.records[&a.reading.key], Rows::One(_)));
             journal.append(b.reading.clone(), &b.settings, "fixture".into()).unwrap();
             let size = std::fs::metadata(&path).unwrap().len();
             journal
