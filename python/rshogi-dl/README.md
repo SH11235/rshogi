@@ -276,6 +276,11 @@ PSV カーソルが 0 より大きい checkpoint からの再開では方策付�
 
 通常は `gpu_id` に学習と同じ CUDA の可視デバイス番号を指定します。CUDA EP のアリーナ上限と TensorRT ビルダーのワークスペース上限は既定では指定しません。
 使用するモデル、ルート、`batch_size` で学習と同時に動かし、ピーク VRAM を実測してから `cuda_arena_mib` やバッチ幅を調整してください。ルートごとのバッチをまとめるには `read_rows` を調整します。
+
+`policy` に `"prefetch_policy": true` を追加すると、次の `read_rows` 行の復号とトークン化を現在の推論・出力に重ねます。
+`"parallel_legal": true` は合法手を Rayon で並列生成します。両方とも既定は無効で、個別にも併用でも指定できます。
+対応する [psv_to_dl_rows](../../crates/tools/docs/psv_to_dl_rows.md) を再ビルドし、manifest の `encoder_sha256` を更新してください。
+先読みで CPU 上の局面バッファが最大 2 組になるため、同じ教師の混合比でピークメモリと学習の `samples_per_second` を比較してください。
 TensorRT を使う場合は `tensorrt: true` を指定でき、`tensorrt_cache` と `tensorrt_workspace_mib` も使えます。
 アリーナ外の VRAM と各設定の詳細は [変換ツールの文書](../../crates/tools/docs/psv_to_dl_rows.md#gpu-メモリ) を参照してください。
 

@@ -156,6 +156,7 @@ pub struct PolicyLabeler {
     selected_routes: Vec<usize>,
     values: Vec<f32>,
     logits: Vec<f32>,
+    parallel_legal: bool,
     legal_moves: Vec<MoveList>,
     ranked: Vec<(u16, f32)>,
     games: Vec<PolicyGame>,
@@ -203,10 +204,16 @@ impl PolicyLabeler {
             routes,
             values: Vec::new(),
             logits: Vec::new(),
+            parallel_legal: false,
             legal_moves: Vec::new(),
             ranked: Vec::with_capacity(MAX_LEGAL_MOVES),
             games: Vec::new(),
         })
+    }
+
+    /// 合法手の列挙だけを並列化する。検査、振り分け、モデルへの入力は元の行順を保つ。
+    pub fn set_parallel_legal(&mut self, enabled: bool) {
+        self.parallel_legal = enabled;
     }
 
     /// 既定モデルと各ルート（指定順）の累積出力行数を返す。
@@ -229,10 +236,21 @@ impl PolicyLabeler {
         if self.legal_moves.len() < positions.len() {
             self.legal_moves.resize_with(positions.len(), MoveList::new);
         }
+        if self.parallel_legal {
+            self.legal_moves[..positions.len()]
+                .par_iter_mut()
+                .zip(positions.par_iter())
+                .for_each(|(legal, position)| {
+                    legal.set_len(0);
+                    generate_legal_all(position, legal);
+                });
+        }
         for (index, (position, target)) in positions.iter().zip(targets).enumerate() {
             let legal = &mut self.legal_moves[index];
-            legal.set_len(0);
-            generate_legal_all(position, legal);
+            if !self.parallel_legal {
+                legal.set_len(0);
+                generate_legal_all(position, legal);
+            }
             if let Some((played, _)) = target.played {
                 ensure!(
                     legal.iter().any(|&mv| move_to_hcpe_move16(mv) == played),

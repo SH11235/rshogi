@@ -126,7 +126,8 @@ def _policy_arguments(config, root):
         "cuda_arena_mib": (1, maxsize >> 20),
         "tensorrt_workspace_mib": (1, maxsize >> 20),
     }
-    optional = set(integer_fields) | {"routes", "temperature", "tensorrt", "tensorrt_cache", "dump_hcpe3"}
+    flags = ("prefetch_policy", "parallel_legal")
+    optional = set(integer_fields) | set(flags) | {"routes", "temperature", "tensorrt", "tensorrt_cache", "dump_hcpe3"}
     if type(config) is not dict or "model" not in config or config.keys() - {"model"} - optional:
         raise DatasetError("invalid PSV policy configuration")
 
@@ -177,6 +178,13 @@ def _policy_arguments(config, root):
         if type(value) not in (int, float) or not 0 < value <= float_info.max:
             raise DatasetError("PSV policy temperature must be positive and finite")
         arguments.extend(("--temperature", str(value)))
+
+    for field in flags:
+        enabled = config.get(field, False)
+        if type(enabled) is not bool:
+            raise DatasetError(f"invalid PSV policy {field}")
+        if enabled:
+            arguments.append("--" + field.replace("_", "-"))
 
     gpu_id = config.get("gpu_id", 0)
     tensorrt = config.get("tensorrt", False)

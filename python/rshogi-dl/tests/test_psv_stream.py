@@ -141,6 +141,8 @@ class PsvStreamTest(unittest.TestCase):
             ({"temperature": float("nan")}, "temperature"),
             ({"batch_size": 0}, "batch_size"),
             ({"read_rows": True}, "read_rows"),
+            ({"parallel_legal": 1}, "parallel_legal"),
+            ({"prefetch_policy": "yes"}, "prefetch_policy"),
             ({"gpu_id": 1 << 31}, "gpu_id"),
             ({"tensorrt": True}, "tensorrt"),
             ({"tensorrt_cache": str(self.root)}, "TensorRT"),
@@ -223,6 +225,7 @@ class PsvStreamTest(unittest.TestCase):
         model = self.model
         self.write_manifest(policy={
             "model": str(model), "gpu_id": -1, "batch_size": 2, "read_rows": 3, "temperature": 2,
+            "prefetch_policy": True, "parallel_legal": True,
             "routes": [f"padding:1={model}", f"entered:both={model}"],
         })
         with _record_children() as children:
@@ -231,6 +234,8 @@ class PsvStreamTest(unittest.TestCase):
         self.assertEqual(len(policy_children), 2)
         for child in policy_children:
             self.assertEqual(child.args.count("--route"), 2)
+            self.assertIn("--prefetch-policy", child.args)
+            self.assertIn("--parallel-legal", child.args)
             for flag, value in [("--gpu-id", "-1"), ("--batch-size", "2"), ("--read-rows", "3"), ("--temperature", "2")]:
                 self.assertEqual(child.args[child.args.index(flag) + 1], value)
         self.assertEqual([int(batch.policy_present.sum()) for batch in batches], [4, 3, 4, 3])
@@ -394,7 +399,8 @@ class PsvStreamTest(unittest.TestCase):
             inputs=[{"path": str(source), "size": source.stat().st_size}],
             encoder=str(encoder), encoder_sha256=_identity(encoder)["sha256"],
             value_eval_weight=0,
-            policy={"model": str(self.model), "gpu_id": -1, "top_k": 1, "dump_hcpe3": str(dump)},
+            policy={"model": str(self.model), "gpu_id": -1, "top_k": 1, "dump_hcpe3": str(dump),
+                    "prefetch_policy": True, "parallel_legal": True, "read_rows": 1},
         )
         batch, = iter_psv_batches(self.manifest, 2)
         self.assertEqual(batch.policy_present.tolist(), [True, True])

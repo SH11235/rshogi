@@ -16,7 +16,7 @@ use {
     tools::{
         packed_sfen::{hcpe_move16_to_move, validate_psv_move16_format},
         psv_policy::{
-            PolicyGame,
+            PolicyGame, PsvTarget,
             conversion::{Archive, ArchiveSource, Labeling, ModelArgs, open_psv},
             decode_row,
         },
@@ -55,6 +55,14 @@ struct Args {
     #[cfg(feature = "dlshogi-onnx")]
     #[command(flatten)]
     model: ModelArgs,
+    /// 通常ファイルの次の方策バッチを別スレッドで復号・トークン化する。
+    #[cfg(feature = "dlshogi-onnx")]
+    #[arg(long, requires = "model")]
+    prefetch_policy: bool,
+    /// 方策用の合法手を Rayon で並列生成する。
+    #[cfg(feature = "dlshogi-onnx")]
+    #[arg(long, requires = "model")]
+    parallel_legal: bool,
     /// 方策付き HCPE3 の保存先。PSV ファイルを 1 個指定した場合だけ使用できる。
     #[cfg(feature = "dlshogi-onnx")]
     #[arg(long, requires = "model")]
@@ -197,57 +205,114 @@ fn write_policy(
 }
 
 #[cfg(feature = "dlshogi-onnx")]
-fn stream_policy(
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-    args: &Args,
-    source: &ArchiveSource<'_>,
-    count: Option<u64>,
-    labeling: &mut Labeling,
-    mut archive: Option<&mut Archive>,
-) -> Result<u64> {
-    let width =
-        count.map_or(labeling.read_rows, |count| count.min(labeling.read_rows as u64) as usize);
-    let mut positions = Vec::new();
-    let mut targets = Vec::new();
-    let mut values = Vec::new();
-    let mut plies = Vec::new();
-    let mut processed = 0;
-    while count.is_none_or(|count| processed < count) {
-        targets.clear();
-        values.clear();
-        plies.clear();
-        let limit = count.map_or(width, |count| (count - processed).min(width as u64) as usize);
+#[derive(Default)]
+struct PolicyRows {
+    positions: Vec<Position>,
+    targets: Vec<PsvTarget>,
+    rows: Vec<([u8; TOKEN_COUNT], f32, u16)>,
+}
+
+#[cfg(feature = "dlshogi-onnx")]
+impl PolicyRows {
+    fn read(
+        &mut self,
+        mut input: impl BufRead,
+        args: &Args,
+        source: &ArchiveSource<'_>,
+        processed: u64,
+        limit: usize,
+        until_eof: bool,
+    ) -> Result<()> {
+        self.targets.clear();
+        self.rows.clear();
         for offset in 0..limit {
-            if count.is_none() && input.fill_buf()?.is_empty() {
+            if until_eof && input.fill_buf()?.is_empty() {
                 break;
             }
-            if offset >= positions.len() {
-                positions.push(Position::new());
+            if offset >= self.positions.len() {
+                self.positions.push(Position::new());
             }
             let row_number = source.start_row + processed + offset as u64;
-            let row = tools::psv_policy::conversion::read_row(input, row_number, source.path)?;
-            let target =
-                decode_row(&mut positions[offset], row_number, row, args.score_label, None)?;
+            let row = tools::psv_policy::conversion::read_row(&mut input, row_number, source.path)?;
+            let position = &mut self.positions[offset];
+            let target = decode_row(position, row_number, row, args.score_label, None)?;
             let value = value_target(
                 row.game_result,
                 target.score(),
                 args.value_eval_weight,
                 args.value_eval_scale,
             );
-            targets.push(target);
-            values.push(value);
-            plies.push(row.game_ply);
+            self.targets.push(target);
+            self.rows.push((encode(position)?, value, row.game_ply));
         }
-        if targets.is_empty() {
-            break;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "dlshogi-onnx")]
+enum PolicyInput<'a> {
+    File(&'a mut BufReader<File>, u64),
+    Stdin(&'a mut dyn BufRead),
+}
+
+#[cfg(feature = "dlshogi-onnx")]
+fn prefetch_policy(
+    file: &mut BufReader<File>,
+    count: u64,
+    width: usize,
+    args: &Args,
+    source: &ArchiveSource<'_>,
+    mut emit: impl FnMut(&PolicyRows) -> Result<()>,
+) -> Result<u64> {
+    // 推論用と次の読み込み用の 2 組だけを循環させる。標準入力は中断時に
+    // read がブロックし続けることがあるので、この経路に渡さない。
+    std::thread::scope(|scope| {
+        let (ready, batches) = std::sync::mpsc::sync_channel(1);
+        let (release, buffers) = std::sync::mpsc::sync_channel(2);
+        for _ in 0..2 {
+            release.send(PolicyRows::default()).expect("receiver is alive");
         }
-        let positions = &positions[..targets.len()];
-        let policies = labeling.labeler.label_batch(positions, &targets)?;
-        for (((position, value), ply), policy) in
-            positions.iter().zip(&values).zip(&plies).zip(policies)
+        let reader = scope.spawn(move || -> Result<u64> {
+            let mut processed = 0;
+            while processed < count {
+                let Ok(mut batch) = buffers.recv() else { break };
+                let limit = (count - processed).min(width as u64) as usize;
+                batch.read(&mut *file, args, source, processed, limit, false)?;
+                processed += batch.targets.len() as u64;
+                if ready.send(batch).is_err() {
+                    break;
+                }
+            }
+            Ok(processed)
+        });
+        // 出力エラー時は両端を scope の終了前に破棄し、送受信待ちを解除する。
+        for batch in batches {
+            emit(&batch)?;
+            let _ = release.send(batch);
+        }
+        reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("PSV 先読みスレッドが異常終了しました"))?
+    })
+}
+
+#[cfg(feature = "dlshogi-onnx")]
+fn stream_policy(
+    input: PolicyInput<'_>,
+    output: &mut impl Write,
+    args: &Args,
+    source: &ArchiveSource<'_>,
+    labeling: &mut Labeling,
+    mut archive: Option<&mut Archive>,
+) -> Result<u64> {
+    let width = labeling.read_rows;
+    let mut emit = |batch: &PolicyRows| -> Result<()> {
+        let positions = &batch.positions[..batch.targets.len()];
+        let policies = labeling.labeler.label_batch(positions, &batch.targets)?;
+        for ((position, (tokens, value, ply)), policy) in
+            positions.iter().zip(&batch.rows).zip(policies)
         {
-            output.write_all(&encode(position)?)?;
+            output.write_all(tokens)?;
             output.write_all(&value.to_le_bytes())?;
             if args.with_ply {
                 output.write_all(&ply.to_le_bytes())?;
@@ -259,7 +324,25 @@ fn stream_policy(
                 archive.write(game)?;
             }
         }
-        processed += targets.len() as u64;
+        Ok(())
+    };
+    let (input, count): (&mut dyn BufRead, _) = match input {
+        PolicyInput::File(file, count) if args.prefetch_policy && count > width as u64 => {
+            return prefetch_policy(file, count, width, args, source, emit);
+        }
+        PolicyInput::File(file, count) => (file, Some(count)),
+        PolicyInput::Stdin(stdin) => (stdin, None),
+    };
+    let mut batch = PolicyRows::default();
+    let mut processed = 0;
+    while count.is_none_or(|count| processed < count) {
+        let limit = count.map_or(width, |count| (count - processed).min(width as u64) as usize);
+        batch.read(&mut *input, args, source, processed, limit, count.is_none())?;
+        if batch.targets.is_empty() {
+            break;
+        }
+        emit(&batch)?;
+        processed += batch.targets.len() as u64;
     }
     Ok(processed)
 }
@@ -277,6 +360,7 @@ fn run_policy<L: std::borrow::BorrowMut<Labeling>>(
     );
     let mut archive = args.dump_hcpe3.as_deref().map(Archive::new).transpose()?;
     let mut labeling = load(archive.is_some())?;
+    labeling.borrow_mut().labeler.set_parallel_legal(args.parallel_legal);
     output.write_all(if args.with_ply {
         POLICY_PLY_MAGIC
     } else {
@@ -300,28 +384,18 @@ fn run_policy<L: std::borrow::BorrowMut<Labeling>>(
             start_row,
             score_label: args.score_label,
         };
-        let processed = if let Some(input) = &mut file {
-            let count = size / RECORD_SIZE - start_row;
-            stream_policy(
-                input,
-                &mut output,
-                args,
-                &source,
-                Some(count),
-                labeling.borrow_mut(),
-                archive.as_mut(),
-            )?
-        } else {
-            stream_policy(
-                &mut stdin,
-                &mut output,
-                args,
-                &source,
-                None,
-                labeling.borrow_mut(),
-                None,
-            )?
+        let input = match &mut file {
+            Some(file) => PolicyInput::File(file, size / RECORD_SIZE - start_row),
+            None => PolicyInput::Stdin(&mut stdin),
         };
+        let processed = stream_policy(
+            input,
+            &mut output,
+            args,
+            &source,
+            labeling.borrow_mut(),
+            archive.as_mut(),
+        )?;
         if let Some(archive) = archive.take() {
             output.flush()?;
             if args.confirm_dump {
@@ -448,6 +522,91 @@ mod tests {
         })?;
         assert!(output.confirmed);
         assert!(released.get());
+        Ok(())
+    }
+
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    fn prefetch_orders_partial_batches_and_propagates_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("input.psv");
+        let (_, mut row) = fixture()?;
+        let mut file = File::create(&path)?;
+        for ply in 1..=9 {
+            row.game_ply = ply;
+            file.write_all(&row.to_bytes())?;
+        }
+        drop(file);
+        let (mut file, size) = open_psv(&path, 2)?;
+        let source = ArchiveSource {
+            path: &path,
+            size,
+            moves_psv: None,
+            start_row: 2,
+            score_label: ScoreLabel::Single,
+        };
+        let mut batches = Vec::new();
+        let mut collect = |batch: &PolicyRows| {
+            batches.push(batch.rows.iter().map(|row| row.2).collect::<Vec<_>>());
+            Ok(())
+        };
+        assert_eq!(prefetch_policy(&mut file, 7, 3, &args(), &source, &mut collect)?, 7);
+        assert_eq!(batches, [vec![3, 4, 5], vec![6, 7, 8], vec![9]]);
+        let error = prefetch_policy(&mut file, 1, 1, &args(), &source, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("PSV 行 2"));
+        let (mut file, _) = open_psv(&path, 2)?;
+        let error =
+            prefetch_policy(&mut file, 7, 1, &args(), &source, |_| anyhow::bail!("output closed"))
+                .unwrap_err();
+        assert_eq!(error.to_string(), "output closed");
+        Ok(())
+    }
+
+    #[cfg(feature = "dlshogi-onnx")]
+    #[test]
+    #[ignore = "requires ORT_DYLIB_PATH with ONNX Runtime API 24"]
+    fn policy_pipeline_matches_serial_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("input.psv");
+        let (_, mut row) = fixture()?;
+        let mut file = File::create(&path)?;
+        for ply in 1..=9 {
+            row.game_ply = ply;
+            row.score = ply as i16;
+            row.padding = (ply % 2) as u8;
+            file.write_all(&row.to_bytes())?;
+        }
+        drop(file);
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshogi-dl/tests/fixtures/token-column.onnx");
+        let mut args = Args::try_parse_from([
+            "psv_to_dl_rows",
+            "--score-label",
+            "single",
+            "--model",
+            model.to_str().unwrap(),
+            "--gpu-id=-1",
+            "--batch-size=2",
+            "--read-rows=3",
+            "--start-record=2",
+            "--with-ply",
+            path.to_str().unwrap(),
+        ])?;
+        let mut baseline = None;
+        for (prefetch, parallel) in [(false, false), (false, true), (true, false), (true, true)] {
+            args.prefetch_policy = prefetch;
+            args.parallel_legal = parallel;
+            let dump = temp.path().join(format!("{prefetch}-{parallel}.hcpe3"));
+            args.dump_hcpe3 = Some(dump.clone());
+            let mut output = Vec::new();
+            run(&args, Cursor::new([]), &mut output)?;
+            let result = (output, std::fs::read(dump)?);
+            if let Some(expected) = &baseline {
+                assert_eq!(&result, expected);
+            } else {
+                baseline = Some(result);
+            }
+        }
         Ok(())
     }
 
