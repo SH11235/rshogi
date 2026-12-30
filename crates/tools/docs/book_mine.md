@@ -362,6 +362,8 @@ book_mine tree wait --state /path/to/state --receipt "$receipt"
 
 [実行例とオプション](book_mine-internals.md#tree-estimate-積む前に台帳から組める局面と次に読む局面を数える) を参照してください。キューに足す前に、台帳だけで組める局面と新たに読む局面を数えます。
 
+木ごとに優先する読みが決まっている場合は、`--fingerprints-by-tree FILE` に木の id と本読みの指紋を対応させた JSON オブジェクトを渡します。台帳を一度だけ読み、各木で指定の条件の読みを優先します。入力の途中で指紋のない木に当たると、それまでの出力を残してエラーで終了します。条件を比較する場合は `--fingerprint` を繰り返します。
+
 #### `--snapshot-root`: 組めた所までの木と main を書く
 
 [tree estimate で木の写しを保存する手順](book_mine-internals.md#--snapshot-root-組めた所までの木と-main-を書く) を参照してください。

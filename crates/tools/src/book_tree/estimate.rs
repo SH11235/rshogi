@@ -16,7 +16,7 @@ use crate::common::io::write_atomic;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
@@ -37,6 +37,9 @@ pub(super) struct EstimateArgs {
     /// 繰り返すと条件ごとに数える。省くと条件を問わずノード数の大きい読みを使う
     #[arg(long)]
     fingerprint: Vec<String>,
+    /// 木の id から優先する本読みの指紋への対応を記した JSON ファイル。各木でその条件の読みを優先する
+    #[arg(long, conflicts_with = "fingerprint")]
+    fingerprints_by_tree: Option<PathBuf>,
     /// キューの行で opts.opp_n を省いたときの既定
     #[arg(long, default_value_t = 2)]
     opp_n: usize,
@@ -137,6 +140,32 @@ impl Readings for AnyCondition<'_> {
     }
 }
 
+fn tree_conditions(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    struct Conditions;
+    impl<'de> Visitor<'de> for Conditions {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("木の id と本読みの指紋の対応表")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((id, fp)) = entries.next_entry()? {
+                if map.insert(id, fp).is_some() {
+                    return Err(serde::de::Error::custom("木の id が重複しています"));
+                }
+            }
+            Ok(map)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let map = de.deserialize_map(Conditions)?;
+    de.end()?;
+    Ok(map)
+}
+
 pub(super) fn run(args: EstimateArgs) -> Result<()> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -230,7 +259,13 @@ fn estimate(
             "--memo-dir と --snapshot-root は互いに含まない dir にします"
         );
     }
-    for fp in &args.fingerprint {
+    let by_tree = args
+        .fingerprints_by_tree
+        .as_ref()
+        .map(|path| tree_conditions(&std::fs::read(path)?))
+        .transpose()
+        .context("木ごとの指紋を読めません")?;
+    for fp in args.fingerprint.iter().chain(by_tree.iter().flat_map(|m| m.values())) {
         if journal.condition_settings(fp).is_none_or(|s| s.shallow) {
             bail!("本読みの指紋が台帳にありません: {fp}");
         }
@@ -246,6 +281,16 @@ fn estimate(
     }
     read_checked_lines(&args.from, |line, root, n| {
         let resolved = line.resolve(&root, &defaults)?;
+        let selected;
+        let preferred = if let Some(map) = &by_tree {
+            let fp = map
+                .get(&line.id)
+                .with_context(|| format!("木の指紋がありません: {}", line.id))?;
+            selected = [Some(fp.as_str())];
+            selected.as_slice()
+        } else {
+            preferred.as_slice()
+        };
         for (own, preferred) in line
             .sides()
             .into_iter()
@@ -371,6 +416,7 @@ mod tests {
             skip_gap: None,
             skip_nodes: 1_000_000,
             fingerprint,
+            fingerprints_by_tree: None,
             opp_n: 1,
             stop: 300,
             stop_run: 1,
@@ -670,6 +716,22 @@ mod tests {
         assert_eq!(out[0].fingerprint.as_deref(), Some(first.fingerprint.as_str()));
         assert!(out[0].reused > out[1].reused);
         assert!(out[1].next > 0);
+        assert!(tree_conditions(br#"{"t":"a","t":"b"}"#).is_err());
+        let map = dir.path().join("conditions.json");
+        let mut per_tree = args(path.clone(), rows_path.clone(), vec![]);
+        per_tree.fingerprints_by_tree = Some(map.clone());
+        let row = std::fs::read_to_string(&rows_path).unwrap();
+        std::fs::write(&rows_path, format!("{row}{}", row.replace(r#""t""#, r#""u""#))).unwrap();
+        std::fs::write(
+            &map,
+            serde_json::json!({"t":second.fingerprint,"u":first.fingerprint}).to_string(),
+        )
+        .unwrap();
+        let chosen = collect(&journal, &per_tree);
+        assert_eq!(chosen.len(), 2);
+        assert_eq!((chosen[0].reused, chosen[1].reused), (out[1].reused, out[0].reused));
+        std::fs::write(&map, "{}").unwrap();
+        assert!(estimate(&journal, &per_tree, |_| Ok(())).is_err());
         let err = estimate(&journal, &args(path, rows_path, vec!["0".repeat(64)]), |_| Ok(()))
             .unwrap_err();
         assert!(err.to_string().contains("指紋が台帳にありません"));
