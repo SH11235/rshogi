@@ -113,6 +113,21 @@ class BlockExecutionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "smolgen requires tile_packed_attention"):
                     tuned_training_forward(model, 2, fused_norm=False, **flags)
 
+    def test_single_layer_resolved_attention(self):
+        from rshogi_dl.trainer import TrainerConfig, _resolved_execution
+
+        training = TrainerConfig(
+            max_steps=1, batch_size=256, device="cuda", precision="bf16", fused_optimizer=True,
+            execution="cuda-graph-fused-norm", attention_backend="sdpa", compile_attention=True,
+            fuse_norm_cast=True, fuse_ffn_residual_norm=True, fuse_packed_attention=True,
+            fuse_packed_attention_backward=True, tile_packed_attention_forward=True,
+            tile_packed_attention_backward=True, fuse_packed_qkv_bias_gradient=True,
+        )
+        for smolgen, expected in ((True, "packed-kernel-bias-gradient"), (False, "packed-kernel")):
+            with self.subTest(smolgen=smolgen):
+                model = replace(TEST_CONFIG, layers=1, width=256, heads=8, packed_qkv=True, smolgen=smolgen)
+                self.assertEqual(_resolved_execution(model, training, optimizer=None)["attention"], expected)
+
     def test_rotate_packed(self):
         attention = SelfAttention(64, 2, qk_norm=False, rotary_position_2d=True).double()
         attention.pack_qkv()
@@ -157,6 +172,7 @@ class CudaBlockExecutionTest(unittest.TestCase):
                     self.assertLessEqual(relative_error(got, target), 1.5 * relative_error(base, target))
 
     def test_smolgen_fused_projection_loss_and_gradients(self):
+        from rshogi_dl._packed_attention import _ProjectionWithBiasGradient
         from rshogi_dl.loss import policy_value_loss
         from rshogi_dl.trainer import _transfer
         from .test_model_loss_compile import make_batch
@@ -175,12 +191,20 @@ class CudaBlockExecutionTest(unittest.TestCase):
             return loss.detach(), torch.autograd.grad(loss, tuple(model.parameters()))
 
         expected, reference = evaluate(model)
-        tuned = tuned_training_forward(
-            model, 256, fused_norm=True, cast_norm=True, compile_attention=True, fuse_ffn_residual_norm=True,
+        options = dict(
+            fused_norm=True, cast_norm=True, compile_attention=True, fuse_ffn_residual_norm=True,
             fuse_packed_attention=True, fuse_packed_attention_backward=True, tile_packed_attention_forward=True,
             tile_packed_attention_backward=True, fuse_packed_qkv_bias_gradient=True,
         )
-        loss, gradients = evaluate(tuned)
+        # AOTAutograd は逆伝播をまとめるため、層ごとの呼び出しは eager で数える。
+        with mock.patch("torch.compile", lambda fn, **_: fn):
+            eager = tuned_training_forward(model, 256, **options)
+        with mock.patch.object(_ProjectionWithBiasGradient, "apply", wraps=_ProjectionWithBiasGradient.apply) as apply:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                eager(batch.tokens)
+            self.assertEqual(apply.call_count, config.layers)
+
+        loss, gradients = evaluate(tuned_training_forward(model, 256, **options))
         torch.testing.assert_close(loss, expected, rtol=1e-3, atol=1e-4)
         for (name, _), actual, target in zip(model.named_parameters(), gradients, reference, strict=True):
             self.assertLessEqual(relative_error(actual, target), 0.05, name)
