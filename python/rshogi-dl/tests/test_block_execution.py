@@ -97,6 +97,37 @@ class BlockExecutionTest(unittest.TestCase):
         reference = torch.autograd.grad(sum(x.sum() for x in expected), parameters)
         torch.testing.assert_close(grads, reference, rtol=0, atol=0)
 
+    def test_smolgen_requires_both_attention_tiles(self):
+        from rshogi_dl.trainer import TrainerConfig, TrainingError, run_training
+
+        config = replace(TEST_CONFIG, width=64, heads=2, packed_qkv=True, smolgen=True)
+        model = SquareTransformer(config, attention_backend="sdpa")
+        for forward, backward in ((False, False), (True, False), (False, True)):
+            flags = dict(fuse_packed_attention=True, fuse_packed_attention_backward=True,
+                         tile_packed_attention_forward=forward, tile_packed_attention_backward=backward)
+            training = TrainerConfig(max_steps=1, device="cuda", precision="bf16", fused_optimizer=True,
+                                     execution="cuda-graph", attention_backend="sdpa", **flags)
+            with self.subTest(forward=forward, backward=backward):
+                with self.assertRaisesRegex(TrainingError, "smolgen requires tile_packed_attention"):
+                    run_training("train", "validation", "run", config, training)
+                with self.assertRaisesRegex(ValueError, "smolgen requires tile_packed_attention"):
+                    tuned_training_forward(model, 2, fused_norm=False, **flags)
+
+    def test_single_layer_resolved_attention(self):
+        from rshogi_dl.trainer import TrainerConfig, _resolved_execution
+
+        training = TrainerConfig(
+            max_steps=1, batch_size=256, device="cuda", precision="bf16", fused_optimizer=True,
+            execution="cuda-graph-fused-norm", attention_backend="sdpa", compile_attention=True,
+            fuse_norm_cast=True, fuse_ffn_residual_norm=True, fuse_packed_attention=True,
+            fuse_packed_attention_backward=True, tile_packed_attention_forward=True,
+            tile_packed_attention_backward=True, fuse_packed_qkv_bias_gradient=True,
+        )
+        for smolgen, expected in ((True, "packed-kernel-bias-gradient"), (False, "packed-kernel")):
+            with self.subTest(smolgen=smolgen):
+                model = replace(TEST_CONFIG, layers=1, width=256, heads=8, packed_qkv=True, smolgen=smolgen)
+                self.assertEqual(_resolved_execution(model, training, optimizer=None)["attention"], expected)
+
     def test_rotate_packed(self):
         attention = SelfAttention(64, 2, qk_norm=False, rotary_position_2d=True).double()
         attention.pack_qkv()
@@ -114,6 +145,70 @@ def relative_error(actual, reference):
 
 @unittest.skipUnless(os.environ.get("RSHOGI_DL_RUN_CUDA_TESTS") == "1", "requires an idle BF16 CUDA device")
 class CudaBlockExecutionTest(unittest.TestCase):
+    def test_tiled_attention_bias_against_double(self):
+        from rshogi_dl._packed_attention import _PackedAttention
+
+        torch.manual_seed(37)
+        packed = torch.randn(3, 96, 3 * 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        bias = torch.randn(3, 2, 96, 96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        grad = torch.randn(3, 2, 96, 32, device="cuda", dtype=torch.bfloat16)
+
+        def evaluate(x, b, short=None):
+            q, k, v = x.view(3, 96, 3, 2, 32).permute(2, 0, 3, 1, 4).unbind()
+            if x.dtype == torch.float64:
+                output = ((q @ k.mT) * (32 ** -0.5) + b).softmax(-1) @ v
+            elif short is None:
+                output = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=b)
+            else:
+                output = _PackedAttention.apply(x, 2, True, True, True, short, b)
+            return output.detach(), *torch.autograd.grad(output, (x, b), grad.to(x.dtype))
+
+        reference = evaluate(packed.double(), bias.double())
+        native = evaluate(packed, bias)
+        for short in (False, True):
+            fused = evaluate(packed, bias, short)
+            for name, got, base, target in zip(("output", "packed", "bias"), fused, native, reference, strict=True):
+                with self.subTest(short=short, tensor=name):
+                    self.assertLessEqual(relative_error(got, target), 1.5 * relative_error(base, target))
+
+    def test_smolgen_fused_projection_loss_and_gradients(self):
+        from rshogi_dl._packed_attention import _ProjectionWithBiasGradient
+        from rshogi_dl.loss import policy_value_loss
+        from rshogi_dl.trainer import _transfer
+        from .test_model_loss_compile import make_batch
+
+        torch.manual_seed(41)
+        batch = _transfer(make_batch(11, [True] * 256, 8), torch.device("cuda"))
+        config = replace(TEST_CONFIG, layers=2, width=256, heads=8, packed_qkv=True, smolgen=True,
+                         smolgen_norm=True, smolgen_shared_projection=True)
+        model = SquareTransformer(config, attention_backend="sdpa").cuda()
+        with torch.no_grad():
+            model.smolgen_projection.weight.normal_(std=0.1)
+
+        def evaluate(forward):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = policy_value_loss(*forward(batch.tokens), batch).total
+            return loss.detach(), torch.autograd.grad(loss, tuple(model.parameters()))
+
+        expected, reference = evaluate(model)
+        options = dict(
+            fused_norm=True, cast_norm=True, compile_attention=True, fuse_ffn_residual_norm=True,
+            fuse_packed_attention=True, fuse_packed_attention_backward=True, tile_packed_attention_forward=True,
+            tile_packed_attention_backward=True, fuse_packed_qkv_bias_gradient=True,
+        )
+        # AOTAutograd は逆伝播をまとめるため、層ごとの呼び出しは eager で数える。
+        with mock.patch("torch.compile", lambda fn, **_: fn):
+            eager = tuned_training_forward(model, 256, **options)
+        with mock.patch.object(_ProjectionWithBiasGradient, "apply", wraps=_ProjectionWithBiasGradient.apply) as apply:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                eager(batch.tokens)
+            self.assertEqual(apply.call_count, config.layers)
+
+        loss, gradients = evaluate(tuned_training_forward(model, 256, **options))
+        torch.testing.assert_close(loss, expected, rtol=1e-3, atol=1e-4)
+        for (name, _), actual, target in zip(model.named_parameters(), gradients, reference, strict=True):
+            self.assertLessEqual(relative_error(actual, target), 0.05, name)
+
     def test_fused_loss_and_gradients(self):
         from rshogi_dl.loss import policy_value_loss
         from rshogi_dl.trainer import _transfer
