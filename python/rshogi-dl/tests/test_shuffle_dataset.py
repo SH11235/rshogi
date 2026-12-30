@@ -16,7 +16,9 @@ from rshogi_dl.hcpe3_stream import FORMAT, iter_hcpe3_batches
 from rshogi_dl.shuffle_dataset import _create_output, _same_receipt, _save_receipt, _write_shard, shuffle_dataset
 
 from .support import artifact_tempdir, synthetic_records
-from .test_hcpe3_stream import _archive, _identity
+from .test_hcpe3_stream import (
+    _archive, _archive_value_manifest, _expected_archive_values, _identity,
+)
 from .test_sharded import special_records
 
 
@@ -198,6 +200,14 @@ class ShuffleDatasetTest(unittest.TestCase):
         self.assertEqual(list(iter_shuffled_rows(store, start_row=committed)), expected[committed:])
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("xz"), "requires an executable fixture and xz")
+    def test_shuffled_hcpe3_archive_values(self):
+        manifest = self.root / "input.json"
+        _archive_value_manifest(manifest)
+        output = self.root / "shuffled"
+        shuffle_dataset([manifest], output, seed=42, partition_bits=2, shard_records=3)
+        rows = [(row[1][0], row[4]) for row in _dataset_rows(output)]
+        self.assertCountEqual(rows, _expected_archive_values())
+
     def test_cli_raw_xz_and_training_manifest_preserve_filtering(self):
         encoder = self.root / "encoder"
         encoder.write_text(

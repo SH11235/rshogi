@@ -114,6 +114,49 @@ def _encoder(root, script=None):
     return encoder
 
 
+def _archive_value_manifest(manifest):
+    root = manifest.parent
+    encoder = _encoder(root, (
+        "import math, struct\n"
+        "if '--help' in sys.argv:\n"
+        "    print('--skip-games N')\n"
+        "    sys.exit(0)\n"
+        "def option(key, default):\n"
+        "    return sys.argv[sys.argv.index(key) + 1] if key in sys.argv else default\n"
+        "weight = float(option('--value-eval-weight', 0))\n"
+        "scale = float(option('--value-eval-scale', 0))\n"
+        "start = int(option('--skip-games', 0))\n"
+        "out = sys.stdout.buffer\n"
+        "out.write(b'RSDLHC02' if weight else b'RSDLHC01')\n"
+        "for label in Path(sys.argv[-1]).read_bytes()[start:]:\n"
+        "    value = 1 - weight + weight / (1 + math.exp(-scale * label))\n"
+        f"    out.write(struct.pack('<32sHHH{TOKEN_COUNT}sHHH', bytes([label])*32, 1, 1, 0, "
+        f"{bytes(empty_board_tokens())!r}, label, 1, 1))\n"
+        "    out.write(struct.pack('<f', value) if weight else bytes([2]))\n"
+        "    out.write(struct.pack('<HHH', label, label, 5))\n"
+    ))
+    archives = []
+    for first in (10, 20):
+        path = root / f"{first}.hcpe3"
+        path.write_bytes(bytes(range(first, first + 10)))
+        archives.append(dict(_identity(path), size=10))
+    config = {
+        "format": FORMAT, "encoder": str(encoder), "encoder_sha256": _identity(encoder)["sha256"],
+        "archives": archives, "protected_tokens": None, "heldout_modulus": 0, "seed": 42,
+        "value_eval_weight": 0, "value_eval_scale": 0.02,
+    }
+    archives[1]["value_eval_weight"] = 1
+    manifest.write_text(json.dumps(config))
+    return config
+
+
+def _expected_archive_values():
+    return [
+        (i, 1.0 if i < 20 else torch.tensor(1 / (1 + math.exp(-0.02 * i)), dtype=torch.float32).item())
+        for i in range(10, 30)
+    ]
+
+
 @contextmanager
 def _record_children():
     children = []
@@ -227,48 +270,17 @@ class Hcpe3StreamTest(unittest.TestCase):
     def test_archive_value_settings_and_resume(self):
         with artifact_tempdir() as temporary:
             root = Path(temporary)
-            encoder = _encoder(root, (
-                "import math, struct\n"
-                "if '--help' in sys.argv:\n"
-                "    print('--skip-games N')\n"
-                "    sys.exit(0)\n"
-                "def option(key, default):\n"
-                "    return sys.argv[sys.argv.index(key) + 1] if key in sys.argv else default\n"
-                "weight = float(option('--value-eval-weight', 0))\n"
-                "scale = float(option('--value-eval-scale', 0))\n"
-                "start = int(option('--skip-games', 0))\n"
-                "out = sys.stdout.buffer\n"
-                "out.write(b'RSDLHC02' if weight else b'RSDLHC01')\n"
-                "for label in Path(sys.argv[-1]).read_bytes()[start:]:\n"
-                "    value = 1 - weight + weight / (1 + math.exp(-scale * label))\n"
-                f"    out.write(struct.pack('<32sHHH{TOKEN_COUNT}sHHH', bytes([label])*32, 1, 1, 0, "
-                f"{bytes(empty_board_tokens())!r}, label, 1, 1))\n"
-                "    out.write(struct.pack('<f', value) if weight else bytes([2]))\n"
-                "    out.write(struct.pack('<HHH', label, label, 5))\n"
-            ))
             manifest = root / "input.json"
-            archives = []
-            for first in (10, 20):
-                path = root / f"{first}.hcpe3"
-                path.write_bytes(bytes(range(first, first + 10)))
-                archives.append(dict(_identity(path), size=10))
-            config = {
-                "format": FORMAT, "encoder": str(encoder), "encoder_sha256": _identity(encoder)["sha256"],
-                "archives": archives, "protected_tokens": None, "heldout_modulus": 0, "seed": 42,
-                "value_eval_weight": 0, "value_eval_scale": 0.02,
-            }
+            config = _archive_value_manifest(manifest)
+            archives = config["archives"]
 
             def rows(**kwargs):
                 return [(label, value) for batch in iter_hcpe3_batches(manifest, 4, **kwargs)
                         for label, value in zip(batch.legal_index[:, 0].tolist(), batch.value.tolist())]
 
-            archives[1]["value_eval_weight"] = 1
             for interleave in (1, 2):
                 manifest.write_text(json.dumps(dict(config, interleave_archives=interleave)))
-                self.assertCountEqual(rows(), [
-                    (i, 1.0 if i < 20 else torch.tensor(1 / (1 + math.exp(-0.02 * i)), dtype=torch.float32).item())
-                    for i in range(10, 30)
-                ])
+                self.assertCountEqual(rows(), _expected_archive_values())
             manifest.write_text(json.dumps(dict(config, archive_rows=[10, 10], shuffle_buffer_rows=5)))
             marks = hcpe3_stream.InputStateMarks([6])
             full = rows(marks=marks)
@@ -287,6 +299,25 @@ class Hcpe3StreamTest(unittest.TestCase):
             for label, value in rows():
                 expected = 1 if label < 20 else 0.5 + 0.5 / (1 + math.exp(-0.04 * label))
                 self.assertAlmostEqual(value, expected)
+
+    def test_value_errors_identify_only_the_invalid_archive(self):
+        manifest, config = self._mix()
+        entry = config["archives"][1]
+        for key, message in (
+            ("value_eval_weight", "value_eval_weight must be in 0..1"),
+            ("value_eval_scale", "value_eval_scale must be positive and finite"),
+        ):
+            with self.subTest(key=key):
+                manifest.write_text(json.dumps(dict(config, **{key: -1})))
+                with self.assertRaises(DatasetError) as error:
+                    hcpe3_dataset_info(manifest)
+                self.assertEqual(str(error.exception), message)
+                config["archives"][1] = dict(entry, **{key: -1})
+                manifest.write_text(json.dumps(config))
+                with self.assertRaises(DatasetError) as error:
+                    hcpe3_dataset_info(manifest)
+                self.assertEqual(str(error.exception), f"{message}: {entry['path']}")
+                config["archives"][1] = entry
 
     def test_archive_value_validation(self):
         manifest, config = self._mix()

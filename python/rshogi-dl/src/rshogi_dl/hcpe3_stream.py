@@ -142,7 +142,11 @@ def _manifest(path):
             or not source.name.endswith((".hcpe3", ".hcpe3.xz"))
         ):
             raise DatasetError(f"invalid HCPE3 archive identity: {source}")
-        archives.append(_Archive(source, entry["sha256"], source_signature, *_value_settings(entry, *defaults)))
+        try:
+            settings = _value_settings(entry, *defaults)
+        except DatasetError as error:
+            raise DatasetError(f"{error}: {source}") from error
+        archives.append(_Archive(source, entry["sha256"], source_signature, *settings))
     if len({entry.digest for entry in archives}) != len(archives):
         raise DatasetError("duplicate HCPE3 archives")
     protected = _protection(config["protected_tokens"], TOKEN_COUNT, "protected-token")
