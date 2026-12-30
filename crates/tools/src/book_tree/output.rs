@@ -103,9 +103,9 @@ impl Tree {
         }
         if self.def.settle_rounds > 0 {
             status["settle_rounds_used"] = json!(self.settle_rounds_used);
+            status["settle_rounds_merged"] = json!(self.settle_rounds_merged);
             status["unsettled"] = json!(super::lines::unsettled(self)?);
         }
-        self.set_merged_rounds(&mut status);
         self.set_registration_fingerprint(&mut status);
         write_atomic(
             &self.def.out.join("registration_status.json"),
@@ -395,13 +395,6 @@ impl Tree {
         write_atomic(&self.def.out.join(name), &db)
     }
 
-    /// 合流だけで終わった settle の回を数えない木だけ、その回数を状態に足す。
-    fn set_merged_rounds(&self, status: &mut serde_json::Value) {
-        if self.def.settle_ignore_merged {
-            status["settle_rounds_merged"] = json!(self.settle_rounds_merged);
-        }
-    }
-
     /// 局面の読みを深さごとの `d<深さ>.jsonl` に書く。
     fn write_levels(&self, dir: &Path) -> Result<()> {
         let mut levels: BTreeMap<usize, String> = BTreeMap::new();
@@ -450,12 +443,12 @@ impl Tree {
                 "ready": unsettled.is_ok() && !self.failed && moves.lines().nth(1).is_some(),
                 "round": self.round,
                 "settle_rounds_used": self.settle_rounds_used,
+                "settle_rounds_merged": self.settle_rounds_merged,
                 "unsettled": unsettled.ok(),
                 "unresolved": self.unresolved(&replace),
                 "missing": missing.len(),
                 "missing_positions": missing,
             });
-            self.set_merged_rounds(&mut status);
             self.set_registration_fingerprint(&mut status);
             write_atomic(&dir.join("registration_status.json"), &status.to_string())?;
         }

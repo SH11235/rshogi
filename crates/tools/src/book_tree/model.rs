@@ -262,9 +262,10 @@ pub(super) struct Tree {
     pub round: usize,
     /// 上限 `settle_rounds` に数えた settle の回数 (読み途中の回を含む)。
     pub settle_rounds_used: usize,
-    /// 合流だけで終わり、上限に数えなかった settle の回数。
+    /// 合流だけで終わった settle の回数。`settle_ignore_merged` の木では `settle_rounds_used` に
+    /// 含まない。
     pub settle_rounds_merged: usize,
-    /// 読み途中の settle の回で木に入った局面。合流を数えない木だけが持つ。
+    /// 読み途中の settle の回で木に入った局面。
     settle_added: Option<BTreeSet<String>>,
     // 補助読みで生じた不足を、通常区間の登録条件に追加しない。
     pub normal_unresolved: Option<Edges>,
@@ -895,12 +896,18 @@ impl Tree {
             if let Some(added) = self.settle_added.take()
                 && self.only_merges(&added)?
             {
-                self.settle_rounds_used -= 1;
                 self.settle_rounds_merged += 1;
+                if self.def.settle_ignore_merged {
+                    self.settle_rounds_used -= 1;
+                }
             }
+            let uncounted = if self.def.settle_ignore_merged {
+                self.settle_rounds_merged
+            } else {
+                0
+            };
             if self.settle_rounds_used < self.def.settle_rounds
-                && self.settle_rounds_used + self.settle_rounds_merged
-                    < super::targets::MAX_SETTLE_ROUNDS
+                && self.settle_rounds_used + uncounted < super::targets::MAX_SETTLE_ROUNDS
             {
                 let pending: Vec<_> =
                     decide(memo.as_deref_mut(), self, Decision::Unsettled, || {
@@ -926,7 +933,7 @@ impl Tree {
                         self.expanded.remove(&key);
                     }
                     self.settle_rounds_used += 1;
-                    self.settle_added = self.def.settle_ignore_merged.then(BTreeSet::new);
+                    self.settle_added = Some(BTreeSet::new());
                     continue;
                 }
             }
@@ -1983,7 +1990,7 @@ pub(super) mod prefetch_tests {
             assert!(tree.advance(&cache).unwrap().is_empty());
             assert!(tree.finished);
             assert_eq!(tree.settle_rounds_used, 1);
-            assert_eq!(tree.settle_rounds_merged, usize::from(ignore));
+            assert_eq!(tree.settle_rounds_merged, 1);
             let left = super::super::lines::unsettled(&tree).unwrap();
             assert_eq!(left.is_empty(), ignore);
             let mut resumed = Tree::build(tree.def.clone(), &tree.game_lines).unwrap();
@@ -1992,6 +1999,29 @@ pub(super) mod prefetch_tests {
             assert_eq!(resumed.settle_rounds_used, tree.settle_rounds_used);
             assert_eq!(resumed.settle_rounds_merged, tree.settle_rounds_merged);
         }
+    }
+
+    #[test]
+    fn only_lines_reaching_older_positions_are_merges() {
+        let (base, _, _) = settle_fixture(1);
+        let mut tree = Tree::build(base.def, &base.game_lines).unwrap();
+        let mut keys = vec![ROOT.to_owned()];
+        for mv in ["5i4i", "5a4a", "4i5i", "4a5a"] {
+            let key = keys.last().unwrap();
+            tree.rule.insert(key.clone(), BTreeSet::from([mv.to_owned()]));
+            keys.push(child(key, mv).unwrap());
+        }
+        assert_eq!(keys.pop().unwrap(), keys[0]);
+        let added = |range: std::ops::Range<usize>| keys[range].iter().cloned().collect();
+        assert!(tree.only_merges(&added(0..0)).unwrap());
+        assert!(tree.only_merges(&added(1..4)).unwrap());
+        assert!(!tree.only_merges(&added(0..4)).unwrap(), "その回の局面だけの循環");
+        tree.rule.insert(keys[3].clone(), BTreeSet::new());
+        assert!(!tree.only_merges(&added(1..4)).unwrap(), "STOP");
+        tree.rule.remove(&keys[3]);
+        assert!(!tree.only_merges(&added(1..4)).unwrap(), "段の上限");
+        tree.rule.insert(keys[1].clone(), BTreeSet::from(["5a5b".to_owned()]));
+        assert!(!tree.only_merges(&added(1..4)).unwrap(), "合流と段の上限");
     }
 
     #[test]
