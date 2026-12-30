@@ -80,7 +80,7 @@ impl ValidatedReading {
             sec: 0.0,
             threads: 0,
             hash: 0,
-            draw: BTreeMap::new(),
+            draw: BTreeMap::new().into(),
             multipv: self.multipv,
             bestmove: self.bestmove,
         };

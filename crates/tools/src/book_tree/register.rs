@@ -2458,7 +2458,7 @@ mod tests {
             sec: 0.1,
             threads: 1,
             hash: 16,
-            draw: BTreeMap::new(),
+            draw: BTreeMap::new().into(),
             multipv: moves
                 .iter()
                 .map(|(mv, cp)| Pv {

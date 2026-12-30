@@ -687,7 +687,7 @@ fn spawn_worker(
                             sec: started.elapsed().as_secs_f64(),
                             threads: cfg.threads,
                             hash: cond.hash,
-                            draw: cond.draw(),
+                            draw: cond.draw().into(),
                             multipv,
                             bestmove,
                         };

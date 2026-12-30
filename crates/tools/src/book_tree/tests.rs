@@ -63,7 +63,7 @@ pub(super) fn reading(key: &str, rows: &[(&str, i32)], settings: &Settings) -> R
         sec: 0.1,
         threads: 1,
         hash: settings.hash,
-        draw: settings.draw(),
+        draw: settings.draw().into(),
         bestmove: mp[0].mv.clone(),
         multipv: mp,
     }

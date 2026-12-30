@@ -354,7 +354,7 @@ impl Entry {
             sec: res.time_ms as f64 / 1000.0,
             threads: self.condition.threads,
             hash: s.hash,
-            draw: s.draw(),
+            draw: s.draw().into(),
             multipv: lines,
             bestmove,
         };

@@ -346,7 +346,7 @@ impl Converter<'_> {
                 sec: eval.time_ms.unwrap_or_default() as f64 / 1000.0,
                 threads: settings.threads()?,
                 hash: settings.hash,
-                draw: settings.draw(),
+                draw: settings.draw().into(),
                 multipv,
                 bestmove: mv.to_owned(),
             };

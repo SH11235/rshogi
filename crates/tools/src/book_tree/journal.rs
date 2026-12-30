@@ -1,3 +1,5 @@
+#[path = "journal_validation.rs"]
+mod validation;
 use super::ReadingArgs;
 use super::file_lock;
 use crate::book_db::{child_position_after_move, position_from_sfen, strip_ply};
@@ -12,6 +14,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+pub(super) use validation::{Validation, program};
 
 pub(super) const VERSION: &str = "book-tree-v1/newgame-ready/node-calib-last-multipv-v1";
 
@@ -244,7 +247,7 @@ pub(super) struct Reading {
     pub sec: f64,
     pub threads: usize,
     pub hash: u32,
-    pub draw: BTreeMap<String, String>,
+    pub draw: Arc<BTreeMap<String, String>>,
     pub multipv: Vec<Pv>,
     pub bestmove: String,
 }
@@ -293,7 +296,7 @@ impl From<Reading> for ReadingRecord {
             nodes: reading.nodes,
             threads: reading.threads,
             hash: reading.hash,
-            draw: reading.draw,
+            draw: Arc::unwrap_or_clone(reading.draw),
             multipv: reading.multipv,
             bestmove: reading.bestmove,
         }
@@ -321,7 +324,7 @@ impl TryFrom<ReadingRecord> for Reading {
             sec,
             threads: record.threads,
             hash: record.hash,
-            draw: record.draw,
+            draw: Arc::new(record.draw),
             multipv: record.multipv,
             bestmove: record.bestmove,
         })
@@ -395,7 +398,7 @@ impl Reading {
         if invalid_stop
             || self.threads != settings.threads()?
             || self.hash != settings.hash
-            || self.draw != settings.draw()
+            || *self.draw != settings.draw()
             || self.is_shallow() != settings.shallow
         {
             bail!("宣言と読みの条件が矛盾します: {}", self.key);
@@ -579,6 +582,7 @@ pub(super) struct Journal {
     fingerprint: String,
     records: HashMap<String, Box<Rows>>,
     conditions: Vec<Arc<Settings>>,
+    draws: Vec<Arc<BTreeMap<String, String>>>,
     condition_ids: BTreeMap<String, CondId>,
     prefetch_conditions: BTreeSet<(CondId, String)>,
     pub skipped_rows: BTreeMap<String, SkippedRows>,
@@ -833,12 +837,13 @@ impl Journal {
     /// lock を取らず、開いた時点で改行まで確定した行だけを読む。ファイルは変更しない。
     /// 追記中の台帳 (serve や合流の書き手がいる台帳) でも書き手を止めずに読める。
     pub fn snapshot(path: &Path) -> Result<Self> {
-        Self::snapshot_with(path, None, |_| Ok(true))
+        Self::snapshot_with(path, None, None, |_| Ok(true))
     }
 
     pub(super) fn snapshot_with(
         path: &Path,
         limit: Option<u64>,
+        mut cache: Option<&mut Validation>,
         mut include: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<Self> {
         let mut file = File::open(path).with_context(|| format!("台帳: {}", path.display()))?;
@@ -853,17 +858,29 @@ impl Journal {
         let mut journal = Self::empty(None, None, "", false);
         let mut validity = Validity::default();
         let mut ignored_tail = false;
+        let mut input = BufReader::new(file.take(end));
         for_each_complete_line(
-            &mut BufReader::new(file.take(end)),
+            &mut input,
             end,
             |bytes| {
-                if !include(bytes)? {
+                let included = include(bytes)?;
+                if let Some(cache) = cache.as_deref_mut() {
+                    return cache.push(bytes, included, &mut journal, &mut validity);
+                }
+                if !included {
                     return Ok(());
                 }
                 journal.ingest(parse_stored_record(bytes)?, &mut validity)
             },
             &mut ignored_tail,
         )?;
+        anyhow::ensure!(
+            !ignored_tail && input.get_ref().limit() == 0,
+            "台帳の範囲の途中で行が終わりました"
+        );
+        if let Some(cache) = cache {
+            cache.flush(&mut journal, &mut validity)?;
+        }
         report_skipped(&journal.skipped_rows);
         Ok(journal)
     }
@@ -884,6 +901,7 @@ impl Journal {
             fingerprint: fingerprint.into(),
             records: HashMap::new(),
             conditions: Vec::new(),
+            draws: Vec::new(),
             condition_ids: BTreeMap::new(),
             prefetch_conditions: BTreeSet::new(),
             skipped_rows: BTreeMap::new(),
@@ -921,12 +939,16 @@ impl Journal {
         *self.condition_ids.entry(settings.fingerprint.clone()).or_insert_with(|| {
             let id = self.conditions.len();
             self.conditions.push(Arc::new(settings.clone()));
+            self.draws.push(Arc::new(settings.draw()));
             id
         })
     }
 
-    fn remember(&mut self, rec: Record) {
+    fn remember(&mut self, mut rec: Record) {
         let id = self.condition_id(&rec.settings);
+        if rec.reading.draw == self.draws[id] {
+            rec.reading.draw = self.draws[id].clone();
+        }
         merge_engine_version(Arc::make_mut(&mut self.conditions[id]), &rec.settings);
         let key = rec.reading.key.clone();
         if rec.prefetch && rec.settings.stop == Stop::Nodes {
@@ -997,6 +1019,22 @@ impl Journal {
             .filter(|(id, r)| r.is_shallow() && self.conditions[*id].nodes == nodes)
             .min_by(|a, b| self.conditions[a.0].fingerprint.cmp(&self.conditions[b.0].fingerprint))
             .map(|(_, r)| r)
+    }
+
+    pub(super) fn signature(&self, keys: &BTreeSet<String>) -> Result<String> {
+        let mut sha = Sha256::new();
+        let mut buf = Vec::new();
+        for key in keys {
+            buf.clear();
+            let rows = self.records.get(key).map_or(&[][..], |rows| rows.as_slice());
+            let entries = rows
+                .iter()
+                .map(|(id, r)| (&self.conditions[*id].fingerprint, r))
+                .collect::<Vec<_>>();
+            serde_json::to_writer(&mut buf, &(key, entries))?;
+            sha.update(&buf);
+        }
+        Ok(format!("{:x}", sha.finalize()))
     }
 
     pub(super) fn condition_settings(&self, fingerprint: &str) -> Option<&Settings> {
@@ -1848,7 +1886,7 @@ pub(super) fn match_fingerprints(
         nodes: Option<u64>,
         threads: usize,
         hash: u32,
-        draw: BTreeMap<String, String>,
+        draw: Arc<BTreeMap<String, String>>,
         multipv: Vec<(String, i32, u32)>,
         bestmove: String,
     }
@@ -1993,7 +2031,7 @@ mod tests {
             sec: 0.1,
             threads: 1,
             hash: settings.hash,
-            draw: BTreeMap::new(),
+            draw: BTreeMap::new().into(),
             multipv: Vec::new(),
             bestmove: "resign".into(),
         };
@@ -2302,7 +2340,8 @@ mod tests {
                 2 => changed[0].multipv[0].mv = "9i8h".into(),
                 3 => changed[0].hash += 1,
                 4 => {
-                    changed[0].draw.insert("DrawValueBlack".into(), "70".into());
+                    Arc::make_mut(&mut changed[0].draw)
+                        .insert("DrawValueBlack".into(), "70".into());
                 }
                 5 => changed[0].threads = 2,
                 6 => changed[0].nodes = Some(101),
@@ -2611,7 +2650,7 @@ mod tests {
         let path = dir.path().join("journal.jsonl");
         let reading_for = |column| {
             let mut r = record(&first.fingerprint, column).reading;
-            r.draw = first.draw();
+            r.draw = first.draw().into();
             r
         };
         let (a, b) = (reading_for(0), reading_for(1));
