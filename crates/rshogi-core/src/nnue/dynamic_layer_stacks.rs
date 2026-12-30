@@ -2563,7 +2563,7 @@ mod tests {
                 super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&model.bytes)
                     .unwrap();
             let mut ft_bytes = &model.bytes[layout.feature_transformer.hash.end..];
-            reference.ft_weights = read_layer_stacks_ft_i16(
+            reference.ft_weights = super::super::leb128::read_layer_stacks_ft_i16(
                 &mut ft_bytes,
                 &mut reference.ft_biases,
                 HalfKaHmMergedFeatureSet::DIMENSIONS * width,

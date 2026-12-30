@@ -558,7 +558,8 @@ mod tests {
     #[test]
     fn seekable_ft_preserves_signed_values_across_chunks_and_stops_at_next_section() {
         let mut weights = vec![0i64; 8191];
-        weights.extend([i64::MIN, i64::MAX, -32768, 32767, -65, -64, 63, 64, -1]);
+        weights.extend([i64::MIN, i64::MAX]);
+        weights.extend((i16::MIN..=i16::MAX).map(i64::from));
         let mut payload = Vec::new();
         for &value in &weights {
             encode_signed_leb128(value, &mut payload);
