@@ -112,14 +112,26 @@ class ValueExportTest(unittest.TestCase):
         with self.assertRaisesRegex(export.ExportError, "unused initializer"):
             export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True)
 
-    def test_value_only_rejects_sparse_initializer(self):
+    def test_value_only_rejects_unused_sparse_initializer(self):
         proto = onnx.load_from_string(export.onnx_bytes(SquareTransformer(TEST_CONFIG), value_only=True))
         values = onnx.helper.make_tensor("sparse", onnx.TensorProto.FLOAT, [1], [1.0])
         indices = onnx.helper.make_tensor("indices", onnx.TensorProto.INT64, [1], [0])
         proto.graph.sparse_initializer.append(onnx.helper.make_sparse_tensor(values, indices, [2]))
-        onnx.checker.check_model(proto)
-        with self.assertRaisesRegex(export.ExportError, "sparse initializer"):
+        with self.assertRaisesRegex(export.ExportError, "unused initializer: sparse"):
             export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True)
+
+    def test_value_only_accepts_used_sparse_initializer(self):
+        proto = onnx.load_from_string(export.onnx_bytes(SquareTransformer(TEST_CONFIG), value_only=True))
+        graph = proto.graph
+        dense = next(tensor for tensor in graph.initializer if tensor.dims)
+        flat = onnx.numpy_helper.to_array(dense).ravel()
+        indices = np.flatnonzero(flat).astype(np.int64)
+        values = onnx.numpy_helper.from_array(flat[indices], dense.name)
+        graph.sparse_initializer.append(onnx.helper.make_sparse_tensor(
+            values, onnx.numpy_helper.from_array(indices), dense.dims
+        ))
+        graph.initializer.remove(dense)
+        export.verify_onnx_bytes(proto.SerializeToString(), TEST_CONFIG, value_only=True)
 
     def test_contract(self):
         model = SquareTransformer(TEST_CONFIG)

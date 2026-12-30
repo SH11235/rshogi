@@ -113,8 +113,6 @@ def verify_onnx_bytes(
 ) -> None:
     """ONNX の graph・metadata・動的 batch を検査する。合わなければ :class:`ExportError`。"""
     model = onnx.load_from_string(data)
-    if value_only and model.graph.sparse_initializer:
-        raise ExportError("sparse initializer is not supported in the value graph")
     onnx.checker.check_model(model)
 
     opsets = {entry.domain: entry.version for entry in model.opset_import}
@@ -146,6 +144,7 @@ def verify_onnx_bytes(
         output_node = next((node for node in reversed(graph.node) if ONNX_VALUE_NAME in node.output), None)
         if output_node is None or output_node.op_type != "Sigmoid":
             raise ExportError(f"{ONNX_VALUE_NAME} must be produced by Sigmoid")
+        initializers.update(tensor.values.name for tensor in graph.sparse_initializer)
         unused = initializers - needed
         if unused:
             raise ExportError(f"unused initializer: {min(unused)}")
