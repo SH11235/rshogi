@@ -1428,6 +1428,9 @@ fn parse_model_format(
             .map(crate::InputFormat::StmTokensV2)
             .ok_or_else(|| anyhow::anyhow!("unsupported input format: {other}"))?,
     };
+    if require_policy && custom("rshogi.value_only")?.as_deref() == Some("true") {
+        anyhow::bail!("value-only model cannot be used for inference requiring output_policy");
+    }
     for (key, expected, required) in [
         ("rshogi.policy_format", POLICY_FORMAT, require_policy),
         ("rshogi.value_format", VALUE_FORMAT, true),

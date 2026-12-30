@@ -122,7 +122,7 @@ cargo run --release -p tools --bin shuffle_psv -- \
 | 目的 | 參考 |
 |---|---|
 | 透過 MCTS 自我對局產生 HCPE3 訓練資料 | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| 重新評估 PSV 中的局面 | [rescore_psv](docs/rescore_psv.md) |
+| 重新評估 PSV 中的局面（支援僅輸出價值的 ONNX 模型） | [rescore_psv](docs/rescore_psv.md) |
 | 擷取入玉局面並替換評估值 | [psv_entered](docs/psv_entered.md) |
 | 將 PSV 或 HCPE3 轉換為 DL 訓練樣本 | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | 將 ONNX 模型的預測融入 HCPE3 的策略與評估值，保留將死評分（絕對值大於或等於 30,000） | [relabel_hcpe3](docs/relabel_hcpe3.md) |

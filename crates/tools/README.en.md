@@ -122,7 +122,7 @@ For related training-data workflows, see the documents below:
 | Purpose | Reference |
 |---|---|
 | Generate HCPE3 training data from MCTS self-play | [nnue_mcts_gensfen](docs/nnue_mcts_gensfen.md) |
-| Rescore PSV positions | [rescore_psv](docs/rescore_psv.md) |
+| Rescore PSV positions (including value-only ONNX models) | [rescore_psv](docs/rescore_psv.md) |
 | Extract entered-king positions and replace scores | [psv_entered](docs/psv_entered.md) |
 | Convert PSV or HCPE3 to DL training rows | [psv_to_dl_rows](docs/psv_to_dl_rows.md) / [hcpe3_to_dl_rows](docs/hcpe3_to_dl_rows.md) |
 | Blend ONNX predictions into HCPE3 policy and evaluation labels. Mate scores (absolute value of 30,000 or more) are preserved | [relabel_hcpe3](docs/relabel_hcpe3.md) |

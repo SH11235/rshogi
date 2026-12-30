@@ -54,7 +54,7 @@
 
 | ツール | 用途 |
 |---|---|
-| [`rescore_psv`](rescore_psv.md) | 内蔵 NNUE・深さ指定の探索・外部 USI エンジン・ONNX で PSV を再評価する。評価値だけの出力や子局面の生成もできる |
+| [`rescore_psv`](rescore_psv.md) | 内蔵 NNUE・深さ指定の探索・外部 USI エンジン・ONNX（値だけの基本 plane・token モデルも可）で PSV を再評価する。評価値だけの出力や子局面の生成もできる |
 | [`rescore_hcpe`](rescore_hcpe.md) | 固定深さの NNUE 探索で HCPE の評価値だけを付け直す |
 | [`relabel_psv`](relabel_psv.md) | PSV の評価値を勝敗で付け直し、必要に応じて宣言勝ちを反映したり乱択前の局面を除いたりする |
 | [`fix_scores`](fix_scores.md) | 前処理済みの PSV に元の PSV の同じ行から評価値を戻す |

@@ -216,7 +216,12 @@ uv run --with onnx python -c "import onnx.utils as u; u.extract_model('m.onnx', 
 
 ### トークン形式の入出力
 
-`stm-tokens-v1` には次の入出力と metadata が必要です。batch 軸は動的、または
+token 形式でも `--expand-output-dir` を使わない場合は、値だけのモデルを指定できます。
+[`rshogi_dl.export --value-only`](../../../python/rshogi-dl/README.md#export) で書き出すと、
+下表の `output_policy` と `rshogi.policy_format` を省き、`rshogi.value_only=true` を記録します。
+入力と `output_value` の条件は同じです。
+
+両出力を持つ `stm-tokens-v1` には次の入出力と metadata が必要です。batch 軸は動的、または
 `--onnx-batch-size 1` の場合のみ固定 1 を受け付けます。
 
 | 項目 | 契約 |

@@ -5557,12 +5557,14 @@ fn token_input_contract(
         _ => (rshogi_dl::tokens::TOKEN_COUNT, TensorElementType::Int64),
     };
     anyhow::ensure!(config.model_kind == "dlshogi", "token models require --dlshogi-onnx-model");
+    let value_only = custom("rshogi.value_only")?.as_deref() == Some("true");
+    let policy_format = (!value_only).then_some("direction-destination-2187-v1");
     for (key, expected) in [
-        ("rshogi.policy_format", "direction-destination-2187-v1"),
-        ("rshogi.value_format", "stm-expected-score-sigmoid-v1"),
+        ("rshogi.policy_format", policy_format),
+        ("rshogi.value_format", Some("stm-expected-score-sigmoid-v1")),
     ] {
         anyhow::ensure!(
-            custom(key)?.as_deref() == Some(expected),
+            custom(key)?.as_deref() == expected,
             "missing or conflicting metadata {key}"
         );
     }
@@ -5570,7 +5572,11 @@ fn token_input_contract(
         (session.inputs(), vec![("tokens", token_width)], token_type),
         (
             session.outputs(),
-            vec![("output_policy", 2187), ("output_value", 1)],
+            if value_only {
+                vec![("output_value", 1)]
+            } else {
+                vec![("output_policy", 2187), ("output_value", 1)]
+            },
             TensorElementType::Float32,
         ),
     ] {
@@ -6315,8 +6321,6 @@ where
         let output_mem = &output_mem;
         // value出力だけのモデル（policy headを外したONNX）ではoutput_policyをバインドしない。
         // TensorRTは使われないpolicy headを推論せず、そのD2Hもなくなる。expandはpolicyが要る。
-        // 省略を認めるのは --dlshogi-onnx-model の基本 plane 形式だけ（stm-tokens-v1 は
-        // token_input_contract が両出力を要求する）。
         let has_policy = session.outputs().iter().any(|o| o.name() == "output_policy");
         if !has_policy && (expand.is_some() || model_kind != "dlshogi") {
             let err = anyhow::anyhow!(
