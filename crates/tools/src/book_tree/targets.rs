@@ -65,6 +65,9 @@ pub(super) struct Opts {
     pub extend_rounds: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle_rounds: Option<usize>,
+    /// 既存の局面への合流だけで終わった settle の回を `settle_rounds` に数えない
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settle_ignore_merged: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw: Option<i32>,
     /// 先手番の局面で循環に入る手の値 (先手から見た値)。省くと `draw`
@@ -204,7 +207,8 @@ pub(super) fn read_checked_lines(
     Ok(())
 }
 
-/// settle は未展開の終端が無くなると回数を残して終わるので、上限は桁違いの指定を断るためだけにある。
+/// settle は未展開の終端が無くなると回数を残して終わるので、上限は桁違いの指定を断るためにある。
+/// 合流だけの回を数えない木では、数えない回も含めた総回数の歯止めにも使う。
 pub(crate) const MAX_SETTLE_ROUNDS: usize = 499;
 
 fn check_range<T: PartialOrd + std::fmt::Display>(name: &str, v: T, lo: T, hi: T) -> Result<()> {
@@ -323,6 +327,7 @@ impl Line {
                 self.opts.extend_rounds.unwrap_or(defaults.extend_rounds)
             },
             settle_rounds: self.opts.settle_rounds.unwrap_or(defaults.settle_rounds),
+            settle_ignore_merged: self.opts.settle_ignore_merged,
             draw: self.opts.draw.unwrap_or(defaults.draw),
             draw_black: self.opts.draw_black,
             draw_white: self.opts.draw_white,
@@ -361,6 +366,8 @@ pub(super) struct Resolved {
     pub extend_rounds: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub settle_rounds: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settle_ignore_merged: bool,
     pub draw: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw_black: Option<i32>,
@@ -387,6 +394,7 @@ impl Resolved {
             extend: self.extend,
             extend_rounds: self.extend_rounds,
             settle_rounds: self.settle_rounds,
+            settle_ignore_merged: self.settle_ignore_merged,
             extra: self.extra.clone(),
             draw: self.draw,
             draw_black: self.draw_black,
