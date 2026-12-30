@@ -1014,7 +1014,7 @@ def _resolved_execution(model: ModelConfig, config: TrainerConfig, optimizer) ->
     if config.fuse_packed_attention and packed_elements < 2**31:
         attention = "packed-kernel"
         if (config.fuse_packed_qkv_bias_gradient and not model.qk_norm
-                and any(i not in model.ffn_only_layers for i in range(1, model.layers))):
+                and any(i not in model.ffn_only_layers for i in range(0 if model.smolgen else 1, model.layers))):
             attention = "packed-kernel-bias-gradient"
     norm = "compiled" if compiled else "native"
     result = {
@@ -1099,8 +1099,11 @@ def run_training(
         for option in ("fuse_ffn_residual_norm", "fuse_attention_residual_norm", "fuse_final_residual_norm"):
             if getattr(config, option):
                 raise TrainingError(f"{option} cannot be used with rmsnorm")
-    if config.fuse_packed_attention and model_config.smolgen:
-        raise TrainingError("fuse_packed_attention cannot be used with smolgen")
+    if config.fuse_packed_attention and model_config.smolgen and not (
+        config.tile_packed_attention_forward and config.tile_packed_attention_backward
+    ):
+        raise TrainingError("smolgen requires tile_packed_attention_forward and tile_packed_attention_backward "
+                            "when fuse_packed_attention is enabled")
     if model_config.nested_blocks:
         if config.fuse_attention_residual_norm:
             raise TrainingError("fuse_attention_residual_norm requires FP32 residuals, but nested_blocks "

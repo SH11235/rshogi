@@ -27,10 +27,12 @@ def tuned_training_forward(
     tile_packed_attention_short_key_first: bool = False,
     lookup_ffn_gelu_derivative: bool = False,
 ) -> Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-    def select_forward(operation, enabled):
-        if not enabled:
+    def select_forward(operation, enabled, *, full_batch_only=False):
+        if not enabled and not full_batch_only:
             return None
-        tuned = torch.compile(operation, fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
+        tuned = operation
+        if enabled:
+            tuned = torch.compile(operation, fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
 
         def execute(layer, inputs, *args):
             batch = inputs[0] if isinstance(inputs, tuple) else inputs
@@ -60,8 +62,12 @@ def tuned_training_forward(
         if model.config.encoder_tokens != TOKEN_COUNT:
             raise ValueError(f"fuse_packed_attention requires {TOKEN_COUNT} encoder tokens")
         config = model.config
-        if config.smolgen or config.relative_position_bias or config.move_geometry_bias:
-            raise ValueError("fuse_packed_attention cannot apply an additive attention bias")
+        if config.relative_position_bias or config.move_geometry_bias:
+            raise ValueError("fuse_packed_attention cannot apply a positional bias")
+        if config.smolgen and not (
+            fuse_packed_attention_backward and tile_packed_attention_forward and tile_packed_attention_backward
+        ):
+            raise ValueError("smolgen requires tile_packed_attention_forward and tile_packed_attention_backward")
         if not config.packed_qkv or config.attention_width != 32 * config.heads:
             raise ValueError("fuse_packed_attention requires packed QKV with a head width of 32")
         if fuse_packed_qkv_bias_gradient and (
@@ -79,7 +85,9 @@ def tuned_training_forward(
                                           tiled_forward=tile_packed_attention_forward,
                                           fuse_qkv_bias_gradient=fuse_packed_qkv_bias_gradient,
                                           short_key_first=tile_packed_attention_short_key_first)
-    run_attention = select_forward(attention_operation, compile_attention)
+    run_attention = select_forward(
+        attention_operation, compile_attention, full_batch_only=fuse_packed_attention and model.config.smolgen,
+    )
     if run_attention is None and fuse_packed_attention:
         run_attention = attention_operation
 
