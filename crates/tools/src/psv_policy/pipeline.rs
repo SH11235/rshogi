@@ -1,6 +1,7 @@
 //! PSV の読み取り、モデル別の推論、入力順の出力を並行して行う。
 
 use std::io::BufRead;
+use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
@@ -26,9 +27,15 @@ impl Phase {
     }
 }
 
-struct Chunk {
+const GROUP_SIZE: usize = 4;
+const GROUPS: usize = 3;
+
+struct Batch {
     model: usize,
     range: std::ops::Range<usize>,
+}
+
+struct Chunk {
     input: InputBatchBuffer,
     error: Option<anyhow::Error>,
 }
@@ -42,10 +49,7 @@ struct Block {
     legal: Vec<MoveList>,
     model_rows: Vec<Vec<usize>>,
     counts: Vec<u64>,
-    chunks: Vec<Chunk>,
-    logits: Vec<f32>,
-    order: Vec<usize>,
-    error: Option<anyhow::Error>,
+    batches: Vec<Batch>,
 }
 
 impl Block {
@@ -144,53 +148,88 @@ impl Block {
             self.counts[slot] += 1;
             self.model_rows[model].push(i);
         }
-        self.order.clear();
-        self.order.resize(n, 0);
-        let mut offset = 0;
-        let mut used = 0;
-        for (model, (rows, &format)) in self.model_rows.iter().zip(formats).enumerate() {
+        self.batches.clear();
+        for (model, rows) in self.model_rows.iter().enumerate() {
             for (part, batch) in rows.chunks(batch_size).enumerate() {
                 let start = part * batch_size;
-                let range = start..start + batch.len();
-                if let Some(chunk) = self.chunks.get_mut(used) {
-                    if chunk.input.view().format() != format || chunk.input.capacity() < batch.len()
-                    {
-                        chunk.input = InputBatchBuffer::new(format, batch.len())?;
-                    }
-                    chunk.model = model;
-                    chunk.range = range;
-                } else {
-                    self.chunks.push(Chunk {
-                        model,
-                        range,
-                        input: InputBatchBuffer::new(format, batch.len())?,
-                        error: None,
-                    });
-                }
-                for &i in batch {
-                    self.order[i] = offset;
-                    offset += 1;
-                }
-                used += 1;
+                self.batches.push(Batch {
+                    model,
+                    range: start..start + batch.len(),
+                });
             }
         }
-        self.chunks.truncate(used);
-        self.chunks.par_iter_mut().for_each(|chunk| {
-            let rows = &self.model_rows[chunk.model][chunk.range.clone()];
-            chunk.input.clear();
-            chunk.error = rows.iter().try_for_each(|&i| chunk.input.push(&self.positions[i])).err();
-        });
         Ok(())
     }
 
-    fn infer(&mut self, labeler: &mut PolicyLabeler) -> bool {
+    fn indices(&self, batch: &Batch) -> &[usize] {
+        &self.model_rows[batch.model][batch.range.clone()]
+    }
+}
+
+#[derive(Default)]
+struct Group {
+    chunks: Vec<Chunk>,
+    used: usize,
+    start: usize,
+    logits: Vec<f32>,
+    error: Option<anyhow::Error>,
+}
+
+impl Group {
+    fn prepare(
+        &mut self,
+        block: &Block,
+        start: usize,
+        formats: &[InputFormat],
+        capacity: usize,
+    ) -> Result<()> {
+        self.start = start;
+        let batches = &block.batches[start..block.batches.len().min(start + GROUP_SIZE)];
+        self.used = 0;
+        for batch in batches {
+            let format = formats[batch.model];
+            // 未使用の末尾に別形式の領域を残し、振り分けが変わっても再利用する。
+            let index = match self.chunks[self.used..]
+                .iter()
+                .position(|c| c.input.view().format() == format)
+            {
+                Some(i) => self.used + i,
+                None => {
+                    self.chunks.push(Chunk {
+                        input: InputBatchBuffer::new(format, capacity)?,
+                        error: None,
+                    });
+                    self.chunks.len() - 1
+                }
+            };
+            self.chunks.swap(self.used, index);
+            self.used += 1;
+        }
+        self.chunks[..self.used].par_iter_mut().zip(batches).for_each(|(chunk, batch)| {
+            chunk.input.clear();
+            chunk.error = block
+                .indices(batch)
+                .iter()
+                .try_for_each(|&i| chunk.input.push(&block.positions[i]))
+                .err();
+        });
         self.logits.clear();
-        for chunk in &mut self.chunks {
-            let model = &mut labeler.models[chunk.model];
-            let batch = &self.model_rows[chunk.model][chunk.range.clone()];
+        let rows: usize = batches.iter().map(|b| b.range.len()).sum();
+        self.logits.reserve_exact(rows * MAX_MOVE_LABEL_NUM);
+        Ok(())
+    }
+
+    fn last(&self, block: &Block) -> bool {
+        self.start + self.used == block.batches.len()
+    }
+
+    fn infer(&mut self, block: &Block, labeler: &mut PolicyLabeler) -> bool {
+        for (chunk, batch) in self.chunks[..self.used].iter_mut().zip(&block.batches[self.start..])
+        {
+            let model = &mut labeler.models[batch.model];
             let start = self.logits.len();
-            self.logits.resize(start + batch.len() * MAX_MOVE_LABEL_NUM, 0.0);
-            labeler.values.resize(batch.len(), 0.0);
+            self.logits.resize(start + batch.range.len() * MAX_MOVE_LABEL_NUM, 0.0);
+            labeler.values.resize(batch.range.len(), 0.0);
             let result = match chunk.error.take() {
                 Some(error) => Err(error),
                 None => model.evaluate_encoded_batch(
@@ -202,13 +241,15 @@ impl Block {
             if let Err(error) = result {
                 // 先行バッチの順位付けで失敗した場合は、そのエラーを優先する。
                 self.logits.truncate(start);
-                let first = self.targets[batch[0]].row_number;
+                let first = block.targets[block.indices(batch)[0]].row_number;
                 self.error = Some(error.context(format!("PSV 行 {first} を先頭とするバッチ推論")));
                 return false;
             }
         }
-        for (total, count) in labeler.route_counts.iter_mut().zip(&self.counts) {
-            *total += count;
+        if self.last(block) {
+            for (total, count) in labeler.route_counts.iter_mut().zip(&block.counts) {
+                *total += count;
+            }
         }
         true
     }
@@ -259,8 +300,12 @@ pub fn stream(
     let ranking = (labeler.top_k, labeler.temperature);
     let slots = if count.is_some() { 3 } else { 1 };
     let (recycle, free) = sync_channel(slots);
-    let (send, ready) = sync_channel(0);
-    let (complete, results) = sync_channel(0);
+    let (release, available) = sync_channel(GROUPS);
+    for _ in 0..GROUPS {
+        release.send(Group::default())?;
+    }
+    let (send, ready) = sync_channel(GROUPS);
+    let (complete, results) = sync_channel(GROUPS);
     for _ in 0..slots {
         recycle.send(Block::default())?;
     }
@@ -273,7 +318,7 @@ pub fn stream(
         let producer = scope.spawn(move || -> Result<()> {
             let start = timing.then(Instant::now);
             let mut offset = 0;
-            while count.is_none_or(|n| offset < n) {
+            'blocks: while count.is_none_or(|n| offset < n) {
                 let Ok(mut block) = free.recv() else {
                     break;
                 };
@@ -284,7 +329,30 @@ pub fn stream(
                 })?;
                 let n = block.rows.len();
                 offset += n as u64;
-                if n == 0 || send.send(block).is_err() || n < limit {
+                if n == 0 {
+                    break;
+                }
+                let block = Arc::new(block);
+                let mut start = 0;
+                loop {
+                    let Ok(mut group) = available.recv() else {
+                        break 'blocks;
+                    };
+                    reader.measure(timing, || {
+                        group.prepare(&block, start, &formats, batch_size.min(width))
+                    })?;
+                    if group.last(&block) {
+                        if send.send((block, group)).is_err() {
+                            break 'blocks;
+                        }
+                        break;
+                    }
+                    start += group.used;
+                    if send.send((Arc::clone(&block), group)).is_err() {
+                        break 'blocks;
+                    }
+                }
+                if n < limit {
                     break;
                 }
             }
@@ -294,9 +362,9 @@ pub fn stream(
         let runner = &mut run;
         scope.spawn(move || {
             let start = timing.then(Instant::now);
-            for mut block in ready {
-                let ok = runner.measure(timing, || block.infer(labeler));
-                if complete.send(block).is_err() || !ok {
+            for (block, mut group) in ready {
+                let ok = runner.measure(timing, || group.infer(&block, labeler));
+                if complete.send((block, group)).is_err() || !ok {
                     break;
                 }
             }
@@ -307,15 +375,16 @@ pub fn stream(
         let mut ranked = Vec::with_capacity(MAX_LEGAL_MOVES);
         // 出力失敗時にも両端を join より先に閉じ、送受信待ちを解除する。
         let result = (|| -> Result<()> {
-            for mut block in results {
+            for (block, mut group) in results {
                 output.measure(timing, || -> Result<()> {
-                    let (policies, _) = block.logits.as_chunks::<MAX_MOVE_LABEL_NUM>();
-                    if games.len() < policies.len() {
-                        games.resize_with(policies.len(), || PolicyGame::empty(ranking.0));
+                    let (policies, _) = group.logits.as_chunks::<MAX_MOVE_LABEL_NUM>();
+                    if games.len() < block.rows.len() {
+                        games.resize_with(block.rows.len(), || PolicyGame::empty(ranking.0));
                     }
-                    for ((&i, logits), game) in
-                        block.model_rows.iter().flatten().zip(policies).zip(&mut games)
-                    {
+                    let indices =
+                        block.batches[group.start..].iter().flat_map(|b| block.indices(b));
+                    for (&i, logits) in indices.zip(policies) {
+                        let game = &mut games[i];
                         game.fill(
                             &block.targets[i],
                             &block.legal[i],
@@ -325,12 +394,22 @@ pub fn stream(
                             &mut ranked,
                         )?;
                     }
-                    if let Some(error) = block.error.take() {
+                    if let Some(error) = group.error.take() {
                         return Err(error);
                     }
+                    Ok(())
+                })?;
+                let last = group.last(&block);
+                let _ = release.send(group);
+                if !last {
+                    continue;
+                }
+                // 最終組は読み手が所有権を移し、先行組はすべて順位付け済み。
+                let block = Arc::into_inner(block).expect("last PSV batch group");
+                output.measure(timing, || -> Result<()> {
                     for (i, row) in block.rows.iter().enumerate() {
                         let moves = &block.legal[i];
-                        let policy = (!moves.is_empty()).then(|| (&games[block.order[i]], moves));
+                        let policy = (!moves.is_empty()).then(|| (&games[i], moves));
                         write(&block.positions[i], row, block.targets[i].score(), policy)?;
                     }
                     processed += block.rows.len() as u64;
@@ -340,6 +419,7 @@ pub fn stream(
             }
             Ok(())
         })();
+        drop(release);
         drop(recycle);
         output.finish(start);
         result?;
@@ -349,4 +429,70 @@ pub fn stream(
         report([read, run, output]);
     }
     Ok(processed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(rows: usize, batch_size: usize) -> Block {
+        let mut position = Position::new();
+        position.set_hirate();
+        let mut block = Block {
+            positions: vec![position],
+            model_rows: vec![vec![0; rows]],
+            ..Block::default()
+        };
+        for start in (0..rows).step_by(batch_size) {
+            block.batches.push(Batch {
+                model: 0,
+                range: start..(start + batch_size).min(rows),
+            });
+        }
+        block
+    }
+
+    #[test]
+    fn input_and_logits_are_bounded_across_large_blocks() -> Result<()> {
+        let mut groups: [Group; GROUPS] = std::array::from_fn(|_| Group::default());
+        let batch_size = 2;
+        let limit = GROUPS * GROUP_SIZE * batch_size;
+        for rows in [limit, limit * 16 + 1] {
+            let block = block(rows, batch_size);
+            for (index, start) in (0..block.batches.len()).step_by(GROUP_SIZE).enumerate() {
+                groups[index % GROUPS].prepare(&block, start, &[InputFormat::Basic], batch_size)?;
+            }
+            let inputs =
+                groups.iter().flat_map(|g| &g.chunks).map(|c| c.input.capacity()).sum::<usize>();
+            let logits = groups.iter().map(|g| g.logits.capacity()).sum::<usize>();
+            assert_eq!(inputs, limit);
+            assert_eq!(logits, limit * MAX_MOVE_LABEL_NUM);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alternating_formats_reuse_inactive_inputs_after_short_batches() -> Result<()> {
+        let mut group = Group::default();
+        let full = block(GROUP_SIZE * 2, 2);
+        let short = block(1, 2);
+        let basic = |group: &Group| {
+            group.chunks[..group.used]
+                .iter()
+                .map(|c| c.input.view().basic().unwrap().0.as_ptr())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        group.prepare(&full, 0, &[InputFormat::Basic], 2)?;
+        let original = basic(&group);
+        for _ in 0..8 {
+            group.prepare(&short, 0, &[InputFormat::StmTokensV1], 2)?;
+            assert_eq!(group.used, 1);
+            assert_eq!(group.chunks.len(), GROUP_SIZE + 1);
+            group.prepare(&full, 0, &[InputFormat::Basic], 2)?;
+            assert_eq!(group.used, GROUP_SIZE);
+            assert_eq!(group.chunks.len(), GROUP_SIZE + 1);
+            assert_eq!(basic(&group), original);
+        }
+        Ok(())
+    }
 }
