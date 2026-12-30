@@ -105,10 +105,7 @@ impl CompressedI16Block {
     }
 }
 
-fn read_compressed_i16_block<R: Read>(
-    reader: &mut R,
-    max_values: usize,
-) -> io::Result<CompressedI16Block> {
+fn read_block_size<R: Read>(reader: &mut R, max_values: usize) -> io::Result<usize> {
     let mut magic_buf = [0u8; 17];
     reader.read_exact(&mut magic_buf)?;
     if magic_buf != LEB128_MAGIC {
@@ -128,6 +125,100 @@ fn read_compressed_i16_block<R: Read>(
         ));
     }
 
+    Ok(compressed_size)
+}
+
+// Wasm の線形メモリは解放しても縮まない。入力を巻き戻せる場合は圧縮ブロックの
+// コピーを保持せず、要素数と符号の検証後に最終領域へ直接展開する。
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn read_seekable_ft<R: Read + io::Seek, W: DerefMut<Target = [i16]>>(
+    reader: &mut R,
+    biases: &mut [i16],
+    weight_count: usize,
+    allocate: impl FnOnce(usize) -> io::Result<W>,
+) -> io::Result<W> {
+    let total = biases
+        .len()
+        .checked_add(weight_count)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "FT element count overflow"))?;
+    let mut size = read_block_size(reader, total)?;
+    for bias in biases {
+        let mut limited = reader.by_ref().take(size as u64);
+        *bias = read_signed_leb128(&mut limited)? as i16;
+        size = limited.limit() as usize;
+    }
+    if size == 0 {
+        size = read_block_size(reader, weight_count)?;
+    }
+    let start = reader.stream_position()?;
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "FT weight count mismatch");
+    let mut remaining = size;
+    let mut count = 0;
+    let mut continuation = 0;
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        reader.read_exact(&mut buf[..chunk])?;
+        for &b in &buf[..chunk] {
+            if continuation == 9 && b != 0 && b != 0x7f {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "LEB128 overflow"));
+            }
+            if b < 128 {
+                count += 1;
+                continuation = 0;
+            } else {
+                continuation += 1;
+            }
+        }
+        remaining -= chunk;
+    }
+    if count != weight_count || continuation != 0 {
+        return Err(mismatch());
+    }
+    reader.seek(io::SeekFrom::Start(start))?;
+    let mut weights = allocate(weight_count)?;
+    // 短い値が大半なので、1 バイト値はチャンク上で直接符号拡張する。
+    // チャンクをまたぐ値も下位 16 bit とシフト量だけを引き継ぐ。
+    let mut output = weights.iter_mut();
+    let mut value = 0u16;
+    let mut shift = 0;
+    while size > 0 {
+        let chunk = size.min(buf.len());
+        reader.read_exact(&mut buf[..chunk])?;
+        for &b in &buf[..chunk] {
+            if shift == 0 && b < 128 {
+                *output.next().ok_or_else(mismatch)? = i16::from(b ^ 64) - 64;
+                continue;
+            }
+            if shift == 63 && b != 0 && b != 0x7f {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "LEB128 overflow"));
+            }
+            if shift < 16 {
+                value |= u16::from(b & 127) << shift;
+            }
+            shift += 7;
+            if b < 128 {
+                if shift < 16 && (b & 64) != 0 {
+                    value |= u16::MAX << shift;
+                }
+                *output.next().ok_or_else(mismatch)? = value as i16;
+                value = 0;
+                shift = 0;
+            }
+        }
+        size -= chunk;
+    }
+    if shift != 0 || output.next().is_some() {
+        return Err(mismatch());
+    }
+    Ok(weights)
+}
+
+fn read_compressed_i16_block<R: Read>(
+    reader: &mut R,
+    max_values: usize,
+) -> io::Result<CompressedI16Block> {
+    let compressed_size = read_block_size(reader, max_values)?;
     let mut payload = Vec::new();
     let mut chunk = [0; 8192];
     while payload.len() < compressed_size {
@@ -442,6 +533,16 @@ mod tests {
 
         for bytes in [combined, split] {
             let expected = decode_ft_with_old_loader(&bytes, biases.len(), weights.len());
+            let mut streamed_biases = [0; 3];
+            let streamed = read_seekable_ft(
+                &mut Cursor::new(&bytes),
+                &mut streamed_biases,
+                weights.len(),
+                |len| Ok(vec![0; len]),
+            )
+            .unwrap();
+            assert_eq!(streamed_biases, biases);
+            assert_eq!(streamed, weights);
             let mut actual_biases = vec![0; biases.len()];
             let actual_weights = read_layer_stacks_ft_i16(
                 &mut Cursor::new(bytes),
@@ -451,6 +552,47 @@ mod tests {
             )
             .expect("streaming FT");
             assert_eq!((actual_biases, actual_weights), expected);
+        }
+    }
+
+    #[test]
+    fn seekable_ft_preserves_signed_values_across_chunks_and_stops_at_next_section() {
+        let mut weights = vec![0i64; 8191];
+        weights.extend([i64::MIN, i64::MAX]);
+        weights.extend((i16::MIN..=i16::MAX).map(i64::from));
+        let mut payload = Vec::new();
+        for &value in &weights {
+            encode_signed_leb128(value, &mut payload);
+        }
+        let mut bytes = compressed_block(&[1, 2]);
+        bytes.extend_from_slice(LEB128_MAGIC);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend(payload);
+        bytes.push(42);
+        let mut reader = Cursor::new(bytes);
+        let actual =
+            read_seekable_ft(&mut reader, &mut [0; 2], weights.len(), |len| Ok(vec![0; len]))
+                .unwrap();
+        assert!(actual.iter().copied().eq(weights.iter().map(|&x| x as i16)));
+        let mut next = [0];
+        reader.read_exact(&mut next).unwrap();
+        assert_eq!(next, [42]);
+    }
+
+    #[test]
+    fn seekable_ft_rejects_invalid_input_before_allocating_weights() {
+        let mut overflow = vec![0x80; 9];
+        overflow.push(1);
+        for payload in [vec![], vec![0, 0], vec![0x80], overflow] {
+            let mut bytes = compressed_block(&[0]);
+            bytes.extend_from_slice(LEB128_MAGIC);
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend(payload);
+            let result: io::Result<Vec<i16>> =
+                read_seekable_ft(&mut Cursor::new(bytes), &mut [0], 1, |_| {
+                    panic!("invalid FT must not allocate")
+                });
+            assert!(result.is_err());
         }
     }
 

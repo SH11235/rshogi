@@ -20,7 +20,10 @@ use super::features::{
 };
 use super::layer_stacks::FtQuantization;
 use super::layers::padded_input;
+#[cfg(not(target_arch = "wasm32"))]
 use super::leb128::read_layer_stacks_ft_i16;
+#[cfg(target_arch = "wasm32")]
+use super::leb128::read_seekable_ft as read_layer_stacks_ft_i16;
 use super::ls_feature_spec::{
     HalfKaHmMergedSpec, HalfKaHmSplitSpec, HalfKaMergedSpec, HalfKaSplitSpec, HalfKpSpec,
     LsFeatureSpec,
@@ -2560,7 +2563,7 @@ mod tests {
                 super::super::net_bin_layout::LayerStacksBinLayout::from_bytes(&model.bytes)
                     .unwrap();
             let mut ft_bytes = &model.bytes[layout.feature_transformer.hash.end..];
-            reference.ft_weights = read_layer_stacks_ft_i16(
+            reference.ft_weights = super::super::leb128::read_layer_stacks_ft_i16(
                 &mut ft_bytes,
                 &mut reference.ft_biases,
                 HalfKaHmMergedFeatureSet::DIMENSIONS * width,
