@@ -1,6 +1,7 @@
 //! PSV の局面に ONNX モデルの方策を付け、1 手の HCPE3 対局を作る。
 
 pub mod conversion;
+pub mod pipeline;
 
 use std::path::{Path, PathBuf};
 
@@ -231,41 +232,16 @@ impl PolicyLabeler {
         }
         for (index, (position, target)) in positions.iter().zip(targets).enumerate() {
             let legal = &mut self.legal_moves[index];
-            legal.set_len(0);
-            generate_legal_all(position, legal);
-            if let Some((played, _)) = target.played {
-                ensure!(
-                    legal.iter().any(|&mv| move_to_hcpe_move16(mv) == played),
-                    "PSV 行 {}: 実着手が非合法です (HCPE3 move16={played:#06x})",
-                    target.row_number
-                );
-            }
+            target.generate_moves(position, legal)?;
             if legal.is_empty() {
                 continue;
             }
-            let (route_slot, model) = self
-                .routes
-                .iter()
-                .enumerate()
-                .find(|(_, (condition, _))| condition.matches(position, target))
-                .map_or((0, 0), |(route, &(_, model))| (route + 1, model));
+            let (route_slot, model) = select_route(&self.routes, position, target);
             self.model_rows[model].push(index);
             self.selected_routes.push(route_slot);
         }
         while self.games.len() < positions.len() {
-            self.games.push(PolicyGame {
-                header: GameHeader {
-                    hcp: [0; 32],
-                    move_count: 1,
-                    result: 0,
-                    end_flags: 0,
-                    game_info: 0,
-                },
-                move16: 0,
-                move_source: MoveSource::PolicyTop1,
-                eval: 0,
-                candidates: Vec::with_capacity(self.top_k),
-            });
+            self.games.push(PolicyGame::empty(self.top_k));
         }
         for (model, rows) in self.models.iter_mut().zip(&self.model_rows) {
             for batch in rows.chunks(self.batch_size) {
@@ -287,23 +263,14 @@ impl PolicyLabeler {
                 for (&index, logits) in batch.iter().zip(policies) {
                     let target = &targets[index];
                     let game = &mut self.games[index];
-                    rank_candidates(
+                    game.fill(
+                        target,
                         &self.legal_moves[index],
                         positions[index].side_to_move(),
                         logits,
-                        self.top_k,
-                        self.temperature,
+                        (self.top_k, self.temperature),
                         &mut self.ranked,
-                        &mut game.candidates,
-                    )
-                    .with_context(|| format!("PSV 行 {}", target.row_number))?;
-                    game.header.hcp = target.hcp;
-                    game.header.result = target.result;
-                    let (move16, source) =
-                        target.played.unwrap_or((game.candidates[0].0, MoveSource::PolicyTop1));
-                    game.move16 = move16;
-                    game.move_source = source;
-                    game.eval = target.eval;
+                    )?;
                 }
             }
         }
@@ -314,6 +281,72 @@ impl PolicyLabeler {
             .iter()
             .zip(&self.legal_moves)
             .map(|(game, legal)| (!legal.is_empty()).then_some((game, legal))))
+    }
+}
+
+impl PsvTarget {
+    fn generate_moves(&self, position: &Position, legal: &mut MoveList) -> Result<()> {
+        legal.set_len(0);
+        generate_legal_all(position, legal);
+        if let Some((played, _)) = self.played {
+            ensure!(
+                legal.iter().any(|&mv| move_to_hcpe_move16(mv) == played),
+                "PSV 行 {}: 実着手が非合法です (HCPE3 move16={played:#06x})",
+                self.row_number
+            );
+        }
+        Ok(())
+    }
+}
+
+fn select_route(
+    routes: &[(Condition, usize)],
+    position: &Position,
+    target: &PsvTarget,
+) -> (usize, usize) {
+    routes
+        .iter()
+        .enumerate()
+        .find(|(_, (condition, _))| condition.matches(position, target))
+        .map_or((0, 0), |(route, &(_, model))| (route + 1, model))
+}
+
+impl PolicyGame {
+    fn empty(top_k: usize) -> Self {
+        PolicyGame {
+            header: GameHeader {
+                hcp: [0; 32],
+                move_count: 1,
+                result: 0,
+                end_flags: 0,
+                game_info: 0,
+            },
+            move16: 0,
+            move_source: MoveSource::PolicyTop1,
+            eval: 0,
+            candidates: Vec::with_capacity(top_k),
+        }
+    }
+
+    fn fill(
+        &mut self,
+        target: &PsvTarget,
+        legal: &MoveList,
+        side: Color,
+        logits: &[f32; MAX_MOVE_LABEL_NUM],
+        (top_k, temperature): (usize, f64),
+        ranked: &mut Vec<(u16, f32)>,
+    ) -> Result<()> {
+        rank_candidates(legal, side, logits, top_k, temperature, ranked, &mut self.candidates)
+            .with_context(|| format!("PSV 行 {}", target.row_number))?;
+        self.header.hcp = target.hcp;
+        self.header.result = target.result;
+        let (move16, source) =
+            target.played.unwrap_or((self.candidates[0].0, MoveSource::PolicyTop1));
+        self.move16 = move16;
+        self.move_source = source;
+        self.eval = target.eval;
+        Ok(())
     }
 }
 
