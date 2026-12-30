@@ -104,8 +104,10 @@ pub(super) struct Estimate {
     pub finished: bool,
     /// 止まった (または終えた) 伸ばし直しの回数
     pub round: usize,
-    /// 止まった (または終えた) settle の回数
+    /// 止まった (または終えた) settle の回数。`settle_ignore_merged` の木では合流だけの回を除く
     pub settle_rounds_used: usize,
+    /// 合流だけで終わった settle の回数
+    pub settle_rounds_merged: usize,
 }
 
 /// `--snapshot-root` の木ごとの要約のファイル名。
@@ -337,6 +339,7 @@ fn estimate(
                 finished: tree.finished,
                 round: tree.round,
                 settle_rounds_used: tree.settle_rounds_used,
+                settle_rounds_merged: tree.settle_rounds_merged,
             };
             if let Some(root) = &args.snapshot_root {
                 let dir = root
@@ -381,11 +384,14 @@ fn advance_until_missing(
 fn describe(e: &Estimate) -> String {
     let stage = if e.finished {
         format!(
-            "台帳だけで最後まで組める (伸ばし直し {} 回・settle {} 回)",
-            e.round, e.settle_rounds_used
+            "台帳だけで最後まで組める (伸ばし直し {} 回・settle {} 回・合流だけの回 {})",
+            e.round, e.settle_rounds_used, e.settle_rounds_merged
         )
     } else if e.settle_rounds_used > 0 {
-        format!("settle {} 回目で止まる", e.settle_rounds_used)
+        format!(
+            "settle {} 回目で止まる (合流だけの回 {})",
+            e.settle_rounds_used, e.settle_rounds_merged
+        )
     } else if e.round > 0 {
         format!("伸ばし直し {} 回目で止まる", e.round)
     } else {

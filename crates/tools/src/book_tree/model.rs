@@ -85,6 +85,9 @@ pub(super) struct Definition {
     pub extend_rounds: usize,
     #[serde(default)]
     pub settle_rounds: usize,
+    /// 既存の局面への合流だけで終わった settle の回を `settle_rounds` に数えない
+    #[serde(default)]
+    pub settle_ignore_merged: bool,
     pub opp_n: usize,
     pub stop: i32,
     #[serde(default = "super::targets::default_stop_run")]
@@ -117,6 +120,7 @@ impl Definition {
             extend: self.extend,
             extend_rounds: self.extend_rounds,
             settle_rounds: self.settle_rounds,
+            settle_ignore_merged: self.settle_ignore_merged,
             opp_n: self.opp_n,
             stop: self.stop,
             stop_run: self.stop_run,
@@ -157,6 +161,8 @@ pub(super) struct TreeParams {
     pub extend: usize,
     pub extend_rounds: usize,
     pub settle_rounds: usize,
+    /// 既存の局面への合流だけで終わった settle の回を `settle_rounds` に数えない。
+    pub settle_ignore_merged: bool,
     pub opp_n: usize,
     pub stop: i32,
     /// 同じ符号で `stop` 以上の局面がこの数だけ続いたら止める。
@@ -254,7 +260,13 @@ pub(super) struct Tree {
     pub candidates: BTreeMap<String, Vec<String>>,
     pub compare: BTreeMap<String, Option<String>>,
     pub round: usize,
+    /// 上限 `settle_rounds` に数えた settle の回数 (読み途中の回を含む)。
     pub settle_rounds_used: usize,
+    /// 合流だけで終わった settle の回数。`settle_ignore_merged` の木では `settle_rounds_used` に
+    /// 含まない。
+    pub settle_rounds_merged: usize,
+    /// 読み途中の settle の回で木に入った局面。
+    settle_added: Option<BTreeSet<String>>,
     // 補助読みで生じた不足を、通常区間の登録条件に追加しない。
     pub normal_unresolved: Option<Edges>,
     pub game_lines: Vec<GameLine>,
@@ -479,6 +491,8 @@ impl Tree {
             compare: BTreeMap::new(),
             round: 0,
             settle_rounds_used: 0,
+            settle_rounds_merged: 0,
+            settle_added: None,
             normal_unresolved: None,
             skip_condition: None,
             rejected_skips: BTreeSet::new(),
@@ -556,17 +570,44 @@ impl Tree {
         Ok(())
     }
 
+    fn settle_started(&self) -> bool {
+        self.settle_rounds_used + self.settle_rounds_merged > 0
+    }
+
+    /// settle の 1 回で入った局面 `added` から 1 位の手を辿ると、全部がその回の前からあった局面
+    /// (辿った線の祖先を含む) に着くか。止まり・段の上限・終局で終わる線や、`added` の中だけで
+    /// 循環する線があれば偽。
+    fn only_merges(&self, added: &BTreeSet<String>) -> Result<bool> {
+        let mut merged = BTreeSet::new();
+        for start in added {
+            let mut path = BTreeSet::new();
+            let mut key = start.clone();
+            while added.contains(&key) && !merged.contains(&key) {
+                let Some(mv) = self.rule.get(&key).and_then(|moves| moves.first()) else {
+                    return Ok(false);
+                };
+                let next = child(&key, mv)?;
+                if !path.insert(key) {
+                    return Ok(false);
+                }
+                key = next;
+            }
+            merged.extend(path);
+        }
+        Ok(true)
+    }
+
     fn picks(&self, key: &str) -> (BTreeSet<String>, BTreeSet<String>) {
         if let Some(mv) = self.nodes[key].structural_move() {
             let mut extra = self.force.get(key).cloned().unwrap_or_default();
-            if self.level[key] < self.def.depth && self.settle_rounds_used == 0 {
+            if self.level[key] < self.def.depth && !self.settle_started() {
                 extra.extend(self.game.get(key).into_iter().flatten().cloned());
             }
             return (BTreeSet::from([mv.to_owned()]), extra);
         }
         let mp = self.nodes[key].lines();
         let level = self.level[key];
-        if level >= self.def.depth || self.settle_rounds_used > 0 {
+        if level >= self.def.depth || self.settle_started() {
             let pick = mp
                 .first()
                 .filter(|_| {
@@ -733,6 +774,9 @@ impl Tree {
                         }
                         self.nodes.insert(key.clone(), reading.clone());
                     }
+                    if let Some(added) = &mut self.settle_added {
+                        added.insert(key.clone());
+                    }
                 }
                 if self.roots.contains_key(&key) {
                     self.root_candidates(&key)?;
@@ -821,7 +865,7 @@ impl Tree {
                     continue;
                 }
             }
-            if self.settle_rounds_used == 0
+            if !self.settle_started()
                 && (self.round < self.def.rounds
                     || (self.def.extend > 0 && self.round < self.def.extend_rounds))
             {
@@ -849,7 +893,22 @@ impl Tree {
                     continue;
                 }
             }
-            if self.settle_rounds_used < self.def.settle_rounds {
+            if let Some(added) = self.settle_added.take()
+                && self.only_merges(&added)?
+            {
+                self.settle_rounds_merged += 1;
+                if self.def.settle_ignore_merged {
+                    self.settle_rounds_used -= 1;
+                }
+            }
+            let uncounted = if self.def.settle_ignore_merged {
+                self.settle_rounds_merged
+            } else {
+                0
+            };
+            if self.settle_rounds_used < self.def.settle_rounds
+                && self.settle_rounds_used + uncounted < super::targets::MAX_SETTLE_ROUNDS
+            {
                 let pending: Vec<_> =
                     decide(memo.as_deref_mut(), self, Decision::Unsettled, || {
                         Ok(super::lines::unsettled(self)?
@@ -874,6 +933,7 @@ impl Tree {
                         self.expanded.remove(&key);
                     }
                     self.settle_rounds_used += 1;
+                    self.settle_added = Some(BTreeSet::new());
                     continue;
                 }
             }
@@ -903,6 +963,7 @@ impl Tree {
         self.compare.clear();
         self.expanded.clear();
         self.waiting.clear();
+        self.settle_added = None;
     }
 
     pub fn reach(&self, edges: &Edges) -> BTreeSet<String> {
@@ -1532,7 +1593,7 @@ impl Tree {
         cache: &impl Readings,
         limit: usize,
     ) -> Vec<PrefetchCandidate> {
-        if self.finished || self.failed || self.settle_rounds_used > 0 {
+        if self.finished || self.failed || self.settle_started() {
             return Vec::new();
         }
         // 合流した局面を浅い段で辿り直せるよう、段の小さい順に処理する。
@@ -1648,7 +1709,7 @@ impl Tree {
         limit: usize,
     ) -> Result<PredictionReport> {
         let mut report = PredictionReport::default();
-        if self.settle_rounds_used > 0
+        if self.settle_started()
             || hold
             || self.finished
             || self.failed
@@ -1822,6 +1883,7 @@ pub(super) mod prefetch_tests {
             extend: 0,
             extend_rounds: 1,
             settle_rounds: 0,
+            settle_ignore_merged: false,
             extra: vec![],
             draw: 17,
             draw_black: None,
@@ -1896,6 +1958,97 @@ pub(super) mod prefetch_tests {
             assert_eq!(resumed.level, tree.level);
             assert_eq!(resumed.settle_rounds_used, tree.settle_rounds_used);
             assert_eq!(resumed.round_reports, tree.round_reports);
+        }
+    }
+
+    #[test]
+    fn settle_ignores_rounds_that_only_merge() {
+        for ignore in [false, true] {
+            let (base, mut cache, keys) = settle_fixture(1);
+            let mut def = base.def;
+            def.extend = 20;
+            def.settle_ignore_merged = ignore;
+            cache.insert(keys[4].clone(), reading(&keys[4], &[("3i2i", 300)]));
+            cache.insert(
+                keys[1].clone(),
+                reading(&keys[1], &[("5a4a", 10), ("5a6a", 0), ("5a5b", -10)]),
+            );
+            let mut key = child(&keys[1], "5a6a").unwrap();
+            for mv in ["4i3i", "6a5a", "3i3h", "5a4a", "3h3i"] {
+                assert!(!keys.contains(&key));
+                cache.insert(key.clone(), reading(&key, &[(mv, 0)]));
+                key = child(&key, mv).unwrap();
+            }
+            assert_eq!(key, keys[3]);
+            let stopped = child(&keys[1], "5a5b").unwrap();
+            let mut tree = Tree::build(def, &base.game_lines).unwrap();
+            if ignore {
+                assert_eq!(tree.advance(&cache).unwrap(), vec![(stopped.clone(), 2)]);
+                assert_eq!((tree.settle_rounds_used, tree.settle_rounds_merged), (1, 1));
+                cache.insert(stopped.clone(), reading(&stopped, &[("4i3i", 300)]));
+            }
+            assert!(tree.advance(&cache).unwrap().is_empty());
+            assert!(tree.finished);
+            assert_eq!(tree.settle_rounds_used, 1);
+            assert_eq!(tree.settle_rounds_merged, 1);
+            let left = super::super::lines::unsettled(&tree).unwrap();
+            assert_eq!(left.is_empty(), ignore);
+            let mut resumed = Tree::build(tree.def.clone(), &tree.game_lines).unwrap();
+            assert!(resumed.advance(&cache).unwrap().is_empty());
+            assert_eq!(resumed.edge, tree.edge);
+            assert_eq!(resumed.settle_rounds_used, tree.settle_rounds_used);
+            assert_eq!(resumed.settle_rounds_merged, tree.settle_rounds_merged);
+        }
+    }
+
+    #[test]
+    fn only_lines_reaching_older_positions_are_merges() {
+        let (base, _, _) = settle_fixture(1);
+        let mut tree = Tree::build(base.def, &base.game_lines).unwrap();
+        let mut keys = vec![ROOT.to_owned()];
+        for mv in ["5i4i", "5a4a", "4i5i", "4a5a"] {
+            let key = keys.last().unwrap();
+            tree.rule.insert(key.clone(), BTreeSet::from([mv.to_owned()]));
+            keys.push(child(key, mv).unwrap());
+        }
+        assert_eq!(keys.pop().unwrap(), keys[0]);
+        let added = |range: std::ops::Range<usize>| keys[range].iter().cloned().collect();
+        assert!(tree.only_merges(&added(0..0)).unwrap());
+        assert!(tree.only_merges(&added(1..4)).unwrap());
+        assert!(!tree.only_merges(&added(0..4)).unwrap(), "その回の局面だけの循環");
+        tree.rule.insert(keys[3].clone(), BTreeSet::new());
+        assert!(!tree.only_merges(&added(1..4)).unwrap(), "STOP");
+        tree.rule.remove(&keys[3]);
+        assert!(!tree.only_merges(&added(1..4)).unwrap(), "段の上限");
+        tree.rule.insert(keys[1].clone(), BTreeSet::from(["5a5b".to_owned()]));
+        assert!(!tree.only_merges(&added(1..4)).unwrap(), "合流と段の上限");
+    }
+
+    #[test]
+    fn settle_rounds_including_merges_stop_at_the_hard_limit() {
+        let limit = super::super::targets::MAX_SETTLE_ROUNDS;
+        for (merged, settled) in [(limit - 2, true), (limit - 1, false)] {
+            let (base, mut cache, keys) = settle_fixture(3);
+            let mut def = base.def;
+            def.extend = 20;
+            def.settle_ignore_merged = true;
+            cache.insert(keys[4].clone(), reading(&keys[4], &[("3i2i", 300)]));
+            cache.insert(
+                keys[1].clone(),
+                reading(&keys[1], &[("5a4a", 10), ("5a6a", 0), ("5a5b", -1)]),
+            );
+            let first = child(&keys[1], "5a6a").unwrap();
+            let second = child(&keys[1], "5a5b").unwrap();
+            let mut tree = Tree::build(def, &base.game_lines).unwrap();
+            assert_eq!(tree.advance(&cache).unwrap(), vec![(first.clone(), 2)]);
+            tree.settle_rounds_merged = merged;
+            for key in [&first, &second] {
+                cache.insert(key.clone(), reading(key, &[("4i3i", 300)]));
+            }
+            assert!(tree.advance(&cache).unwrap().is_empty());
+            assert!(tree.finished);
+            assert_eq!(tree.settle_rounds_used, if settled { 2 } else { 1 });
+            assert_eq!(super::super::lines::unsettled(&tree).unwrap().is_empty(), settled);
         }
     }
 

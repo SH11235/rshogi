@@ -302,7 +302,7 @@ book_mine self-check
 
 ## `tree`: 台帳を共有する独立した木
 
-木ごとに根と自分の側を決め、同じ局面の読みを台帳で共有します。[木を伸ばす規則](book_mine-internals.md#tree-台帳を共有する独立した木) を確認してから、次の順に進めます。
+木ごとに根と自分の側を決め、同じ局面の読みを台帳で共有します。[木を伸ばす規則](book_mine-internals.md#tree-台帳を共有する独立した木) を確認してから、次の順に進めます。既存の局面への合流だけで終わった追加読みの回数は状態の `settle_rounds_merged` に出ます。キューの行の `opts` で `settle_ignore_merged` を真にすると、その回を `settle_rounds` の上限に数えません。
 
 ### 常駐
 

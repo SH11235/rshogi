@@ -32,9 +32,11 @@
 
 `settle_rounds` (0〜499、既定 0) を指定すると、通常の展開・伸ばし直しが終わってから、根の伝播後の最善手、根の比較候補 (`extra` を含む)、木に局面がある実戦の各手から伝播後の最善手順を辿ります。祖先への循環は木と同じ千日手の値で評価します。STOP・詰み・合法手なし・宣言勝ち・循環・`depth + extend` の上限に達さず、未展開の手で止まった線だけを FORCE で伸ばし、その子から読みの1位を STOP・上限・合流まで辿ります。STOP を無視するのは根だけです。追加後に再び伝播して辿り、未展開の終端がなくなるか指定回数で終了します。`rounds`・`extend_rounds` は消費しません。
 
-合流のない単一路では、1 回の settle が追加する局面数は線ごとに最大 `depth + extend − 終端の段` です。実戦手の線は各回に 1 手ずつ FORCE で延長区間へ進むため、辿る線数が増え、線ごとの総量はおおむね「回数 × extend」になります。ただし FORCE の子が既に深い段にある場合は、その部分木を浅い段へ付け直します。この浅い再発見で、それまで上限に達していた複数の葉が再び延長されることがあるため、先の式は追加局面数の厳密な上限ではありません。合流と台帳の既存の読みは再利用します。serve は追加局面も通常の work item として並列に読み、再起動時は受付済み定義と台帳から同じ回を再構築します。回数が正の場合だけ `registration_status.json` に `settle_rounds_used` と `unsettled` (開始局面・開始手・終端局面・未展開手・理由) を記録します。`unsettled` 自体や settle で新しく生じた不足は NOT_READY の理由にせず、通常の伸ばし直しで残った登録条件は維持します。0 のときは追加の読みを行わず、出力・状態を変えません。
+`settle_ignore_merged` (真偽値、既定 false) を真にすると、既存の局面への合流だけで終わった回を `settle_rounds` に数えません。その回に木へ入った局面のそれぞれから1位の手を辿り、全部がその回の前からあった局面 (辿った線の祖先を含む) に着いたときが対象です。STOP・上限・詰みなどで終わった線や、その回に入った局面だけで循環する線が1本でもあれば1回と数えます。合流だけで終わった回数は、指定によらず `settle_rounds_merged` に記録します。指定が偽の木では `settle_rounds_used` の内数、真の木では `settle_rounds_used` に含まない数です。回が合流だけで終わったかは、その回の局面を読み終えたときに決まるので、真の木では、読み途中の回は `settle_rounds_used` に含まれ、合流だけで終わると1減ります。数えない回も含めた総回数が 499 に達したら、`settle_rounds` に残りがあっても終了します。
 
-settle 開始後は prefetch と speculation を停止し、追加局面は通常の work item として読みます。`settle_rounds` を知らない古い serve は、この欄を含む queue 行を拒否し、`settle_rounds > 0` を保存した state はチェックポイント全体を読み込めません。
+合流のない単一路では、1 回の settle が追加する局面数は線ごとに最大 `depth + extend − 終端の段` です。実戦手の線は各回に 1 手ずつ FORCE で延長区間へ進むため、辿る線数が増え、線ごとの総量はおおむね「回数 × extend」になります。ただし FORCE の子が既に深い段にある場合は、その部分木を浅い段へ付け直します。この浅い再発見で、それまで上限に達していた複数の葉が再び延長されることがあるため、先の式は追加局面数の厳密な上限ではありません。合流と台帳の既存の読みは再利用します。serve は追加局面も通常の work item として並列に読み、再起動時は受付済み定義と台帳から同じ回を再構築します。回数が正の場合だけ `registration_status.json` に `settle_rounds_used`・`settle_rounds_merged` と `unsettled` (開始局面・開始手・終端局面・未展開手・理由) を記録します。`unsettled` 自体や settle で新しく生じた不足は NOT_READY の理由にせず、通常の伸ばし直しで残った登録条件は維持します。0 のときは追加の読みを行わず、出力・状態を変えません。
+
+settle 開始後は prefetch と speculation を停止し、追加局面は通常の work item として読みます。`settle_rounds` を知らない古い serve は、この欄を含む queue 行を拒否し、`settle_rounds > 0` を保存した state はチェックポイント全体を読み込めません。`settle_ignore_merged` を真にした木を持つ state も、この項目を知らない古い serve では読み込めません。
 
 木ごとの LEVEL は最短の段を回をまたいで保持し、浅い再発見は既存の辺の子孫にも伝えます。EDGE・RULE・FORCE は累積です。手数は根の手数に経路の長さを足した最小値を使います。台帳に他の木の読みがあっても、自分で要求した局面だけを評価します。negamax は各局面を空の祖先手順から評価し、その手順内の循環だけ `draw` にします。循環に入らない局面の値は手順に依らないので 1 度だけ計算します。大きな循環が重なる木で、循環の中を手順ごとに数える呼び出しが 1 回の評価で 200 万回を超えたら、以後は循環の中の局面も最初に求めた値を使い回します (別の手順から来たときの千日手の判定を引き継がない近似)。循環に入る手を指す側が先手なら `draw_black`、後手なら `draw_white` を (指定があれば) 使います (どちらもその手を指す側から見た値)。エンジンの `DrawValueBlack` / `DrawValueWhite` は、読む側 (根の手番) から見た千日手の値で、探索の中では相手側にはその符号を返した値になります。木をエンジンに合わせるなら、自分 (`own`) が先手の木は `draw_black = DrawValueBlack`・`draw_white = −DrawValueBlack`、後手の木は `draw_white = DrawValueWhite`・`draw_black = −DrawValueWhite` にします (−70 / 70 の組はどちらの条件も満たす)。`draw` 1 つだけでは、自分の側を正しくすると相手の側が逆向きになります。評価集合内の子に向かう MultiPV ∪ EDGE の手をつなぎます。同値は MultiPV の順、次に手の文字列順で選びます。
 
@@ -157,7 +159,7 @@ book_mine tree enqueue --state /path/to/state --repair            # 末尾の書
 | `priority` | 0〜1000000、小さいほど先。目安: 0 = 急ぎ、100 = 既定、1000 = 空きを埋めるだけ |
 | `hold` | 真なら読まない (読みかけは読み終えて台帳に入れる)。解除で再開 |
 | `game` | 根からの実戦の手順 (USI の配列の配列)。各手順の最初の `depth+1` 手を局面別に合わせる |
-| `opts` | `opp_n` (1〜8)・`stop` (1〜30000)・`stop_run` (1〜10、既定 1、`stop` 以上が同じ符号で続いたら止める局面数。この項目を知らない古い serve・enqueue は行を拒否する)・`rounds` (0〜10)・`extend` (0〜200、段の上限の先を一本道で延ばす手数)・`extend_rounds` (0〜10、既定 1、延長区間の伸ばし直し回数)・`settle_rounds` (0〜499、既定 0、伝播後の線の追加読み回数)・`draw`・`draw_black`・`draw_white` (−30000〜30000)・`extra` (根で合法な手、8 手まで。こちらの手番の根では MultiPV 内の手だけを伸ばす)・`multipv` / `nodes` (正数)・`require_condition` (真偽値、既定 false) |
+| `opts` | `opp_n` (1〜8)・`stop` (1〜30000)・`stop_run` (1〜10、既定 1、`stop` 以上が同じ符号で続いたら止める局面数。この項目を知らない古い serve・enqueue は行を拒否する)・`rounds` (0〜10)・`extend` (0〜200、段の上限の先を一本道で延ばす手数)・`extend_rounds` (0〜10、既定 1、延長区間の伸ばし直し回数)・`settle_rounds` (0〜499、既定 0、伝播後の線の追加読み回数)・`settle_ignore_merged` (真偽値、既定 false、合流だけで終わった追加読みを回数に数えない。この項目を知らない古い serve・enqueue は行を拒否する)・`draw`・`draw_black`・`draw_white` (−30000〜30000)・`extra` (根で合法な手、8 手まで。こちらの手番の根では MultiPV 内の手だけを伸ばす)・`multipv` / `nodes` (正数)・`require_condition` (真偽値、既定 false) |
 | `memo` | 自由 (道具は読まない) |
 | `group` | 一緒に読み切りたい木のまとまりの名前 (制御文字を含まない 1〜128 バイト)。serve は使わず、`tree queue-review` の再採点と `--group-table` が読む。この欄を知らない古い serve は行を拒否する |
 
@@ -879,6 +881,7 @@ stop = 300
 extend = 0 # depth の先を1位だけで延ばす手数
 extend_rounds = 1 # 延長区間の伸ばし直し回数 (0〜10)
 settle_rounds = 0 # 伝播後の線の追加読み回数 (0〜499)
+# settle_ignore_merged = true # 合流だけで終わった追加読みを回数に数えない
 own = "w"
 rounds = 3
 extra = ["6b5a"]
@@ -937,7 +940,7 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 |---|---|
 | 台帳から組める局面 (`reused`) | 止まった時点で台帳の読みで組めた局面の数。短い読みで本読みを省いた局面を含み、唯一手の局面は数えない。本読みのある局面は積んでもエンジンで読み直さない。短い読みで省いた局面は、先の読みがそろった後で省略が取り消されると本読みする |
 | 次に読む局面 (`next`) | 組み立てが止まった所で読みの無い局面の数。短い読みを待つ局面も含む |
-| 止まった所 | 最初の展開・伸ばし直し・settle の何回目か (`round`・`settle_rounds_used`)。最後まで組めれば `finished` が真で、次に読む局面は 0 |
+| 止まった所 | 最初の展開・伸ばし直し・settle の何回目か (`round`・`settle_rounds_used`、合流だけで終わった回は `settle_rounds_merged`)。最後まで組めれば `finished` が真で、次に読む局面は 0 |
 
 - 次に読む局面は、同じ読みの選び方で組む木が全体で読む量の下限です。読みの無い局面の先は、読むまで最善手が決まらず形が分かりません。
 - 最後まで組める (`finished`) は登録できること (`ready`) を意味しません。登録できるかは、serve が出力を書くときに未展開の手で決めます。
@@ -946,7 +949,7 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 - `--skip-gap`・`--skip-nodes` と、行で `opts` を省いた項目の既定 (`--opp-n`・`--stop`・`--stop-run`・`--rounds`・`--extend`・`--extend-rounds`・`--settle-rounds`・`--draw`) は serve と同じ意味です。読む台の serve と同じ値を渡します。
 - 台帳は 1 本だけ受けます。serve を `--imported-journal` 付きで動かした台の読みや複数の台の読みを含めるには、合流した台帳を渡します。
 - 台帳は lock を取らず、開いた時点で改行まで確定した行だけを読み、ファイルを変更しません。追記中の台帳でも書き手を止めません。書き手が失敗して取り消した追記を読むことがあるので、結果は見積もりにだけ使います。台帳の全条件の読みをメモリに持つので、serve の起動と同じだけのメモリと時間がかかります。
-- 既定は 1 木 1 行のタブ区切りの文で、`--json` で 1 木 1 行の JSON (`id`・`own`・`line`・`fingerprint`・`reused`・`next`・`finished`・`round`・`settle_rounds_used`) を出します。数え終えた木から順に出します。
+- 既定は 1 木 1 行のタブ区切りの文で、`--json` で 1 木 1 行の JSON (`id`・`own`・`line`・`fingerprint`・`reused`・`next`・`finished`・`round`・`settle_rounds_used`・`settle_rounds_merged`) を出します。数え終えた木から順に出します。
 
 #### `--snapshot-root`: 組めた所までの木と main を書く
 
@@ -986,7 +989,7 @@ book_mine tree estimate --journal /path/to/tree-journal.jsonl --from rows.jsonl 
 
 - `<DIR>/journal.json` は、開いた時点で最後の改行までに確定していた台帳の先頭 `bytes` バイトと、その範囲の `sha256` です。追記途中の末尾は含みません。`--journal-bytes N` を併用すると、先頭 N バイトだけを読み、同じ範囲のハッシュを書きます。N は 0 または改行直後の位置で指定します。
 - `--exclude-offsets FILE` で、台帳から使わない行の先頭位置を 0 始まりのバイト数で、1 行に 1 件、昇順で指定できます。短い読みで本読みを省く判定の前に取り除きます。行頭以外、範囲外、重複はエラーです。`journal.json` の sha256 には取り除いた行も含むので、再現には位置の一覧も保存してください。
-- 木ごとの `registration_status.json` には `partial: true`、`round`、`settle_rounds_used`、未決着の線の数 `unsettled`、次に読む局面数 `missing` とその局面 (手数を除いた局面のキー) の一覧 `missing_positions`、未展開手が上回る局面と手 `unresolved` を記録します。読みの条件が一つに決まるときだけ `fingerprint` も書きます。優先した条件は `snapshot.json` の `fingerprint` で確認できます。
+- 木ごとの `registration_status.json` には `partial: true`、`round`、`settle_rounds_used`、`settle_rounds_merged`、未決着の線の数 `unsettled`、次に読む局面数 `missing` とその局面 (手数を除いた局面のキー) の一覧 `missing_positions`、未展開手が上回る局面と手 `unresolved` を記録します。読みの条件が一つに決まるときだけ `fingerprint` も書きます。優先した条件は `snapshot.json` の `fingerprint` で確認できます。
 - この写しの `ready` は、組み立てに失敗せず、`node_moves.tsv` に値のある手が 1 行以上あるときに true です。先が未読の手は直接の読みがあればその値を使い、値のない手は登録しません。未展開手や未決着の線があっても使えます。`settle_rounds` が 0 のときは `unsettled` は 0 です。未決着の線を数えられないときは `unsettled` が null、`ready` が false になります。
 
 写しに完了の印 `STATUS` は書きません。

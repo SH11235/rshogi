@@ -86,6 +86,7 @@ fn definition(dir: &Path, rounds: usize) -> Definition {
         extend: 0,
         extend_rounds: 1,
         settle_rounds: 0,
+        settle_ignore_merged: false,
         extra: vec!["5i6i".into()],
         fingerprint: None,
         draw: 17,

@@ -103,6 +103,7 @@ impl Tree {
         }
         if self.def.settle_rounds > 0 {
             status["settle_rounds_used"] = json!(self.settle_rounds_used);
+            status["settle_rounds_merged"] = json!(self.settle_rounds_merged);
             status["unsettled"] = json!(super::lines::unsettled(self)?);
         }
         self.set_registration_fingerprint(&mut status);
@@ -442,6 +443,7 @@ impl Tree {
                 "ready": unsettled.is_ok() && !self.failed && moves.lines().nth(1).is_some(),
                 "round": self.round,
                 "settle_rounds_used": self.settle_rounds_used,
+                "settle_rounds_merged": self.settle_rounds_merged,
                 "unsettled": unsettled.ok(),
                 "unresolved": self.unresolved(&replace),
                 "missing": missing.len(),
