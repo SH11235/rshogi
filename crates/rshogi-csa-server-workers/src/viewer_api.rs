@@ -47,6 +47,11 @@
 //! cache key は **request URL 完全一致** (= path + query + method)。同一 cursor +
 //! 同一 limit の重複アクセスのみが hit する。
 //!
+//! D1 を読む `/api/v1/games/search` と `/api/v1/games/events` も同じ cache を通す。
+//! 件数の集計は返す行数によらず表の全行を読み、D1 の読み取り行数の上限はアカウントの
+//! 全 database で共有されるため、画面を開くたびに集計させない。`events` は query を
+//! 受け取らないので、cache key から query を落とす ([`events_cache_key`])。
+//!
 //! 重要な不変条件 (round-2 review で確定):
 //! - cache に保存する `Response` は **origin-neutral**。`Access-Control-Allow-Origin`
 //!   と `Vary: Origin, ...` を含めず、`Cache-Control: public, s-maxage=<TTL>,
@@ -204,7 +209,7 @@ pub async fn try_handle(req: &Request, env: &Env) -> Result<Option<Response>> {
     }
     // `/api/v1/games/events` も `live` / `search` と同じく単局より先にマッチさせる。
     if path == "/api/v1/games/events" {
-        return Ok(Some(handle_events(req, env).await?));
+        return Ok(Some(handle_events(req, env, &url).await?));
     }
     if let Some(rest) = path.strip_prefix("/api/v1/games/") {
         if rest.is_empty() || rest.contains('/') {
@@ -701,15 +706,18 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
         Ok(params) => params,
         Err(message) => return with_cors(no_store_error(message, 400)?, req, env),
     };
+    let client_kind = extract_client_kind(req);
+    let cache_key = req.url()?.to_string();
+    if let Some(hit) =
+        cache_get_origin_neutral(&cache_key, "games_search_cache_get", &client_kind).await
+    {
+        return with_cors(hit, req, env);
+    }
     let query = build_search_query(&params);
     let db = match env.d1(ConfigKeys::GAMES_SEARCH_DB_BINDING) {
         Ok(db) => db,
         Err(e) => {
-            log_viewer_api_failed(
-                "games_search_d1_binding",
-                &extract_client_kind(req),
-                &e.to_string(),
-            );
+            log_viewer_api_failed("games_search_d1_binding", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
@@ -721,11 +729,7 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
     let count_statement = match db.prepare(&query.count_sql).bind(&filter_values) {
         Ok(statement) => statement,
         Err(e) => {
-            log_viewer_api_failed(
-                "games_search_count_prepare",
-                &extract_client_kind(req),
-                &e.to_string(),
-            );
+            log_viewer_api_failed("games_search_count_prepare", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
@@ -733,7 +737,7 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
         Ok(Some(row)) => row.total_count,
         Ok(None) => 0,
         Err(e) => {
-            log_viewer_api_failed("games_search_count", &extract_client_kind(req), &e.to_string());
+            log_viewer_api_failed("games_search_count", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
@@ -743,18 +747,14 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
     let rows_statement = match db.prepare(&query.rows_sql).bind(&row_values) {
         Ok(statement) => statement,
         Err(e) => {
-            log_viewer_api_failed(
-                "games_search_rows_prepare",
-                &extract_client_kind(req),
-                &e.to_string(),
-            );
+            log_viewer_api_failed("games_search_rows_prepare", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
     let rows = match rows_statement.all().await.and_then(|result| result.results::<SearchRow>()) {
         Ok(rows) => rows,
         Err(e) => {
-            log_viewer_api_failed("games_search_rows", &extract_client_kind(req), &e.to_string());
+            log_viewer_api_failed("games_search_rows", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
@@ -763,11 +763,7 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
     let games = match games {
         Ok(games) => games,
         Err(e) => {
-            log_viewer_api_failed(
-                "games_search_clock_parse",
-                &extract_client_kind(req),
-                &e.to_string(),
-            );
+            log_viewer_api_failed("games_search_clock_parse", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
@@ -778,26 +774,35 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
         total_count: count,
     })?;
     set_cache_control(&mut response, CacheableKind::List.cache_control_header())?;
+    cache_put_origin_neutral(&cache_key, &mut response, "games_search", &client_kind).await;
     with_cors(response, req, env)
+}
+
+/// イベントタグ一覧の cache key。この API は query を受け取らないので落とし、任意の
+/// query を付けた URL ごとに集計が走るのを防ぐ。
+fn events_cache_key(url: &Url) -> String {
+    let mut key = url.clone();
+    key.set_query(None);
+    key.to_string()
 }
 
 /// イベントタグ一覧ハンドラ。D1 から `(event, source)` ごとの対局数を集計し、
 /// 登録済みのイベントメタ (`event_meta`) を各要素の `meta` に付ける。
-///
-/// 検索 API と同じく D1 を直接読み、応答に一覧系と同じ 60 秒の `Cache-Control`
-/// を付ける。
-async fn handle_events(req: &Request, env: &Env) -> Result<Response> {
+async fn handle_events(req: &Request, env: &Env, url: &Url) -> Result<Response> {
     if let Some(blocked) = check_origin(req, env)? {
         return Ok(blocked);
+    }
+    let client_kind = extract_client_kind(req);
+    let cache_key = events_cache_key(url);
+    if let Some(hit) =
+        cache_get_origin_neutral(&cache_key, "games_events_cache_get", &client_kind).await
+    {
+        return with_cors(hit, req, env);
     }
     let db = match env.d1(ConfigKeys::GAMES_SEARCH_DB_BINDING) {
         Ok(db) => db,
         Err(e) => {
-            log_viewer_api_failed(
-                "games_events_binding",
-                &extract_client_kind(req),
-                &e.to_string(),
-            );
+            log_viewer_api_failed("games_events_binding", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
@@ -809,26 +814,34 @@ async fn handle_events(req: &Request, env: &Env) -> Result<Response> {
     {
         Ok(events) => events,
         Err(e) => {
-            log_viewer_api_failed("games_events_query", &extract_client_kind(req), &e.to_string());
+            log_viewer_api_failed("games_events_query", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
     // メタは表示の補足なので、読めないとき (migration 未適用の環境など) は一覧だけ返す。
-    match db
+    // その一覧は cache しない (一時的な失敗でメタの無い一覧が TTL の間残るのを防ぐ)。
+    let meta_loaded = match db
         .prepare(EVENT_META_SELECT_SQL)
         .all()
         .await
         .and_then(|result| result.results::<EventMetaRow>())
     {
-        Ok(metas) => attach_event_meta(&mut events, metas),
-        Err(e) => log_viewer_api_failed(
-            "games_events_meta_query",
-            &extract_client_kind(req),
-            &e.to_string(),
-        ),
-    }
+        Ok(metas) => {
+            attach_event_meta(&mut events, metas);
+            true
+        }
+        Err(e) => {
+            log_viewer_api_failed("games_events_meta_query", &client_kind, &e.to_string());
+            false
+        }
+    };
     let mut response = Response::from_json(&EventsResponse { events })?;
-    set_cache_control(&mut response, CacheableKind::List.cache_control_header())?;
+    if meta_loaded {
+        set_cache_control(&mut response, CacheableKind::EventTags.cache_control_header())?;
+        cache_put_origin_neutral(&cache_key, &mut response, "games_events", &client_kind).await;
+    } else {
+        set_cache_control(&mut response, "no-store")?;
+    }
     with_cors(response, req, env)
 }
 
@@ -849,8 +862,11 @@ struct GameResponse<'a> {
 /// 値は `viewer_api` モジュール doc に書いた契約と一致させる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheableKind {
-    /// 終局済 / live いずれの一覧も 60 秒
+    /// 終局済 / live いずれの一覧と、検索結果も 60 秒
     List,
+    /// イベントタグ一覧は 600 秒。1 回の集計で全対局を読む一方、新しいイベントは
+    /// 棋譜の取り込みでしか増えない。
+    EventTags,
     /// 単局 (CSA + meta は immutable) は 600 秒
     SingleGame,
 }
@@ -866,7 +882,9 @@ impl CacheableKind {
     pub(crate) fn cache_control_header(self) -> &'static str {
         match self {
             CacheableKind::List => "public, s-maxage=60, max-age=0, must-revalidate",
-            CacheableKind::SingleGame => "public, s-maxage=600, max-age=0, must-revalidate",
+            CacheableKind::EventTags | CacheableKind::SingleGame => {
+                "public, s-maxage=600, max-age=0, must-revalidate"
+            }
         }
     }
 }
