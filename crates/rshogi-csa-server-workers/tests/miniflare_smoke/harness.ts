@@ -261,6 +261,7 @@ async function applyGamesSearchMigrations(mf: Miniflare): Promise<void> {
     "0005_games_search_index_event.sql",
     "0006_event_meta.sql",
     "0007_event_tag_counts.sql",
+    "0008_search_name_counts.sql",
   ]) {
     const sql = await readFile(resolve(WORKER_ROOT, "migrations", name), "utf8");
     // trigger の本体は `;` を含むので、行頭の `END;` までを 1 文とする。

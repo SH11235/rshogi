@@ -57,6 +57,7 @@ test("event migration keeps old rows untagged and the event tag query reads the 
       "0005_games_search_index_event.sql",
       "0006_event_meta.sql",
       "0007_event_tag_counts.sql",
+      "0008_search_name_counts.sql",
     ]) {
       db.exec(file(`migrations/${name}`));
     }
@@ -96,14 +97,14 @@ test("event migration keeps old rows untagged and the event tag query reads the 
       { event: "Denryu", source: "upload", games: 1 },
     ]);
 
-    // 一覧は対局の表を読まない。event 完全一致検索は部分 index で引ける。
+    // 一覧は対局の表を読まない。event 完全一致検索は、終局の新しい順に並んだ部分 index で引ける。
     const plan = (sql: string) =>
       (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>)
         .map((row) => row.detail)
         .join("\n");
     expect(plan(eventTagsSql!)).not.toContain("games_search_index");
-    expect(plan("SELECT COUNT(*) FROM games_search_index WHERE event = 'WCSC36'")).toContain(
-      "games_search_index_event_source",
+    expect(plan("SELECT * FROM games_search_index WHERE event = ? ORDER BY ended_at_ms DESC")).toBe(
+      "SEARCH games_search_index USING INDEX games_search_index_event_ended_at_ms (event=?)",
     );
   } finally {
     db.close();
@@ -171,6 +172,69 @@ test("event tag counts start from the stored games and follow every change to th
       { event: "B", source: "upload", games: 1 },
       { event: "C", source: "kifu", games: 1 },
     ]);
+    db.exec("DELETE FROM games_search_index");
+    expect(counts()).toEqual([]);
+  } finally {
+    db.close();
+  }
+});
+
+test("player name counts start from the stored games and follow every change to them", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    for (const name of [
+      "0001_games_search_index.sql",
+      "0002_games_index_backfill_state.sql",
+      "0003_games_search_index_player_ids.sql",
+      "0004_player_rating_materialization.sql",
+      "0005_games_search_index_event.sql",
+      "0006_event_meta.sql",
+      "0007_event_tag_counts.sql",
+    ]) {
+      db.exec(file(`migrations/${name}`));
+    }
+    const upsert = db.prepare(
+      `INSERT INTO games_search_index
+       (game_id, sente_name, gote_name, started_at_ms, ended_at_ms, result_kind, source,
+        moves_count, wire_result_kind, end_reason, clock_json)
+       VALUES (?, ?, ?, 1, 2, 'resignation', 'kifu', 1, 'WIN_BLACK', 'RESIGN', 'null')
+       ON CONFLICT(game_id) DO UPDATE SET sente_name=excluded.sente_name, gote_name=excluded.gote_name`,
+    );
+    upsert.run("g1", "alice", "bob");
+    upsert.run("g2", "bob", "carol");
+    upsert.run("g3", "dave", "dave");
+    db.exec(file("migrations/0008_search_name_counts.sql"));
+
+    const counts = () => db.prepare("SELECT name, games FROM player_name_counts ORDER BY name").all();
+    const recounted = () =>
+      db
+        .prepare(
+          "SELECT name, COUNT(*) AS games FROM (SELECT sente_name AS name FROM games_search_index UNION ALL SELECT gote_name FROM games_search_index) GROUP BY name ORDER BY name",
+        )
+        .all();
+    expect(counts()).toEqual([
+      { name: "alice", games: 1 },
+      { name: "bob", games: 2 },
+      { name: "carol", games: 1 },
+      { name: "dave", games: 2 },
+    ]);
+
+    const changes: Array<[string, () => void]> = [
+      ["新しい対局", () => upsert.run("g4", "alice", "erin")],
+      ["同じ名前どうしの新しい対局", () => upsert.run("g5", "frank", "frank")],
+      ["同じ内容の書き直し", () => upsert.run("g1", "alice", "bob")],
+      ["先手の名前の変更", () => upsert.run("g1", "carol", "bob")],
+      ["先後の入れ替え", () => upsert.run("g1", "bob", "carol")],
+      ["同じ名前どうしへの変更", () => upsert.run("g2", "bob", "bob")],
+      ["同じ名前どうしからの変更", () => upsert.run("g3", "dave", "alice")],
+      ["関係しない列の更新", () => db.exec("UPDATE games_search_index SET black_player_id = 'p'")],
+      ["同じ名前どうしの対局の削除", () => db.exec("DELETE FROM games_search_index WHERE game_id = 'g5'")],
+      ["1 局の削除", () => db.exec("DELETE FROM games_search_index WHERE game_id = 'g1'")],
+    ];
+    for (const [label, change] of changes) {
+      change();
+      expect(counts(), label).toEqual(recounted());
+    }
     db.exec("DELETE FROM games_search_index");
     expect(counts()).toEqual([]);
   } finally {

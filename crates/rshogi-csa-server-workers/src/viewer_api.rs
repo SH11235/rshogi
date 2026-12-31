@@ -16,7 +16,8 @@
 //!   設けない (= viewer 側は live entry を **発見手段** として扱い、行クリック時に
 //!   WS spectate 接続で実状態を確認する)。
 //! - `GET /api/v1/games/search` D1 検索 (終局済)
-//!   選手名・結果・source・終局日時で絞り込み、page pagination で返す。
+//!   選手名・結果・source・終局日時で絞り込み、page pagination で返す。総件数は数えず、
+//!   次のページがあるかを `has_next` で返す。
 //! - `GET /api/v1/games/events` D1 参照 (終局済)
 //!   `event` (大会名・Floodgate のゲーム名などのタグ) を持つ対局の `(event, source)`
 //!   ごとの件数を、件数の多い順に返す。
@@ -48,8 +49,8 @@
 //! 同一 limit の重複アクセスのみが hit する。
 //!
 //! D1 を読む `/api/v1/games/search` と `/api/v1/games/events` も同じ cache を通す。
-//! 検索の件数の集計は返す行数によらず表の全行を読み、D1 の読み取り行数の上限は
-//! アカウントの全 database で共有されるため、同じ検索を続けて集計させない。`events` は
+//! D1 の読み取り行数の上限はアカウントの全 database で共有されるため、同じ検索を
+//! 続けて引かせない。`events` は
 //! query を受け取らないので、cache key から query を落とす ([`events_cache_key`])。
 //!
 //! 重要な不変条件 (round-2 review で確定):
@@ -112,9 +113,10 @@ use crate::config::{ConfigKeys, OriginAllowList, is_viewer_api_enabled};
 use crate::event_meta::{EVENT_META_SELECT_SQL, EventMetaRow, attach_event_meta};
 use crate::games_index::KEY_PREFIX as GAMES_INDEX_PREFIX;
 use crate::games_search_index::{
-    DEFAULT_PAGE_SIZE, EVENT_TAGS_SQL, EventTag, MAX_PAGE_SIZE, QueryValue, SEARCH_ROW_COLUMNS,
-    SearchGameSummary, SearchParams, SearchRow, build_search_query, parse_source_filter,
-    player_games_predicate, validate_pagination,
+    DEFAULT_PAGE_SIZE, EVENT_TAGS_SQL, EventTag, MAX_PAGE_SIZE, NAME_LOOKUP_SQL, NameLookup,
+    QueryValue, SEARCH_ROW_COLUMNS, SearchGameSummary, SearchParams, SearchQuery, SearchRow,
+    build_count_query, build_page_query, parse_source_filter, player_games_predicate,
+    validate_pagination,
 };
 use crate::live_games_index::LIVE_KEY_PREFIX;
 use crate::origin::{OriginDecision, evaluate};
@@ -313,7 +315,9 @@ struct SearchResponse {
     games: Vec<SearchGameSummary>,
     page: u32,
     page_size: u32,
+    /// `has_next` が `false` なら条件に合う全件数。`true` なら、少なくともこの件数がある。
     total_count: u64,
+    has_next: bool,
 }
 
 /// イベントタグ一覧 API (`/api/v1/games/events`) レスポンスの wire 形状。
@@ -662,7 +666,8 @@ fn parse_search_params(url: &Url) -> std::result::Result<SearchParams, String> {
     for (key, value) in url.query_pairs() {
         let value = value.into_owned();
         match key.as_ref() {
-            "name" => params.name = Some(value),
+            // `name=` (空文字) は絞り込みなしとして扱う。
+            "name" => params.name = Some(value).filter(|name| !name.is_empty()),
             "result" => params.result = Some(value),
             "source" => params.source = parse_source_filter(&value)?,
             // `event=` (空文字) は絞り込みなしとして扱う。
@@ -698,6 +703,67 @@ fn d1_bind_values(values: &[QueryValue]) -> Vec<worker::wasm_bindgen::JsValue> {
         .collect()
 }
 
+struct SearchPage {
+    rows: Vec<SearchRow>,
+    total_count: u64,
+    has_next: bool,
+}
+
+async fn load_search_page(db: &worker::D1Database, params: &SearchParams) -> Result<SearchPage> {
+    let names = match &params.name {
+        Some(name) => {
+            let values = [
+                QueryValue::Text(params.event.clone().unwrap_or_default()),
+                QueryValue::Text(name.clone()),
+            ];
+            db.prepare(NAME_LOOKUP_SQL)
+                .bind(&d1_bind_values(&values))?
+                .first::<NameLookup>(None)
+                .await?
+        }
+        None => None,
+    };
+    if names.as_ref().is_some_and(|names| names.matched_games == 0) {
+        return Ok(SearchPage {
+            rows: Vec::new(),
+            total_count: 0,
+            has_next: false,
+        });
+    }
+    let SearchQuery { sql, values } = build_page_query(params, names.as_ref());
+    let mut rows = db
+        .prepare(&sql)
+        .bind(&d1_bind_values(&values))?
+        .all()
+        .await?
+        .results::<SearchRow>()?;
+    let offset = params.offset();
+    if rows.is_empty() && offset > 0 {
+        // 呼び出し側が最後のページへ移れるように、このときだけ全件数を数える。
+        #[derive(serde::Deserialize)]
+        struct CountRow {
+            total_count: u64,
+        }
+        let SearchQuery { sql, values } = build_count_query(params, names.as_ref());
+        let count =
+            db.prepare(&sql).bind(&d1_bind_values(&values))?.first::<CountRow>(None).await?;
+        return Ok(SearchPage {
+            rows,
+            total_count: count.map_or(0, |row| row.total_count),
+            has_next: false,
+        });
+    }
+    let total_count = offset + rows.len() as u64;
+    let page_size = params.page_size as usize;
+    let has_next = rows.len() > page_size;
+    rows.truncate(page_size);
+    Ok(SearchPage {
+        rows,
+        total_count,
+        has_next,
+    })
+}
+
 async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> {
     if let Some(blocked) = check_origin(req, env)? {
         return Ok(blocked);
@@ -713,7 +779,6 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
     {
         return with_cors(hit, req, env);
     }
-    let query = build_search_query(&params);
     let db = match env.d1(ConfigKeys::GAMES_SEARCH_DB_BINDING) {
         Ok(db) => db,
         Err(e) => {
@@ -721,40 +786,14 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
-    let filter_values = d1_bind_values(&query.filter_values);
-    #[derive(serde::Deserialize)]
-    struct CountRow {
-        total_count: u64,
-    }
-    let count_statement = match db.prepare(&query.count_sql).bind(&filter_values) {
-        Ok(statement) => statement,
+    let SearchPage {
+        rows,
+        total_count,
+        has_next,
+    } = match load_search_page(&db, &params).await {
+        Ok(page) => page,
         Err(e) => {
-            log_viewer_api_failed("games_search_count_prepare", &client_kind, &e.to_string());
-            return with_cors(no_store_error("Storage error", 502)?, req, env);
-        }
-    };
-    let count = match count_statement.first::<CountRow>(None).await {
-        Ok(Some(row)) => row.total_count,
-        Ok(None) => 0,
-        Err(e) => {
-            log_viewer_api_failed("games_search_count", &client_kind, &e.to_string());
-            return with_cors(no_store_error("Storage error", 502)?, req, env);
-        }
-    };
-    let mut row_values = filter_values;
-    row_values.push(worker::wasm_bindgen::JsValue::from_f64(f64::from(query.limit)));
-    row_values.push(worker::wasm_bindgen::JsValue::from_f64(query.offset as f64));
-    let rows_statement = match db.prepare(&query.rows_sql).bind(&row_values) {
-        Ok(statement) => statement,
-        Err(e) => {
-            log_viewer_api_failed("games_search_rows_prepare", &client_kind, &e.to_string());
-            return with_cors(no_store_error("Storage error", 502)?, req, env);
-        }
-    };
-    let rows = match rows_statement.all().await.and_then(|result| result.results::<SearchRow>()) {
-        Ok(rows) => rows,
-        Err(e) => {
-            log_viewer_api_failed("games_search_rows", &client_kind, &e.to_string());
+            log_viewer_api_failed("games_search_query", &client_kind, &e.to_string());
             return with_cors(no_store_error("Storage error", 502)?, req, env);
         }
     };
@@ -771,7 +810,8 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
         games,
         page: params.page,
         page_size: params.page_size,
-        total_count: count,
+        total_count,
+        has_next,
     })?;
     set_cache_control(&mut response, CacheableKind::List.cache_control_header())?;
     cache_put_origin_neutral(&cache_key, &mut response, "games_search", &client_kind).await;

@@ -572,7 +572,11 @@ jq -n --rawfile csa game.csa '{csa: $csa, event: "WCSC36"}' | curl --fail-with-b
 持ち、`games_search_index` の追加・変更・削除に合わせて trigger が更新する。`event` を持つ対局を `(event, source)` ごとに数え、件数の多い順に
 `{"events": [{"event": "WCSC36", "source": "upload", "games": 123}]}` を返す。検索は
 `GET /api/v1/games/search?source=wdoor,upload&event=WCSC36` のように `source` の複数指定と
-`event` の完全一致で絞り込める（同じ URL の結果は 60 秒キャッシュ）。
+`event` の完全一致で絞り込める（同じ URL の結果は 60 秒キャッシュ）。応答は総件数を数えず、
+次のページがあるかを `has_next` で返す。`total_count` は、`has_next` が `false` なら条件に合う
+全件数、`true` なら「少なくともこの件数がある」という下限。`name` は対局者名の部分一致で、
+D1 の `player_name_counts` テーブル（migration `0008_search_name_counts.sql`、名前ごとの局数を
+trigger が更新する）から一致する名前を探し、その名前の対局を引く。
 
 イベント（大会）の正式名称・主催・公式ページ・棋譜の配布元・利用条件の要約は、D1 の
 `event_meta` テーブル（migration `0006_event_meta.sql`、主キーは `event`）に持つ。登録は
@@ -769,8 +773,8 @@ pnpm exec wrangler d1 migrations apply GAMES_SEARCH_DB --remote \
 ```
 
 migration は既存 row を保持する additive 変更 (`ADD COLUMN` / `CREATE INDEX` /
-`CREATE TABLE` / `CREATE TRIGGER`) のみ
-とし、旧 Worker が追加 column を無視できるため **migration → Worker deploy** の
+`CREATE TABLE` / `CREATE TRIGGER`) と、SQL が名前で参照していない索引の差し替え
+(`DROP INDEX`) のみとし、旧 Worker が追加 column を無視できるため **migration → Worker deploy** の
 順に固定する。migration が失敗した場合 workflow はそこで停止し、新 schema を
 前提とする Worker を deploy しない。
 
