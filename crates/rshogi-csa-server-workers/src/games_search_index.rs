@@ -134,68 +134,172 @@ pub struct SearchParams {
     pub page_size: u32,
 }
 
+impl SearchParams {
+    /// このページより前にある件数。`page` は 1 始まり。
+    pub fn offset(&self) -> u64 {
+        u64::from(self.page.saturating_sub(1)) * u64::from(self.page_size)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueryValue {
     Text(String),
     Integer(f64),
 }
 
-#[derive(Debug, PartialEq)]
-pub struct SearchQuery {
-    pub count_sql: String,
-    pub rows_sql: String,
-    pub filter_values: Vec<QueryValue>,
-    pub limit: u32,
-    pub offset: u64,
+/// 名前の検索で最初に引く SQL。bind は `event` (条件が無ければ空文字) と検索語。
+///
+/// `player_name_counts` は対局者名ごとの局数で、`games_search_index` の trigger が保つ。
+/// 名前は対局よりずっと少ないので、部分一致は対局の表でなくこちらで調べる。`lower` は
+/// ASCII だけを小文字にする。`LIKE` を使わないのは、D1 がパターンを 50 byte までに
+/// 制限しており、日本語の長い名前で失敗するため。
+pub const NAME_LOOKUP_SQL: &str = "SELECT json_group_array(name) FILTER (WHERE hit) AS names_json, COALESCE(SUM(games) FILTER (WHERE hit), 0) AS matched_games, COALESCE(SUM(games), 0) / 2 AS total_games, (SELECT SUM(games) FROM event_tag_counts WHERE event = ?) AS event_games FROM (SELECT name, games, instr(lower(name), lower(?)) > 0 AS hit FROM player_name_counts)";
+
+/// [`NAME_LOOKUP_SQL`] の結果。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct NameLookup {
+    /// 検索語を含む対局者名の JSON 配列。
+    pub names_json: String,
+    /// 一致した名前の局数の合計。両対局者が一致する局は 2 回数える。
+    pub matched_games: u64,
+    pub total_games: u64,
+    /// 条件の `event` の局数。`event` の条件が無いか、その event の対局が無ければ `None`。
+    pub event_games: Option<u64>,
 }
 
-/// 検索条件から placeholder 付き SQL と bind 値を組み立てる。
-pub fn build_search_query(params: &SearchParams) -> SearchQuery {
-    let source_clause = (!params.source.is_empty())
-        .then(|| format!("source IN ({})", vec!["?"; params.source.len()].join(", ")));
-    let mut clauses: Vec<&str> = Vec::new();
-    let mut values = Vec::new();
-    if let Some(name) = &params.name {
-        clauses.push("(sente_name LIKE ? ESCAPE '\\' COLLATE NOCASE OR gote_name LIKE ? ESCAPE '\\' COLLATE NOCASE)");
-        let escaped = name.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
-        values.push(QueryValue::Text(pattern.clone()));
-        values.push(QueryValue::Text(pattern));
+impl NameLookup {
+    /// 名前の索引から引くなら `true`、終局の新しい順に読んで名前を照合するなら `false`。
+    ///
+    /// 名前の索引からは 1 局につき約 2 行 (索引と本体) を読む。新しい順に読むときは、一致する
+    /// 局が一様に散らばるなら `wanted * total / matched` 行で足りる。同じ名前の局は大会の
+    /// 期間に固まるので、その 3 倍を見込む。
+    fn prefers_name_index(&self, wanted: u64) -> bool {
+        let scan_limit = self.event_games.unwrap_or(self.total_games);
+        let expected_scan = wanted
+            .saturating_mul(3)
+            .saturating_mul(self.total_games)
+            .checked_div(self.matched_games)
+            .unwrap_or(u64::MAX);
+        self.matched_games.saturating_mul(2) <= scan_limit.min(expected_scan)
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SearchQuery {
+    pub sql: String,
+    pub values: Vec<QueryValue>,
+}
+
+/// 名前以外の絞り込み条件。`column_prefix` に `+` を渡すと、その列の索引を使わせない。
+fn filter_clauses(
+    params: &SearchParams,
+    sources: &[String],
+    column_prefix: &str,
+) -> (Vec<String>, Vec<QueryValue>) {
+    let mut clauses = Vec::new();
+    let mut values = Vec::new();
     if let Some(result) = &params.result {
-        clauses.push("result_kind = ?");
+        clauses.push(format!("{column_prefix}result_kind = ?"));
         values.push(QueryValue::Text(result.clone()));
     }
-    if let Some(clause) = &source_clause {
-        clauses.push(clause);
-        values.extend(params.source.iter().cloned().map(QueryValue::Text));
+    match sources {
+        [] => {}
+        [source] => {
+            clauses.push(format!("{column_prefix}source = ?"));
+            values.push(QueryValue::Text(source.clone()));
+        }
+        sources => {
+            let placeholders = vec!["?"; sources.len()].join(", ");
+            clauses.push(format!("{column_prefix}source IN ({placeholders})"));
+            values.extend(sources.iter().cloned().map(QueryValue::Text));
+        }
     }
     if let Some(event) = &params.event {
-        clauses.push("event = ?");
+        clauses.push(format!("{column_prefix}event = ?"));
         values.push(QueryValue::Text(event.clone()));
     }
     if let Some(from) = params.from {
-        clauses.push("ended_at_ms >= ?");
+        clauses.push(format!("{column_prefix}ended_at_ms >= ?"));
         values.push(QueryValue::Integer(from as f64));
     }
     if let Some(to) = params.to {
-        clauses.push("ended_at_ms <= ?");
+        clauses.push(format!("{column_prefix}ended_at_ms <= ?"));
         values.push(QueryValue::Integer(to as f64));
     }
-    let where_sql = if clauses.is_empty() {
+    (clauses, values)
+}
+
+/// どちらかの対局者名が一致する条件。bind は名前の JSON 配列を 2 回。
+fn name_clause(column_prefix: &str) -> String {
+    format!(
+        "({column_prefix}sente_name IN (SELECT value FROM json_each(?)) OR {column_prefix}gote_name IN (SELECT value FROM json_each(?)))"
+    )
+}
+
+fn where_sql(clauses: &[String]) -> String {
+    if clauses.is_empty() {
         String::new()
     } else {
         format!(" WHERE {}", clauses.join(" AND "))
+    }
+}
+
+/// 検索結果の 1 ページを引く SQL と bind 値を組み立てる。
+///
+/// 総件数を数えずに次のページの有無を判定するため、`page_size` より 1 件多く引く。
+/// `params.name` があるときは `names` に [`NAME_LOOKUP_SQL`] の結果を渡す。
+pub fn build_page_query(params: &SearchParams, names: Option<&NameLookup>) -> SearchQuery {
+    let limit = u64::from(params.page_size) + 1;
+    let by_name = names.is_some_and(|names| names.prefers_name_index(params.offset() + limit));
+    // `source IN (...)` は索引の順序を保てず、一致する局を全部読んで並べ直す。source ごとに
+    // 分けて UNION ALL にすると、それぞれの索引を新しい順に必要な分だけ読んで合流できる。
+    let branches: Vec<&[String]> = if by_name || params.source.is_empty() {
+        vec![&params.source]
+    } else {
+        params.source.chunks(1).collect()
     };
-    let columns = SEARCH_ROW_COLUMNS;
+    let mut selects = Vec::new();
+    let mut values = Vec::new();
+    for sources in branches {
+        let (mut clauses, branch_values) =
+            filter_clauses(params, sources, if by_name { "+" } else { "" });
+        values.extend(branch_values);
+        if let Some(names) = names {
+            clauses.push(name_clause(if by_name { "" } else { "+" }));
+            values.push(QueryValue::Text(names.names_json.clone()));
+            values.push(QueryValue::Text(names.names_json.clone()));
+        }
+        selects.push(format!(
+            "SELECT {SEARCH_ROW_COLUMNS} FROM games_search_index{}",
+            where_sql(&clauses)
+        ));
+    }
+    values.push(QueryValue::Integer(limit as f64));
+    values.push(QueryValue::Integer(params.offset() as f64));
     SearchQuery {
-        count_sql: format!("SELECT COUNT(*) AS total_count FROM games_search_index{where_sql}"),
-        rows_sql: format!(
-            "SELECT {columns} FROM games_search_index{where_sql} ORDER BY ended_at_ms DESC, game_id ASC LIMIT ? OFFSET ?"
+        sql: format!(
+            "{} ORDER BY ended_at_ms DESC, game_id ASC LIMIT ? OFFSET ?",
+            selects.join(" UNION ALL ")
         ),
-        filter_values: values,
-        limit: params.page_size,
-        offset: u64::from(params.page - 1) * u64::from(params.page_size),
+        values,
+    }
+}
+
+/// 条件に合う局数を数える SQL と bind 値を組み立てる。一致する局を全部読むので、
+/// 最後のページより後ろを指定されたときだけ使う。
+pub fn build_count_query(params: &SearchParams, names: Option<&NameLookup>) -> SearchQuery {
+    let (mut clauses, mut values) = filter_clauses(params, &params.source, "");
+    if let Some(names) = names {
+        clauses.push(name_clause(""));
+        values.push(QueryValue::Text(names.names_json.clone()));
+        values.push(QueryValue::Text(names.names_json.clone()));
+    }
+    SearchQuery {
+        sql: format!(
+            "SELECT COUNT(*) AS total_count FROM games_search_index{}",
+            where_sql(&clauses)
+        ),
+        values,
     }
 }
 
@@ -644,21 +748,52 @@ mod tests {
             page_size: 20,
         }
     }
-    #[test]
-    fn name_filter_escapes_like_wildcards_as_literals() {
-        let query = build_search_query(&SearchParams {
-            name: Some(r"a%b_c\d".into()),
-            ..base_params()
-        });
-        assert_eq!(
-            query.filter_values,
-            vec![
-                QueryValue::Text(r"%a\%b\_c\\d%".into()),
-                QueryValue::Text(r"%a\%b\_c\\d%".into()),
-            ]
-        );
-        assert!(query.rows_sql.contains("LIKE ? ESCAPE '\\' COLLATE NOCASE"));
+    fn lookup(matched_games: u64, total_games: u64, event_games: Option<u64>) -> NameLookup {
+        NameLookup {
+            names_json: r#"["alice"]"#.into(),
+            matched_games,
+            total_games,
+            event_games,
+        }
     }
+
+    #[test]
+    fn rare_names_use_the_name_index_and_common_names_scan_recent_games() {
+        assert!(lookup(200, 4_000, None).prefers_name_index(21));
+        assert!(!lookup(1_000, 4_000, None).prefers_name_index(21));
+        // 後ろのページほど新しい順の走査が長くなるので、名前の索引が有利になる。
+        assert!(lookup(1_000, 4_000, None).prefers_name_index(1_021));
+        // 走査は表の局数 (event の条件があればその局数) を超えない。
+        assert!(!lookup(2_500, 4_000, None).prefers_name_index(4_000));
+        assert!(!lookup(200, 4_000, Some(300)).prefers_name_index(21));
+        assert!(!lookup(u64::MAX, u64::MAX, None).prefers_name_index(u64::MAX));
+    }
+
+    #[test]
+    fn name_index_query_keeps_other_columns_off_their_indexes() {
+        let params = SearchParams {
+            name: Some("ali".into()),
+            result: Some("draw".into()),
+            source: vec!["kifu".into(), "floodgate".into()],
+            page: 3,
+            ..base_params()
+        };
+        let query = build_page_query(&params, Some(&lookup(1, 1_000, None)));
+        assert!(
+            query.sql.contains(
+                "WHERE +result_kind = ? AND +source IN (?, ?) AND (sente_name IN (SELECT value"
+            ),
+            "sql={}",
+            query.sql
+        );
+        assert!(!query.sql.contains("UNION ALL"));
+        assert_eq!(query.sql.matches('?').count(), query.values.len());
+        assert_eq!(
+            query.values[query.values.len() - 2..],
+            [QueryValue::Integer(21.0), QueryValue::Integer(40.0)]
+        );
+    }
+
     #[test]
     fn search_summary_preserves_games_index_wire_shape() {
         let original = serde_json::json!({
@@ -679,32 +814,36 @@ mod tests {
     }
 
     #[test]
-    fn query_binds_each_source_in_order_before_later_filters() {
-        let query = build_search_query(&SearchParams {
+    fn recent_scan_reads_each_source_in_its_own_branch() {
+        let params = SearchParams {
             source: vec!["kifu".into(), "floodgate".into()],
             event: Some("floodgate-300-10F".into()),
             from: Some(7),
             ..base_params()
-        });
-        assert!(
-            query
-                .rows_sql
-                .contains("WHERE source IN (?, ?) AND event = ? AND ended_at_ms >= ?"),
-            "sql={}",
-            query.rows_sql
-        );
+        };
+        let page = build_page_query(&params, None);
         assert_eq!(
-            query.filter_values,
-            vec![
-                QueryValue::Text("kifu".into()),
-                QueryValue::Text("floodgate".into()),
+            page.sql.matches("WHERE source = ? AND event = ? AND ended_at_ms >= ?").count(),
+            2,
+            "sql={}",
+            page.sql
+        );
+        let branch = |source: &str| {
+            [
+                QueryValue::Text(source.into()),
                 QueryValue::Text("floodgate-300-10F".into()),
                 QueryValue::Integer(7.0),
             ]
-        );
-        // bind 数と placeholder 数が一致する (LIMIT / OFFSET の 2 個を除く)。
-        assert_eq!(query.count_sql.matches('?').count(), query.filter_values.len());
-        assert_eq!(query.rows_sql.matches('?').count(), query.filter_values.len() + 2);
+        };
+        let mut expected = Vec::from(branch("kifu"));
+        expected.extend(branch("floodgate"));
+        expected.extend([QueryValue::Integer(21.0), QueryValue::Integer(0.0)]);
+        assert_eq!(page.values, expected);
+        assert_eq!(page.sql.matches('?').count(), page.values.len());
+
+        let count = build_count_query(&params, Some(&lookup(1, 1, None)));
+        assert!(count.sql.contains("WHERE source IN (?, ?) AND event = ?"), "sql={}", count.sql);
+        assert_eq!(count.sql.matches('?').count(), count.values.len());
     }
 
     #[test]

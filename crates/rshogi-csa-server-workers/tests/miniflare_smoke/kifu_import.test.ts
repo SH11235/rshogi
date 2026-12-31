@@ -800,6 +800,92 @@ describe("miniflare smoke: external kifu import API", () => {
     });
   });
 
+  it("pages through search results in one order for every combination of conditions", async () => {
+    const db = await mf.getD1Database("GAMES_SEARCH_DB");
+    const longName = "長い名前の将棋ソフト".repeat(3);
+    const names = ["Alice", "bob", "100%_\\Shogi", longName, "Carol"];
+    const sources = ["kifu", "floodgate", "wdoor", "upload"];
+    const games = Array.from({ length: 60 }, (_, i) => ({
+      id: `g${String(i).padStart(2, "0")}`,
+      // alice だけが多く、ほかの名前はまれにする。名前の索引と新しい順の走査の両方を通す。
+      sente: i % 3 === 0 ? names[(i / 3) % names.length]! : "Alice",
+      gote: i % 7 === 0 ? "bob" : "Alice",
+      // 終局時刻が同じ局を混ぜ、game_id の昇順で並ぶことも確かめる。
+      ended: 1_000 + Math.floor(i / 2),
+      result: i % 5 === 0 ? "draw" : "resignation",
+      source: sources[i % sources.length]!,
+      event: i % 2 === 0 ? "E" : null,
+    }));
+    await db.batch(
+      games.map((g) =>
+        db
+          .prepare(
+            `INSERT INTO games_search_index
+             (game_id, sente_name, gote_name, started_at_ms, ended_at_ms, result_kind, source,
+              moves_count, wire_result_kind, end_reason, clock_json, event)
+             VALUES (?, ?, ?, 1, ?, ?, ?, 1, 'WIN_BLACK', 'RESIGN', 'null', ?)`,
+          )
+          .bind(g.id, g.sente, g.gote, g.ended, g.result, g.source, g.event),
+      ),
+    );
+    const newestFirst = [...games].sort((a, b) => b.ended - a.ended || (a.id < b.id ? -1 : 1));
+
+    const nameFilters = [undefined, "", "ALI", "bob", "%", "_", "\\", longName, "nobody"];
+    const otherFilters: Array<{
+      query: Record<string, string>;
+      keep: (g: (typeof games)[number]) => boolean;
+    }> = [
+      { query: {}, keep: () => true },
+      { query: { result: "draw" }, keep: (g) => g.result === "draw" },
+      { query: { source: "wdoor" }, keep: (g) => g.source === "wdoor" },
+      {
+        query: { source: "kifu,upload", event: "E" },
+        keep: (g) => ["kifu", "upload"].includes(g.source) && g.event === "E",
+      },
+      {
+        query: { source: "kifu,floodgate", from: "1005", to: "1020" },
+        keep: (g) =>
+          ["kifu", "floodgate"].includes(g.source) && g.ended >= 1_005 && g.ended <= 1_020,
+      },
+    ];
+    const pageSize = 7;
+    for (const name of nameFilters) {
+      for (const { query, keep } of otherFilters) {
+        const expected = newestFirst.filter(
+          (g) =>
+            keep(g) &&
+            (!name ||
+              [g.sente, g.gote].some((n) => n.toLowerCase().includes(name.toLowerCase()))),
+        );
+        const params = { ...query, ...(name === undefined ? {} : { name }) };
+        const lastPage = Math.max(1, Math.ceil(expected.length / pageSize));
+        for (const page of [1, 2, lastPage, lastPage + 5]) {
+          const search = new URLSearchParams({
+            ...params,
+            page: String(page),
+            pageSize: String(pageSize),
+          });
+          const label = search.toString();
+          const response = await viewerGet(`/api/v1/games/search?${label}`);
+          expect(response.status, label).toBe(200);
+          const body = (await response.json()) as {
+            games: Array<{ game_id: string }>;
+            total_count: number;
+            has_next: boolean;
+          };
+          const offset = (page - 1) * pageSize;
+          expect(
+            body.games.map((g) => g.game_id),
+            label,
+          ).toEqual(expected.slice(offset, offset + pageSize).map((g) => g.id));
+          const hasNext = expected.length > offset + pageSize;
+          expect(body.has_next, label).toBe(hasNext);
+          expect(body.total_count, label).toBe(hasNext ? offset + pageSize + 1 : expected.length);
+        }
+      }
+    }
+  });
+
   it("serves repeated event list and search requests without querying D1 again", async () => {
     const first = await upload({ csa: uploadCsa("'a"), event: "WCSC36" });
     expect(first.status).toBe(200);
@@ -841,6 +927,7 @@ describe("miniflare smoke: external kifu import API", () => {
     expect(failed.headers.get("Cache-Control")).toBe("no-store");
     await failed.arrayBuffer();
     await db.prepare("ALTER TABLE games_search_index_offline RENAME TO games_search_index").run();
+    await db.prepare("ALTER TABLE event_tag_counts_offline RENAME TO event_tag_counts").run();
     const recovered = await viewerGet(otherPath);
     expect(recovered.status).toBe(200);
     await recovered.arrayBuffer();

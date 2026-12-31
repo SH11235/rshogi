@@ -37,6 +37,10 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - 入玉宣言探索を追加した。`go declaration` で、手番側が相手のどの応手に対しても宣言勝ちか詰みにできるかを調べ、証明できた手順を返す。`GameDeclarationThreads` でスレッドを割り当てると、通常対局の宣言が近い局面でも並行して探し、証明できた手を指す。既定は 0 (使わない)。`DeclarationEvalFile` で宣言探索だけが使う評価関数を指定できる。crate `rshogi-core` では `declaration::DeclarationSearch` から使える。
 - `go mate` の時間を読めなかったときの警告を `invalid time '...'` に変えた。
 
+### CSA サーバー
+
+- Workers 版の `GET /api/v1/games/search` が、総件数を数えずに次のページの有無を `has_next` で返すようにした。1 回の検索で D1 から読む行数が、対局数に比例して増えなくなる。`total_count` は、続きがあるときは下限の件数になる。対局者名の部分一致は、D1 の `LIKE` の長さの制限を受けなくなり、日本語の長い名前でも失敗しない。D1 の migration `0008_search_name_counts.sql` を Worker より先に適用する。
+
 ### ツール
 
 - `book_merge` で、元の定跡が反転した局面 (盤を 180 度回して先後を入れ替えた局面) を両方の向きで収録しているとき、両方に足した手を、それぞれの向きの局面に重ねるようにした。以前は先に足した向きにまとめ、もう片方の局面には手も値も入らなかった。crate `rshogi-book-file` では、`Layer::add` と `Layer::find_either` が元の定跡を受け取り、`Layer::read_db` に代わる `layer::read_db` が局面をファイルの順に返す。使われていない `Layer::remove` は削除した。
