@@ -44,6 +44,8 @@ CREATE INDEX games_search_index_sente_name ON games_search_index (sente_name);
 CREATE INDEX games_search_index_gote_name ON games_search_index (gote_name);
 CREATE INDEX games_search_index_source_ended_at_ms
     ON games_search_index (source, ended_at_ms DESC);
+CREATE INDEX games_search_index_source_result_kind_ended_at_ms
+    ON games_search_index (source, result_kind, ended_at_ms DESC);
 CREATE INDEX games_search_index_result_kind_ended_at_ms
     ON games_search_index (result_kind, ended_at_ms DESC);
 CREATE INDEX games_search_index_event_ended_at_ms

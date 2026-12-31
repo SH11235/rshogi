@@ -190,40 +190,47 @@ pub struct SearchQuery {
     pub values: Vec<QueryValue>,
 }
 
-/// 名前以外の絞り込み条件。`column_prefix` に `+` を渡すと、その列の索引を使わせない。
+/// `UNION ALL` でつなぐ SELECT の上限。D1 は 6 個以上の複合 SELECT を拒否する。
+const MAX_UNION_BRANCHES: usize = 5;
+
+/// 名前以外の絞り込み条件。`unindexed` の列には単項 `+` を付け、その列の索引を使わせない。
 fn filter_clauses(
     params: &SearchParams,
     sources: &[String],
-    column_prefix: &str,
+    unindexed: &[&str],
 ) -> (Vec<String>, Vec<QueryValue>) {
+    let column = |name: &str| {
+        let prefix = if unindexed.contains(&name) { "+" } else { "" };
+        format!("{prefix}{name}")
+    };
     let mut clauses = Vec::new();
     let mut values = Vec::new();
     if let Some(result) = &params.result {
-        clauses.push(format!("{column_prefix}result_kind = ?"));
+        clauses.push(format!("{} = ?", column("result_kind")));
         values.push(QueryValue::Text(result.clone()));
     }
     match sources {
         [] => {}
         [source] => {
-            clauses.push(format!("{column_prefix}source = ?"));
+            clauses.push(format!("{} = ?", column("source")));
             values.push(QueryValue::Text(source.clone()));
         }
         sources => {
             let placeholders = vec!["?"; sources.len()].join(", ");
-            clauses.push(format!("{column_prefix}source IN ({placeholders})"));
+            clauses.push(format!("{} IN ({placeholders})", column("source")));
             values.extend(sources.iter().cloned().map(QueryValue::Text));
         }
     }
     if let Some(event) = &params.event {
-        clauses.push(format!("{column_prefix}event = ?"));
+        clauses.push(format!("{} = ?", column("event")));
         values.push(QueryValue::Text(event.clone()));
     }
     if let Some(from) = params.from {
-        clauses.push(format!("{column_prefix}ended_at_ms >= ?"));
+        clauses.push(format!("{} >= ?", column("ended_at_ms")));
         values.push(QueryValue::Integer(from as f64));
     }
     if let Some(to) = params.to {
-        clauses.push(format!("{column_prefix}ended_at_ms <= ?"));
+        clauses.push(format!("{} <= ?", column("ended_at_ms")));
         values.push(QueryValue::Integer(to as f64));
     }
     (clauses, values)
@@ -251,18 +258,29 @@ fn where_sql(clauses: &[String]) -> String {
 pub fn build_page_query(params: &SearchParams, names: Option<&NameLookup>) -> SearchQuery {
     let limit = u64::from(params.page_size) + 1;
     let by_name = names.is_some_and(|names| names.prefers_name_index(params.offset() + limit));
-    // `source IN (...)` は索引の順序を保てず、一致する局を全部読んで並べ直す。source ごとに
-    // 分けて UNION ALL にすると、それぞれの索引を新しい順に必要な分だけ読んで合流できる。
-    let branches: Vec<&[String]> = if by_name || params.source.is_empty() {
-        vec![&params.source]
+    // 終局の新しい順に並んだ索引を 1 つ選び、必要な分だけ読む。`source IN (...)` は索引の順序を
+    // 保てないので、source ごとに分けて UNION ALL で合流する。event があるときは分けない。
+    // どの枝も event の索引を選び、同じ対局を枝の数だけ読むため。
+    let split_sources =
+        !by_name && params.event.is_none() && params.source.len() <= MAX_UNION_BRANCHES;
+    let unindexed: &[&str] = if by_name {
+        &["result_kind", "source", "event", "ended_at_ms"]
+    } else if params.event.is_some() {
+        &["result_kind", "source"]
+    } else if split_sources {
+        &[]
     } else {
+        &["source"]
+    };
+    let branches: Vec<&[String]> = if split_sources && !params.source.is_empty() {
         params.source.chunks(1).collect()
+    } else {
+        vec![&params.source]
     };
     let mut selects = Vec::new();
     let mut values = Vec::new();
     for sources in branches {
-        let (mut clauses, branch_values) =
-            filter_clauses(params, sources, if by_name { "+" } else { "" });
+        let (mut clauses, branch_values) = filter_clauses(params, sources, unindexed);
         values.extend(branch_values);
         if let Some(names) = names {
             clauses.push(name_clause(if by_name { "" } else { "+" }));
@@ -288,7 +306,7 @@ pub fn build_page_query(params: &SearchParams, names: Option<&NameLookup>) -> Se
 /// 条件に合う局数を数える SQL と bind 値を組み立てる。一致する局を全部読むので、
 /// 最後のページより後ろを指定されたときだけ使う。
 pub fn build_count_query(params: &SearchParams, names: Option<&NameLookup>) -> SearchQuery {
-    let (mut clauses, mut values) = filter_clauses(params, &params.source, "");
+    let (mut clauses, mut values) = filter_clauses(params, &params.source, &[]);
     if let Some(names) = names {
         clauses.push(name_clause(""));
         values.push(QueryValue::Text(names.names_json.clone()));
@@ -814,24 +832,48 @@ mod tests {
     }
 
     #[test]
+    fn source_filter_is_not_split_when_branches_would_repeat_or_exceed_the_limit() {
+        let mut params = base_params();
+        params.result = Some("draw".into());
+        params.source = vec!["wdoor".into(), "upload".into()];
+        params.event = Some("WCSC36".into());
+        let by_event = build_page_query(&params, None).sql;
+        assert!(
+            by_event.contains("WHERE +result_kind = ? AND +source IN (?, ?) AND event = ? ORDER"),
+            "{by_event}"
+        );
+
+        params.event = None;
+        params.source = (0..=MAX_UNION_BRANCHES).map(|i| format!("s{i}")).collect();
+        let many_sources = build_page_query(&params, None).sql;
+        assert!(!many_sources.contains("UNION ALL"), "{many_sources}");
+        assert!(
+            many_sources.contains("WHERE result_kind = ? AND +source IN (?, ?, ?, ?, ?, ?) ORDER"),
+            "{many_sources}"
+        );
+    }
+
+    #[test]
     fn recent_scan_reads_each_source_in_its_own_branch() {
         let params = SearchParams {
             source: vec!["kifu".into(), "floodgate".into()],
-            event: Some("floodgate-300-10F".into()),
+            result: Some("draw".into()),
             from: Some(7),
             ..base_params()
         };
         let page = build_page_query(&params, None);
         assert_eq!(
-            page.sql.matches("WHERE source = ? AND event = ? AND ended_at_ms >= ?").count(),
+            page.sql
+                .matches("WHERE result_kind = ? AND source = ? AND ended_at_ms >= ?")
+                .count(),
             2,
             "sql={}",
             page.sql
         );
         let branch = |source: &str| {
             [
+                QueryValue::Text("draw".into()),
                 QueryValue::Text(source.into()),
-                QueryValue::Text("floodgate-300-10F".into()),
                 QueryValue::Integer(7.0),
             ]
         };
@@ -842,7 +884,11 @@ mod tests {
         assert_eq!(page.sql.matches('?').count(), page.values.len());
 
         let count = build_count_query(&params, Some(&lookup(1, 1, None)));
-        assert!(count.sql.contains("WHERE source IN (?, ?) AND event = ?"), "sql={}", count.sql);
+        assert!(
+            count.sql.contains("WHERE result_kind = ? AND source IN (?, ?)"),
+            "sql={}",
+            count.sql
+        );
         assert_eq!(count.sql.matches('?').count(), count.values.len());
     }
 

@@ -773,8 +773,8 @@ pnpm exec wrangler d1 migrations apply GAMES_SEARCH_DB --remote \
 ```
 
 migration は既存 row を保持する additive 変更 (`ADD COLUMN` / `CREATE INDEX` /
-`CREATE TABLE` / `CREATE TRIGGER`) のみ
-とし、旧 Worker が追加 column を無視できるため **migration → Worker deploy** の
+`CREATE TABLE` / `CREATE TRIGGER`) と、SQL が名前で参照していない索引の差し替え
+(`DROP INDEX`) のみとし、旧 Worker が追加 column を無視できるため **migration → Worker deploy** の
 順に固定する。migration が失敗した場合 workflow はそこで停止し、新 schema を
 前提とする Worker を deploy しない。
 

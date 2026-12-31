@@ -843,6 +843,15 @@ describe("miniflare smoke: external kifu import API", () => {
         keep: (g) => ["kifu", "upload"].includes(g.source) && g.event === "E",
       },
       {
+        query: { source: "wdoor,floodgate", result: "draw" },
+        keep: (g) => ["wdoor", "floodgate"].includes(g.source) && g.result === "draw",
+      },
+      {
+        // 受け付ける上限の個数。
+        query: { source: "kifu,floodgate,wdoor,s4,s5,s6,s7,s8" },
+        keep: (g) => ["kifu", "floodgate", "wdoor"].includes(g.source),
+      },
+      {
         query: { source: "kifu,floodgate", from: "1005", to: "1020" },
         keep: (g) =>
           ["kifu", "floodgate"].includes(g.source) && g.ended >= 1_005 && g.ended <= 1_020,

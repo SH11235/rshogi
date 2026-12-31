@@ -39,7 +39,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 
 ### CSA サーバー
 
-- Workers 版の `GET /api/v1/games/search` が、総件数を数えずに次のページの有無を `has_next` で返すようにした。1 回の検索で D1 から読む行数が、対局数に比例して増えなくなる。`total_count` は、続きがあるときは下限の件数になる。対局者名の部分一致は、D1 の `LIKE` の長さの制限を受けなくなり、日本語の長い名前でも失敗しない。D1 の migration `0008_search_name_counts.sql` を Worker より先に適用する。
+- Workers 版の `GET /api/v1/games/search` が、総件数を数えずに次のページの有無を `has_next` で返すようにした。新しい順のページを引くとき、条件に合う対局を全部は読まなくなり、D1 の読み取り行数が減る。`total_count` は、続きがあるときは下限の件数になる。対局者名の部分一致は、D1 の `LIKE` の長さの制限を受けなくなり、日本語の長い名前でも失敗しない。D1 の migration `0008_search_name_counts.sql` を Worker より先に適用する。
 
 ### ツール
 
