@@ -107,25 +107,33 @@ impl TopGroup {
     }
 }
 
+/// 同じ優先度の木の間の順。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Turn {
+    /// `--short-first` で後に回す木。
+    long: bool,
+    order: u64,
+}
+
 struct Demand<'a> {
     pub priority: u32,
-    pub order: u64,
+    pub turn: Turn,
     pub missing: Vec<(String, usize)>,
     pub ply: &'a BTreeMap<String, u32>,
 }
 
-/// 局面ごとに、それを求める木の (優先度, 受付順, 段) の最小を取り、(key, 手数, 優先度) を返す。
+/// 局面ごとに、それを求める木の (優先度, 同じ優先度の中の順, 段) の最小を取り、(key, 手数, 優先度) を返す。
 fn reading_queue_ranked<'a>(
     demands: impl IntoIterator<Item = Demand<'a>>,
     running: &BTreeSet<String>,
 ) -> Vec<(String, u32, u32)> {
-    let mut queued: BTreeMap<String, (u32, u64, usize, u32)> = BTreeMap::new();
+    let mut queued: BTreeMap<String, (u32, Turn, usize, u32)> = BTreeMap::new();
     for demand in demands {
         for (key, depth) in demand.missing {
             if running.contains(&key) {
                 continue;
             }
-            let rank = (demand.priority, demand.order, depth, demand.ply[&key]);
+            let rank = (demand.priority, demand.turn, depth, demand.ply[&key]);
             queued
                 .entry(key)
                 .and_modify(|r| {
@@ -147,14 +155,14 @@ fn reading_queue_ranked<'a>(
         .collect()
 }
 
-/// 優先する木の子の先読みの key ごとに、(優先度, 受付順, 段, 手数) の最小を取る。
+/// 優先する木の子の先読みの key ごとに、(優先度, 同じ優先度の中の順, 段, 手数) の最小を取る。
 fn urgent_ranks<'a>(
-    trees: impl IntoIterator<Item = (u32, u64, &'a [PrefetchCandidate])>,
-) -> BTreeMap<String, (u32, u64, usize, u32)> {
-    let mut ranks: BTreeMap<String, (u32, u64, usize, u32)> = BTreeMap::new();
-    for (priority, order, candidates) in trees {
+    trees: impl IntoIterator<Item = (u32, Turn, &'a [PrefetchCandidate])>,
+) -> BTreeMap<String, (u32, Turn, usize, u32)> {
+    let mut ranks: BTreeMap<String, (u32, Turn, usize, u32)> = BTreeMap::new();
+    for (priority, turn, candidates) in trees {
         for c in candidates {
-            let rank = (priority, order, c.level, c.ply);
+            let rank = (priority, turn, c.level, c.ply);
             ranks
                 .entry(c.key.clone())
                 .and_modify(|old| *old = (*old).min(rank))
@@ -911,6 +919,8 @@ fn write_pending<'a>(
 /// 受け付けた対象 1 本の実行時の状態。チェックポイントの `targets` と同じ順に並ぶ。
 struct Live {
     tree: Tree,
+    /// `--short-first` で後に回す木。
+    long: bool,
     prepared: bool,
     superseded: bool,
     /// 終わった木の (読んだ局面数, 要る局面数)。終わった木は中身を縮めて保持する。
@@ -1034,7 +1044,10 @@ fn apply_tree_results<'a>(
                 } else {
                     demands.push(Demand {
                         priority: target.priority,
-                        order: target.order,
+                        turn: Turn {
+                            long: live.long,
+                            order: target.order,
+                        },
                         missing,
                         ply: &tree.ply,
                     });
@@ -1052,9 +1065,13 @@ fn apply_tree_results<'a>(
 }
 
 impl Live {
-    fn new(tree: Tree) -> Self {
+    fn new(tree: Tree, short_first: Option<usize>) -> Self {
+        let def = &tree.def;
+        let long =
+            short_first.is_some_and(|limit| def.settle_rounds > 0 || def.max_depth() > limit);
         Self {
             tree,
+            long,
             prepared: false,
             superseded: false,
             ended: None,
@@ -1064,6 +1081,13 @@ impl Live {
             dirty: true,
             requests_dirty: true,
             requests_active: false,
+        }
+    }
+
+    fn turn(&self, target: &Target) -> Turn {
+        Turn {
+            long: self.long,
+            order: target.order,
         }
     }
 
@@ -1565,7 +1589,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
         .map(|target| {
             let mut tree = target.definition.build(&target.own, &target.out)?;
             configure_tree(&mut tree, &settings)?;
-            Ok(Live::new(tree))
+            Ok(Live::new(tree, args.short_first))
         })
         .collect::<Result<Vec<_>>>()?;
     log_startup_stage("restore_trees", started);
@@ -1634,9 +1658,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                                 for (index, mut tree) in built {
                                     configure_tree(&mut tree, &settings)?;
                                     if let Some(live) = lives.get_mut(index) {
-                                        *live = Live::new(tree);
+                                        *live = Live::new(tree, args.short_first);
                                     } else {
-                                        lives.push(Live::new(tree));
+                                        lives.push(Live::new(tree, args.short_first));
                                     }
                                 }
                                 for rejected in &next.rejected[checkpoint.rejected.len()..] {
@@ -1937,7 +1961,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     &mut shadow_cursor,
                 )?;
             }
-            let mut predicted: BTreeMap<String, (u32, u64, usize, u32)> = BTreeMap::new();
+            let mut predicted: BTreeMap<String, (u32, Turn, usize, u32)> = BTreeMap::new();
             let speculating: BTreeSet<String> = workers
                 .values()
                 .filter(|w| w.speculative && !w.demand.iter().any(|r| !r.predicted))
@@ -1980,7 +2004,10 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     .iter()
                     .zip(&lives)
                     .filter(|(target, live)| !target.hold && live.ended.is_none())
-                    .map(|(target, live)| (target.priority, target.order, live.urgent.as_slice())),
+                    .map(|(target, live)| {
+                        let turn = live.turn(target);
+                        (target.priority, turn, live.urgent.as_slice())
+                    }),
             );
             if !tops.is_empty() {
                 // 止められて木からも外れた局面の途中の手は、もう使わない。
@@ -2016,7 +2043,8 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                         {
                             continue;
                         }
-                        let rank = (target.priority, target.order, candidate.level, candidate.ply);
+                        let turn = live.turn(target);
+                        let rank = (target.priority, turn, candidate.level, candidate.ply);
                         predicted
                             .entry(candidate.key.clone())
                             .and_modify(|old| {
@@ -2041,7 +2069,8 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                         {
                             continue;
                         }
-                        let rank = (target.priority, target.order, candidate.level, candidate.ply);
+                        let turn = live.turn(target);
+                        let rank = (target.priority, turn, candidate.level, candidate.ply);
                         predicted
                             .entry(candidate.key.clone())
                             .and_modify(|old| {
@@ -2266,7 +2295,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                                     }
                                 })
                                 .filter(|(_, live)| !tree_has_reading(&live.tree, &journal, &key))
-                                .min_by_key(|(target, _)| (target.priority, target.order));
+                                .min_by_key(|(target, live)| (target.priority, live.turn(target)));
                             let Some((_, live)) = selected else {
                                 continue;
                             };
@@ -2620,7 +2649,7 @@ mod tests {
                         // SFEN の受付では到達しない手数を置き、子の展開時にオーバーフローさせる。
                         tree.ply.insert(root.to_owned(), u32::MAX);
                     }
-                    let mut live = Live::new(tree);
+                    let mut live = Live::new(tree, None);
                     live.prepared = true;
                     Ok(live)
                 })
@@ -2642,7 +2671,7 @@ mod tests {
                 &mut alerts,
                 |_| {},
             )?;
-            let order: Vec<_> = demands.iter().map(|d| d.order).collect();
+            let order: Vec<_> = demands.iter().map(|d| d.turn.order).collect();
             assert_eq!(order, [1, 3, 4, 6, 7, 8]);
             let queue = reading_queue_ranked(demands, &BTreeSet::new());
             assert_eq!(alerts.pending.len(), 1);
@@ -2925,43 +2954,151 @@ mod tests {
     }
 
     #[test]
+    fn short_first_puts_short_trees_ahead_only_within_the_same_priority() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = super::super::tests::settings();
+        let root = "4k4/9/9/9/9/9/9/9/4K4 b -";
+        let moves = ["5i5h", "5i4h", "5i6h", "5i4i", "5i6i"];
+        // (優先度, depth, extend, settle_rounds)。受付順に並ぶ。
+        let shapes = [
+            (1, 3, 200, 0),
+            (1, 3, 1, 5),
+            (1, 3, 1, 0),
+            (0, 6, 200, 0),
+            (1, 0, 0, 0),
+        ];
+        let chunk: String = shapes
+            .iter()
+            .zip(moves)
+            .enumerate()
+            .map(|(i, ((priority, depth, extend, settle), mv))| {
+                let key = super::super::model::child(root, mv)?;
+                Ok(format!(
+                    "{}\n",
+                    json!({"id":format!("tree{i}"),"root":format!("sfen {key} 2"),"own":"b","depth":depth,"priority":priority,"opts":{"extend":extend,"settle_rounds":settle}})
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let defaults = Defaults {
+            skip: None,
+            opp_n: 2,
+            stop: 300,
+            stop_run: 1,
+            rounds: 1,
+            extend: 0,
+            extend_rounds: 1,
+            settle_rounds: 0,
+            draw: 0,
+            multipv: 3,
+            nodes: 100,
+        };
+        let (checkpoint, _) = Checkpoint::new(
+            dir.path().join("trees"),
+            settings.fingerprint.clone(),
+        )
+        .apply(chunk.as_bytes(), &defaults, &Sha256::new(), &[]);
+        assert!(checkpoint.rejected.is_empty(), "{:?}", checkpoint.rejected);
+        let journal = Journal::open(&dir.path().join("journal"), &settings.fingerprint)?;
+        let queue = |label: &str, short_first| -> Result<Vec<usize>> {
+            let mut lives = checkpoint
+                .targets
+                .iter()
+                .map(|target| {
+                    let out = dir.path().join(label).join(&target.id);
+                    std::fs::create_dir_all(&out)?;
+                    let mut tree = target.definition.build(&target.own, &out)?;
+                    configure_tree(&mut tree, &settings)?;
+                    let mut live = Live::new(tree, short_first);
+                    live.prepared = true;
+                    Ok(live)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut alerts = Alerts {
+                state: dir.path(),
+                pending: VecDeque::new(),
+            };
+            let demands = advance_and_apply_trees(
+                &mut lives,
+                &checkpoint.targets,
+                &journal,
+                None,
+                &BTreeMap::new(),
+                &mut alerts,
+                |_| {},
+            )?;
+            reading_queue_ranked(demands, &BTreeSet::new())
+                .into_iter()
+                .map(|(key, _, _)| {
+                    checkpoint
+                        .targets
+                        .iter()
+                        .position(|target| target.definition.key == key)
+                        .context("根がありません")
+                })
+                .collect()
+        };
+        assert_eq!(queue("arrival", None)?, [3, 0, 1, 2, 4]);
+        assert_eq!(queue("short", Some(4))?, [3, 2, 4, 0, 1]);
+        assert_eq!(queue("shorter", Some(3))?, [3, 4, 0, 1, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn reading_queue_merges_by_priority_order_then_depth() {
         let first = BTreeMap::from([("p".into(), 10), ("o".into(), 11), ("d".into(), 12)]);
         let second = BTreeMap::from([("p".into(), 20), ("o".into(), 21), ("d".into(), 22)]);
         let demands = vec![
             Demand {
                 priority: 2,
-                order: 0,
+                turn: Turn {
+                    long: false,
+                    order: 0,
+                },
                 missing: vec![("p".into(), 0)],
                 ply: &first,
             },
             Demand {
                 priority: 1,
-                order: 9,
+                turn: Turn {
+                    long: false,
+                    order: 9,
+                },
                 missing: vec![("p".into(), 9)],
                 ply: &second,
             },
             Demand {
                 priority: 1,
-                order: 8,
+                turn: Turn {
+                    long: false,
+                    order: 8,
+                },
                 missing: vec![("o".into(), 0)],
                 ply: &first,
             },
             Demand {
                 priority: 1,
-                order: 7,
+                turn: Turn {
+                    long: false,
+                    order: 7,
+                },
                 missing: vec![("o".into(), 9)],
                 ply: &second,
             },
             Demand {
                 priority: 1,
-                order: 7,
+                turn: Turn {
+                    long: false,
+                    order: 7,
+                },
                 missing: vec![("d".into(), 8)],
                 ply: &first,
             },
             Demand {
                 priority: 1,
-                order: 7,
+                turn: Turn {
+                    long: false,
+                    order: 7,
+                },
                 missing: vec![("d".into(), 2)],
                 ply: &second,
             },

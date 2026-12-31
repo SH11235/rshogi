@@ -48,6 +48,7 @@ core 変更を公開する PR では `crates/rshogi-core/Cargo.toml` のバー�
 - `book_merge` と crate `rshogi-book-file` で、最後の行が評価値の符号で終わっている `.db` を、途中で切れたファイルとしてエラーにするようにした。以前は評価値 0 の手として読んでいた。
 - `.db` の手の行の応手・評価値・深さ・回数を読むとき、`#` で始まる列から後ろをコメントとして読み飛ばすようにした (エンジンの定跡の読み込みと、`book_merge`、crate `rshogi-book-file`)。`book_merge` で評価値や深さを書き換えるときも、コメントはそのまま残す。以前は `#` も 1 つの列に数え、評価値や深さの列にあると数字に置き換えた。
 - `book_mine` の受付の行の `opts` に `settle_ignore_merged` を追加した。真にすると、既存の局面への合流だけで終わった伸ばし直しを `settle_rounds` に数えない。数えない回も含めて 499 回で止まる。この項目を知らない古い serve は行を拒否するので、すべての台の一式を入れ替えてから付ける。合流だけで終わった回数は、この指定によらず `registration_status.json` と `tree estimate` の `settle_rounds_merged` に出す。
+- `book_mine tree serve --short-first <手数>` (既定は無効) で、同じ `priority` の木の間では、伸ばし直しが無く (`settle_rounds` が 0) `depth + extend` が指定以下の木を、受付順によらず先に読む。`priority` の違う木の順・木の定義・読みの条件は変わらない。
 
 ## v1.18.0 — 2026-12-27
 

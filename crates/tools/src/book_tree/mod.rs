@@ -164,6 +164,10 @@ struct ServeArgs {
     /// 読みより先に配り、横取りの対象から外す
     #[arg(long)]
     speculate_priority: Option<u32>,
+    /// 同じ優先度の木の間では、伸ばし直しが無く (settle_rounds が 0)、線の長さの上限 (depth + extend) が
+    /// この手数以下の木を先に読む。省略時は受付順
+    #[arg(long, value_name = "PLIES")]
+    short_first: Option<usize>,
     #[arg(long, default_value_t = 3)]
     max_restarts: usize,
     /// 対象の出力の根。`<out-root>/<id>/<own>/g<世代>/` に書く。state に固定される
