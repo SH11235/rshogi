@@ -241,3 +241,53 @@ test("player name counts start from the stored games and follow every change to 
     db.close();
   }
 });
+
+test("remembered search totals are dropped only when a change can alter a search result", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    for (const name of [
+      "0001_games_search_index.sql",
+      "0002_games_index_backfill_state.sql",
+      "0003_games_search_index_player_ids.sql",
+      "0004_player_rating_materialization.sql",
+      "0005_games_search_index_event.sql",
+      "0006_event_meta.sql",
+      "0007_event_tag_counts.sql",
+      "0008_search_name_counts.sql",
+      "0009_search_totals.sql",
+    ]) {
+      db.exec(file(`migrations/${name}`));
+    }
+    const insert = (id: string) =>
+      db
+        .prepare(
+          `INSERT INTO games_search_index
+           (game_id, sente_name, gote_name, started_at_ms, ended_at_ms, result_kind, source,
+            moves_count, wire_result_kind, end_reason, clock_json)
+           VALUES (?, 'alice', 'bob', 1, 2, 'resignation', 'kifu', 1, 'WIN_BLACK', 'RESIGN', 'null')`,
+        )
+        .run(id);
+    insert("g1");
+    const update = (assignment: string) => () => db.exec(`UPDATE games_search_index SET ${assignment} WHERE game_id = 'g1'`);
+    const changes: Array<[string, () => void, boolean]> = [
+      ["新しい対局", () => insert("g2"), false],
+      ["対局の削除", () => db.exec("DELETE FROM games_search_index WHERE game_id = 'g2'"), false],
+      ["先手の名前", update("sente_name = 'carol'"), false],
+      ["後手の名前", update("gote_name = 'carol'"), false],
+      ["終局時刻", update("ended_at_ms = 3"), false],
+      ["終わり方", update("result_kind = 'draw'"), false],
+      ["source", update("source = 'floodgate'"), false],
+      ["event を付ける", update("event = 'E'"), false],
+      ["event を外す", update("event = NULL"), false],
+      ["同じ値の書き直し", update("sente_name = sente_name, event = event"), true],
+      ["検索条件にない列", update("black_player_id = 'p', moves_count = 2"), true],
+    ];
+    for (const [label, change, kept] of changes) {
+      db.exec("INSERT OR REPLACE INTO search_totals VALUES ('key', 1)");
+      change();
+      expect(db.prepare("SELECT COUNT(*) AS n FROM search_totals").get(), label).toEqual({ n: kept ? 1 : 0 });
+    }
+  } finally {
+    db.close();
+  }
+});

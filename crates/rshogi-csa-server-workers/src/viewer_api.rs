@@ -16,8 +16,8 @@
 //!   設けない (= viewer 側は live entry を **発見手段** として扱い、行クリック時に
 //!   WS spectate 接続で実状態を確認する)。
 //! - `GET /api/v1/games/search` D1 検索 (終局済)
-//!   選手名・結果・source・終局日時で絞り込み、page pagination で返す。総件数は数えず、
-//!   次のページがあるかを `has_next` で返す。
+//!   選手名・結果・source・終局日時で絞り込み、page pagination で返す。総件数は
+//!   D1 に覚えておき、対局が変わるまで数え直さない。
 //! - `GET /api/v1/games/events` D1 参照 (終局済)
 //!   `event` (大会名・Floodgate のゲーム名などのタグ) を持つ対局の `(event, source)`
 //!   ごとの件数を、件数の多い順に返す。
@@ -114,9 +114,9 @@ use crate::event_meta::{EVENT_META_SELECT_SQL, EventMetaRow, attach_event_meta};
 use crate::games_index::KEY_PREFIX as GAMES_INDEX_PREFIX;
 use crate::games_search_index::{
     DEFAULT_PAGE_SIZE, EVENT_TAGS_SQL, EventTag, MAX_PAGE_SIZE, NAME_LOOKUP_SQL, NameLookup,
-    QueryValue, SEARCH_ROW_COLUMNS, SearchGameSummary, SearchParams, SearchQuery, SearchRow,
-    build_count_query, build_page_query, parse_source_filter, player_games_predicate,
-    validate_pagination,
+    QueryValue, REMEMBERED_TOTAL_SQL, SEARCH_ROW_COLUMNS, SearchGameSummary, SearchParams,
+    SearchRow, build_count_query, build_page_query, parse_source_filter, player_games_predicate,
+    remember_total_sql, search_conditions, total_for_page, validate_pagination,
 };
 use crate::live_games_index::LIVE_KEY_PREFIX;
 use crate::origin::{OriginDecision, evaluate};
@@ -315,7 +315,7 @@ struct SearchResponse {
     games: Vec<SearchGameSummary>,
     page: u32,
     page_size: u32,
-    /// `has_next` が `false` なら条件に合う全件数。`true` なら、少なくともこの件数がある。
+    /// 条件に合う全件数。
     total_count: u64,
     has_next: bool,
 }
@@ -709,7 +709,15 @@ struct SearchPage {
     has_next: bool,
 }
 
-async fn load_search_page(db: &worker::D1Database, params: &SearchParams) -> Result<SearchPage> {
+async fn load_search_page(
+    db: &worker::D1Database,
+    params: &SearchParams,
+    client_kind: &str,
+) -> Result<SearchPage> {
+    #[derive(serde::Deserialize)]
+    struct TotalRow {
+        games: u64,
+    }
     let names = match &params.name {
         Some(name) => {
             let values = [
@@ -730,32 +738,47 @@ async fn load_search_page(db: &worker::D1Database, params: &SearchParams) -> Res
             has_next: false,
         });
     }
-    let SearchQuery { sql, values } = build_page_query(params, names.as_ref());
-    let mut rows = db
-        .prepare(&sql)
-        .bind(&d1_bind_values(&values))?
-        .all()
-        .await?
-        .results::<SearchRow>()?;
+    let page_query = build_page_query(params, names.as_ref());
+    let conditions = search_conditions(params, names.as_ref());
+    let results = db
+        .batch(vec![
+            db.prepare(&page_query.sql).bind(&d1_bind_values(&page_query.values))?,
+            db.prepare(REMEMBERED_TOTAL_SQL)
+                .bind(&d1_bind_values(&[QueryValue::Text(conditions.clone())]))?,
+        ])
+        .await?;
+    let [page, remembered] = results.as_slice() else {
+        return Err(worker::Error::RustError("unexpected D1 batch result count".into()));
+    };
+    let mut rows = page.results::<SearchRow>()?;
+    let remembered = remembered.results::<TotalRow>()?.pop();
     let offset = params.offset();
-    if rows.is_empty() && offset > 0 {
-        // 呼び出し側が最後のページへ移れるように、このときだけ全件数を数える。
-        #[derive(serde::Deserialize)]
-        struct CountRow {
-            total_count: u64,
-        }
-        let SearchQuery { sql, values } = build_count_query(params, names.as_ref());
-        let count =
-            db.prepare(&sql).bind(&d1_bind_values(&values))?.first::<CountRow>(None).await?;
-        return Ok(SearchPage {
-            rows,
-            total_count: count.map_or(0, |row| row.total_count),
-            has_next: false,
-        });
-    }
-    let total_count = offset + rows.len() as u64;
     let page_size = params.page_size as usize;
     let has_next = rows.len() > page_size;
+    let total_count = if !has_next && (offset == 0 || !rows.is_empty()) {
+        // 最後のページなので、ここまでの件数が総件数になる。
+        offset + rows.len() as u64
+    } else if let Some(total) = remembered {
+        total.games
+    } else {
+        let count = build_count_query(params, names.as_ref(), conditions);
+        let values = d1_bind_values(&count.values);
+        let stored = db
+            .prepare(remember_total_sql(&count.sql))
+            .bind(&values)?
+            .first::<TotalRow>(None)
+            .await;
+        let total = match stored {
+            Ok(total) => total,
+            Err(e) => {
+                // 残すのは次の検索のためなので、失敗しても今回の検索は返す。
+                log_viewer_api_failed("games_search_remember_total", client_kind, &e.to_string());
+                db.prepare(&count.sql).bind(&values)?.first::<TotalRow>(None).await?
+            }
+        };
+        let counted = total.map_or(0, |total| total.games);
+        total_for_page(counted, offset, u64::from(params.page_size), has_next)
+    };
     rows.truncate(page_size);
     Ok(SearchPage {
         rows,
@@ -790,7 +813,7 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
         rows,
         total_count,
         has_next,
-    } = match load_search_page(&db, &params).await {
+    } = match load_search_page(&db, &params, &client_kind).await {
         Ok(page) => page,
         Err(e) => {
             log_viewer_api_failed("games_search_query", &client_kind, &e.to_string());
