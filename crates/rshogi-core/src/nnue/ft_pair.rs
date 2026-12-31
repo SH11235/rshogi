@@ -267,6 +267,15 @@ pub(super) fn replace<'r, const REGS: usize>(
     assert!(biases.iter().flatten().all(|bias| bias.len() == width));
     let [old_cache, new_cache] = caches;
     let [(old_removed, old_added), (new_removed, new_added)] = pieces;
+    // 駒の差分も初期化もないキャッシュは、読み出した値をそのまま使う。
+    let dirty = [
+        biases[0].is_some()
+            || old_removed.size_hint().1 != Some(0)
+            || old_added.size_hint().1 != Some(0),
+        biases[1].is_some()
+            || new_removed.size_hint().1 != Some(0)
+            || new_added.size_hint().1 != Some(0),
+    ];
     for offset in (0..width).step_by(tile) {
         // SAFETY: cfg が使用する SIMD 命令を保証する。offset + tile <= width で、累積値の配列は
         // どれも width 要素。行の読み込みは add_rows が検査する。すべて非整列の load/store を使う。
@@ -281,16 +290,20 @@ pub(super) fn replace<'r, const REGS: usize>(
             };
             let mut values = read(source);
             let mut cached = read(biases[0].unwrap_or(old_cache));
-            add_rows::<REGS, false>(&mut cached, offset, old_removed.clone());
-            add_rows::<REGS, true>(&mut cached, offset, old_added.clone());
-            write(old_cache, &cached);
+            if dirty[0] {
+                add_rows::<REGS, false>(&mut cached, offset, old_removed.clone());
+                add_rows::<REGS, true>(&mut cached, offset, old_added.clone());
+                write(old_cache, &cached);
+            }
             for (value, &old) in values.iter_mut().zip(&cached) {
                 *value = sub_i16(*value, old);
             }
             cached = read(biases[1].unwrap_or(new_cache));
-            add_rows::<REGS, false>(&mut cached, offset, new_removed.clone());
-            add_rows::<REGS, true>(&mut cached, offset, new_added.clone());
-            write(new_cache, &cached);
+            if dirty[1] {
+                add_rows::<REGS, false>(&mut cached, offset, new_removed.clone());
+                add_rows::<REGS, true>(&mut cached, offset, new_added.clone());
+                write(new_cache, &cached);
+            }
             for (value, &new) in values.iter_mut().zip(&cached) {
                 *value = add_i16(*value, new);
             }
@@ -304,6 +317,47 @@ pub(super) fn replace<'r, const REGS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(ls_merged_threat)]
+    #[test]
+    fn replace_handles_unchanged_and_reinitialized_caches() {
+        const WIDTH: usize = 2 * REPLACE_REGS * LANES;
+        let source = [71; WIDTH];
+        let bias = [5; WIDTH];
+        let row = [1_i8; WIDTH];
+        // 移動前後それぞれについて、変更なし、初期化のみ、削除のみ、追加のみを組み合わせる。
+        for old in 0..4 {
+            for new in 0..4 {
+                let mut before = [17; WIDTH];
+                let mut after = [29; WIDTH];
+                let mut output = [0; WIDTH];
+                let rows = |enabled: bool| enabled.then_some(row.as_slice()).into_iter();
+                let changes = |state| (rows(state == 2), rows(state == 3));
+                let biases = [old, new].map(|state| (state == 1).then_some(bias.as_slice()));
+                let mut expected = [before, after];
+                for (i, state) in [old, new].into_iter().enumerate() {
+                    let (removed, added) = changes(state);
+                    apply::<REPLACE_REGS>(
+                        biases[i].map_or(Start::Output, Start::From),
+                        &mut expected[i],
+                        None,
+                        removed,
+                        added,
+                    );
+                }
+                replace::<REPLACE_REGS>(
+                    &source,
+                    &mut output,
+                    [&mut before, &mut after],
+                    biases,
+                    [changes(old), changes(new)],
+                    (rows(false), rows(false)),
+                );
+                assert_eq!([before, after], expected);
+                assert_eq!(output, std::array::from_fn(|i| source[i] - before[i] + after[i]));
+            }
+        }
+    }
 
     #[cfg(all(
         ls_merged_threat,
