@@ -116,7 +116,7 @@ use crate::games_search_index::{
     DEFAULT_PAGE_SIZE, EVENT_TAGS_SQL, EventTag, MAX_PAGE_SIZE, NAME_LOOKUP_SQL, NameLookup,
     QueryValue, REMEMBERED_TOTAL_SQL, SEARCH_ROW_COLUMNS, SearchGameSummary, SearchParams,
     SearchRow, build_count_query, build_page_query, parse_source_filter, player_games_predicate,
-    remember_total_sql, search_conditions, validate_pagination,
+    remember_total_sql, search_conditions, total_for_page, validate_pagination,
 };
 use crate::live_games_index::LIVE_KEY_PREFIX;
 use crate::origin::{OriginDecision, evaluate};
@@ -771,12 +771,13 @@ async fn load_search_page(
         let total = match stored {
             Ok(total) => total,
             Err(e) => {
-                // 1 日の書き込み枠を超えたときなど、残せなくても検索は返す。
+                // 残すのは次の検索のためなので、失敗しても今回の検索は返す。
                 log_viewer_api_failed("games_search_remember_total", client_kind, &e.to_string());
                 db.prepare(&count.sql).bind(&values)?.first::<TotalRow>(None).await?
             }
         };
-        total.map_or(0, |total| total.games)
+        let counted = total.map_or(0, |total| total.games);
+        total_for_page(counted, offset, u64::from(params.page_size), has_next)
     };
     rows.truncate(page_size);
     Ok(SearchPage {

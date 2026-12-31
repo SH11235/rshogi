@@ -922,6 +922,10 @@ describe("miniflare smoke: external kifu import API", () => {
     expect(await total("name=ali&pageSize=3")).toBe(3);
     expect(await remembered()).toEqual([]);
 
+    // 0 件は残さない。
+    expect(await total("name=ali&result=draw&page=2")).toBe(0);
+    expect(await remembered()).toEqual([]);
+
     // 同じ名前に当たる検索語と、ページの違いは 1 行を共有する。
     expect(await total("name=ali&pageSize=1")).toBe(3);
     expect(await total("name=ALICE&pageSize=1&page=2")).toBe(3);

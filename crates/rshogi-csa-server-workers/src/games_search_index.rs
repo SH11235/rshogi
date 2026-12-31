@@ -340,10 +340,6 @@ pub fn build_count_query(
         values.push(QueryValue::Text(names.names_json.clone()));
         values.push(QueryValue::Text(names.names_json.clone()));
     }
-    if clauses.is_empty() {
-        // WHERE が無いと、後ろに続く `ON CONFLICT` の `ON` が結合の条件と解釈される。
-        clauses.push("true".into());
-    }
     SearchQuery {
         sql: format!(
             "SELECT ? AS conditions, COUNT(*) AS games FROM games_search_index{}",
@@ -356,11 +352,23 @@ pub fn build_count_query(
 /// [`build_count_query`] の SQL を、数えた局数を `search_totals` に残して返す SQL にする。
 ///
 /// 数えるのと残すのを 1 文で行う。分けると、間に対局が増えて trigger が表を空にした後に、
-/// 増える前の局数を残してしまう。
+/// 増える前の局数を残してしまう。0 局なら残さず、行も返さない。
 pub fn remember_total_sql(count_sql: &str) -> String {
     format!(
-        "INSERT INTO search_totals (conditions, games) {count_sql} ON CONFLICT (conditions) DO UPDATE SET games = excluded.games RETURNING games"
+        "INSERT INTO search_totals (conditions, games) {count_sql} HAVING COUNT(*) > 0 ON CONFLICT (conditions) DO UPDATE SET games = excluded.games RETURNING games"
     )
+}
+
+/// 数えた総件数を、先に引いたページと食い違わない値にする。
+///
+/// ページと総件数は別々に読むので、間に対局が増減すると、続きがあるのに総件数がそこまで
+/// 届かないことや、空のページが総件数の範囲に入ることがある。
+pub fn total_for_page(counted: u64, offset: u64, page_size: u64, has_next: bool) -> u64 {
+    if has_next {
+        counted.max(offset + page_size + 1)
+    } else {
+        counted.min(offset)
+    }
 }
 
 /// R2 wire の `end_reason` を検索 API の詳細結果分類へ変換する。
@@ -933,6 +941,14 @@ mod tests {
         );
         assert_eq!(count.sql.matches('?').count(), count.values.len());
         assert_eq!(count.values[0], QueryValue::Text("key".into()));
+    }
+
+    #[test]
+    fn counted_total_agrees_with_the_page_read_before_it() {
+        assert_eq!(total_for_page(207, 20, 20, true), 207);
+        assert_eq!(total_for_page(40, 20, 20, true), 41);
+        assert_eq!(total_for_page(23, 40, 20, false), 23);
+        assert_eq!(total_for_page(21, 20, 20, false), 20);
     }
 
     #[test]

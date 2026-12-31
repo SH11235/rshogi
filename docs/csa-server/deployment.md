@@ -574,8 +574,8 @@ jq -n --rawfile csa game.csa '{csa: $csa, event: "WCSC36"}' | curl --fail-with-b
 `GET /api/v1/games/search?source=wdoor,upload&event=WCSC36` のように `source` の複数指定と
 `event` の完全一致で絞り込める（同じ URL の結果は 60 秒キャッシュ）。`total_count` は
 条件に合う全件数、`has_next` は次のページがあるか。総件数は条件ごとに D1 の `search_totals`
-テーブル（migration `0009_search_totals.sql`）に覚え、対局の追加・変更・削除があると trigger が
-空にする。このため、対局が変わらない間は同じ条件で数え直さない。`name` は対局者名の部分一致で、
+テーブル（migration `0009_search_totals.sql`）に覚え、対局の追加・削除か、検索の条件に使う列の
+変更があると trigger が空にする。このため、対局が変わらない間は同じ条件で数え直さない。`name` は対局者名の部分一致で、
 D1 の `player_name_counts` テーブル（migration `0008_search_name_counts.sql`、名前ごとの局数を
 trigger が更新する）から一致する名前を探し、その名前の対局を引く。
 
