@@ -253,7 +253,7 @@ fn where_sql(clauses: &[String]) -> String {
 
 /// 検索結果の 1 ページを引く SQL と bind 値を組み立てる。
 ///
-/// 総件数を数えずに次のページの有無を判定するため、`page_size` より 1 件多く引く。
+/// 次のページの有無を総件数に頼らず判定するため、`page_size` より 1 件多く引く。
 /// `params.name` があるときは `names` に [`NAME_LOOKUP_SQL`] の結果を渡す。
 pub fn build_page_query(params: &SearchParams, names: Option<&NameLookup>) -> SearchQuery {
     let limit = u64::from(params.page_size) + 1;
@@ -303,22 +303,64 @@ pub fn build_page_query(params: &SearchParams, names: Option<&NameLookup>) -> Se
     }
 }
 
-/// 条件に合う局数を数える SQL と bind 値を組み立てる。一致する局を全部読むので、
-/// 最後のページより後ろを指定されたときだけ使う。
-pub fn build_count_query(params: &SearchParams, names: Option<&NameLookup>) -> SearchQuery {
-    let (mut clauses, mut values) = filter_clauses(params, &params.source, &[]);
+/// 覚えてある総件数を引く SQL。bind は [`search_conditions`]。
+pub const REMEMBERED_TOTAL_SQL: &str = "SELECT games FROM search_totals WHERE conditions = ?";
+
+/// `search_totals` で条件を見分ける文字列。ページの位置は含めない。
+///
+/// 名前は検索語でなく一致した対局者名で表すので、同じ名前に当たる検索語は 1 行を共有する。
+pub fn search_conditions(params: &SearchParams, names: Option<&NameLookup>) -> String {
+    let mut sources = params.source.clone();
+    sources.sort_unstable();
+    sources.dedup();
+    serde_json::json!([
+        names.map(|names| &names.names_json),
+        params.result,
+        sources,
+        params.event,
+        params.from,
+        params.to,
+    ])
+    .to_string()
+}
+
+/// 条件に合う局数を数える SQL と bind 値を組み立てる。`conditions` は [`search_conditions`]。
+///
+/// 一致する局を全部読むので、[`remember_total_sql`] で結果を残し、同じ条件では数え直さない。
+pub fn build_count_query(
+    params: &SearchParams,
+    names: Option<&NameLookup>,
+    conditions: String,
+) -> SearchQuery {
+    let (mut clauses, filter_values) = filter_clauses(params, &params.source, &[]);
+    let mut values = vec![QueryValue::Text(conditions)];
+    values.extend(filter_values);
     if let Some(names) = names {
         clauses.push(name_clause(""));
         values.push(QueryValue::Text(names.names_json.clone()));
         values.push(QueryValue::Text(names.names_json.clone()));
     }
+    if clauses.is_empty() {
+        // WHERE が無いと、後ろに続く `ON CONFLICT` の `ON` が結合の条件と解釈される。
+        clauses.push("true".into());
+    }
     SearchQuery {
         sql: format!(
-            "SELECT COUNT(*) AS total_count FROM games_search_index{}",
+            "SELECT ? AS conditions, COUNT(*) AS games FROM games_search_index{}",
             where_sql(&clauses)
         ),
         values,
     }
+}
+
+/// [`build_count_query`] の SQL を、数えた局数を `search_totals` に残して返す SQL にする。
+///
+/// 数えるのと残すのを 1 文で行う。分けると、間に対局が増えて trigger が表を空にした後に、
+/// 増える前の局数を残してしまう。
+pub fn remember_total_sql(count_sql: &str) -> String {
+    format!(
+        "INSERT INTO search_totals (conditions, games) {count_sql} ON CONFLICT (conditions) DO UPDATE SET games = excluded.games RETURNING games"
+    )
 }
 
 /// R2 wire の `end_reason` を検索 API の詳細結果分類へ変換する。
@@ -883,13 +925,45 @@ mod tests {
         assert_eq!(page.values, expected);
         assert_eq!(page.sql.matches('?').count(), page.values.len());
 
-        let count = build_count_query(&params, Some(&lookup(1, 1, None)));
+        let count = build_count_query(&params, Some(&lookup(1, 1, None)), "key".into());
         assert!(
             count.sql.contains("WHERE result_kind = ? AND source IN (?, ?)"),
             "sql={}",
             count.sql
         );
         assert_eq!(count.sql.matches('?').count(), count.values.len());
+        assert_eq!(count.values[0], QueryValue::Text("key".into()));
+    }
+
+    #[test]
+    fn search_conditions_ignore_paging_and_source_order() {
+        let conditions = |params: &SearchParams| search_conditions(params, None);
+        let base = SearchParams {
+            source: vec!["kifu".into(), "floodgate".into()],
+            ..base_params()
+        };
+        let same = SearchParams {
+            source: vec!["floodgate".into(), "kifu".into(), "kifu".into()],
+            page: 3,
+            page_size: 5,
+            ..base_params()
+        };
+        assert_eq!(conditions(&base), conditions(&same));
+
+        let filters: [fn(&mut SearchParams); 5] = [
+            |p| p.result = Some("draw".into()),
+            |p| p.source.truncate(1),
+            |p| p.event = Some("draw".into()),
+            |p| p.from = Some(1),
+            |p| p.to = Some(1),
+        ];
+        let mut seen = std::collections::HashSet::from([conditions(&base)]);
+        assert!(seen.insert(search_conditions(&base, Some(&lookup(1, 1, None)))));
+        for change in filters {
+            let mut params = base.clone();
+            change(&mut params);
+            assert!(seen.insert(conditions(&params)), "params={params:?}");
+        }
     }
 
     #[test]

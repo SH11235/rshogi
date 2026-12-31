@@ -889,10 +889,62 @@ describe("miniflare smoke: external kifu import API", () => {
           ).toEqual(expected.slice(offset, offset + pageSize).map((g) => g.id));
           const hasNext = expected.length > offset + pageSize;
           expect(body.has_next, label).toBe(hasNext);
-          expect(body.total_count, label).toBe(hasNext ? offset + pageSize + 1 : expected.length);
+          expect(body.total_count, label).toBe(expected.length);
         }
       }
     }
+  });
+
+  it("remembers a search total until a game changes and still answers when it cannot be stored", async () => {
+    const db = await mf.getD1Database("GAMES_SEARCH_DB");
+    const insert = (id: string, name: string) =>
+      db
+        .prepare(
+          `INSERT INTO games_search_index
+           (game_id, sente_name, gote_name, started_at_ms, ended_at_ms, result_kind, source,
+            moves_count, wire_result_kind, end_reason, clock_json)
+           VALUES (?, ?, 'bob', 1, 2, 'resignation', 'kifu', 1, 'WIN_BLACK', 'RESIGN', 'null')`,
+        )
+        .bind(id, name)
+        .run();
+    for (const id of ["g1", "g2", "g3"]) await insert(id, "alice");
+    // 応答の cache に当たらないよう、毎回違う query を付ける。
+    let serial = 0;
+    const total = async (query: string) => {
+      const response = await viewerGet(`/api/v1/games/search?${query}&n=${serial++}`);
+      expect(response.status, query).toBe(200);
+      return ((await response.json()) as { total_count: number }).total_count;
+    };
+    const remembered = async () =>
+      (await db.prepare("SELECT games FROM search_totals").all<{ games: number }>()).results;
+
+    // 1 ページに収まる結果は、数えなくても総件数が分かる。
+    expect(await total("name=ali&pageSize=3")).toBe(3);
+    expect(await remembered()).toEqual([]);
+
+    // 同じ名前に当たる検索語と、ページの違いは 1 行を共有する。
+    expect(await total("name=ali&pageSize=1")).toBe(3);
+    expect(await total("name=ALICE&pageSize=1&page=2")).toBe(3);
+    expect(await remembered()).toEqual([{ games: 3 }]);
+
+    // 書き換えた値がそのまま返れば、対局を数え直していない。
+    await db.prepare("UPDATE search_totals SET games = 99").run();
+    expect(await total("name=ali&pageSize=1")).toBe(99);
+    expect(await total("name=ali&pageSize=1&page=9")).toBe(99);
+
+    await insert("g4", "alice");
+    expect(await remembered()).toEqual([]);
+    expect(await total("name=ali&pageSize=1")).toBe(4);
+    expect(await total("pageSize=1")).toBe(4);
+
+    await db.prepare("DELETE FROM search_totals").run();
+    await db
+      .prepare(
+        "CREATE TRIGGER reject_totals BEFORE INSERT ON search_totals BEGIN SELECT RAISE(ABORT, 'full'); END",
+      )
+      .run();
+    expect(await total("name=ali&pageSize=1")).toBe(4);
+    expect(await remembered()).toEqual([]);
   });
 
   it("serves repeated event list and search requests without querying D1 again", async () => {
