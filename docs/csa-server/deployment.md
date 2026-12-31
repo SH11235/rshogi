@@ -567,8 +567,9 @@ jq -n --rawfile csa game.csa '{csa: $csa, event: "WCSC36"}' | curl --fail-with-b
   最初から同じ一覧に入っている。形式も合わず、時刻が UTC で書かれている（9 時間ずれる）うえ、
   `%ILLEGAL_MOVE` の意味が CSA 規定と逆（手番側の負け）なので勝敗が反転する。
 
-タグの一覧は `GET /api/v1/games/events` で取れる（他の一覧 API と同じ Origin 検査。edge cache は
-600 秒なので、取り込んだ棋譜の反映は最大 600 秒後）。`event` を持つ対局を `(event, source)` ごとに数え、件数の多い順に
+タグの一覧は `GET /api/v1/games/events` で取れる（他の一覧 API と同じ Origin 検査と 60 秒
+キャッシュ）。件数は D1 の `event_tag_counts` テーブル（migration `0007_event_tag_counts.sql`）に
+持ち、`games_search_index` の追加・変更・削除に合わせて trigger が更新する。`event` を持つ対局を `(event, source)` ごとに数え、件数の多い順に
 `{"events": [{"event": "WCSC36", "source": "upload", "games": 123}]}` を返す。検索は
 `GET /api/v1/games/search?source=wdoor,upload&event=WCSC36` のように `source` の複数指定と
 `event` の完全一致で絞り込める（同じ URL の結果は 60 秒キャッシュ）。
@@ -596,10 +597,9 @@ curl --fail-with-body -X PUT \
 - 登録すると `GET /api/v1/games/events` の同じ `event` の要素（`source` 違いがあれば全部）に
   `"meta": {"title": ..., "organizer": ..., "official_url": ..., "kifu_source_url": ..., "terms_note": ...}`
   が付く（未登録の任意項目は `null`）。メタの無い `event` は `meta` キー自体が無い。一覧の件数と
-  並び順は変わらない。600 秒キャッシュなので、反映は最大 600 秒後。
+  並び順は変わらない。60 秒キャッシュなので、反映は最大 60 秒後。
 - `event_meta` を読めないとき（migration 未適用など）は、ログ
-  `games_events_meta_query` を残して `meta` 無しの一覧を返す。この一覧はキャッシュしないので、
-  直るまでリクエストごとに D1 で全対局を集計する。
+  `games_events_meta_query` を残して `meta` 無しの一覧を返す。
 - CLI からは `kifu_publish event`（`crates/tools/docs/kifu_publish.md`）。
 
 ロールバックの注意: 外部棋譜を取り込んだ後で、この機能より前の Worker に戻すと、旧版の
@@ -768,7 +768,8 @@ pnpm exec wrangler d1 migrations apply GAMES_SEARCH_DB --remote \
   --config wrangler.production.toml
 ```
 
-migration は既存 row を保持する additive 変更 (`ADD COLUMN` / `CREATE INDEX`) のみ
+migration は既存 row を保持する additive 変更 (`ADD COLUMN` / `CREATE INDEX` /
+`CREATE TABLE` / `CREATE TRIGGER`) のみ
 とし、旧 Worker が追加 column を無視できるため **migration → Worker deploy** の
 順に固定する。migration が失敗した場合 workflow はそこで停止し、新 schema を
 前提とする Worker を deploy しない。

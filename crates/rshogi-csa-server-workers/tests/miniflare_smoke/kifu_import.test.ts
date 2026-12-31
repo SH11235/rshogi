@@ -646,7 +646,7 @@ describe("miniflare smoke: external kifu import API", () => {
     const events = await viewerGet("/api/v1/games/events");
     expect(events.status).toBe(200);
     expect(events.headers.get("Cache-Control")).toBe(
-      "public, s-maxage=600, max-age=0, must-revalidate",
+      "public, s-maxage=60, max-age=0, must-revalidate",
     );
     expect(events.headers.get("Access-Control-Allow-Origin")).toBe(ORIGIN);
     // 件数の多い順、同数は event 昇順。タグなしの対局は数えない。
@@ -814,6 +814,7 @@ describe("miniflare smoke: external kifu import API", () => {
     // 表が無くても同じ応答が返れば、D1 を読んでいない。
     const db = await mf.getD1Database("GAMES_SEARCH_DB");
     await db.prepare("ALTER TABLE games_search_index RENAME TO games_search_index_offline").run();
+    await db.prepare("ALTER TABLE event_tag_counts RENAME TO event_tag_counts_offline").run();
     for (const [path, body] of [
       [eventsPath, events],
       // events は query を受け取らないので、付けても同じ cache に当たる。
@@ -845,25 +846,19 @@ describe("miniflare smoke: external kifu import API", () => {
     await recovered.arrayBuffer();
   });
 
-  it("does not cache an event list whose meta could not be read", async () => {
+  it("serves the event list without meta when the meta table cannot be read", async () => {
     const stored = await upload({ csa: uploadCsa("'a"), event: "WCSC36" });
     expect(stored.status).toBe(200);
     await stored.arrayBuffer();
     const db = await mf.getD1Database("GAMES_SEARCH_DB");
-    await db
-      .prepare("INSERT INTO event_meta (event, title, updated_at_ms) VALUES ('WCSC36', 'WCSC 36', 0)")
-      .run();
     await db.prepare("ALTER TABLE event_meta RENAME TO event_meta_offline").run();
     const degraded = await viewerGet("/api/v1/games/events");
     expect(degraded.status).toBe(200);
-    expect(degraded.headers.get("Cache-Control")).toBe("no-store");
+    expect(degraded.headers.get("Cache-Control")).toBe(
+      "public, s-maxage=60, max-age=0, must-revalidate",
+    );
     expect(await degraded.json()).toEqual({
       events: [{ event: "WCSC36", source: "upload", games: 1 }],
-    });
-    await db.prepare("ALTER TABLE event_meta_offline RENAME TO event_meta").run();
-    const restored = await viewerGet("/api/v1/games/events");
-    expect(await restored.json()).toMatchObject({
-      events: [{ event: "WCSC36", meta: { title: "WCSC 36" } }],
     });
   });
 

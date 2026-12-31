@@ -17,9 +17,9 @@
 //!   WS spectate 接続で実状態を確認する)。
 //! - `GET /api/v1/games/search` D1 検索 (終局済)
 //!   選手名・結果・source・終局日時で絞り込み、page pagination で返す。
-//! - `GET /api/v1/games/events` D1 集計 (終局済)
-//!   `event` (大会名・Floodgate のゲーム名などのタグ) を持つ対局を `(event, source)`
-//!   ごとに数え、件数の多い順に返す。
+//! - `GET /api/v1/games/events` D1 参照 (終局済)
+//!   `event` (大会名・Floodgate のゲーム名などのタグ) を持つ対局の `(event, source)`
+//!   ごとの件数を、件数の多い順に返す。
 //! - `GET /api/v1/games/<game_id>` 単局 (終局済)
 //!   `kifu-by-id/<encoded_game_id>.csa` を直接 get する。本文 (CSA V2) と
 //!   `kifu-by-id/<encoded_game_id>.meta.json` から取得した正準メタ (https://github.com/SH11235/rshogi/issues/551
@@ -48,9 +48,9 @@
 //! 同一 limit の重複アクセスのみが hit する。
 //!
 //! D1 を読む `/api/v1/games/search` と `/api/v1/games/events` も同じ cache を通す。
-//! 件数の集計は返す行数によらず表の全行を読み、D1 の読み取り行数の上限はアカウントの
-//! 全 database で共有されるため、画面を開くたびに集計させない。`events` は query を
-//! 受け取らないので、cache key から query を落とす ([`events_cache_key`])。
+//! 検索の件数の集計は返す行数によらず表の全行を読み、D1 の読み取り行数の上限は
+//! アカウントの全 database で共有されるため、同じ検索を続けて集計させない。`events` は
+//! query を受け取らないので、cache key から query を落とす ([`events_cache_key`])。
 //!
 //! 重要な不変条件 (round-2 review で確定):
 //! - cache に保存する `Response` は **origin-neutral**。`Access-Control-Allow-Origin`
@@ -778,15 +778,14 @@ async fn handle_search(req: &Request, env: &Env, url: &Url) -> Result<Response> 
     with_cors(response, req, env)
 }
 
-/// イベントタグ一覧の cache key。この API は query を受け取らないので落とし、任意の
-/// query を付けた URL ごとに集計が走るのを防ぐ。
+/// イベントタグ一覧の cache key。この API は query を受け取らないので落とす。
 fn events_cache_key(url: &Url) -> String {
     let mut key = url.clone();
     key.set_query(None);
     key.to_string()
 }
 
-/// イベントタグ一覧ハンドラ。D1 から `(event, source)` ごとの対局数を集計し、
+/// イベントタグ一覧ハンドラ。D1 から `(event, source)` ごとの対局数を読み、
 /// 登録済みのイベントメタ (`event_meta`) を各要素の `meta` に付ける。
 async fn handle_events(req: &Request, env: &Env, url: &Url) -> Result<Response> {
     if let Some(blocked) = check_origin(req, env)? {
@@ -819,29 +818,20 @@ async fn handle_events(req: &Request, env: &Env, url: &Url) -> Result<Response> 
         }
     };
     // メタは表示の補足なので、読めないとき (migration 未適用の環境など) は一覧だけ返す。
-    // その一覧は cache しない (一時的な失敗でメタの無い一覧が TTL の間残るのを防ぐ)。
-    let meta_loaded = match db
+    match db
         .prepare(EVENT_META_SELECT_SQL)
         .all()
         .await
         .and_then(|result| result.results::<EventMetaRow>())
     {
-        Ok(metas) => {
-            attach_event_meta(&mut events, metas);
-            true
-        }
+        Ok(metas) => attach_event_meta(&mut events, metas),
         Err(e) => {
             log_viewer_api_failed("games_events_meta_query", &client_kind, &e.to_string());
-            false
         }
-    };
-    let mut response = Response::from_json(&EventsResponse { events })?;
-    if meta_loaded {
-        set_cache_control(&mut response, CacheableKind::EventTags.cache_control_header())?;
-        cache_put_origin_neutral(&cache_key, &mut response, "games_events", &client_kind).await;
-    } else {
-        set_cache_control(&mut response, "no-store")?;
     }
+    let mut response = Response::from_json(&EventsResponse { events })?;
+    set_cache_control(&mut response, CacheableKind::List.cache_control_header())?;
+    cache_put_origin_neutral(&cache_key, &mut response, "games_events", &client_kind).await;
     with_cors(response, req, env)
 }
 
@@ -862,11 +852,8 @@ struct GameResponse<'a> {
 /// 値は `viewer_api` モジュール doc に書いた契約と一致させる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheableKind {
-    /// 終局済 / live いずれの一覧と、検索結果も 60 秒
+    /// 終局済 / live いずれの一覧と、検索結果・イベントタグ一覧も 60 秒
     List,
-    /// イベントタグ一覧は 600 秒。1 回の集計で全対局を読む一方、新しいイベントは
-    /// 棋譜の取り込みでしか増えない。
-    EventTags,
     /// 単局 (CSA + meta は immutable) は 600 秒
     SingleGame,
 }
@@ -882,9 +869,7 @@ impl CacheableKind {
     pub(crate) fn cache_control_header(self) -> &'static str {
         match self {
             CacheableKind::List => "public, s-maxage=60, max-age=0, must-revalidate",
-            CacheableKind::EventTags | CacheableKind::SingleGame => {
-                "public, s-maxage=600, max-age=0, must-revalidate"
-            }
+            CacheableKind::SingleGame => "public, s-maxage=600, max-age=0, must-revalidate",
         }
     }
 }

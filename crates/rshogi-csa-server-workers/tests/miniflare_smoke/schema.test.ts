@@ -43,8 +43,8 @@ test("D1 migrations retain old games and initialize the rating generation state"
   }
 });
 
-test("event migration keeps old rows untagged and the event tag query is served by its index", () => {
-  const eventTagsSql = file("src/games_search_index.rs").match(/pub const EVENT_TAGS_SQL: &str = "([^"]+)";/)?.[1];
+test("event migration keeps old rows untagged and the event tag query reads the maintained counts", () => {
+  const eventTagsSql = file("src/games_search_index.rs").match(/pub const EVENT_TAGS_SQL: &str =\s*"([^"]+)";/)?.[1];
   expect(eventTagsSql).toBeTruthy();
   const db = new DatabaseSync(":memory:");
   try {
@@ -56,6 +56,7 @@ test("event migration keeps old rows untagged and the event tag query is served 
       "0004_player_rating_materialization.sql",
       "0005_games_search_index_event.sql",
       "0006_event_meta.sql",
+      "0007_event_tag_counts.sql",
     ]) {
       db.exec(file(`migrations/${name}`));
     }
@@ -95,15 +96,83 @@ test("event migration keeps old rows untagged and the event tag query is served 
       { event: "Denryu", source: "upload", games: 1 },
     ]);
 
-    // 集計と event 完全一致検索はどちらも部分 index で引ける (全表走査しない)。
+    // 一覧は対局の表を読まない。event 完全一致検索は部分 index で引ける。
     const plan = (sql: string) =>
       (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>)
         .map((row) => row.detail)
         .join("\n");
-    expect(plan(eventTagsSql!)).toContain("USING COVERING INDEX games_search_index_event_source");
+    expect(plan(eventTagsSql!)).not.toContain("games_search_index");
     expect(plan("SELECT COUNT(*) FROM games_search_index WHERE event = 'WCSC36'")).toContain(
       "games_search_index_event_source",
     );
+  } finally {
+    db.close();
+  }
+});
+
+test("event tag counts start from the stored games and follow every change to them", () => {
+  const eventTagsSql = file("src/games_search_index.rs").match(/pub const EVENT_TAGS_SQL: &str =\s*"([^"]+)";/)![1]!;
+  const db = new DatabaseSync(":memory:");
+  try {
+    for (const name of [
+      "0001_games_search_index.sql",
+      "0002_games_index_backfill_state.sql",
+      "0003_games_search_index_player_ids.sql",
+      "0004_player_rating_materialization.sql",
+      "0005_games_search_index_event.sql",
+      "0006_event_meta.sql",
+    ]) {
+      db.exec(file(`migrations/${name}`));
+    }
+    const upsert = db.prepare(
+      `INSERT INTO games_search_index
+       (game_id, sente_name, gote_name, started_at_ms, ended_at_ms, result_kind, source,
+        moves_count, wire_result_kind, end_reason, clock_json, event)
+       VALUES (?, 'a', 'b', 1, 2, 'resignation', ?, 1, 'WIN_BLACK', 'RESIGN', 'null', ?)
+       ON CONFLICT(game_id) DO UPDATE SET source=excluded.source, event=excluded.event`,
+    );
+    upsert.run("g1", "upload", "A");
+    upsert.run("g2", "upload", "A");
+    upsert.run("g3", "wdoor", "B");
+    upsert.run("g4", "kifu", null);
+    upsert.run("g5", "upload", "");
+    db.exec(file("migrations/0007_event_tag_counts.sql"));
+
+    const counts = () => db.prepare(eventTagsSql).all();
+    const recounted = () =>
+      db
+        .prepare(
+          "SELECT event, source, COUNT(*) AS games FROM games_search_index WHERE event IS NOT NULL AND event <> '' GROUP BY event, source ORDER BY games DESC, event ASC, source ASC",
+        )
+        .all();
+    expect(counts()).toEqual([
+      { event: "A", source: "upload", games: 2 },
+      { event: "B", source: "wdoor", games: 1 },
+    ]);
+
+    const changes: Array<[string, () => void]> = [
+      ["新しい対局", () => upsert.run("g6", "upload", "C")],
+      ["同じ内容の書き直し", () => upsert.run("g1", "upload", "A")],
+      ["event の変更", () => upsert.run("g2", "upload", "C")],
+      ["source の変更", () => upsert.run("g1", "wdoor", "A")],
+      ["event を付ける", () => upsert.run("g4", "kifu", "C")],
+      ["空の event を埋める", () => upsert.run("g5", "upload", "B")],
+      ["event を外す", () => upsert.run("g3", "wdoor", null)],
+      ["event を空にする", () => upsert.run("g6", "upload", "")],
+      ["関係しない列の更新", () => db.exec("UPDATE games_search_index SET black_player_id = 'p'")],
+      ["1 局の削除", () => db.exec("DELETE FROM games_search_index WHERE game_id = 'g2'")],
+    ];
+    for (const [label, change] of changes) {
+      change();
+      expect(counts(), label).toEqual(recounted());
+    }
+    expect(counts()).toEqual([
+      { event: "A", source: "wdoor", games: 1 },
+      { event: "B", source: "upload", games: 1 },
+      { event: "C", source: "kifu", games: 1 },
+    ]);
+    db.exec("DELETE FROM games_search_index");
+    expect(counts()).toEqual([]);
   } finally {
     db.close();
   }
