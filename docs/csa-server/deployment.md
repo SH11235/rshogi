@@ -598,7 +598,8 @@ curl --fail-with-body -X PUT \
   が付く（未登録の任意項目は `null`）。メタの無い `event` は `meta` キー自体が無い。一覧の件数と
   並び順は変わらない。600 秒キャッシュなので、反映は最大 600 秒後。
 - `event_meta` を読めないとき（migration 未適用など）は、ログ
-  `games_events_meta_query` を残して `meta` 無しの一覧を返す。
+  `games_events_meta_query` を残して `meta` 無しの一覧を返す。この一覧はキャッシュしないので、
+  直るまでリクエストごとに D1 で全対局を集計する。
 - CLI からは `kifu_publish event`（`crates/tools/docs/kifu_publish.md`）。
 
 ロールバックの注意: 外部棋譜を取り込んだ後で、この機能より前の Worker に戻すと、旧版の
