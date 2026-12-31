@@ -260,10 +260,12 @@ async function applyGamesSearchMigrations(mf: Miniflare): Promise<void> {
     "0004_player_rating_materialization.sql",
     "0005_games_search_index_event.sql",
     "0006_event_meta.sql",
+    "0007_event_tag_counts.sql",
   ]) {
     const sql = await readFile(resolve(WORKER_ROOT, "migrations", name), "utf8");
-    for (const statement of sql.split(";").map((part) => part.trim()).filter(Boolean)) {
-      await db.prepare(statement).run();
+    // trigger の本体は `;` を含むので、行頭の `END;` までを 1 文とする。
+    for (const statement of sql.match(/\s*CREATE TRIGGER[\s\S]*?\nEND;|[^;]*[^;\s][^;]*;/g) ?? []) {
+      await db.prepare(statement.trim()).run();
     }
   }
 }

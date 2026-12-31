@@ -35,12 +35,13 @@ pub fn player_games_predicate() -> String {
     )
 }
 
-/// イベントタグ一覧 (`GET /api/v1/games/events`) の集計 SQL。
+/// イベントタグ一覧 (`GET /api/v1/games/events`) の SQL。
 ///
-/// `event` が空でない対局を `(event, source)` ごとに数え、件数の多い順 (同数は
-/// `event` 昇順、さらに `source` 昇順) に返す。`event IS NOT NULL` は部分 index
-/// `games_search_index_event_source` を使わせるための条件。
-pub const EVENT_TAGS_SQL: &str = "SELECT event, source, COUNT(*) AS games FROM games_search_index WHERE event IS NOT NULL AND event <> '' GROUP BY event, source ORDER BY games DESC, event ASC, source ASC";
+/// `event` が空でない対局の `(event, source)` ごとの件数を、件数の多い順 (同数は
+/// `event` 昇順、さらに `source` 昇順) に返す。件数は `games_search_index` の trigger が
+/// `event_tag_counts` に保つ。対局の表を数え直すと、返す行数によらず全対局を読む。
+pub const EVENT_TAGS_SQL: &str =
+    "SELECT event, source, games FROM event_tag_counts ORDER BY games DESC, event ASC, source ASC";
 
 /// イベントタグ一覧の 1 件。
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
