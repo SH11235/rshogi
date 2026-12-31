@@ -36,11 +36,13 @@ fn deadline_reached(deadline_at_ms: Option<u64>, now_ms: u64) -> bool {
 ///
 /// 外部棋譜 (`wdoor` / `upload`) は内部 Elo の対象外なので読み飛ばす。cursor 条件
 /// (`ended_at_ms`, `game_id` の昇順) は括弧でまとめ、source 条件と AND する。
-/// bind は `cursor_ended_at_ms` ×2、`cursor_game_id`、`LIMIT` の 4 個。
+/// `ended_at_ms >= ?` は cursor 条件に含まれる範囲だが、これが無いと SQLite は OR から
+/// 下限を導けず、`games_search_index_ended_at_ms` を先頭から全部読む。
+/// bind は `cursor_ended_at_ms` ×3、`cursor_game_id`、`LIMIT` の 5 個。
 #[cfg(target_arch = "wasm32")]
 fn game_page_sql() -> String {
     format!(
-        "SELECT {columns} FROM games_search_index WHERE {not_external} AND (ended_at_ms > ? OR (ended_at_ms = ? AND game_id > ?)) ORDER BY ended_at_ms ASC, game_id ASC LIMIT ?",
+        "SELECT {columns} FROM games_search_index WHERE {not_external} AND ended_at_ms >= ? AND (ended_at_ms > ? OR (ended_at_ms = ? AND game_id > ?)) ORDER BY ended_at_ms ASC, game_id ASC LIMIT ?",
         columns = crate::games_search_index::SEARCH_ROW_COLUMNS,
         not_external = crate::games_index::NOT_EXTERNAL_SOURCE_SQL,
     )
@@ -294,6 +296,7 @@ mod imp {
 
     async fn load_game_page(db: &worker::D1Database, state: &StateRow) -> Result<Vec<SearchRow>> {
         let values = [
+            JsValue::from_f64(state.cursor_ended_at_ms as f64),
             JsValue::from_f64(state.cursor_ended_at_ms as f64),
             JsValue::from_f64(state.cursor_ended_at_ms as f64),
             JsValue::from_str(&state.cursor_game_id),

@@ -646,7 +646,7 @@ describe("miniflare smoke: external kifu import API", () => {
     const events = await viewerGet("/api/v1/games/events");
     expect(events.status).toBe(200);
     expect(events.headers.get("Cache-Control")).toBe(
-      "public, s-maxage=60, max-age=0, must-revalidate",
+      "public, s-maxage=600, max-age=0, must-revalidate",
     );
     expect(events.headers.get("Access-Control-Allow-Origin")).toBe(ORIGIN);
     // 件数の多い順、同数は event 昇順。タグなしの対局は数えない。
@@ -797,6 +797,73 @@ describe("miniflare smoke: external kifu import API", () => {
           },
         },
       ],
+    });
+  });
+
+  it("serves repeated event list and search requests without querying D1 again", async () => {
+    const first = await upload({ csa: uploadCsa("'a"), event: "WCSC36" });
+    expect(first.status).toBe(200);
+    await first.arrayBuffer();
+    const eventsPath = "/api/v1/games/events";
+    const searchPath = "/api/v1/games/search?name=ali";
+    const events = await (await viewerGet(eventsPath)).json();
+    const search = await (await viewerGet(searchPath)).json();
+    expect(events).toEqual({ events: [{ event: "WCSC36", source: "upload", games: 1 }] });
+    expect(search).toMatchObject({ total_count: 1 });
+
+    // 表が無くても同じ応答が返れば、D1 を読んでいない。
+    const db = await mf.getD1Database("GAMES_SEARCH_DB");
+    await db.prepare("ALTER TABLE games_search_index RENAME TO games_search_index_offline").run();
+    for (const [path, body] of [
+      [eventsPath, events],
+      // events は query を受け取らないので、付けても同じ cache に当たる。
+      [`${eventsPath}?t=1`, events],
+      [searchPath, search],
+    ] as const) {
+      const cached = await viewerGet(path);
+      expect(cached.status, path).toBe(200);
+      expect(cached.headers.get("Access-Control-Allow-Origin"), path).toBe(ORIGIN);
+      expect(await cached.json(), path).toEqual(body);
+    }
+
+    // cache があっても Origin の検査は通る。
+    const blocked = await mf.dispatchFetch(`http://localhost${eventsPath}`, {
+      headers: { Origin: "https://evil.example" },
+    });
+    expect(blocked.status).toBe(403);
+    await blocked.arrayBuffer();
+
+    // 失敗は cache しない。条件の違う検索は cache に当たらず、表が戻れば成功する。
+    const otherPath = "/api/v1/games/search?name=bob";
+    const failed = await viewerGet(otherPath);
+    expect(failed.status).toBe(502);
+    expect(failed.headers.get("Cache-Control")).toBe("no-store");
+    await failed.arrayBuffer();
+    await db.prepare("ALTER TABLE games_search_index_offline RENAME TO games_search_index").run();
+    const recovered = await viewerGet(otherPath);
+    expect(recovered.status).toBe(200);
+    await recovered.arrayBuffer();
+  });
+
+  it("does not cache an event list whose meta could not be read", async () => {
+    const stored = await upload({ csa: uploadCsa("'a"), event: "WCSC36" });
+    expect(stored.status).toBe(200);
+    await stored.arrayBuffer();
+    const db = await mf.getD1Database("GAMES_SEARCH_DB");
+    await db
+      .prepare("INSERT INTO event_meta (event, title, updated_at_ms) VALUES ('WCSC36', 'WCSC 36', 0)")
+      .run();
+    await db.prepare("ALTER TABLE event_meta RENAME TO event_meta_offline").run();
+    const degraded = await viewerGet("/api/v1/games/events");
+    expect(degraded.status).toBe(200);
+    expect(degraded.headers.get("Cache-Control")).toBe("no-store");
+    expect(await degraded.json()).toEqual({
+      events: [{ event: "WCSC36", source: "upload", games: 1 }],
+    });
+    await db.prepare("ALTER TABLE event_meta_offline RENAME TO event_meta").run();
+    const restored = await viewerGet("/api/v1/games/events");
+    expect(await restored.json()).toMatchObject({
+      events: [{ event: "WCSC36", meta: { title: "WCSC 36" } }],
     });
   });
 

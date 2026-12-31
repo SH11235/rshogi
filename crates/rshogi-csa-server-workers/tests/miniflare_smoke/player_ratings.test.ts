@@ -117,6 +117,34 @@ describe("miniflare smoke: materialized player ratings API", () => {
     expect(await (await viewerFetch("/api/v1/players?page=1&pageSize=10")).json()).toEqual(before);
   });
 
+  it("pages through games that ended at the same time and resumes after the last one", async () => {
+    const db = await mf.getD1Database("GAMES_SEARCH_DB");
+    const insert = db.prepare(
+      `INSERT INTO games_search_index
+       (game_id, sente_name, gote_name, black_player_id, white_player_id,
+        started_at_ms, ended_at_ms, result_kind, source, moves_count,
+        wire_result_kind, end_reason, clock_json)
+       VALUES (?, 'Alice', 'Bob', 'p_alice', 'p_bob', 70, ?, 'resignation', 'kifu', 40, 'WIN_BLACK', 'RESIGN', '{}')`,
+    );
+    const total = async () => {
+      const res = await viewerFetch("/api/v1/players?page=1&pageSize=10");
+      return ((await res.json()) as { total_games: number }).total_games;
+    };
+    // 1 page (30 局) の境目が同じ終局時刻の中に来る。
+    await db.batch(
+      Array.from({ length: 40 }, (_, i) => insert.bind(`t${String(i).padStart(2, "0")}`, 80)),
+    );
+    const first = await warmup("ratings-admin-token");
+    expect(await first.json()).toMatchObject({ processed_games: 43, ready: true });
+    expect(await total()).toBe(43);
+
+    // cursor と同じ終局時刻で ID が後の対局と、より新しい対局だけを読む。
+    await db.batch([insert.bind("t99", 80), insert.bind("a00", 90)]);
+    const second = await warmup("ratings-admin-token");
+    expect(await second.json()).toMatchObject({ processed_games: 2, ready: true });
+    expect(await total()).toBe(45);
+  });
+
   async function warmup(token: string): Promise<Response> {
     return mf.dispatchFetch("https://example.com/api/v1/admin/player-ratings/warmup", {
       method: "POST",
