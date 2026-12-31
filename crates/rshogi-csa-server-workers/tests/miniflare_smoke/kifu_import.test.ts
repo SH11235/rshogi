@@ -846,6 +846,22 @@ describe("miniflare smoke: external kifu import API", () => {
     await recovered.arrayBuffer();
   });
 
+  it("serves the event list without meta when the meta table cannot be read", async () => {
+    const stored = await upload({ csa: uploadCsa("'a"), event: "WCSC36" });
+    expect(stored.status).toBe(200);
+    await stored.arrayBuffer();
+    const db = await mf.getD1Database("GAMES_SEARCH_DB");
+    await db.prepare("ALTER TABLE event_meta RENAME TO event_meta_offline").run();
+    const degraded = await viewerGet("/api/v1/games/events");
+    expect(degraded.status).toBe(200);
+    expect(degraded.headers.get("Cache-Control")).toBe(
+      "public, s-maxage=60, max-age=0, must-revalidate",
+    );
+    expect(await degraded.json()).toEqual({
+      events: [{ event: "WCSC36", source: "upload", games: 1 }],
+    });
+  });
+
   it("serves an empty event list when no game has an event", async () => {
     const empty = await viewerGet("/api/v1/games/events");
     expect(await empty.json()).toEqual({ events: [] });
