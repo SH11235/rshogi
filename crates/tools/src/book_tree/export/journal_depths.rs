@@ -83,7 +83,7 @@ impl ValidatedReading {
             draw: BTreeMap::new().into(),
             multipv: self.multipv,
             bestmove: self.bestmove,
-            milestones: Box::default(),
+            milestones: Default::default(),
         };
         (key, reading, self.engine)
     }

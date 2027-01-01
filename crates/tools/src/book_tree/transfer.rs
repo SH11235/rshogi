@@ -673,7 +673,7 @@ mod tests {
             draw: settings.draw().into(),
             multipv: Vec::new(),
             bestmove: bestmove.into(),
-            milestones: Box::default(),
+            milestones: Default::default(),
         }
     }
 

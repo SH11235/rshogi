@@ -150,7 +150,7 @@ fn reading(key: &str, rows: &[(&str, i32)], s: &Settings) -> Reading {
         draw: s.draw().into(),
         bestmove: multipv.first().map_or_else(|| "resign".to_owned(), |p| p.mv.clone()),
         multipv,
-        milestones: Box::default(),
+        milestones: Default::default(),
     }
 }
 

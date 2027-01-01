@@ -406,7 +406,7 @@ impl Tree {
             let index = tags.entry(d).or_default();
             *index += 1;
             reading.tag = format!("d{d}_{index:04}");
-            reading.milestones = Box::default();
+            reading.milestones = Default::default();
             let out = levels.entry(d).or_default();
             writeln!(out, "{}", serde_json::to_string(&reading)?)?;
         }

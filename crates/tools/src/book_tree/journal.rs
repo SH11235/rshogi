@@ -246,7 +246,7 @@ pub(super) const MILESTONES: [u64; 6] = [
 pub(super) struct Milestone {
     /// `MILESTONES` のうちの対象のノード数。
     pub at: u64,
-    /// 候補手を出した時点の実際のノード数 (`at` 以下)。
+    /// 候補手を出した時点の実際のノード数 (`at` 未満)。
     pub nodes: u64,
     pub multipv: Vec<Pv>,
 }
@@ -270,7 +270,7 @@ pub(super) struct Reading {
     pub draw: Arc<BTreeMap<String, String>>,
     pub multipv: Vec<Pv>,
     pub bestmove: String,
-    pub milestones: Box<[Milestone]>,
+    pub milestones: Arc<[Milestone]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -301,8 +301,8 @@ struct ReadingRecord {
     draw: BTreeMap<String, String>,
     multipv: Vec<Pv>,
     bestmove: String,
-    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
-    milestones: Box<[Milestone]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    milestones: Vec<Milestone>,
 }
 
 impl From<Reading> for ReadingRecord {
@@ -322,7 +322,7 @@ impl From<Reading> for ReadingRecord {
             draw: Arc::unwrap_or_clone(reading.draw),
             multipv: reading.multipv,
             bestmove: reading.bestmove,
-            milestones: reading.milestones,
+            milestones: reading.milestones.to_vec(),
         }
     }
 }
@@ -351,7 +351,7 @@ impl TryFrom<ReadingRecord> for Reading {
             draw: Arc::new(record.draw),
             multipv: record.multipv,
             bestmove: record.bestmove,
-            milestones: record.milestones,
+            milestones: record.milestones.into(),
         })
     }
 }
@@ -2059,7 +2059,7 @@ mod tests {
             draw: BTreeMap::new().into(),
             multipv: Vec::new(),
             bestmove: "resign".into(),
-            milestones: Box::default(),
+            milestones: Default::default(),
         };
         Record {
             kind: VERSION.into(),

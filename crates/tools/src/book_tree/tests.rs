@@ -66,7 +66,7 @@ pub(super) fn reading(key: &str, rows: &[(&str, i32)], settings: &Settings) -> R
         draw: settings.draw().into(),
         bestmove: mp[0].mv.clone(),
         multipv: mp,
-        milestones: Box::default(),
+        milestones: Default::default(),
     }
 }
 fn definition(dir: &Path, rounds: usize) -> Definition {
@@ -1100,11 +1100,12 @@ fn milestones_survive_ledger_rewrites_and_stay_out_of_tree_outputs() {
     let settings = settings();
     let plain = reading(ROOT, &[("5i5h", 10)], &settings);
     let mut full = plain.clone();
-    full.milestones = Box::new([Milestone {
+    full.milestones = vec![Milestone {
         at: 50,
         nodes: 40,
         multipv: plain.multipv.clone(),
-    }]);
+    }]
+    .into();
     let source = state.join("import/01.jsonl");
     let mut inbox = super::live_import::Inbox::new(&state).unwrap();
     import_file(&source, &settings, std::slice::from_ref(&full));

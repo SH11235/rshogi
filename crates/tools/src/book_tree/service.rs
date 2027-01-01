@@ -107,7 +107,7 @@ impl TopGroup {
     }
 }
 
-/// 読みの上限より小さい `MILESTONES` ごとに、そのノード数までに揃った最後の上位の手を残す。
+/// 読みの上限より小さい `MILESTONES` ごとに、そのノード数に届く前に揃った最後の上位の手を残す。
 struct MilestoneLog {
     points: std::iter::Peekable<std::vec::IntoIter<u64>>,
     /// 1 回の反復の終わりにまとめて出た手。同じ組の行はノード数が同じ。
@@ -128,13 +128,14 @@ impl MilestoneLog {
             done: Vec::new(),
         })
     }
-    /// 探索が `nodes` まで進んだ。通り過ぎたノード数の分を確定する。
+    /// 探索が `nodes` まで進んだ。届いたノード数の分を確定する。
+    /// エンジンは上限ちょうどで終わった反復も中断として扱い候補手を出さないので、`at` ちょうどの組は含めない。
     fn advance(&mut self, nodes: u64) {
         if nodes > self.group_nodes {
             self.close();
             self.group_nodes = nodes;
         }
-        while let Some(at) = self.points.next_if(|&at| at < nodes) {
+        while let Some(at) = self.points.next_if(|&at| at <= nodes) {
             if let Some((nodes, multipv)) = &self.latest {
                 self.done.push(Milestone {
                     at,
@@ -168,7 +169,7 @@ impl MilestoneLog {
             self.latest = Some((self.group_nodes, group));
         }
     }
-    fn finish(self) -> Box<[Milestone]> {
+    fn finish(self) -> Arc<[Milestone]> {
         self.done.into()
     }
 }
@@ -2681,7 +2682,7 @@ mod tests {
                 }
             }
         }
-        log.finish().into_vec()
+        log.finish().to_vec()
     }
 
     fn summary(log: &[Milestone]) -> Vec<(u64, u64, Vec<i32>)> {
@@ -2691,7 +2692,7 @@ mod tests {
     }
 
     #[test]
-    fn milestones_keep_the_last_complete_group_within_each_node_count() {
+    fn milestones_keep_the_last_complete_group_before_each_node_count() {
         const M: u64 = 1_000_000;
         assert!(MilestoneLog::new(100 * M).is_none());
         let log = milestones(
@@ -2707,7 +2708,7 @@ mod tests {
         assert_eq!(
             summary(&log),
             [
-                (100 * M, 100 * M, vec![11, 6]),
+                (100 * M, 60 * M, vec![10, 5]),
                 (300 * M, 120 * M, vec![12, 7]),
                 (500 * M, 120 * M, vec![12, 7]),
             ]
@@ -2735,6 +2736,9 @@ mod tests {
             );
             assert_eq!(summary(&log), [(100 * M, 60 * M, vec![10, 5])], "{broken:?}");
         }
+        // ちょうど届いて終わった読みにも、その手前で揃った組を残す。
+        let log = milestones(200 * M, &[(60 * M, full), (100 * M, &[(1, 21, Some(99))])]);
+        assert_eq!(summary(&log), [(100 * M, 60 * M, vec![10, 5])]);
         // 届かなかったノード数と、それまでに揃った組が無いノード数は残さない。
         assert!(milestones(200 * M, &[(60 * M, full)]).is_empty());
         assert!(milestones(200 * M, &[(150 * M, full)]).is_empty());
