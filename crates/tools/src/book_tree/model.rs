@@ -753,6 +753,7 @@ impl Tree {
                                 draw: BTreeMap::new().into(),
                                 multipv: Vec::new(),
                                 bestmove: mv,
+                                milestones: Box::default(),
                             },
                         );
                     } else {
@@ -1936,6 +1937,7 @@ pub(super) mod prefetch_tests {
                     depth: 1,
                 })
                 .collect(),
+            milestones: Box::default(),
         }
     }
     fn params() -> TreeParams {

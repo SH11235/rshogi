@@ -357,6 +357,7 @@ impl Entry {
             draw: s.draw().into(),
             multipv: lines,
             bestmove,
+            milestones: Box::default(),
         };
         r.validate(&s)?;
         Ok((r, s))

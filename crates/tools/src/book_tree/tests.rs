@@ -66,6 +66,7 @@ pub(super) fn reading(key: &str, rows: &[(&str, i32)], settings: &Settings) -> R
         draw: settings.draw().into(),
         bestmove: mp[0].mv.clone(),
         multipv: mp,
+        milestones: Box::default(),
     }
 }
 fn definition(dir: &Path, rounds: usize) -> Definition {
@@ -1089,6 +1090,55 @@ fn live_import_appends_filters_duplicates_conflicts_and_satisfies_tree() {
     drain_import(&mut inbox, &mut journal);
     assert_eq!(inbox.status()["counts"]["appended"], 0);
     assert_eq!(std::fs::metadata(&dst).unwrap().len(), size);
+}
+
+#[test]
+fn milestones_survive_ledger_rewrites_and_stay_out_of_tree_outputs() {
+    use super::journal::{Milestone, Readings};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let settings = settings();
+    let plain = reading(ROOT, &[("5i5h", 10)], &settings);
+    let mut full = plain.clone();
+    full.milestones = Box::new([Milestone {
+        at: 50,
+        nodes: 40,
+        multipv: plain.multipv.clone(),
+    }]);
+    let source = state.join("import/01.jsonl");
+    let mut inbox = super::live_import::Inbox::new(&state).unwrap();
+    import_file(&source, &settings, std::slice::from_ref(&full));
+    let dst = dir.path().join("dst.jsonl");
+    let mut journal = Journal::open(&dst, &settings.fingerprint).unwrap();
+    assert!(drain_import(&mut inbox, &mut journal).is_empty());
+    // 先読みの印を足すときは、記録済みの読みから行を書き直す。
+    journal.append_marked(plain.clone(), &settings, "engine".into(), true).unwrap();
+    drop(journal);
+    let text = std::fs::read_to_string(&dst).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    for line in text.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(row["reading"]["milestones"][0]["at"], 50);
+    }
+    let journal = Journal::open(&dst, &settings.fingerprint).unwrap();
+    assert_eq!(journal.get(ROOT), Some(&full));
+    assert!(!serde_json::to_string(&plain).unwrap().contains("milestones"));
+
+    let mut outputs = Vec::new();
+    for (name, reading) in [("plain", &plain), ("full", &full)] {
+        let tree_dir = dir.path().join(name);
+        std::fs::create_dir(&tree_dir).unwrap();
+        let mut def = definition(&tree_dir, 0);
+        def.depth = 0;
+        def.extra.clear();
+        std::fs::write(&def.paths, format!("{ROOT}\t1\t\n")).unwrap();
+        let out = def.out.clone();
+        let mut tree = Tree::load(def, Some(&settings)).unwrap();
+        tree.advance(&BTreeMap::from([(ROOT.to_owned(), reading.clone())])).unwrap();
+        assert!(tree.write_outputs().unwrap());
+        outputs.push(std::fs::read(out.join("d0.jsonl")).unwrap());
+    }
+    assert_eq!(outputs[0], outputs[1]);
 }
 
 #[test]
