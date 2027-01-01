@@ -356,6 +356,11 @@ fn pawn_drop_mask(our_pawns: Bitboard) -> Bitboard {
 
 /// 歩の駒打ちを生成
 fn generate_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuffer) {
+    for_pawn_drops(pos, target, |targets, base| buffer.push_moves_to(targets, base));
+}
+
+#[inline]
+fn for_pawn_drops(pos: &Position, target: Bitboard, emit: impl FnOnce(Bitboard, Move)) {
     let us = pos.side_to_move();
 
     // 手駒に歩がなければ終了
@@ -384,7 +389,7 @@ fn generate_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuf
     }
 
     let dropped_pc = crate::types::Piece::make(us, PieceType::Pawn);
-    buffer.push_moves_to(
+    emit(
         valid_targets,
         Move::new_drop_with_piece(PieceType::Pawn, Square::SQ_11, dropped_pc),
     );
@@ -400,6 +405,15 @@ fn generate_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuf
 ///   - 2段目: 桂以外
 ///   - 3〜9段目: 全駒種
 fn generate_non_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMoveBuffer) {
+    for_non_pawn_drops(pos, target, |targets, drops| buffer.splat_drops(targets, drops));
+}
+
+#[inline]
+fn for_non_pawn_drops(
+    pos: &Position,
+    target: Bitboard,
+    mut emit: impl FnMut(Bitboard, &[(PieceType, crate::types::Piece)]),
+) {
     let us = pos.side_to_move();
     let hand = pos.hand(us);
 
@@ -444,7 +458,7 @@ fn generate_non_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMov
 
     if next_to_lance == 0 {
         // 香・桂を持っていない: 全マスに対して全駒種を生成
-        buffer.splat_drops(target, drops);
+        emit(target, drops);
     } else {
         // 段による場合分け
         let rank1 = rank1_bb(us);
@@ -454,18 +468,18 @@ fn generate_non_pawn_drops(pos: &Position, target: Bitboard, buffer: &mut ExtMov
         // 1段目: 香・桂以外の駒のみ
         let target1 = target & rank1;
         if next_to_lance < num {
-            buffer.splat_drops(target1, &drops[next_to_lance..]);
+            emit(target1, &drops[next_to_lance..]);
         }
 
         // 2段目: 桂以外の駒
         let target2 = target & rank2_only;
         if next_to_knight < num {
-            buffer.splat_drops(target2, &drops[next_to_knight..]);
+            emit(target2, &drops[next_to_knight..]);
         }
 
         // 3〜9段目: 全駒種
         let target3 = target & !rank12;
-        buffer.splat_drops(target3, drops);
+        emit(target3, drops);
     }
 }
 
@@ -482,12 +496,39 @@ pub(crate) fn generate_quiet_board_moves(pos: &Position, buffer: &mut ExtMoveBuf
     generate_board_moves::<true>(pos, buffer, empties, empties, all);
 }
 
-/// 空いている升へ持ち駒を打つ手を追記する。王手がかかっていない局面で呼ぶこと。
+/// 空いている升へ持ち駒を打つ手を採点しながら追記する。王手がかかっていない局面で呼ぶこと。
 #[inline]
-pub(crate) fn generate_drops(pos: &Position, buffer: &mut ExtMoveBuffer) {
+pub(crate) fn generate_drops(
+    pos: &Position,
+    buffer: &mut ExtMoveBuffer,
+    score: impl Fn(Move) -> i32,
+) {
     let empties = !pos.occupied();
-    generate_pawn_drops(pos, empties, buffer);
-    generate_non_pawn_drops(pos, empties, buffer);
+    let mut push = |mv| {
+        buffer.push(super::ExtMove {
+            mv,
+            value: score(mv),
+        })
+    };
+    for_pawn_drops(pos, empties, |targets, base| {
+        for to in targets.iter() {
+            push(base.with_target(to));
+        }
+    });
+    for_non_pawn_drops(pos, empties, |targets, drops| {
+        if let &[(pt, pc)] = drops {
+            let base = Move::new_drop_with_piece(pt, Square::SQ_11, pc);
+            for to in targets.iter() {
+                push(base.with_target(to));
+            }
+        } else {
+            for to in targets.iter() {
+                for &(pt, pc) in drops {
+                    push(Move::new_drop_with_piece(pt, to, pc));
+                }
+            }
+        }
+    });
 }
 
 /// 王手がかかっていないときの全ての指し手を生成（pseudo-legal）

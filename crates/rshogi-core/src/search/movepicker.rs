@@ -517,13 +517,10 @@ impl MovePicker {
     ) {
         self.moves.set_len(self.end_captures);
         generate_quiet_board_moves(pos, &mut self.moves, self.generate_all_legal_moves);
-        let first_drop = self.moves.len();
-        generate_drops(pos, &mut self.moves);
+        self.cur = self.end_captures;
+        self.score_quiets(pos, history, shared, stack);
         self.end_cur = self.moves.len();
         self.end_generated = self.end_cur;
-        self.cur = self.end_captures;
-
-        self.score_quiets(pos, history, shared, stack, first_drop);
 
         // depth が浅いほど閾値が高く、並べる手が少ない。
         let limit = -3560 * self.depth;
@@ -574,20 +571,17 @@ impl MovePicker {
         }
     }
 
-    /// 静かな手のスコアを計算。`first_drop` 番目から後ろは駒打ち、その前は盤上の駒の手であること。
+    /// 盤上の静かな手を採点し、駒打ちは手と点数をまとめて末尾に書く。
     fn score_quiets(
         &mut self,
         pos: &Position,
         history: &HistoryTables,
         shared: &SharedHistories,
         stack: &StackArray,
-        first_drop: usize,
     ) {
         let us = self.side_to_move;
         let pawn_idx = shared.pawn_history_index(self.pawn_key);
-        debug_assert!(self.cur <= first_drop && first_drop <= self.moves.len());
-        let moves = &mut self.moves.as_mut_slice()[self.cur..];
-        let (board_moves, drops) = moves.split_at_mut(first_drop - self.cur);
+        let board_moves = &mut self.moves.as_mut_slice()[self.cur..];
         let ply = self.ply;
         let [ch0, ch1, ch2, ch3, ch5] = [1, 2, 3, 4, 6].map(|back| {
             let key = cont_history_key(stack, ply, back);
@@ -616,18 +610,18 @@ impl MovePicker {
             set_value(ext, value);
         }
 
-        if !drops.is_empty() {
+        if !pos.hand(us).is_empty() {
             let mut scores = DropScores::unfilled();
             scores.fill(pos, &history.main_history, [ch0, ch1, ch2, ch3, ch5]);
-            for ext in drops {
-                let m = ext.mv;
+            generate_drops(pos, &mut self.moves, |m| {
                 let pawn = shared.pawn_history(pawn_idx, m.moved_piece_after(), m.to());
-                // SAFETY: 生成された駒打ちなので、打つ駒は手番の持ち駒にある。
+                // SAFETY: 打つ駒は手番の持ち駒で、点数の列は直前に初期化済み。
                 let score = unsafe { scores.get(m) };
-                set_value(ext, score + 2 * pawn as i32);
-            }
+                score + 2 * pawn as i32
+            });
         }
 
+        let moves = &mut self.moves.as_mut_slice()[self.cur..];
         if self.ply < LOW_PLY_HISTORY_SIZE as i32 {
             debug_assert!(self.ply >= 0, "ply must be non-negative: {}", self.ply);
             let low_ply_idx = self.ply as usize;
