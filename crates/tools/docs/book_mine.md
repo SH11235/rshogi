@@ -325,6 +325,8 @@ receipt=$(book_mine tree enqueue --state /path/to/state --id opening \
 book_mine tree wait --state /path/to/state --receipt "$receipt"
 ```
 
+上限が 1 億ノードより大きい読みでは、途中の 1 億・3 億・5 億ノードなどでの上位の手も台帳に残ります ([読みの途中の上位の手](book_mine-internals.md#読みの途中の上位の手))。
+
 木をすべて読み終えても `IDLE` の状態で受け付けを続けます。終了するには `<state>/stop` を作り、再開するときは取り除いて同じコマンドを実行します。
 
 ### 短い木を先に読む

@@ -231,6 +231,26 @@ pub(super) struct Pv {
     pub depth: u32,
 }
 
+/// 読みの途中で記録するノード数。読みの上限より小さいものだけを使う。
+pub(super) const MILESTONES: [u64; 6] = [
+    100_000_000,
+    300_000_000,
+    500_000_000,
+    1_000_000_000,
+    3_000_000_000,
+    5_000_000_000,
+];
+
+/// 読みの途中のノード数での上位の手。参照用で、木の値や台帳の重複判定には使わない。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Milestone {
+    /// `MILESTONES` のうちの対象のノード数。
+    pub at: u64,
+    /// 候補手を出した時点の実際のノード数 (`at` 未満)。
+    pub nodes: u64,
+    pub multipv: Vec<Pv>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(try_from = "ReadingRecord", into = "ReadingRecord")]
 pub(super) struct Reading {
@@ -250,6 +270,7 @@ pub(super) struct Reading {
     pub draw: Arc<BTreeMap<String, String>>,
     pub multipv: Vec<Pv>,
     pub bestmove: String,
+    pub milestones: Arc<[Milestone]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,6 +301,8 @@ struct ReadingRecord {
     draw: BTreeMap<String, String>,
     multipv: Vec<Pv>,
     bestmove: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    milestones: Vec<Milestone>,
 }
 
 impl From<Reading> for ReadingRecord {
@@ -299,6 +322,7 @@ impl From<Reading> for ReadingRecord {
             draw: Arc::unwrap_or_clone(reading.draw),
             multipv: reading.multipv,
             bestmove: reading.bestmove,
+            milestones: reading.milestones.to_vec(),
         }
     }
 }
@@ -327,6 +351,7 @@ impl TryFrom<ReadingRecord> for Reading {
             draw: Arc::new(record.draw),
             multipv: record.multipv,
             bestmove: record.bestmove,
+            milestones: record.milestones.into(),
         })
     }
 }
@@ -2034,6 +2059,7 @@ mod tests {
             draw: BTreeMap::new().into(),
             multipv: Vec::new(),
             bestmove: "resign".into(),
+            milestones: Default::default(),
         };
         Record {
             kind: VERSION.into(),

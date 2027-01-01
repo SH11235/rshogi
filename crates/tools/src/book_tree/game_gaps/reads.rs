@@ -349,6 +349,7 @@ impl Converter<'_> {
                 draw: settings.draw().into(),
                 multipv,
                 bestmove: mv.to_owned(),
+                milestones: Default::default(),
             };
             let record = Record {
                 kind: journal::VERSION.into(),

@@ -2468,6 +2468,7 @@ mod tests {
                 })
                 .collect(),
             bestmove: moves[0].0.into(),
+            milestones: Default::default(),
         };
         let root = reading(B, 1, &[("5i4i", 30), ("5i6i", 9)]);
         let reply = reading(w, 2, &[("5a4a", -40)]);

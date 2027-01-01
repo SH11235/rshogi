@@ -41,6 +41,7 @@ fn reading(key: &str, mv: &str, cp: i32, second: Option<i32>) -> Reading {
         draw: BTreeMap::new().into(),
         multipv,
         bestmove: mv.into(),
+        milestones: Default::default(),
     }
 }
 fn record(reading: Reading) -> Record {

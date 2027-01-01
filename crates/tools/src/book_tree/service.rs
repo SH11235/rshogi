@@ -1,5 +1,5 @@
 use super::ServeArgs;
-use super::journal::{Journal, LockedFile, Pv, Reading, Readings, Settings};
+use super::journal::{Journal, LockedFile, MILESTONES, Milestone, Pv, Reading, Readings, Settings};
 use super::model::{PrefetchCandidate, Tree, remove_candidates};
 use super::targets::{
     CHECKPOINT, Checkpoint, Defaults, OUT_ROOT_LOCK, QUEUE, QUEUE_LOCK, RUN_DIR, STATUS_FILE,
@@ -104,6 +104,73 @@ impl TopGroup {
         if self.group.len() == self.size {
             self.complete = Some(std::mem::take(&mut self.group));
         }
+    }
+}
+
+/// 読みの上限より小さい `MILESTONES` ごとに、そのノード数に届く前に揃った最後の上位の手を残す。
+struct MilestoneLog {
+    points: std::iter::Peekable<std::vec::IntoIter<u64>>,
+    /// 1 回の反復の終わりにまとめて出た手。同じ組の行はノード数が同じ。
+    group: Vec<Pv>,
+    group_nodes: u64,
+    latest: Option<(u64, Vec<Pv>)>,
+    done: Vec<Milestone>,
+}
+impl MilestoneLog {
+    /// 記録するノード数が無ければ None。
+    fn new(limit: u64) -> Option<Self> {
+        let points: Vec<_> = MILESTONES.into_iter().filter(|&at| at < limit).collect();
+        (!points.is_empty()).then(|| Self {
+            points: points.into_iter().peekable(),
+            group: Vec::new(),
+            group_nodes: 0,
+            latest: None,
+            done: Vec::new(),
+        })
+    }
+    /// 探索が `nodes` まで進んだ。届いたノード数の分を確定する。
+    /// エンジンは上限ちょうどで終わった反復も中断として扱い候補手を出さないので、`at` ちょうどの組は含めない。
+    fn advance(&mut self, nodes: u64) {
+        if nodes > self.group_nodes {
+            self.close();
+            self.group_nodes = nodes;
+        }
+        while let Some(at) = self.points.next_if(|&at| at <= nodes) {
+            if let Some((nodes, multipv)) = &self.latest {
+                self.done.push(Milestone {
+                    at,
+                    nodes: *nodes,
+                    multipv: multipv.clone(),
+                });
+            }
+        }
+    }
+    fn push(&mut self, index: usize, pv: &Pv) {
+        if index == 1 {
+            self.close();
+        }
+        if index != self.group.len() + 1 || self.group.first().is_some_and(|p| p.depth != pv.depth)
+        {
+            self.group.clear();
+            return;
+        }
+        self.group.push(pv.clone());
+    }
+    /// bound の行を含む組は値が確定していないので捨てる。
+    fn interrupt(&mut self) {
+        self.group.clear();
+    }
+    /// 組の大きさは MultiPV と合法手の数で決まるので、前より短い組は 1 位だけの出し直しとみなして使わない。
+    fn close(&mut self) {
+        let group = std::mem::take(&mut self.group);
+        if !group.is_empty()
+            && self.latest.as_ref().is_none_or(|(_, latest)| group.len() >= latest.len())
+        {
+            self.latest = Some((self.group_nodes, group));
+        }
+    }
+    fn finish(self) -> Arc<[Milestone]> {
+        self.done.into()
     }
 }
 
@@ -608,6 +675,7 @@ fn spawn_worker(
                 let mut alerted = false;
                 let mut collector = Collector::default();
                 let mut tops = TopGroup::new(cond.multipv);
+                let mut milestones = MilestoneLog::new(cond.nodes);
                 let mut speculated = speculate_nodes.is_none();
                 let mut drained_before_stop = 0;
                 loop {
@@ -698,6 +766,10 @@ fn spawn_worker(
                             draw: cond.draw().into(),
                             multipv,
                             bestmove,
+                            milestones: milestones
+                                .take()
+                                .map(MilestoneLog::finish)
+                                .unwrap_or_default(),
                         };
                         reading.validate(cond).map_err(InvalidReading)?;
                         if let Some(buffer) = buffer.take()
@@ -723,6 +795,9 @@ fn spawn_worker(
                         };
                         let nodes = number("nodes");
                         let depth = u32::try_from(number("depth")).unwrap_or(u32::MAX);
+                        if let Some(log) = &mut milestones {
+                            log.advance(nodes);
+                        }
                         if nodes > high_nodes || depth > high_depth {
                             high_nodes = high_nodes.max(nodes);
                             high_depth = high_depth.max(depth);
@@ -745,9 +820,18 @@ fn spawn_worker(
                         restart_worker.lock().unwrap_or_else(|e| e.into_inner()).sent.is_none();
                     if searching {
                         match collector.info(&line).map_err(InvalidReading)? {
-                            Some(index) => tops.push(index, &collector.last[&index]),
+                            Some(index) => {
+                                let pv = &collector.last[&index];
+                                tops.push(index, pv);
+                                if let Some(log) = &mut milestones {
+                                    log.push(index, pv);
+                                }
+                            }
                             None if line.starts_with("info") && line.contains(" pv ") => {
-                                tops.interrupt()
+                                tops.interrupt();
+                                if let Some(log) = &mut milestones {
+                                    log.interrupt();
+                                }
                             }
                             None => {}
                         }
@@ -2577,6 +2661,89 @@ fn file_stamp(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// multipv・深さ・cp。cp が None なら bound の行。
+    type Line = (usize, u32, Option<i32>);
+
+    fn milestones(limit: u64, groups: &[(u64, &[Line])]) -> Vec<Milestone> {
+        let mut log = MilestoneLog::new(limit).unwrap();
+        for (nodes, rows) in groups {
+            for &(index, depth, cp) in *rows {
+                log.advance(*nodes);
+                match cp {
+                    Some(cp) => log.push(
+                        index,
+                        &Pv {
+                            mv: format!("m{index}"),
+                            cp,
+                            depth,
+                        },
+                    ),
+                    None => log.interrupt(),
+                }
+            }
+        }
+        log.finish().to_vec()
+    }
+
+    fn summary(log: &[Milestone]) -> Vec<(u64, u64, Vec<i32>)> {
+        log.iter()
+            .map(|m| (m.at, m.nodes, m.multipv.iter().map(|pv| pv.cp).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn milestones_keep_the_last_complete_group_before_each_node_count() {
+        const M: u64 = 1_000_000;
+        assert!(MilestoneLog::new(100 * M).is_none());
+        let log = milestones(
+            1000 * M,
+            &[
+                (60 * M, &[(1, 20, Some(10)), (2, 20, Some(5))]),
+                (100 * M, &[(1, 21, Some(11)), (2, 21, Some(6))]),
+                (120 * M, &[(1, 22, Some(12)), (2, 22, Some(7))]),
+                (600 * M, &[(1, 23, Some(13)), (2, 23, Some(8))]),
+                (1000 * M, &[(1, 23, Some(13))]),
+            ],
+        );
+        assert_eq!(
+            summary(&log),
+            [
+                (100 * M, 60 * M, vec![10, 5]),
+                (300 * M, 120 * M, vec![12, 7]),
+                (500 * M, 120 * M, vec![12, 7]),
+            ]
+        );
+    }
+
+    #[test]
+    fn milestones_ignore_bound_partial_and_mixed_depth_groups() {
+        const M: u64 = 1_000_000;
+        let full: &[Line] = &[(1, 20, Some(10)), (2, 20, Some(5))];
+        let broken_groups: [&[Line]; 4] = [
+            &[(1, 21, Some(99))],
+            &[(1, 21, None), (2, 21, Some(99))],
+            &[(1, 21, Some(99)), (2, 21, None)],
+            &[(1, 21, Some(99)), (2, 20, Some(5))],
+        ];
+        for broken in broken_groups {
+            let log = milestones(
+                200 * M,
+                &[
+                    (60 * M, full),
+                    (80 * M, broken),
+                    (150 * M, &[(1, 22, Some(1))]),
+                ],
+            );
+            assert_eq!(summary(&log), [(100 * M, 60 * M, vec![10, 5])], "{broken:?}");
+        }
+        // ちょうど届いて終わった読みにも、その手前で揃った組を残す。
+        let log = milestones(200 * M, &[(60 * M, full), (100 * M, &[(1, 21, Some(99))])]);
+        assert_eq!(summary(&log), [(100 * M, 60 * M, vec![10, 5])]);
+        // 届かなかったノード数と、それまでに揃った組が無いノード数は残さない。
+        assert!(milestones(200 * M, &[(60 * M, full)]).is_empty());
+        assert!(milestones(200 * M, &[(150 * M, full)]).is_empty());
+    }
+
     #[test]
     fn parallel_startup_trees_match_ordered_results_and_outputs() -> Result<()> {
         let dir = tempfile::tempdir()?;
