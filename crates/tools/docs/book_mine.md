@@ -335,6 +335,15 @@ book_mine tree wait --state /path/to/state --receipt "$receipt"
 数局面で終わる木がその後ろで待ちます。`tree serve` に `--short-first <手数>` を付けると、同じ `priority` の中では、
 伸ばし直しが無く (`settle_rounds` が 0)、`depth + extend` がその手数以下の木を先に読みます。
 木の定義は変わらないので、再起動のときに付け外しできます。
+
+動いている serve の手数を変えるには、`<state>/short-first` に整数を置きます。再起動は要りません。
+書きかけの数を読ませないよう、同じ dir の別名に書いてから置き換えてください。
+このファイルがある間は `--short-first` より優先し、消すと `--short-first` の値 (無ければ受付順) に戻ります。
+
+```bash
+echo 7 > /path/to/state/short-first.new && mv /path/to/state/short-first.new /path/to/state/short-first
+```
+
 [順の決め方](book_mine-internals.md#受け付けとチェックポイント)を参照してください。
 
 ### 複数台での局面予約

@@ -73,6 +73,7 @@ pub(super) fn reject_collisions(
             "import",
             "lock",
             "workers",
+            super::service::SHORT_FIRST_FILE,
             "stop",
             "STATUS",
             "ALERT",

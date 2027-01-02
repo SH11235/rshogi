@@ -767,6 +767,34 @@ fn progress_reports_the_queue_and_reads_follow_priority() {
 }
 
 #[test]
+fn short_first_file_reorders_waiting_trees_without_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("workers"), "0").unwrap();
+    let config = fixture(&state);
+    let short = "4k4/9/9/9/9/9/9/9/K8 b -";
+    for (id, key, settle) in [("long", ROOT, 1), ("short", short, 0)] {
+        enqueue(
+            &state,
+            json!({"id":id,"root":format!("sfen {key} 21"),"own":"b","depth":0,
+                "opts":{"extend":0,"settle_rounds":settle}}),
+        );
+    }
+    let mut server = start(&state, &config);
+    wait_for(|| progress(&state)["queued"] == 2);
+    assert_eq!(progress(&state)["short_first"], Value::Null);
+    std::fs::write(state.join("short-first"), "0\n").unwrap();
+    wait_for(|| progress(&state)["short_first"] == 0);
+    std::fs::write(state.join("workers"), "1").unwrap();
+    wait_for(|| progress(&state)["status"] == "IDLE");
+    stop(&state, &mut server);
+    let keys: Vec<_> =
+        journal_rows(&state).iter().map(|row| row["reading"]["key"].clone()).collect();
+    assert_eq!(keys[..2], [json!(short), json!(ROOT)]);
+}
+
+#[test]
 fn mixed_conditions_share_default_reads_and_exact_trees_read_their_overrides() {
     let dir = tempfile::tempdir().unwrap();
     let state = &dir.path().join("state");

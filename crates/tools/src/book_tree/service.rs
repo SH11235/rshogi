@@ -177,7 +177,7 @@ impl MilestoneLog {
 /// 同じ優先度の木の間の順。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Turn {
-    /// `--short-first` で後に回す木。
+    /// 短い木の上限を越える木。後に回す。
     long: bool,
     order: u64,
 }
@@ -924,6 +924,7 @@ fn failure_key(tree: &Tree, cache: &impl Readings, key: &str) -> (String, Option
 }
 
 const PENDING_FILE: &str = "pending.jsonl";
+pub(super) const SHORT_FIRST_FILE: &str = "short-first";
 
 /// 木が要求していて読みがまだ無い局面を、その木が読む順 (段、局面キー) に 1 行ずつ書く。
 /// `root` は `tree enqueue` の `root`・`roots` にそのまま渡せる。
@@ -1003,7 +1004,7 @@ fn write_pending<'a>(
 /// 受け付けた対象 1 本の実行時の状態。チェックポイントの `targets` と同じ順に並ぶ。
 struct Live {
     tree: Tree,
-    /// `--short-first` で後に回す木。
+    /// 短い木の上限を越える木。後に回す。
     long: bool,
     prepared: bool,
     superseded: bool,
@@ -1148,14 +1149,58 @@ fn apply_tree_results<'a>(
     Ok(demands)
 }
 
+fn is_long(tree: &Tree, short_first: Option<usize>) -> bool {
+    let def = &tree.def;
+    short_first.is_some_and(|limit| def.settle_rounds > 0 || def.max_depth() > limit)
+}
+
+/// 短い木の上限。`<state>/short-first` があればその値、無ければ `--short-first` の値。
+struct ShortFirst {
+    file: PathBuf,
+    arg: Option<usize>,
+    limit: Option<usize>,
+    error: Option<String>,
+}
+
+impl ShortFirst {
+    fn new(state: &Path, arg: Option<usize>) -> Self {
+        Self {
+            file: state.join(SHORT_FIRST_FILE),
+            arg,
+            limit: arg,
+            error: None,
+        }
+    }
+
+    /// ファイルを読み直し、上限が変わったかを返す。読めない間は直前の上限を保つ。
+    fn poll(&mut self, alerts: &mut Alerts) -> bool {
+        let read = match std::fs::read_to_string(&self.file) {
+            Ok(text) => text.trim().parse().map(Some).map_err(anyhow::Error::from),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(self.arg),
+            Err(error) => Err(error.into()),
+        };
+        match read {
+            Ok(limit) => {
+                self.error = None;
+                std::mem::replace(&mut self.limit, limit) != limit
+            }
+            Err(error) => {
+                let stamp = file_stamp(&self.file);
+                if self.error.as_ref() != Some(&stamp) {
+                    alerts.push(&format!("{SHORT_FIRST_FILE} が不正です: {error:#}"));
+                    self.error = Some(stamp);
+                }
+                false
+            }
+        }
+    }
+}
+
 impl Live {
     fn new(tree: Tree, short_first: Option<usize>) -> Self {
-        let def = &tree.def;
-        let long =
-            short_first.is_some_and(|limit| def.settle_rounds > 0 || def.max_depth() > limit);
         Self {
+            long: is_long(&tree, short_first),
             tree,
-            long,
             prepared: false,
             superseded: false,
             ended: None,
@@ -1667,13 +1712,14 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
     let mut speculate_dirty = false;
     let mut requests: BTreeMap<String, BTreeSet<Request>> = BTreeMap::new();
     let started = Instant::now();
+    let mut short_first = ShortFirst::new(&args.state, args.short_first);
     let mut lives = checkpoint
         .targets
         .iter()
         .map(|target| {
             let mut tree = target.definition.build(&target.own, &target.out)?;
             configure_tree(&mut tree, &settings)?;
-            Ok(Live::new(tree, args.short_first))
+            Ok(Live::new(tree, short_first.limit))
         })
         .collect::<Result<Vec<_>>>()?;
     log_startup_stage("restore_trees", started);
@@ -1721,6 +1767,11 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                 }
             };
             let desired = if stopping { 0 } else { desired };
+            if short_first.poll(&mut alerts) {
+                for live in &mut lives {
+                    live.long = is_long(&live.tree, short_first.limit);
+                }
+            }
             if !stopping {
                 match poll_queue(&args.state, &checkpoint, &mut queue_seen) {
                     Ok(Poll::Skipped) => {}
@@ -1742,9 +1793,9 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                                 for (index, mut tree) in built {
                                     configure_tree(&mut tree, &settings)?;
                                     if let Some(live) = lives.get_mut(index) {
-                                        *live = Live::new(tree, args.short_first);
+                                        *live = Live::new(tree, short_first.limit);
                                     } else {
-                                        lives.push(Live::new(tree, args.short_first));
+                                        lives.push(Live::new(tree, short_first.limit));
                                     }
                                 }
                                 for rejected in &next.rejected[checkpoint.rejected.len()..] {
@@ -2491,7 +2542,7 @@ fn serve_locked(args: &ServeArgs, run_id: &str) -> Result<()> {
                     };
                     json!({"id":target.id,"own":target.own,"generation":target.generation,"priority":target.priority,"hold":target.hold,"out":t.def.out,"round":t.round,"read":read,"requested":requested,"queued":queued,"running":running,"finished":t.finished,"failed":t.failed})
                 }).collect();
-                let mut progress = json!({"status":status,"run_id":run_id,"fingerprint":settings.fingerprint,"queued":queue_len,"workers":workers.iter().map(|(id,w)|json!({"id":id,"key":w.busy.as_ref().map(|(k,_)|k),"elapsed_secs":w.busy.as_ref().map(|(_,t)|t.elapsed().as_secs_f64()),"nodes":w.nodes,"depth":w.depth})).collect::<Vec<_>>(),"trees":trees});
+                let mut progress = json!({"status":status,"run_id":run_id,"fingerprint":settings.fingerprint,"queued":queue_len,"short_first":short_first.limit,"workers":workers.iter().map(|(id,w)|json!({"id":id,"key":w.busy.as_ref().map(|(k,_)|k),"elapsed_secs":w.busy.as_ref().map(|(_,t)|t.elapsed().as_secs_f64()),"nodes":w.nodes,"depth":w.depth})).collect::<Vec<_>>(),"trees":trees});
                 if args.prefetch {
                     progress["queued"] = json!({"normal": queue_len, "prefetch": pref_queue_len});
                     progress["prefetch"] = json!({"queued": pref_queue_len, "running": pref_active, "stopped": stats.stopped, "discarded": stats.discarded, "read": journal.prefetched.len(), "used": stats.used.len(), "unused": unused_prefetch});
@@ -3207,6 +3258,40 @@ mod tests {
         assert_eq!(queue("arrival", None)?, [3, 0, 1, 2, 4]);
         assert_eq!(queue("short", Some(4))?, [3, 2, 4, 0, 1]);
         assert_eq!(queue("shorter", Some(3))?, [3, 4, 0, 1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn short_first_file_overrides_the_argument_and_keeps_the_last_limit_while_invalid() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(SHORT_FIRST_FILE);
+        let mut alerts = Alerts {
+            state: dir.path(),
+            pending: VecDeque::new(),
+        };
+        let mut short_first = ShortFirst::new(dir.path(), Some(4));
+        assert!(!short_first.poll(&mut alerts));
+        assert_eq!(short_first.limit, Some(4));
+        std::fs::write(&file, "7\n")?;
+        assert!(short_first.poll(&mut alerts));
+        assert!(!short_first.poll(&mut alerts));
+        assert_eq!(short_first.limit, Some(7));
+        assert!(alerts.pending.is_empty());
+
+        for bad in ["-1\n", ""] {
+            std::fs::write(&file, bad)?;
+            assert!(!short_first.poll(&mut alerts));
+            assert_eq!(alerts.pending.len(), 1);
+            alerts.pending.clear();
+            assert!(!short_first.poll(&mut alerts));
+            assert!(alerts.pending.is_empty());
+            assert_eq!(short_first.limit, Some(7));
+        }
+
+        std::fs::remove_file(&file)?;
+        assert!(short_first.poll(&mut alerts));
+        assert_eq!(short_first.limit, Some(4));
         Ok(())
     }
 
