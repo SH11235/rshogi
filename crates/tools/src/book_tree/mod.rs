@@ -165,7 +165,7 @@ struct ServeArgs {
     #[arg(long)]
     speculate_priority: Option<u32>,
     /// 同じ優先度の木の間では、伸ばし直しが無く (settle_rounds が 0)、線の長さの上限 (depth + extend) が
-    /// この手数以下の木を先に読む。省略時は受付順
+    /// この手数以下の木を先に読む。`<state>/short-first` があればその値を使う。どちらも無ければ受付順
     #[arg(long, value_name = "PLIES")]
     short_first: Option<usize>,
     #[arg(long, default_value_t = 3)]
