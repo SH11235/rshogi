@@ -3279,11 +3279,15 @@ mod tests {
         assert_eq!(short_first.limit, Some(7));
         assert!(alerts.pending.is_empty());
 
-        std::fs::write(&file, "-1\n")?;
-        assert!(!short_first.poll(&mut alerts));
-        assert!(!short_first.poll(&mut alerts));
-        assert_eq!(short_first.limit, Some(7));
-        assert_eq!(alerts.pending.len(), 1);
+        for bad in ["-1\n", ""] {
+            std::fs::write(&file, bad)?;
+            assert!(!short_first.poll(&mut alerts));
+            assert_eq!(alerts.pending.len(), 1);
+            alerts.pending.clear();
+            assert!(!short_first.poll(&mut alerts));
+            assert!(alerts.pending.is_empty());
+            assert_eq!(short_first.limit, Some(7));
+        }
 
         std::fs::remove_file(&file)?;
         assert!(short_first.poll(&mut alerts));

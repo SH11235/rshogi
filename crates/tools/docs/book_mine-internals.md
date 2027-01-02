@@ -66,7 +66,7 @@ settle 開始後は prefetch と speculation を停止し、追加局面は通�
 | `--prefetch-work N` | `500000` | 影 1 本の計算量の上限。周回全体の単位の合計もこの値までなので、作り直すのは通常 1 周回に 1 本 (最大 4 本) |
 | `--speculate-at X` | — | 本読みで観測ノード数が `ceil(ノード数の上限 × X)` 以上になり、MultiPV の組が揃うと上位の手の子を先読み候補にする（`--prefetch` が必要。0 より大きく 1 未満、例 `0.25`） |
 | `--speculate-priority N` | — | priority が N 以下の木の子を優先して先読みする。元の木より priority が大きい木の本来の読みには、配分順で優先し、横取りもされない。priority が同じか小さい本来の読みには通常の横取り規則を適用する（`--speculate-at` が必要） |
-| `--short-first PLIES` | — | 同じ priority の木の間では、`settle_rounds` が 0 で `depth + extend` がこの手数以下の木を先に読む（0 以上、省略時は受付順） |
+| `--short-first PLIES` | — | 同じ priority の木の間では、`settle_rounds` が 0 で `depth + extend` がこの手数以下の木を先に読む（0 以上、省略時は受付順）。`<state>/short-first` があればその値を優先 |
 | `--max-restarts N` | `3` | エンジンを再起動する回数の上限 |
 | `--out-root PATH` | 必須 | 対象の出力の根。`<out-root>/<id>/<own>/g<世代>/` に書く。state に固定される |
 | `--opp-n N` | `2` | キューの行で opts.opp_n を省いたときの既定（1〜8） |
@@ -735,7 +735,7 @@ extra-root・seed・beyond-out・not-reached・reach-high・reach-partial・path
 ### 並列数・停止・監視
 
 - `<state>/workers` の整数を書き換えて並列数を変更します。初回の既定16。既存の workers ファイルがあれば再起動時も `--workers` より優先します。不正な内容の通知は内容または mtime が変わるまで1回です。減らすと余った worker は読みかけを台帳へ保存してから終了します。0は全 worker の drain で、serve は常駐を続けます。数を戻すと再開します。
-- `<state>/short-first` に整数を書くと、短い木の上限 (`--short-first` の手数) を再起動せずに変え、待っている局面を並べ直します。読みかけの局面は止めません。ファイルがあれば起動時も `--short-first` より優先し、消すと `--short-first` の値に戻ります。不正な内容の間は直前の上限を保ち、通知は内容または mtime が変わるまで1回です。使っている上限は `progress.json` の `short_first` に出ます (上限が無ければ null)。
+- `<state>/short-first` に整数を置くと、短い木の上限 (`--short-first` の手数) を再起動せずに変え、待っている局面を並べ直します。読みかけの局面は止めません。書きかけの数や、消してから作り直す間の状態も読むので、同じ dir の別名に書いてから rename で置き換えてください (Windows でも同じ)。ファイルがあれば起動時も `--short-first` より優先し、消すと `--short-first` の値に戻ります。不正な内容の間は直前の上限を保ち、通知は内容または mtime が変わるまで1回です。使っている上限は `progress.json` の `short_first` に出ます (上限が無ければ null)。
 - `<state>/stop` を作ると読みかけを保存して serve を終了します。再開前に stop を除き、同じコマンドを実行します。kill 後も、保存済みの読みから木の回を再構築します。台帳の改行の無い末尾だけは切り捨てます。
 - 木が全て完了しても `IDLE` で受付を続けます。プロセスの `STATUS` は `<状態> <run_id>` の 1 行です (人が見るためのもので、wait は使いません)。
 - `--stall-secs` (既定600) の間 info の nodes / depth のどちらも増えなければ `ALERT` に書きます。`info string` や同じ値の繰り返しでは時計を戻しません。既定では探索を止めません。

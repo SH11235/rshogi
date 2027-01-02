@@ -147,7 +147,7 @@
 | [`book_mine master slice`](book_mine.md#master-slice-で注目の線を-json-に書き出す) | 定跡の木の一部を研究ノート用の JSON に書き出す |
 | [`book_mine tree lines`](book_mine.md#tree-lines-延長線と実戦手の打ち切り理由) | 最善手順と停止理由を TSV に書き出す |
 | [`book_mine tree estimate`](book_mine.md#--snapshot-root-組めた所までの木と-main-を書く) | 木ごとの条件を指定し、循環を含む木でも局面ごとの作業領域を再利用して評価値を伝播。読み中の木を保存し、`--memo-dir` で判定を再利用。部分登録では台帳の検査結果と条件指定時の写しも再利用。追加読みの回数と、そのうち合流だけで終わった回数も出す |
-| [`book_mine tree serve --short-first`](book_mine.md#短い木を先に読む) | 同じ `priority` の木の中で、数局面で終わる短い木を先に読む |
+| [`book_mine tree serve --short-first`](book_mine.md#短い木を先に読む) | 同じ `priority` の木の中で、数局面で終わる短い木を先に読む。短い木とみなす手数は、serve を止めずに `<state>/short-first` で変えられる |
 | [`book_mine tree serve`](book_mine-internals.md#読みの途中の上位の手) | 1 億ノードを超える読みで、途中のノード数での上位の手も台帳に残す |
 | [`book_mine tree serve`](book_mine.md#複数台での局面予約) | 台帳を交換する複数台で、探索する局面を予約する |
 | [`book_mine tree status`](book_mine.md#tree-status-複数の台の進みと-idle-までの時間) | 複数台の進捗と処理が終わるまでの見込み時間を確認する |
